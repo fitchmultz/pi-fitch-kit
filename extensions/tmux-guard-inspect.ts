@@ -326,6 +326,21 @@ const inspectStatementHeredocs = async (
 	return undefined;
 };
 
+/** Collects all heredoc/`printf`/`echo` bodies anywhere inside a pipeline's upstream producer subtree. */
+const collectProducedBodies = (root: Node, reader: SourceReader): string[] => {
+	const bodies: string[] = [];
+	walk(root, (node) => {
+		if (node.type !== "Stmt") {
+			return;
+		}
+		const body = extractProducedBody(node, reader);
+		if (body !== undefined) {
+			bodies.push(body);
+		}
+	});
+	return bodies;
+};
+
 /** Inspects pipelines feeding a heredoc/`printf`/`echo` body into a shell or script runner (`cat <<EOF | node`). */
 const inspectPipeline = async (
 	pipe: BinaryCmd,
@@ -339,11 +354,13 @@ const inspectPipeline = async (
 	if (!SCRIPT_RUNNERS.has(consumer) && !SHELL_RUNNERS.has(consumer)) {
 		return undefined;
 	}
-	const body = extractProducedBody(pipe.x, reader);
-	if (body === undefined) {
-		return undefined;
+	for (const body of collectProducedBodies(pipe.x, reader)) {
+		const hit = await inspectRunnerBody(consumer, body, "piped script", ctx);
+		if (hit !== undefined) {
+			return hit;
+		}
 	}
-	return await inspectRunnerBody(consumer, body, "piped script", ctx);
+	return undefined;
 };
 
 const collectAstTargets = (ast: Node): { calls: CallExpr[]; stmts: Stmt[]; pipes: BinaryCmd[] } => {

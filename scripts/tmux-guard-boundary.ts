@@ -219,6 +219,10 @@ try {
 		`sudo -u alice node - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
 		`cat <<'EOF' | node\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
 		`cat <<'EOF' | sudo -u alice node\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		`cat <<'EOF' | tee /tmp/x.mjs | node\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		"printf 'tmux kill-server\\n' | tee /tmp/x.sh | bash",
+		"{ printf 'tmux kill-server\\n'; } | bash",
+		"{ cat <<'EOF'\ntmux kill-server\nEOF\n} | bash",
 	];
 	for (const cmd of pureBlocked) {
 		const reason = await inspectShellCommand(cmd, cwd);
