@@ -268,6 +268,9 @@ try {
 		"node --future-opt val existing-danger.mjs",
 		"node --openssl-config ./safe.sh - arg < existing-danger.mjs",
 		`node --openssl-config ./safe.sh - arg <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		"node --test --test-reporter ./safe.mjs existing-danger.mjs",
+		"node --unknown-opt ./safe.mjs existing-danger.mjs",
+		"node --unknown-opt ./safe.mjs - < existing-danger.mjs",
 	];
 	const pureAllowed = [
 		"tmux -L isolated-qa kill-server",

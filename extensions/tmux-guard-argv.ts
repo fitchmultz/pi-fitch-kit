@@ -8,20 +8,7 @@ const KILL_SESSION_RE = /^kill-ses(?:s(?:i(?:o(?:n)?)?)?)?$/;
 
 const SIMPLE_WRAPPERS = new Set(["command", "exec", "builtin", "nohup"]);
 const TMUX_VALUE_FLAGS = new Set(["c", "f", "L", "S", "T"]);
-const SUDO_VALUE_FLAGS = new Set([
-	"-C",
-	"-D",
-	"-R",
-	"-T",
-	"-U",
-	"-c",
-	"-g",
-	"-h",
-	"-p",
-	"-r",
-	"-t",
-	"-u",
-]);
+const SUDO_VALUE_FLAGS = new Set("-C -D -R -T -U -c -g -h -p -r -t -u".split(" "));
 const TIMEOUT_VALUE_FLAGS = new Set(["-k", "-s", "--kill-after", "--signal"]);
 const ENV_VALUE_FLAGS = new Set(["-C", "-P", "-S", "-u"]);
 const SANDBOX_VALUE_FLAGS = new Set(["-D", "-f", "-p"]);
@@ -399,6 +386,10 @@ const JS_RUNNER_VALUE_FLAGS = new Set([
 	"--icu-data-dir",
 	"--disable-warning",
 	"--inspect-port",
+	"--openssl-config",
+	"--redirect-warnings",
+	"--test-reporter",
+	"--test-reporter-destination",
 	"--title",
 	"--max-old-space-size",
 ]);
@@ -448,6 +439,18 @@ const consumeKnownFlag = (
 	return flags.valueFlags.has(arg);
 };
 
+const finishOperand = (
+	inlineCodes: string[],
+	scriptPaths: string[],
+	arg: string,
+	hadScriptCandidate: boolean,
+) => {
+	if (!hadScriptCandidate || SCRIPT_EXT_RE.test(arg)) {
+		scriptPaths.push(arg);
+	}
+	return runnerArgResult(inlineCodes, scriptPaths, false);
+};
+
 /** Extracts inline script code (`-e`, `--eval`, `-c`), candidate local script paths, and stdin mode from runner args. */
 export const parseRunnerArgs = (
 	runner: string,
@@ -460,6 +463,7 @@ export const parseRunnerArgs = (
 		valueFlags: RUNNER_VALUE_FLAG_MAP[runner] ?? JS_RUNNER_VALUE_FLAGS,
 	};
 	let afterUnknownFlag = false;
+	let hadScriptCandidate = false;
 	for (let index = runnerStartIndex(runner, args); index < args.length; index += 1) {
 		const arg = args[index] ?? "";
 		if (arg === "--") {
@@ -472,10 +476,11 @@ export const parseRunnerArgs = (
 			index += 1;
 			afterUnknownFlag = false;
 		} else if (!arg.startsWith("-")) {
-			scriptPaths.push(arg);
-			if (!afterUnknownFlag || SCRIPT_EXT_RE.test(arg)) {
-				return runnerArgResult(inlineCodes, scriptPaths, false);
+			if (!afterUnknownFlag) {
+				return finishOperand(inlineCodes, scriptPaths, arg, hadScriptCandidate);
 			}
+			scriptPaths.push(arg);
+			hadScriptCandidate = SCRIPT_EXT_RE.test(arg);
 			afterUnknownFlag = false;
 		} else {
 			afterUnknownFlag = isUnknownFlag(arg);
