@@ -31,7 +31,7 @@ import type {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { inspectShellCommand } from "../extensions/tmux-guard-inspect.ts";
+import { inspectScriptSource, inspectShellCommand } from "../extensions/tmux-guard-inspect.ts";
 import { isRecord, jsonList, requireRecord } from "./test-harness.ts";
 
 /** The host-selected Pi SDK surface this boundary regression drives. */
@@ -198,15 +198,23 @@ try {
 		"tmux list-sessions \\; kill-server",
 		"tmux -u kill-server",
 		"env -u TMUX tmux kill-server",
+		"sudo -u alice tmux kill-server",
+		"sudo -n -u alice tmux kill-server",
+		"sudo -g staff tmux kill-server",
+		"timeout -s KILL 10 tmux kill-server",
+		"nice -10 tmux kill-server",
 		"bash -euo pipefail -c 'tmux kill-server'",
 		"tmux -S /private/tmp/tmux-501/default kill-server",
 		"tmux -L default kill-server",
 		"tmux kill-session -at keep",
+		"cat <<'EOF' > cleanup.sh\ntmux kill-server\nEOF\nbash cleanup.sh",
+		"printf 'tmux kill-server\\n' > cleanup2.sh && bash cleanup2.sh",
+		"bash -c 'printf \"tmux kill-server\\n\" > c3.sh; bash c3.sh'",
 	];
 	for (const cmd of pureBlocked) {
 		const reason = await inspectShellCommand(cmd, cwd);
 		assert.ok(
-			reason !== undefined && reason.startsWith("Blocked:"),
+			reason !== undefined && reason.startsWith("Blocked"),
 			`pure check must refuse: ${cmd}`,
 		);
 	}
@@ -216,10 +224,32 @@ try {
 		"tmux -uL isolated-qa kill-server",
 		"tmux kill-session -t =disposable",
 		"git commit -m 'block tmux kill-server'",
+		"cat <<'EOF' > doc.md\ntmux kill-server\nEOF",
 	];
 	for (const cmd of pureAllowed) {
 		const reason = await inspectShellCommand(cmd, cwd);
 		assert.equal(reason, undefined, `pure check must allow: ${cmd}`);
+	}
+	const scriptBlocked = [
+		makeSpawnLine("['tmux', '-L', 'default', 'kill-server']"),
+		"execSync('tmux -L default kill-server');",
+		"execSync('tmux -S /tmp/tmux-501/default kill-server');",
+	];
+	for (const src of scriptBlocked) {
+		const reason = inspectScriptSource(src, "fixture");
+		assert.ok(
+			reason !== undefined && reason.startsWith("Blocked"),
+			`script check must refuse: ${src}`,
+		);
+	}
+	const scriptAllowed = [
+		"execSync('tmux -S /tmp/pi-qa.sock kill-server');",
+		makeSpawnLine("['tmux', '-S', '/tmp/pi-qa.sock', 'kill-server']"),
+		makeSpawnLine("['tmux', '-L', sock, 'kill-server']"),
+	];
+	for (const src of scriptAllowed) {
+		const reason = inspectScriptSource(src, "fixture");
+		assert.equal(reason, undefined, `script check must allow: ${src}`);
 	}
 	console.log("PASS pure inspection checks (escapes, absolute paths, chained commands, sockets)");
 
@@ -371,7 +401,7 @@ try {
 	].join("\n");
 	writeFileSync(incidentScript, spawnLine);
 	const fileRefused = await modelCalls("bash", { command: `node ${incidentScript}` });
-	assert.ok(fileRefused.includes("Blocked: unisolated tmux kill-server"), fileRefused);
+	assert.ok(fileRefused.includes("unisolated tmux kill-server"), fileRefused);
 	assert.ok(!existsSync(inProject("script-ran")), "the refused script file must not execute");
 	console.log(
 		"PASS executing a script file with unisolated spawnSync(['tmux','kill-server']) is refused",
@@ -382,12 +412,17 @@ try {
 	const inlineRefused = await modelCalls("bash", {
 		command: `node -e ${JSON.stringify(inlineCode)}`,
 	});
-	assert.ok(inlineRefused.includes("Blocked: unisolated tmux kill-server"), inlineRefused);
+	assert.ok(inlineRefused.includes("unisolated tmux kill-server"), inlineRefused);
 	const heredocRefused = await modelCalls("bash", {
 		command: `cat <<'EOF' > hdoc.mjs\n${spawnLine}\nEOF\nnode hdoc.mjs`,
 	});
-	assert.ok(heredocRefused.includes("Blocked: unisolated tmux kill-server"), heredocRefused);
+	assert.ok(heredocRefused.includes("unisolated tmux kill-server"), heredocRefused);
 	assert.ok(!existsSync(inProject("hdoc.mjs")), "heredoc + exec must be refused before running");
+	const shellHdocRefused = await modelCalls("bash", {
+		command: "cat <<'EOF' > cleanup.sh\ntmux kill-server\nEOF\nbash cleanup.sh",
+	});
+	assert.ok(shellHdocRefused.includes("unisolated tmux kill-server"), shellHdocRefused);
+	assert.ok(!existsSync(inProject("cleanup.sh")), "shell heredoc + exec must be refused");
 	console.log("PASS inline script and heredoc script with unisolated kill-server are refused");
 
 	// 4. Codemode and background_command are checked the same way.
