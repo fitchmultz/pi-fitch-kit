@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Refuse shell calls (directly, from `codemode`, or through `background_command`) that run unisolated `tmux kill-server`, `tmux kill-session -a`, `pkill tmux`, or `killall tmux`—including inside `sh -c`, `eval`, `trap`, inline scripts, heredocs, and local script files passed to `bun`/`node`/`python`. Explicit non-default `-L <name>` or `-S <path>` sockets and targeted single-session kills continue to run; `TMUX_TMPDIR` alone is no longer treated as isolation. See the [tmux guard reference](docs/reference.md#tmux-guard).
 - Hide the Google service-tier footer status when Standard is active, and shorten the Flex and Priority footer labels to `Google flex` and `Google priority`.
 - Scroll long prompt drafts with the mouse wheel in fullscreen Pi. Use the wheel over the action list to move the selection, or click an action to choose it.
 - Require Pi 1.7.0 or later.

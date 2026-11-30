@@ -187,6 +187,29 @@ The refusal tells the model what to do: write `$(...)` for a real substitution, 
 
 To turn the guard off, run `pi config`, or add `-extensions/backtick-guard.ts` to the `extensions` list of the kit's package entry in your settings.
 
+### Tmux guard
+
+[`tmux-guard`](../extensions/tmux-guard.ts) refuses a `bash` call (directly, from `codemode`, or through Fitch Pi's `background_command`) that would kill an unisolated tmux server or wipe all sessions before the shell starts.
+
+Test scripts often try to isolate tmux with `TMUX_TMPDIR`, then run `tmux kill-server` during cleanup. That breaks whenever `TMUX` is still set in the environment or a runtime such as `Bun.spawnSync` ignores `process.env` mutations because `env` was omitted, killing every live tmux session on the machine.
+
+The guard parses the shell command with [`sh-syntax`](https://github.com/un-ts/sh-syntax) and also inspects `sh -c`, `eval`, `trap`, inline script flags (`-e`/`-c`), heredocs, and local script files executed by `bun`, `node`, `deno`, `tsx`, `python`, `ruby`, or `perl`:
+
+| Command or script                                                                 | Result  |
+| --------------------------------------------------------------------------------- | ------- |
+| `tmux kill-server` (or `kill-ser` prefix) without `-L <name>` or `-S <path>`      | Refused |
+| `TMUX_TMPDIR=... tmux kill-server` without `-L` or `-S`                           | Refused |
+| `tmux -L default kill-server` or `tmux -S .../default kill-server`                | Refused |
+| `tmux kill-session -a` without `-L` or `-S`, `pkill tmux`, `killall tmux`         | Refused |
+| Inline, heredoc, or local file script calling `spawnSync(['tmux','kill-server'])` | Refused |
+| `tmux -L <unique-name> kill-server` or `tmux -S <temp-path> kill-server`          | Runs    |
+| `tmux kill-session -t "=<name>"` (single named session)                           | Runs    |
+| Prose or arguments mentioning `tmux kill-server` (e.g. `git commit`, `rg`)        | Runs    |
+
+The refusal tells the model to pass an explicit non-default `-L`/`-S` socket or kill only its named session with `tmux kill-session -t =<name>`. The guard adds no text to the system prompt or tool declarations, and does not check commands you type with `!`.
+
+To turn the guard off, run `pi config`, or add `-extensions/tmux-guard.ts` to the `extensions` list of the kit's package entry in your settings.
+
 ### Prompt-writing commands
 
 [`write-prompt`](../extensions/write-prompt.ts) adds `/draft <text>`, `/ambitious <text>`, `/unreasonable <text>`, `/ste <text>`, and `/side-question <text>`. All five use the current session system prompt once and conversation off-transcript, flattening past tool-call semantics while retaining tool-result images, without replaying historical system messages or exposing tools. `/draft` rewrites the source into an agent request, then offers Accept, Copy prompt, Tweak, Restore original, or Deny. Accept sends normally when idle and steers the active agent when busy. Before sending, it saves the draft and original input in native session metadata outside model context. `/draft` without text reopens the last accepted draft on the current branch without another rewrite, including after a failed send. Restore original puts the original command back in the editor; synchronous send errors keep the dialog open for retry.
@@ -307,7 +330,7 @@ The kit uses these Pi features but does not own them.
 ## Repository map
 
 ```text
-extensions/             footer, session naming, fast modes, image guard, backtick guard, prompt-writing commands, setup model check, video analysis
+extensions/             footer, session naming, fast modes, image guard, backtick guard, tmux guard, prompt-writing commands, setup model check, video analysis
 prompts/                /fitch-setup and /github-open-issues-prs
 themes/                 calm theme
 setup-manifest.json     packages, model routes, and bundled resources
