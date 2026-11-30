@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import {
 	BinCmdOperator,
@@ -19,6 +19,9 @@ import {
 	inspectProcessKill,
 	inspectScriptSourceWithShell,
 	inspectTmuxArgs,
+	parseRunnerArgs,
+	parseShellRunnerArgs,
+	parseTeeArgs,
 	unwrapCommand,
 } from "./tmux-guard-argv.ts";
 
@@ -39,6 +42,12 @@ const WRITE_REDIR_OPS = new Set<number>([
 	RedirOperator.RdrAll,
 	RedirOperator.AppAll,
 	RedirOperator.RdrAllClob,
+	RedirOperator.AppAllClob,
+]);
+const APPEND_REDIR_OPS = new Set<number>([
+	RedirOperator.AppOut,
+	RedirOperator.AppClob,
+	RedirOperator.AppAll,
 	RedirOperator.AppAllClob,
 ]);
 const READ_REDIR_OPS = new Set<number>([RedirOperator.RdrIn, RedirOperator.RdrInOut]);
@@ -77,11 +86,6 @@ const wordText = (word: Word, reader: SourceReader): string =>
 const statementArgv = (stmt: Stmt, reader: SourceReader): string[] =>
 	stmt.cmd?.type === "CallExpr" ? stmt.cmd.args.map((word) => wordText(word, reader)) : [];
 
-const statementCommandName = (stmt: Stmt, reader: SourceReader): string => {
-	const unwrapped = unwrapCommand(statementArgv(stmt, reader));
-	return unwrapped[0] === undefined ? "" : basename(unwrapped[0]);
-};
-
 /** Inspects script source using `sh-syntax` for shell-string subprocess calls and shared tmux argv checks. */
 export const inspectScriptSource = async (
 	source: string,
@@ -92,6 +96,19 @@ export const inspectScriptSource = async (
 	await inspectScriptSourceWithShell(source, label, async (shellCmd) =>
 		depth < MAX_INSPECT_DEPTH ? await inspectShellCommand(shellCmd, cwd, depth + 1) : undefined,
 	);
+
+/** Reads a regular file (following symlinks) from disk up to MAX_SCRIPT_BYTES. */
+const readDiskScript = (fullPath: string): string | undefined => {
+	const stat = statSync(fullPath, { throwIfNoEntry: false });
+	if (stat === undefined || !stat.isFile() || stat.size > MAX_SCRIPT_BYTES) {
+		return undefined;
+	}
+	try {
+		return readFileSync(fullPath, "utf8");
+	} catch {
+		return undefined;
+	}
+};
 
 /** Reads a script from inline redirects collected earlier in the same command, or from disk. */
 const loadScriptContent = (
@@ -106,55 +123,9 @@ const loadScriptContent = (
 	if (inlineText !== undefined) {
 		return { path: fullPath, text: inlineText };
 	}
-	const stat = lstatSync(fullPath, { throwIfNoEntry: false });
-	if (stat === undefined || !stat.isFile() || stat.size > MAX_SCRIPT_BYTES) {
-		return undefined;
-	}
-	try {
-		return { path: fullPath, text: readFileSync(fullPath, "utf8") };
-	} catch {
-		return undefined;
-	}
+	const diskText = readDiskScript(fullPath);
+	return diskText === undefined ? undefined : { path: fullPath, text: diskText };
 };
-
-const runnerInlineFlags = (runner: string): Set<string> =>
-	new Set(runner.startsWith("python") ? ["-c"] : ["-e", "--eval", "-p", "--print"]);
-
-const runnerStartIndex = (runner: string, args: readonly string[]): number =>
-	(runner === "bun" || runner === "deno") && (args[0] === "run" || args[0] === "test") ? 1 : 0;
-
-/** Extracts inline script code (`-e`, `--eval`, `-c`) and first local script path from runner args. */
-const parseRunnerArgs = (
-	runner: string,
-	args: readonly string[],
-): { inlineCodes: string[]; scriptPath: string | undefined } => {
-	const inlineCodes: string[] = [];
-	const inlineFlags = runnerInlineFlags(runner);
-	for (let index = runnerStartIndex(runner, args); index < args.length; index += 1) {
-		const arg = args[index];
-		if (arg === undefined) {
-			break;
-		}
-		if (inlineFlags.has(arg)) {
-			inlineCodes.push(args[index + 1] ?? "");
-			index += 1;
-			continue;
-		}
-		if (arg === "--") {
-			return { inlineCodes, scriptPath: args[index + 1] };
-		}
-		if (!arg.startsWith("-")) {
-			return { inlineCodes, scriptPath: arg };
-		}
-	}
-	return { inlineCodes, scriptPath: undefined };
-};
-
-const isShellInlineFlag = (arg: string): boolean =>
-	arg === "-c" || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("c"));
-
-const hasShellOptionArg = (arg: string): boolean =>
-	(arg.startsWith("-") || arg.startsWith("+")) && !arg.startsWith("--") && arg.endsWith("o");
 
 /** Inspects a shell runner call (`sh`, `bash`, `zsh`, etc.) including `-c` strings and script files. */
 const inspectShellRunner = async (
@@ -164,30 +135,14 @@ const inspectShellRunner = async (
 	if (ctx.depth >= MAX_INSPECT_DEPTH) {
 		return undefined;
 	}
-	for (let index = 0; index < args.length; index += 1) {
-		const arg = args[index];
-		if (arg === undefined) {
-			continue;
-		}
-		if (isShellInlineFlag(arg)) {
-			const inline = args[index + 1];
-			return inline === undefined
-				? undefined
-				: await inspectShellCommand(inline, ctx.cwd, ctx.depth + 1);
-		}
-		if (hasShellOptionArg(arg)) {
-			index += 1;
-			continue;
-		}
-		if (arg.startsWith("-") || arg.startsWith("+")) {
-			continue;
-		}
-		const loaded = loadScriptContent(arg, ctx);
-		return loaded === undefined
-			? undefined
-			: await inspectShellCommand(loaded.text, dirname(loaded.path), ctx.depth + 1);
+	const { inline, scriptPath } = parseShellRunnerArgs(args);
+	if (inline !== undefined) {
+		return await inspectShellCommand(inline, ctx.cwd, ctx.depth + 1);
 	}
-	return undefined;
+	const loaded = scriptPath === undefined ? undefined : loadScriptContent(scriptPath, ctx);
+	return loaded === undefined
+		? undefined
+		: await inspectShellCommand(loaded.text, dirname(loaded.path), ctx.depth + 1);
 };
 
 const inspectScriptRunnerCall = async (
@@ -253,10 +208,31 @@ const inspectCall = async (
 	return await inspectNestedShell(cmd, args, ctx);
 };
 
-const extractRedirectTarget = (stmt: Stmt, reader: SourceReader): string | undefined => {
+/** Resolves the unwrapped runner command only when it reads its program from stdin (no `-c`/`-e`/file operand). */
+const resolveStdinRunner = (stmt: Stmt, reader: SourceReader): string | undefined => {
+	const unwrapped = unwrapCommand(statementArgv(stmt, reader));
+	const head = unwrapped[0] === undefined ? "" : basename(unwrapped[0]);
+	const args = unwrapped.slice(1);
+	if (SCRIPT_RUNNERS.has(head)) {
+		const { inlineCodes, scriptPath } = parseRunnerArgs(head, args);
+		return inlineCodes.length === 0 && (scriptPath === undefined || scriptPath === "-")
+			? head
+			: undefined;
+	}
+	if (SHELL_RUNNERS.has(head)) {
+		const { inline, scriptPath } = parseShellRunnerArgs(args);
+		return inline === undefined && scriptPath === undefined ? head : undefined;
+	}
+	return undefined;
+};
+
+const extractRedirectTarget = (
+	stmt: Stmt,
+	reader: SourceReader,
+): { target: string; append: boolean } | undefined => {
 	for (const redir of stmt.redirs) {
 		if (redir.hdoc === null && redir.word !== null && WRITE_REDIR_OPS.has(redir.op)) {
-			return wordText(redir.word, reader);
+			return { target: wordText(redir.word, reader), append: APPEND_REDIR_OPS.has(redir.op) };
 		}
 	}
 	return undefined;
@@ -280,29 +256,29 @@ const extractProducedBody = (stmt: Stmt, reader: SourceReader): string | undefin
 	return undefined;
 };
 
-const extractTeeTargets = (stmt: Stmt, reader: SourceReader): string[] => {
+const extractTeeTargets = (
+	stmt: Stmt,
+	reader: SourceReader,
+): { targets: string[]; append: boolean } => {
 	const unwrapped = unwrapCommand(statementArgv(stmt, reader));
 	if (unwrapped[0] === undefined || basename(unwrapped[0]) !== "tee") {
-		return [];
+		return { targets: [], append: false };
 	}
-	const targets: string[] = [];
-	let afterDoubleDash = false;
-	for (const arg of unwrapped.slice(1)) {
-		if (!afterDoubleDash && arg === "--") {
-			afterDoubleDash = true;
-			continue;
-		}
-		if (!afterDoubleDash && arg.startsWith("-")) {
-			continue;
-		}
-		targets.push(arg);
-	}
-	return targets;
+	return parseTeeArgs(unwrapped.slice(1));
 };
 
-const recordInlineFile = (files: Map<string, string>, filePath: string, body: string): void => {
-	const existing = files.get(filePath);
-	files.set(filePath, existing === undefined ? body : `${existing}\n${body}`);
+const recordInlineFile = (
+	files: Map<string, string>,
+	filePath: string,
+	body: string,
+	append: boolean,
+): void => {
+	if (!append) {
+		files.set(filePath, body);
+		return;
+	}
+	const base = files.get(filePath) ?? readDiskScript(filePath);
+	files.set(filePath, base === undefined ? body : `${base}\n${body}`);
 };
 
 const recordTeeInlineFiles = (
@@ -314,7 +290,7 @@ const recordTeeInlineFiles = (
 	if (pipe.x === null || pipe.y === null) {
 		return;
 	}
-	const targets = extractTeeTargets(pipe.y, reader);
+	const { targets, append } = extractTeeTargets(pipe.y, reader);
 	if (targets.length === 0) {
 		return;
 	}
@@ -324,7 +300,7 @@ const recordTeeInlineFiles = (
 	}
 	const combined = bodies.join("\n");
 	for (const target of targets) {
-		recordInlineFile(files, resolve(cwd, target), combined);
+		recordInlineFile(files, resolve(cwd, target), combined, append);
 	}
 };
 
@@ -337,10 +313,10 @@ const collectInlineFiles = (
 ): Map<string, string> => {
 	const files = new Map<string, string>();
 	for (const stmt of stmts) {
-		const target = extractRedirectTarget(stmt, reader);
-		const body = target === undefined ? undefined : extractProducedBody(stmt, reader);
-		if (target !== undefined && body !== undefined) {
-			recordInlineFile(files, resolve(cwd, target), body);
+		const redir = extractRedirectTarget(stmt, reader);
+		const body = redir === undefined ? undefined : extractProducedBody(stmt, reader);
+		if (redir !== undefined && body !== undefined) {
+			recordInlineFile(files, resolve(cwd, redir.target), body, redir.append);
 		}
 	}
 	for (const pipe of pipes) {
@@ -389,8 +365,8 @@ const inspectStatementInputs = async (
 	reader: SourceReader,
 	ctx: InspectContext,
 ): Promise<string | undefined> => {
-	const cmdName = statementCommandName(stmt, reader);
-	if (!SCRIPT_RUNNERS.has(cmdName) && !SHELL_RUNNERS.has(cmdName)) {
+	const cmdName = resolveStdinRunner(stmt, reader);
+	if (cmdName === undefined) {
 		return undefined;
 	}
 	for (const redir of stmt.redirs) {
@@ -430,8 +406,8 @@ const inspectPipeline = async (
 	if (pipe.x === null || pipe.y === null) {
 		return undefined;
 	}
-	const consumer = statementCommandName(pipe.y, reader);
-	if (!SCRIPT_RUNNERS.has(consumer) && !SHELL_RUNNERS.has(consumer)) {
+	const consumer = resolveStdinRunner(pipe.y, reader);
+	if (consumer === undefined) {
 		return undefined;
 	}
 	for (const body of collectProducedBodies(pipe.x, reader)) {

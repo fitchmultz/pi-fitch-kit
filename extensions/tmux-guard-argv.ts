@@ -375,3 +375,97 @@ const formatPrintfCall = (args: readonly string[]): string => {
 export const formatShellOutputCall = (head: string, args: readonly string[]): string => {
 	return head === "echo" ? formatEchoCall(args) : formatPrintfCall(args);
 };
+
+const runnerInlineFlags = (runner: string): Set<string> =>
+	new Set(runner.startsWith("python") ? ["-c"] : ["-e", "--eval", "-p", "--print"]);
+
+const runnerStartIndex = (runner: string, args: readonly string[]): number =>
+	(runner === "bun" || runner === "deno") && (args[0] === "run" || args[0] === "test") ? 1 : 0;
+
+/** Extracts inline script code (`-e`, `--eval`, `-c`) and first local script path from runner args. */
+export const parseRunnerArgs = (
+	runner: string,
+	args: readonly string[],
+): { inlineCodes: string[]; scriptPath: string | undefined } => {
+	const inlineCodes: string[] = [];
+	const inlineFlags = runnerInlineFlags(runner);
+	for (let index = runnerStartIndex(runner, args); index < args.length; index += 1) {
+		const arg = args[index];
+		if (arg === undefined) {
+			break;
+		}
+		if (inlineFlags.has(arg)) {
+			inlineCodes.push(args[index + 1] ?? "");
+			index += 1;
+			continue;
+		}
+		if (arg === "--") {
+			return { inlineCodes, scriptPath: args[index + 1] };
+		}
+		if (!arg.startsWith("-")) {
+			return { inlineCodes, scriptPath: arg };
+		}
+	}
+	return { inlineCodes, scriptPath: undefined };
+};
+
+const isShortFlagWith = (arg: string, letter: string): boolean =>
+	arg.startsWith("-") && !arg.startsWith("--") && arg.includes(letter);
+
+const hasShellOptionArg = (arg: string): boolean =>
+	(arg.startsWith("-") || arg.startsWith("+")) && !arg.startsWith("--") && arg.endsWith("o");
+
+const isShellFlag = (arg: string): boolean => arg.startsWith("-") || arg.startsWith("+");
+
+const resolveShellOperand = (
+	arg: string | undefined,
+	forceStdin: boolean,
+): { inline: undefined; scriptPath: string | undefined } => ({
+	inline: undefined,
+	scriptPath: !forceStdin && arg !== "-" ? arg : undefined,
+});
+
+/** Extracts `-c` inline command or positional script file from shell runner arguments. */
+export const parseShellRunnerArgs = (
+	args: readonly string[],
+): { inline: string | undefined; scriptPath: string | undefined } => {
+	let forceStdin = false;
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index] ?? "";
+		if (arg === "--") {
+			return resolveShellOperand(args[index + 1], forceStdin);
+		}
+		if (isShortFlagWith(arg, "c")) {
+			return { inline: args[index + 1], scriptPath: undefined };
+		}
+		if (isShortFlagWith(arg, "s")) {
+			forceStdin = true;
+		} else if (hasShellOptionArg(arg)) {
+			index += 1;
+		} else if (!isShellFlag(arg)) {
+			return resolveShellOperand(arg, forceStdin);
+		}
+	}
+	return { inline: undefined, scriptPath: undefined };
+};
+
+/** Extracts output paths and append mode (`-a` / `--append`) from `tee` arguments. */
+export const parseTeeArgs = (args: readonly string[]): { targets: string[]; append: boolean } => {
+	const targets: string[] = [];
+	let append = false;
+	let afterDoubleDash = false;
+	for (const arg of args) {
+		if (!afterDoubleDash && arg === "--") {
+			afterDoubleDash = true;
+			continue;
+		}
+		if (!afterDoubleDash && arg.startsWith("-")) {
+			if (arg === "--append" || isShortFlagWith(arg, "a")) {
+				append = true;
+			}
+			continue;
+		}
+		targets.push(arg);
+	}
+	return { targets, append };
+};

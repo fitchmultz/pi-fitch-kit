@@ -13,6 +13,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -45,31 +46,26 @@ type HostSdk = {
 	createCodemodeExtension: () => ExtensionFactory;
 };
 const isHostSdk = (module: unknown): module is HostSdk =>
-	typeof module === "object" &&
-	module !== null &&
-	"DefaultResourceLoader" in module &&
-	"ModelRuntime" in module &&
-	"ModelRegistry" in module &&
-	"SessionManager" in module &&
-	"SettingsManager" in module &&
-	"createAgentSession" in module &&
-	"createCodemodeExtension" in module;
+	isRecord(module) &&
+	[
+		"DefaultResourceLoader",
+		"ModelRuntime",
+		"ModelRegistry",
+		"SessionManager",
+		"SettingsManager",
+		"createAgentSession",
+		"createCodemodeExtension",
+	].every((key) => key in module);
 
 /** Fitch Pi's detached shell tool as an SDK extension; official Pi has none. */
 type BackgroundCommandSdk = { createBackgroundCommandExtension: () => ExtensionFactory };
 const hasBackgroundCommand = (module: unknown): module is BackgroundCommandSdk =>
-	typeof module === "object" &&
-	module !== null &&
-	"createBackgroundCommandExtension" in module &&
-	typeof module.createBackgroundCommandExtension === "function";
+	isRecord(module) && typeof module.createBackgroundCommandExtension === "function";
 
 /** The host-selected pi-ai surface the offline credential store needs. */
 type HostAi = { InMemoryCredentialStore: typeof InMemoryCredentialStore };
 const isHostAi = (module: unknown): module is HostAi =>
-	typeof module === "object" &&
-	module !== null &&
-	"InMemoryCredentialStore" in module &&
-	typeof module.InMemoryCredentialStore === "function";
+	isRecord(module) && typeof module.InMemoryCredentialStore === "function";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const host =
@@ -191,7 +187,17 @@ try {
 		);
 	}
 
-	// 0. Pure in-process inspection checks (including absolute paths and shell backslash escapes).
+	for (const [name, body] of [
+		["existing-danger.sh", "tmux kill-server\n"],
+		["existing-danger.mjs", `${makeSpawnLine("['tmux','kill-server']")}\n`],
+		["safe.sh", "echo safe\n"],
+		["cases.txt", "tmux kill-server\n"],
+		["data.json", '{"note":"execSync(\'tmux kill-server\')"}\n'],
+	] as const) {
+		writeFileSync(join(cwd, name), body);
+	}
+	symlinkSync(join(cwd, "existing-danger.sh"), join(cwd, "link-danger.sh"));
+	symlinkSync(join(cwd, "existing-danger.mjs"), join(cwd, "link-danger.mjs"));
 	const pureBlocked = [
 		"/opt/homebrew/bin/tmux kill-server",
 		"\\tmux kill\\-server",
@@ -229,6 +235,13 @@ try {
 		`cat <<'EOF' | tee hdoc-stdin.mjs >/dev/null\n${makeSpawnLine("['tmux','kill-server']")}\nEOF\nnode < hdoc-stdin.mjs`,
 		'bash <<< "tmux kill-server"',
 		`node <<< "${makeSpawnLine("['tmux','kill-server']")}"`,
+		"printf 'echo safe\\n' | tee -a existing-danger.sh >/dev/null && bash existing-danger.sh",
+		"printf '' | sudo tee -a existing-danger.sh >/dev/null && bash existing-danger.sh",
+		"printf 'echo safe\\n' >> existing-danger.sh && bash existing-danger.sh",
+		"cat <<'EOF' | tee -a existing-danger.mjs >/dev/null && node existing-danger.mjs\nconsole.log('safe');\nEOF",
+		"bash link-danger.sh",
+		"node link-danger.mjs",
+		"node < link-danger.mjs",
 	];
 	for (const cmd of pureBlocked) {
 		const reason = await inspectShellCommand(cmd, cwd);
@@ -244,6 +257,12 @@ try {
 		"tmux kill-session -t =disposable",
 		"git commit -m 'block tmux kill-server'",
 		"cat <<'EOF' > doc.md\ntmux kill-server\nEOF",
+		"bash safe.sh < cases.txt",
+		"sh -c 'cat' < cases.txt",
+		"node -e 'console.log(1)' < data.json",
+		"python3 -c 'print(1)' < data.json",
+		'bash safe.sh <<< "tmux kill-server"',
+		'printf "tmux kill-server\\n" | sh -c "cat"',
 	];
 	for (const cmd of pureAllowed) {
 		const reason = await inspectShellCommand(cmd, cwd);
@@ -468,13 +487,10 @@ try {
 
 	// 5. Safe isolated commands, single-session kills, and prose/mentions pass cleanly (hitting stubs).
 	const safeScript = inProject("safe-check.mjs");
-	const safeScriptBody = [
-		"import { writeFileSync } from 'node:fs';",
-		"writeFileSync('safe-script-ran', 'ok');",
-		`const run = () => ${makeSpawnLine("['tmux', '-L', 'isolated-qa', 'kill-server']")}`,
-		"void run;",
-	].join("\n");
-	writeFileSync(safeScript, safeScriptBody);
+	writeFileSync(
+		safeScript,
+		`import { writeFileSync } from 'node:fs';\nwriteFileSync('safe-script-ran', 'ok');\nconst run = () => { ${makeSpawnLine("['tmux', '-L', 'isolated-qa', 'kill-server']")} };\nvoid run;\n`,
+	);
 	await modelCalls("bash", { command: `node ${safeScript}` });
 	assert.equal(readFileSync(inProject("safe-script-ran"), "utf8"), "ok");
 
@@ -510,20 +526,17 @@ try {
 		}),
 	);
 } finally {
-	if (session !== undefined) {
-		session.dispose();
-	}
+	session?.dispose();
 	process.env.PATH = originalPath;
-	if (originalBashEnv === undefined) {
-		delete process.env.BASH_ENV;
-	} else {
-		process.env.BASH_ENV = originalBashEnv;
-	}
-	if (originalEnv === undefined) {
-		delete process.env.ENV;
-	} else {
-		process.env.ENV = originalEnv;
-	}
+	const restoreEnv = (key: string, value: string | undefined): void => {
+		if (value === undefined) {
+			delete process.env[key];
+			return;
+		}
+		process.env[key] = value;
+	};
+	restoreEnv("BASH_ENV", originalBashEnv);
+	restoreEnv("ENV", originalEnv);
 	globalThis.fetch = originalFetch;
 	rmSync(temp, { recursive: true, force: true });
 }
