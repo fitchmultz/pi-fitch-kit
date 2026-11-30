@@ -382,6 +382,37 @@ const runnerInlineFlags = (runner: string): Set<string> =>
 const runnerStartIndex = (runner: string, args: readonly string[]): number =>
 	(runner === "bun" || runner === "deno") && (args[0] === "run" || args[0] === "test") ? 1 : 0;
 
+const RUNNER_VALUE_FLAGS = new Set([
+	"-r",
+	"--require",
+	"--import",
+	"--input-type",
+	"--loader",
+	"--conditions",
+	"-C",
+	"--env-file",
+	"--env-file-if-exists",
+	"--preload",
+	"--config",
+	"-X",
+	"-W",
+	"-I",
+	"--title",
+	"--max-old-space-size",
+]);
+
+const hasExplicitStdinArg = (args: readonly string[], startIndex: number): boolean => {
+	for (let index = startIndex; index < args.length; index += 1) {
+		if (args[index] === "--") {
+			return args[index + 1] === "-";
+		}
+		if (args[index] === "-") {
+			return true;
+		}
+	}
+	return false;
+};
+
 /** Extracts inline script code (`-e`, `--eval`, `-c`) and first local script path from runner args. */
 export const parseRunnerArgs = (
 	runner: string,
@@ -390,12 +421,13 @@ export const parseRunnerArgs = (
 	const inlineCodes: string[] = [];
 	const inlineFlags = runnerInlineFlags(runner);
 	for (let index = runnerStartIndex(runner, args); index < args.length; index += 1) {
-		const arg = args[index];
-		if (arg === undefined) {
-			break;
-		}
+		const arg = args[index] ?? "";
 		if (inlineFlags.has(arg)) {
 			inlineCodes.push(args[index + 1] ?? "");
+			index += 1;
+			continue;
+		}
+		if (RUNNER_VALUE_FLAGS.has(arg)) {
 			index += 1;
 			continue;
 		}
@@ -403,7 +435,10 @@ export const parseRunnerArgs = (
 			return { inlineCodes, scriptPath: args[index + 1] };
 		}
 		if (!arg.startsWith("-")) {
-			return { inlineCodes, scriptPath: arg };
+			return {
+				inlineCodes,
+				scriptPath: hasExplicitStdinArg(args, index + 1) ? undefined : arg,
+			};
 		}
 	}
 	return { inlineCodes, scriptPath: undefined };
@@ -412,8 +447,13 @@ export const parseRunnerArgs = (
 const isShortFlagWith = (arg: string, letter: string): boolean =>
 	arg.startsWith("-") && !arg.startsWith("--") && arg.includes(letter);
 
+const SHELL_VALUE_FLAGS = new Set(["--rcfile", "--init-file"]);
+
 const hasShellOptionArg = (arg: string): boolean =>
-	(arg.startsWith("-") || arg.startsWith("+")) && !arg.startsWith("--") && arg.endsWith("o");
+	SHELL_VALUE_FLAGS.has(arg) ||
+	((arg.startsWith("-") || arg.startsWith("+")) &&
+		!arg.startsWith("--") &&
+		(arg.endsWith("o") || arg.endsWith("O")));
 
 const isShellFlag = (arg: string): boolean => arg.startsWith("-") || arg.startsWith("+");
 

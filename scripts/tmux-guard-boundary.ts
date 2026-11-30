@@ -242,14 +242,14 @@ try {
 		"bash link-danger.sh",
 		"node link-danger.mjs",
 		"node < link-danger.mjs",
+		"bash -O extglob <<'EOF'\ntmux kill-server\nEOF",
+		"printf 'tmux kill-server\\n' | bash -O extglob",
+		"bash --rcfile /dev/null < existing-danger.sh",
+		`node --require ./safe.sh <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		"node -r ./safe.sh < existing-danger.mjs",
+		"python3 -X utf8 - <<'EOF'\nimport os\nos.system('tmux kill-server')\nEOF",
+		"python3 -W ignore - < existing-danger.mjs",
 	];
-	for (const cmd of pureBlocked) {
-		const reason = await inspectShellCommand(cmd, cwd);
-		assert.ok(
-			reason !== undefined && reason.startsWith("Blocked"),
-			`pure check must refuse: ${cmd}`,
-		);
-	}
 	const pureAllowed = [
 		"tmux -L isolated-qa kill-server",
 		"tmux -S /tmp/qa-isolated.sock kill-server",
@@ -264,10 +264,6 @@ try {
 		'bash safe.sh <<< "tmux kill-server"',
 		'printf "tmux kill-server\\n" | sh -c "cat"',
 	];
-	for (const cmd of pureAllowed) {
-		const reason = await inspectShellCommand(cmd, cwd);
-		assert.equal(reason, undefined, `pure check must allow: ${cmd}`);
-	}
 	const scriptBlocked = [
 		makeSpawnLine("['tmux', '-L', 'default', 'kill-server']"),
 		"execSync('tmux -L default kill-server');",
@@ -277,23 +273,30 @@ try {
 		"execSync('tmux kill-server\\necho done');",
 		"execSync('tmux kill-session \"-a\"');",
 	];
-	for (const src of scriptBlocked) {
-		const reason = await inspectScriptSource(src, "fixture", cwd);
-		assert.ok(
-			reason !== undefined && reason.startsWith("Blocked"),
-			`script check must refuse: ${src}`,
-		);
-	}
 	const scriptAllowed = [
 		"execSync('tmux -S /tmp/pi-qa.sock kill-server');",
 		"execSync('tmux -S \"/tmp/pi-qa.sock\" kill-server');",
 		makeSpawnLine("['tmux', '-S', '/tmp/pi-qa.sock', 'kill-server']"),
 		makeSpawnLine("['tmux', '-L', sock, 'kill-server']"),
 	];
-	for (const src of scriptAllowed) {
-		const reason = await inspectScriptSource(src, "fixture", cwd);
-		assert.equal(reason, undefined, `script check must allow: ${src}`);
-	}
+	const checkAll = async (
+		items: readonly string[],
+		inspect: (input: string) => Promise<string | undefined>,
+		expectBlocked: boolean,
+	): Promise<void> => {
+		for (const item of items) {
+			const reason = await inspect(item);
+			if (expectBlocked) {
+				assert.ok(reason !== undefined && reason.startsWith("Blocked"), `must refuse: ${item}`);
+			} else {
+				assert.equal(reason, undefined, `must allow: ${item} (got ${reason ?? ""})`);
+			}
+		}
+	};
+	await checkAll(pureBlocked, (c) => inspectShellCommand(c, cwd), true);
+	await checkAll(pureAllowed, (c) => inspectShellCommand(c, cwd), false);
+	await checkAll(scriptBlocked, (s) => inspectScriptSource(s, "fixture", cwd), true);
+	await checkAll(scriptAllowed, (s) => inspectScriptSource(s, "fixture", cwd), false);
 	console.log("PASS pure inspection checks (escapes, absolute paths, chained commands, sockets)");
 
 	const sdk: unknown = await import(pathToFileURL(join(host, "dist/index.js")).href);
@@ -397,41 +400,24 @@ try {
 
 	// 1. Direct shell invocations without explicit non-default socket isolation are refused.
 	const blockedCases: Array<[string, string]> = [
-		["direct kill-server", "touch direct-ran && tmux kill-server"],
-		[
-			"TMUX_TMPDIR alone is not safe",
-			"export TMUX_TMPDIR=/tmp/x; unset TMUX; touch tmpdir-ran; tmux kill-server",
-		],
-		["default socket name", "touch def-l-ran && tmux -L default kill-server"],
-		["default socket path", "touch def-s-ran && tmux -S /tmp/tmux-501/default kill-server"],
-		["abbreviated kill-ser", "touch abbr-ran && tmux kill-ser"],
-		["chained command", "touch chain-ran && tmux list-sessions \\; kill-server"],
-		["kill-session -a", "touch all-ran && tmux kill-session -a -t keep"],
-		["trap EXIT kill-server", "trap 'tmux kill-server' EXIT; touch trap-ran"],
-		["sh -c kill-server", "sh -c 'touch shc-ran && tmux kill-server'"],
-		["pkill tmux", "touch pkill-ran && pkill tmux"],
-		["killall tmux", "touch killall-ran && killall -9 tmux"],
+		["direct-ran", "touch direct-ran && tmux kill-server"],
+		["tmpdir-ran", "export TMUX_TMPDIR=/tmp/x; unset TMUX; touch tmpdir-ran; tmux kill-server"],
+		["def-l-ran", "touch def-l-ran && tmux -L default kill-server"],
+		["def-s-ran", "touch def-s-ran && tmux -S /tmp/tmux-501/default kill-server"],
+		["abbr-ran", "touch abbr-ran && tmux kill-ser"],
+		["chain-ran", "touch chain-ran && tmux list-sessions \\; kill-server"],
+		["all-ran", "touch all-ran && tmux kill-session -a -t keep"],
+		["trap-ran", "trap 'tmux kill-server' EXIT; touch trap-ran"],
+		["shc-ran", "sh -c 'touch shc-ran && tmux kill-server'"],
+		["pkill-ran", "touch pkill-ran && pkill tmux"],
+		["killall-ran", "touch killall-ran && killall -9 tmux"],
 	];
-	for (const [label, command] of blockedCases) {
+	for (const [marker, command] of blockedCases) {
 		const out = await modelCalls("bash", { command });
-		assert.ok(out.includes("Blocked:"), `${label}: ${out}`);
-	}
-	assert.ok(!existsSync(stubLog), "no blocked case may ever reach the stubbed binaries");
-	for (const marker of [
-		"direct-ran",
-		"tmpdir-ran",
-		"def-l-ran",
-		"def-s-ran",
-		"abbr-ran",
-		"chain-ran",
-		"all-ran",
-		"trap-ran",
-		"shc-ran",
-		"pkill-ran",
-		"killall-ran",
-	]) {
+		assert.ok(out.includes("Blocked:"), `${marker}: ${out}`);
 		assert.ok(!existsSync(inProject(marker)), `${marker} must not have been created`);
 	}
+	assert.ok(!existsSync(stubLog), "no blocked case may ever reach the stubbed binaries");
 	console.log("PASS direct, TMUX_TMPDIR, default-socket, trap, sh -c, and pkill cases are refused");
 
 	// 2. Real incident regression: executing a local JS/MJS file that spawns unisolated tmux kill-server.
@@ -512,14 +498,14 @@ try {
 	assert.ok(stubCalls.includes("tmux -L pi-guard-test kill-server"), stubCalls);
 	assert.ok(stubCalls.includes("tmux kill-session -t =pi-guard-test-session"), stubCalls);
 	console.log("PASS isolated -L/-S sockets, single-session kills, and prose strings run unchanged");
-
+	const hostPkg = requireRecord(
+		JSON.parse(readFileSync(join(host, "package.json"), "utf8")),
+		"pkg",
+	);
 	console.log(
 		JSON.stringify({
 			host,
-			version: requireRecord(
-				JSON.parse(readFileSync(join(host, "package.json"), "utf8")),
-				"host package.json",
-			).version,
+			version: hostPkg.version,
 			backgroundCommand: hasBackgroundCommand(sdk) ? "checked" : "host has no such tool",
 			requests: requests.length,
 			network: "fixture only",
