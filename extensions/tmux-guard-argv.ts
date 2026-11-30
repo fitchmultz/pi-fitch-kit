@@ -395,73 +395,91 @@ const JS_RUNNER_VALUE_FLAGS = new Set([
 	"--env-file-if-exists",
 	"--preload",
 	"--config",
+	"--tsconfig",
+	"--icu-data-dir",
 	"--disable-warning",
 	"--inspect-port",
 	"--title",
 	"--max-old-space-size",
 ]);
 const RUNNER_VALUE_FLAG_MAP: Readonly<Record<string, ReadonlySet<string>>> = {
-	python: new Set(["-W", "-X"]),
-	python3: new Set(["-W", "-X"]),
+	python: new Set(["-W", "-X", "--check-hash-based-pycs"]),
+	python3: new Set(["-W", "-X", "--check-hash-based-pycs"]),
 	perl: new Set(["-I"]),
 	ruby: new Set(["-I", "-r", "-C", "-E", "--encoding"]),
 	deno: new Set(["-c", "--config", "--import-map", "--env-file", "--cert", "--location"]),
 };
 
-const hasBareDashBeforeDoubleDash = (args: readonly string[], startIndex: number): boolean => {
-	for (let index = startIndex; index < args.length; index += 1) {
-		if (args[index] === "--") {
-			return args[index + 1] === "-";
-		}
-		if (args[index] === "-") {
-			return true;
-		}
-	}
-	return false;
-};
-
 const runnerArgResult = (
 	inlineCodes: string[],
-	scriptPath: string | undefined,
+	scriptPaths: string[],
 	mayReadStdin: boolean,
-): { inlineCodes: string[]; scriptPath: string | undefined; mayReadStdin: boolean } => ({
+): { inlineCodes: string[]; scriptPaths: string[]; mayReadStdin: boolean } => ({
 	inlineCodes,
-	scriptPath,
+	scriptPaths,
 	mayReadStdin: inlineCodes.length === 0 && mayReadStdin,
 });
 
-const isStdinOperand = (arg: string | undefined): boolean => arg === undefined || arg === "-";
 const isUnknownFlag = (arg: string): boolean => arg !== "-" && !arg.includes("=");
 
-/** Extracts inline script code (`-e`, `--eval`, `-c`) and first local script path from runner args. */
+const finalizeDoubleDash = (
+	inlineCodes: string[],
+	scriptPaths: string[],
+	next: string | undefined,
+): { inlineCodes: string[]; scriptPaths: string[]; mayReadStdin: boolean } => {
+	if (next !== undefined && next !== "-") {
+		scriptPaths.push(next);
+		return runnerArgResult(inlineCodes, scriptPaths, false);
+	}
+	return runnerArgResult(inlineCodes, scriptPaths, true);
+};
+
+const consumeKnownFlag = (
+	arg: string,
+	next: string | undefined,
+	flags: { inlineFlags: ReadonlySet<string>; valueFlags: ReadonlySet<string> },
+	inlineCodes: string[],
+): boolean => {
+	if (flags.inlineFlags.has(arg)) {
+		inlineCodes.push(next ?? "");
+		return true;
+	}
+	return flags.valueFlags.has(arg);
+};
+
+/** Extracts inline script code (`-e`, `--eval`, `-c`), candidate local script paths, and stdin mode from runner args. */
 export const parseRunnerArgs = (
 	runner: string,
 	args: readonly string[],
-): { inlineCodes: string[]; scriptPath: string | undefined; mayReadStdin: boolean } => {
+): { inlineCodes: string[]; scriptPaths: string[]; mayReadStdin: boolean } => {
 	const inlineCodes: string[] = [];
-	const inlineFlags = runnerInlineFlags(runner);
-	const valueFlags = RUNNER_VALUE_FLAG_MAP[runner] ?? JS_RUNNER_VALUE_FLAGS;
+	const scriptPaths: string[] = [];
+	const flags = {
+		inlineFlags: runnerInlineFlags(runner),
+		valueFlags: RUNNER_VALUE_FLAG_MAP[runner] ?? JS_RUNNER_VALUE_FLAGS,
+	};
 	let afterUnknownFlag = false;
+	let sawStdinDash = false;
 	for (let index = runnerStartIndex(runner, args); index < args.length; index += 1) {
 		const arg = args[index] ?? "";
 		if (arg === "--") {
-			return runnerArgResult(inlineCodes, args[index + 1], isStdinOperand(args[index + 1]));
+			return finalizeDoubleDash(inlineCodes, scriptPaths, args[index + 1]);
 		}
-		if (inlineFlags.has(arg)) {
-			inlineCodes.push(args[index + 1] ?? "");
-			index += 1;
-			afterUnknownFlag = false;
-		} else if (valueFlags.has(arg)) {
+		if (consumeKnownFlag(arg, args[index + 1], flags, inlineCodes)) {
 			index += 1;
 			afterUnknownFlag = false;
 		} else if (!arg.startsWith("-")) {
-			const ambiguous = afterUnknownFlag && hasBareDashBeforeDoubleDash(args, index + 1);
-			return runnerArgResult(inlineCodes, arg, ambiguous);
+			scriptPaths.push(arg);
+			if (!afterUnknownFlag) {
+				return runnerArgResult(inlineCodes, scriptPaths, false);
+			}
+			afterUnknownFlag = false;
 		} else {
+			sawStdinDash ||= arg === "-";
 			afterUnknownFlag = isUnknownFlag(arg);
 		}
 	}
-	return runnerArgResult(inlineCodes, undefined, true);
+	return runnerArgResult(inlineCodes, scriptPaths, scriptPaths.length === 0 || sawStdinDash);
 };
 
 const isShortFlagWith = (arg: string, letter: string): boolean =>

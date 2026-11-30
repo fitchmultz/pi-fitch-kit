@@ -150,18 +150,24 @@ const inspectScriptRunnerCall = async (
 	args: readonly string[],
 	ctx: InspectContext,
 ): Promise<string | undefined> => {
-	const { inlineCodes, scriptPath } = parseRunnerArgs(cmd, args);
+	const { inlineCodes, scriptPaths } = parseRunnerArgs(cmd, args);
 	for (const code of inlineCodes) {
 		const hit = await inspectScriptSource(code, `${cmd} inline script`, ctx.cwd, ctx.depth);
 		if (hit !== undefined) {
 			return hit;
 		}
 	}
-	const loaded = scriptPath === undefined ? undefined : loadScriptContent(scriptPath, ctx);
-	if (loaded === undefined) {
-		return undefined;
+	for (const scriptPath of scriptPaths) {
+		const loaded = loadScriptContent(scriptPath, ctx);
+		if (loaded === undefined) {
+			continue;
+		}
+		const hit = await inspectScriptSource(loaded.text, scriptPath, dirname(loaded.path), ctx.depth);
+		if (hit !== undefined) {
+			return hit;
+		}
 	}
-	return await inspectScriptSource(loaded.text, scriptPath ?? "", dirname(loaded.path), ctx.depth);
+	return undefined;
 };
 
 const inspectNestedShell = async (

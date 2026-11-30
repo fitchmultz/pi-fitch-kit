@@ -260,6 +260,10 @@ try {
 		"node --inspect-port 9229 - < existing-danger.mjs",
 		`node --future-opt val - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
 		`deno run --cert ./safe.sh - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		"tsx --tsconfig ./safe.sh existing-danger.mjs",
+		"node --icu-data-dir ./safe.sh existing-danger.mjs",
+		"python3 --check-hash-based-pycs always existing-danger.mjs",
+		"node --future-opt val existing-danger.mjs",
 	];
 	const pureAllowed = [
 		"tmux -L isolated-qa kill-server",
@@ -313,13 +317,9 @@ try {
 	console.log("PASS pure inspection checks (escapes, absolute paths, chained commands, sockets)");
 
 	const sdk: unknown = await import(pathToFileURL(join(host, "dist/index.js")).href);
-	if (!isHostSdk(sdk)) {
-		throw new Error("host Pi SDK did not expose the expected session surface");
-	}
+	assert.ok(isHostSdk(sdk), "host Pi SDK did not expose the expected session surface");
 	const ai: unknown = await import(pathToFileURL(join(aiRoot, "dist/index.js")).href);
-	if (!isHostAi(ai)) {
-		throw new Error("host pi-ai did not expose the credential store");
-	}
+	assert.ok(isHostAi(ai), "host pi-ai did not expose the credential store");
 	const runtime = await sdk.ModelRuntime.create({
 		credentials: new ai.InMemoryCredentialStore(),
 		modelsPath: null,
@@ -344,9 +344,7 @@ try {
 		],
 	});
 	const model = registry.find("guard-boundary", "guard");
-	if (model === undefined) {
-		throw new Error("guard-boundary model missing");
-	}
+	assert.ok(model !== undefined, "guard-boundary model missing");
 	const settingsManager = sdk.SettingsManager.inMemory({
 		compaction: { enabled: false },
 		retry: { enabled: false },
@@ -492,17 +490,12 @@ try {
 	);
 	await modelCalls("bash", { command: `node ${safeScript}` });
 	assert.equal(readFileSync(inProject("safe-script-ran"), "utf8"), "ok");
-
 	const isolatedOut = await modelCalls("bash", {
 		command:
 			"printf '%s' 'tmux kill-server' > prose-ok && tmux -L pi-guard-test kill-server && touch isolated-ok",
 	});
 	assert.equal(readFileSync(inProject("prose-ok"), "utf8"), "tmux kill-server");
-	assert.ok(
-		existsSync(inProject("isolated-ok")),
-		`isolated -L socket kill-server must run: ${isolatedOut}`,
-	);
-
+	assert.ok(existsSync(inProject("isolated-ok")), `isolated -L must run: ${isolatedOut}`);
 	await modelCalls("bash", {
 		command: "tmux kill-session -t '=pi-guard-test-session' && touch single-ok",
 	});
