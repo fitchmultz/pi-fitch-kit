@@ -421,6 +421,7 @@ const runnerArgResult = (
 });
 
 const isUnknownFlag = (arg: string): boolean => arg !== "-" && !arg.includes("=");
+const SCRIPT_EXT_RE = /\.(?:[cm]?[jt]sx?|py|rb|pl)$/i;
 
 const finalizeDoubleDash = (
 	inlineCodes: string[],
@@ -459,27 +460,28 @@ export const parseRunnerArgs = (
 		valueFlags: RUNNER_VALUE_FLAG_MAP[runner] ?? JS_RUNNER_VALUE_FLAGS,
 	};
 	let afterUnknownFlag = false;
-	let sawStdinDash = false;
 	for (let index = runnerStartIndex(runner, args); index < args.length; index += 1) {
 		const arg = args[index] ?? "";
 		if (arg === "--") {
 			return finalizeDoubleDash(inlineCodes, scriptPaths, args[index + 1]);
+		}
+		if (arg === "-") {
+			return runnerArgResult(inlineCodes, scriptPaths, true);
 		}
 		if (consumeKnownFlag(arg, args[index + 1], flags, inlineCodes)) {
 			index += 1;
 			afterUnknownFlag = false;
 		} else if (!arg.startsWith("-")) {
 			scriptPaths.push(arg);
-			if (!afterUnknownFlag) {
+			if (!afterUnknownFlag || SCRIPT_EXT_RE.test(arg)) {
 				return runnerArgResult(inlineCodes, scriptPaths, false);
 			}
 			afterUnknownFlag = false;
 		} else {
-			sawStdinDash ||= arg === "-";
 			afterUnknownFlag = isUnknownFlag(arg);
 		}
 	}
-	return runnerArgResult(inlineCodes, scriptPaths, scriptPaths.length === 0 || sawStdinDash);
+	return runnerArgResult(inlineCodes, scriptPaths, scriptPaths.length === 0);
 };
 
 const isShortFlagWith = (arg: string, letter: string): boolean =>

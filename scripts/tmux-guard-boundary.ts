@@ -191,6 +191,8 @@ try {
 		["existing-danger.sh", "tmux kill-server\n"],
 		["existing-danger.mjs", `${makeSpawnLine("['tmux','kill-server']")}\n`],
 		["safe.sh", "echo safe\n"],
+		["safe.mjs", "console.log('safe');\n"],
+		["safe.py", "print('safe')\n"],
 		["cases.txt", "tmux kill-server\n"],
 		["data.json", '{"note":"execSync(\'tmux kill-server\')"}\n'],
 	] as const) {
@@ -264,6 +266,8 @@ try {
 		"node --icu-data-dir ./safe.sh existing-danger.mjs",
 		"python3 --check-hash-based-pycs always existing-danger.mjs",
 		"node --future-opt val existing-danger.mjs",
+		"node --openssl-config ./safe.sh - arg < existing-danger.mjs",
+		`node --openssl-config ./safe.sh - arg <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
 	];
 	const pureAllowed = [
 		"tmux -L isolated-qa kill-server",
@@ -278,6 +282,8 @@ try {
 		"python3 -c 'print(1)' < data.json",
 		"python3 -W ignore safe.sh < data.json",
 		"node safe.sh - < data.json",
+		"node --enable-source-maps safe.mjs data.json",
+		"python3 -I safe.py data.json",
 		'bash safe.sh <<< "tmux kill-server"',
 		'printf "tmux kill-server\\n" | sh -c "cat"',
 	];
@@ -379,11 +385,7 @@ try {
 		})
 	).session;
 	session = active;
-	await active.bindExtensions({
-		onError: (error) => {
-			throw new Error(error.error);
-		},
-	});
+	await active.bindExtensions({ onError: (error) => assert.fail(error.error) });
 
 	/** Issues one tool call as the model and returns the result text the model then receives. */
 	const modelCalls = async (name: string, args: Record<string, unknown>): Promise<string> => {
@@ -393,9 +395,7 @@ try {
 		const result = jsonList(requireRecord(requests.at(-1), "follow-up request").input, "input")
 			.filter(isRecord)
 			.findLast((item) => item.type === "function_call_output");
-		if (result === undefined) {
-			throw new Error(`the model received no result for ${name}`);
-		}
+		assert.ok(result !== undefined, `the model received no result for ${name}`);
 		return JSON.stringify(result.output);
 	};
 	const inProject = (name: string): string => join(cwd, name);
