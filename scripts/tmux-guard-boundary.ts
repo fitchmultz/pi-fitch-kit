@@ -269,6 +269,9 @@ try {
 		"node --openssl-config ./safe.sh - arg < existing-danger.mjs",
 		`node --openssl-config ./safe.sh - arg <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
 		"node --test --test-reporter ./safe.mjs existing-danger.mjs",
+		"node --test --test-reporter ./existing-danger.mjs safe.mjs",
+		"node --test --test-reporter=./existing-danger.mjs safe.mjs",
+		"node --require ./existing-danger.mjs -e 'console.log(1)'",
 		"node --unknown-opt ./safe.mjs existing-danger.mjs",
 		"node --unknown-opt ./safe.mjs - < existing-danger.mjs",
 	];
@@ -507,15 +510,13 @@ try {
 	assert.ok(stubCalls.includes("tmux -L pi-guard-test kill-server"), stubCalls);
 	assert.ok(stubCalls.includes("tmux kill-session -t =pi-guard-test-session"), stubCalls);
 	console.log("PASS isolated -L/-S sockets, single-session kills, and prose strings run unchanged");
-	const hostPkg = requireRecord(
-		JSON.parse(readFileSync(join(host, "package.json"), "utf8")),
-		"pkg",
-	);
+	const hostPkg = requireRecord(JSON.parse(readFileSync(join(host, "package.json"), "utf8")), "p");
+	const bgStatus = hasBackgroundCommand(sdk) ? "checked" : "host has no such tool";
 	console.log(
 		JSON.stringify({
 			host,
 			version: hostPkg.version,
-			backgroundCommand: hasBackgroundCommand(sdk) ? "checked" : "host has no such tool",
+			backgroundCommand: bgStatus,
 			requests: requests.length,
 			network: "fixture only",
 		}),
@@ -523,15 +524,15 @@ try {
 } finally {
 	session?.dispose();
 	process.env.PATH = originalPath;
-	const restoreEnv = (key: string, value: string | undefined): void => {
-		if (value === undefined) {
-			delete process.env[key];
-			return;
+	for (const [key, value] of [
+		["BASH_ENV", originalBashEnv],
+		["ENV", originalEnv],
+	] as const) {
+		delete process.env[key];
+		if (value !== undefined) {
+			process.env[key] = value;
 		}
-		process.env[key] = value;
-	};
-	restoreEnv("BASH_ENV", originalBashEnv);
-	restoreEnv("ENV", originalEnv);
+	}
 	globalThis.fetch = originalFetch;
 	rmSync(temp, { recursive: true, force: true });
 }

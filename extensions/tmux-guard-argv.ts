@@ -222,19 +222,10 @@ export const unwrapCommand = (argv: readonly string[]): readonly string[] => {
 };
 
 /** Decodes common JS/Python string literal escape sequences for shell parsing. */
+const STRING_ESCAPES: Readonly<Record<string, string>> = { n: "\n", r: "\r", t: "\t" };
+
 const decodeStringEscapes = (raw: string): string =>
-	raw.replace(/\\([nrt'"\\])/g, (_, ch: string) => {
-		if (ch === "n") {
-			return "\n";
-		}
-		if (ch === "r") {
-			return "\r";
-		}
-		if (ch === "t") {
-			return "\t";
-		}
-		return ch;
-	});
+	raw.replace(/\\([nrt'"\\])/g, (_, ch: string) => STRING_ESCAPES[ch] ?? ch);
 
 /** Extracts quoted string literals (with escapes decoded) and bare identifier tokens. */
 const parseCallTokens = (rawArgs: string): { strings: string[]; argv: string[] } => {
@@ -257,10 +248,7 @@ const parseCallTokens = (rawArgs: string): { strings: string[]; argv: string[] }
 const inspectArgvTokens = (tokens: readonly string[], label: string): string | undefined => {
 	for (let index = 0; index < tokens.length; index += 1) {
 		const token = tokens[index];
-		if (token === undefined) {
-			continue;
-		}
-		if (basename(token.replace(/^\\+/, "")) !== "tmux") {
+		if (token === undefined || basename(token.replace(/^\\+/, "")) !== "tmux") {
 			continue;
 		}
 		const hit = inspectTmuxArgs(tokens.slice(index + 1));
@@ -369,86 +357,102 @@ const runnerInlineFlags = (runner: string): Set<string> =>
 const runnerStartIndex = (runner: string, args: readonly string[]): number =>
 	(runner === "bun" || runner === "deno") && (args[0] === "run" || args[0] === "test") ? 1 : 0;
 
-const JS_RUNNER_VALUE_FLAGS = new Set([
-	"-r",
-	"--require",
-	"--import",
-	"--input-type",
-	"--loader",
-	"--experimental-loader",
-	"--conditions",
-	"-C",
-	"--env-file",
-	"--env-file-if-exists",
-	"--preload",
-	"--config",
-	"--tsconfig",
-	"--icu-data-dir",
-	"--disable-warning",
-	"--inspect-port",
-	"--openssl-config",
-	"--redirect-warnings",
-	"--test-reporter",
-	"--test-reporter-destination",
-	"--title",
-	"--max-old-space-size",
-]);
+const JS_RUNNER_SCRIPT_FLAGS = new Set(
+	"-r --require --import --loader --experimental-loader --preload --test-reporter".split(" "),
+);
+const JS_RUNNER_VALUE_FLAGS = new Set(
+	"--input-type --conditions -C --env-file --env-file-if-exists --config --tsconfig --icu-data-dir --disable-warning --inspect-port --openssl-config --redirect-warnings --test-reporter-destination --title --max-old-space-size".split(
+		" ",
+	),
+);
+const EMPTY_FLAGS = new Set<string>();
+const RUNNER_SCRIPT_FLAG_MAP: Readonly<Record<string, ReadonlySet<string>>> = {
+	ruby: new Set(["-r"]),
+};
+const scriptFlagsForRunner = (runner: string): ReadonlySet<string> =>
+	RUNNER_SCRIPT_FLAG_MAP[runner] ??
+	(RUNNER_VALUE_FLAG_MAP[runner] === undefined ? JS_RUNNER_SCRIPT_FLAGS : EMPTY_FLAGS);
 const RUNNER_VALUE_FLAG_MAP: Readonly<Record<string, ReadonlySet<string>>> = {
 	python: new Set(["-W", "-X", "--check-hash-based-pycs"]),
 	python3: new Set(["-W", "-X", "--check-hash-based-pycs"]),
 	perl: new Set(["-I"]),
-	ruby: new Set(["-I", "-r", "-C", "-E", "--encoding"]),
+	ruby: new Set(["-I", "-C", "-E", "--encoding"]),
 	deno: new Set(["-c", "--config", "--import-map", "--env-file", "--cert", "--location"]),
 };
 
+interface RunnerParseState {
+	inlineCodes: string[];
+	extraScripts: string[];
+	scriptPaths: string[];
+}
+
+interface RunnerFlagSets {
+	inlineFlags: ReadonlySet<string>;
+	scriptFlags: ReadonlySet<string>;
+	valueFlags: ReadonlySet<string>;
+}
+
 const runnerArgResult = (
-	inlineCodes: string[],
-	scriptPaths: string[],
+	state: RunnerParseState,
 	mayReadStdin: boolean,
 ): { inlineCodes: string[]; scriptPaths: string[]; mayReadStdin: boolean } => ({
-	inlineCodes,
-	scriptPaths,
-	mayReadStdin: inlineCodes.length === 0 && mayReadStdin,
+	inlineCodes: state.inlineCodes,
+	scriptPaths: [...state.extraScripts, ...state.scriptPaths],
+	mayReadStdin: state.inlineCodes.length === 0 && mayReadStdin,
 });
 
 const isUnknownFlag = (arg: string): boolean => arg !== "-" && !arg.includes("=");
 const SCRIPT_EXT_RE = /\.(?:[cm]?[jt]sx?|py|rb|pl)$/i;
 
 const finalizeDoubleDash = (
-	inlineCodes: string[],
-	scriptPaths: string[],
+	state: RunnerParseState,
 	next: string | undefined,
 ): { inlineCodes: string[]; scriptPaths: string[]; mayReadStdin: boolean } => {
 	if (next !== undefined && next !== "-") {
-		scriptPaths.push(next);
-		return runnerArgResult(inlineCodes, scriptPaths, false);
+		state.scriptPaths.push(next);
+		return runnerArgResult(state, false);
 	}
-	return runnerArgResult(inlineCodes, scriptPaths, true);
+	return runnerArgResult(state, true);
 };
 
 const consumeKnownFlag = (
 	arg: string,
 	next: string | undefined,
-	flags: { inlineFlags: ReadonlySet<string>; valueFlags: ReadonlySet<string> },
-	inlineCodes: string[],
+	flags: RunnerFlagSets,
+	state: RunnerParseState,
 ): boolean => {
 	if (flags.inlineFlags.has(arg)) {
-		inlineCodes.push(next ?? "");
+		state.inlineCodes.push(next ?? "");
+		return true;
+	}
+	if (flags.scriptFlags.has(arg)) {
+		if (next !== undefined) {
+			state.extraScripts.push(next);
+		}
 		return true;
 	}
 	return flags.valueFlags.has(arg);
 };
 
-const finishOperand = (
-	inlineCodes: string[],
-	scriptPaths: string[],
-	arg: string,
-	hadScriptCandidate: boolean,
-) => {
-	if (!hadScriptCandidate || SCRIPT_EXT_RE.test(arg)) {
-		scriptPaths.push(arg);
+const collectInlineFlagValue = (arg: string, flags: RunnerFlagSets, state: RunnerParseState) => {
+	const eq = arg.indexOf("=");
+	if (eq <= 0) {
+		return;
 	}
-	return runnerArgResult(inlineCodes, scriptPaths, false);
+	const flag = arg.slice(0, eq);
+	const value = arg.slice(eq + 1);
+	if (flags.scriptFlags.has(flag)) {
+		state.extraScripts.push(value);
+	} else if (flags.inlineFlags.has(flag)) {
+		state.inlineCodes.push(value);
+	}
+};
+
+const finishOperand = (state: RunnerParseState, arg: string, hadScriptCandidate: boolean) => {
+	if (!hadScriptCandidate || SCRIPT_EXT_RE.test(arg)) {
+		state.scriptPaths.push(arg);
+	}
+	return runnerArgResult(state, false);
 };
 
 /** Extracts inline script code (`-e`, `--eval`, `-c`), candidate local script paths, and stdin mode from runner args. */
@@ -456,10 +460,10 @@ export const parseRunnerArgs = (
 	runner: string,
 	args: readonly string[],
 ): { inlineCodes: string[]; scriptPaths: string[]; mayReadStdin: boolean } => {
-	const inlineCodes: string[] = [];
-	const scriptPaths: string[] = [];
-	const flags = {
+	const state: RunnerParseState = { inlineCodes: [], extraScripts: [], scriptPaths: [] };
+	const flags: RunnerFlagSets = {
 		inlineFlags: runnerInlineFlags(runner),
+		scriptFlags: scriptFlagsForRunner(runner),
 		valueFlags: RUNNER_VALUE_FLAG_MAP[runner] ?? JS_RUNNER_VALUE_FLAGS,
 	};
 	let afterUnknownFlag = false;
@@ -467,26 +471,27 @@ export const parseRunnerArgs = (
 	for (let index = runnerStartIndex(runner, args); index < args.length; index += 1) {
 		const arg = args[index] ?? "";
 		if (arg === "--") {
-			return finalizeDoubleDash(inlineCodes, scriptPaths, args[index + 1]);
+			return finalizeDoubleDash(state, args[index + 1]);
 		}
 		if (arg === "-") {
-			return runnerArgResult(inlineCodes, scriptPaths, true);
+			return runnerArgResult(state, true);
 		}
-		if (consumeKnownFlag(arg, args[index + 1], flags, inlineCodes)) {
+		if (consumeKnownFlag(arg, args[index + 1], flags, state)) {
 			index += 1;
 			afterUnknownFlag = false;
 		} else if (!arg.startsWith("-")) {
 			if (!afterUnknownFlag) {
-				return finishOperand(inlineCodes, scriptPaths, arg, hadScriptCandidate);
+				return finishOperand(state, arg, hadScriptCandidate);
 			}
-			scriptPaths.push(arg);
+			state.scriptPaths.push(arg);
 			hadScriptCandidate = SCRIPT_EXT_RE.test(arg);
 			afterUnknownFlag = false;
 		} else {
+			collectInlineFlagValue(arg, flags, state);
 			afterUnknownFlag = isUnknownFlag(arg);
 		}
 	}
-	return runnerArgResult(inlineCodes, scriptPaths, scriptPaths.length === 0);
+	return runnerArgResult(state, state.scriptPaths.length === 0);
 };
 
 const isShortFlagWith = (arg: string, letter: string): boolean =>
