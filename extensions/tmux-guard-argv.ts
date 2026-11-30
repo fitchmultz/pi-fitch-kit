@@ -388,63 +388,80 @@ const JS_RUNNER_VALUE_FLAGS = new Set([
 	"--import",
 	"--input-type",
 	"--loader",
+	"--experimental-loader",
 	"--conditions",
 	"-C",
 	"--env-file",
 	"--env-file-if-exists",
 	"--preload",
 	"--config",
+	"--disable-warning",
+	"--inspect-port",
 	"--title",
 	"--max-old-space-size",
 ]);
-const PYTHON_VALUE_FLAGS = new Set(["-W", "-X"]);
-const PERL_VALUE_FLAGS = new Set(["-I"]);
-const RUBY_VALUE_FLAGS = new Set(["-I", "-r", "-C", "-E", "--encoding"]);
-const DENO_VALUE_FLAGS = new Set(["-c", "--config", "--import-map", "--env-file"]);
-
-const runnerValueFlags = (runner: string): ReadonlySet<string> => {
-	if (runner.startsWith("python")) {
-		return PYTHON_VALUE_FLAGS;
-	}
-	if (runner === "perl") {
-		return PERL_VALUE_FLAGS;
-	}
-	if (runner === "ruby") {
-		return RUBY_VALUE_FLAGS;
-	}
-	if (runner === "deno") {
-		return DENO_VALUE_FLAGS;
-	}
-	return JS_RUNNER_VALUE_FLAGS;
+const RUNNER_VALUE_FLAG_MAP: Readonly<Record<string, ReadonlySet<string>>> = {
+	python: new Set(["-W", "-X"]),
+	python3: new Set(["-W", "-X"]),
+	perl: new Set(["-I"]),
+	ruby: new Set(["-I", "-r", "-C", "-E", "--encoding"]),
+	deno: new Set(["-c", "--config", "--import-map", "--env-file", "--cert", "--location"]),
 };
+
+const hasBareDashBeforeDoubleDash = (args: readonly string[], startIndex: number): boolean => {
+	for (let index = startIndex; index < args.length; index += 1) {
+		if (args[index] === "--") {
+			return args[index + 1] === "-";
+		}
+		if (args[index] === "-") {
+			return true;
+		}
+	}
+	return false;
+};
+
+const runnerArgResult = (
+	inlineCodes: string[],
+	scriptPath: string | undefined,
+	mayReadStdin: boolean,
+): { inlineCodes: string[]; scriptPath: string | undefined; mayReadStdin: boolean } => ({
+	inlineCodes,
+	scriptPath,
+	mayReadStdin: inlineCodes.length === 0 && mayReadStdin,
+});
+
+const isStdinOperand = (arg: string | undefined): boolean => arg === undefined || arg === "-";
+const isUnknownFlag = (arg: string): boolean => arg !== "-" && !arg.includes("=");
 
 /** Extracts inline script code (`-e`, `--eval`, `-c`) and first local script path from runner args. */
 export const parseRunnerArgs = (
 	runner: string,
 	args: readonly string[],
-): { inlineCodes: string[]; scriptPath: string | undefined } => {
+): { inlineCodes: string[]; scriptPath: string | undefined; mayReadStdin: boolean } => {
 	const inlineCodes: string[] = [];
 	const inlineFlags = runnerInlineFlags(runner);
-	const valueFlags = runnerValueFlags(runner);
+	const valueFlags = RUNNER_VALUE_FLAG_MAP[runner] ?? JS_RUNNER_VALUE_FLAGS;
+	let afterUnknownFlag = false;
 	for (let index = runnerStartIndex(runner, args); index < args.length; index += 1) {
 		const arg = args[index] ?? "";
+		if (arg === "--") {
+			return runnerArgResult(inlineCodes, args[index + 1], isStdinOperand(args[index + 1]));
+		}
 		if (inlineFlags.has(arg)) {
 			inlineCodes.push(args[index + 1] ?? "");
 			index += 1;
-			continue;
-		}
-		if (valueFlags.has(arg)) {
+			afterUnknownFlag = false;
+		} else if (valueFlags.has(arg)) {
 			index += 1;
-			continue;
-		}
-		if (arg === "--") {
-			return { inlineCodes, scriptPath: args[index + 1] };
-		}
-		if (!arg.startsWith("-")) {
-			return { inlineCodes, scriptPath: arg };
+			afterUnknownFlag = false;
+		} else if (!arg.startsWith("-")) {
+			const ambiguous = afterUnknownFlag && hasBareDashBeforeDoubleDash(args, index + 1);
+			return runnerArgResult(inlineCodes, arg, ambiguous);
+		} else {
+			afterUnknownFlag = isUnknownFlag(arg);
 		}
 	}
-	return { inlineCodes, scriptPath: undefined };
+	return runnerArgResult(inlineCodes, undefined, true);
 };
 
 const isShortFlagWith = (arg: string, letter: string): boolean =>

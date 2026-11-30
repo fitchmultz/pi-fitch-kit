@@ -214,10 +214,7 @@ const resolveStdinRunner = (stmt: Stmt, reader: SourceReader): string | undefine
 	const head = unwrapped[0] === undefined ? "" : basename(unwrapped[0]);
 	const args = unwrapped.slice(1);
 	if (SCRIPT_RUNNERS.has(head)) {
-		const { inlineCodes, scriptPath } = parseRunnerArgs(head, args);
-		return inlineCodes.length === 0 && (scriptPath === undefined || scriptPath === "-")
-			? head
-			: undefined;
+		return parseRunnerArgs(head, args).mayReadStdin ? head : undefined;
 	}
 	if (SHELL_RUNNERS.has(head)) {
 		const { inline, scriptPath } = parseShellRunnerArgs(args);

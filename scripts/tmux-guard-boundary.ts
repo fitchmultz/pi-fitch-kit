@@ -255,6 +255,11 @@ try {
 		"perl -X existing-danger.mjs",
 		"deno run -r existing-danger.mjs",
 		"node existing-danger.mjs -",
+		`node --disable-warning DEP0040 - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		`node --experimental-loader ./safe.sh - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		"node --inspect-port 9229 - < existing-danger.mjs",
+		`node --future-opt val - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		`deno run --cert ./safe.sh - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
 	];
 	const pureAllowed = [
 		"tmux -L isolated-qa kill-server",
