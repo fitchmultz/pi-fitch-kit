@@ -36,7 +36,12 @@ const WRITE_REDIR_OPS = new Set<number>([
 	RedirOperator.AppOut,
 	RedirOperator.ClbOut,
 	RedirOperator.AppClob,
+	RedirOperator.RdrAll,
+	RedirOperator.AppAll,
+	RedirOperator.RdrAllClob,
+	RedirOperator.AppAllClob,
 ]);
+const READ_REDIR_OPS = new Set<number>([RedirOperator.RdrIn, RedirOperator.RdrInOut]);
 
 const FAST_TRIGGER_RE =
 	/(?:tmux|pkill|killall|kill-ser|kill-ses|\b(?:bun|node|deno|tsx|python3?|sh|bash|zsh|dash|ksh|ruby|perl|eval|trap|env|exec|xargs)\b)/;
@@ -257,11 +262,14 @@ const extractRedirectTarget = (stmt: Stmt, reader: SourceReader): string | undef
 	return undefined;
 };
 
-/** Extracts body text produced by a statement via heredoc, `printf`, or `echo`. */
+/** Extracts body text produced by a statement via heredoc, here-string, `printf`, or `echo`. */
 const extractProducedBody = (stmt: Stmt, reader: SourceReader): string | undefined => {
 	for (const redir of stmt.redirs) {
 		if (redir.hdoc !== null) {
 			return wordText(redir.hdoc, reader);
+		}
+		if (redir.op === RedirOperator.WordHdoc && redir.word !== null) {
+			return wordText(redir.word, reader);
 		}
 	}
 	const argv = statementArgv(stmt, reader);
@@ -272,9 +280,58 @@ const extractProducedBody = (stmt: Stmt, reader: SourceReader): string | undefin
 	return undefined;
 };
 
-/** Collects files created in-command via heredoc/`printf`/`echo` redirects so later runners inspect them. */
+const extractTeeTargets = (stmt: Stmt, reader: SourceReader): string[] => {
+	const unwrapped = unwrapCommand(statementArgv(stmt, reader));
+	if (unwrapped[0] === undefined || basename(unwrapped[0]) !== "tee") {
+		return [];
+	}
+	const targets: string[] = [];
+	let afterDoubleDash = false;
+	for (const arg of unwrapped.slice(1)) {
+		if (!afterDoubleDash && arg === "--") {
+			afterDoubleDash = true;
+			continue;
+		}
+		if (!afterDoubleDash && arg.startsWith("-")) {
+			continue;
+		}
+		targets.push(arg);
+	}
+	return targets;
+};
+
+const recordInlineFile = (files: Map<string, string>, filePath: string, body: string): void => {
+	const existing = files.get(filePath);
+	files.set(filePath, existing === undefined ? body : `${existing}\n${body}`);
+};
+
+const recordTeeInlineFiles = (
+	files: Map<string, string>,
+	pipe: BinaryCmd,
+	reader: SourceReader,
+	cwd: string,
+): void => {
+	if (pipe.x === null || pipe.y === null) {
+		return;
+	}
+	const targets = extractTeeTargets(pipe.y, reader);
+	if (targets.length === 0) {
+		return;
+	}
+	const bodies = collectProducedBodies(pipe.x, reader);
+	if (bodies.length === 0) {
+		return;
+	}
+	const combined = bodies.join("\n");
+	for (const target of targets) {
+		recordInlineFile(files, resolve(cwd, target), combined);
+	}
+};
+
+/** Collects files created in-command via redirects or `tee` pipelines so later runners inspect them. */
 const collectInlineFiles = (
 	stmts: readonly Stmt[],
+	pipes: readonly BinaryCmd[],
 	reader: SourceReader,
 	cwd: string,
 ): Map<string, string> => {
@@ -283,8 +340,11 @@ const collectInlineFiles = (
 		const target = extractRedirectTarget(stmt, reader);
 		const body = target === undefined ? undefined : extractProducedBody(stmt, reader);
 		if (target !== undefined && body !== undefined) {
-			files.set(resolve(cwd, target), body);
+			recordInlineFile(files, resolve(cwd, target), body);
 		}
+	}
+	for (const pipe of pipes) {
+		recordTeeInlineFiles(files, pipe, reader, cwd);
 	}
 	return files;
 };
@@ -304,8 +364,27 @@ const inspectRunnerBody = async (
 	return undefined;
 };
 
-/** Inspects heredoc bodies fed directly to wrapped/direct shells (`sh <<EOF`) or script runners (`env ... node - <<EOF`). */
-const inspectStatementHeredocs = async (
+const resolveRedirInput = (
+	redir: Stmt["redirs"][number],
+	reader: SourceReader,
+	ctx: InspectContext,
+): { body: string; label: string } | undefined => {
+	if (redir.hdoc !== null) {
+		return { body: wordText(redir.hdoc, reader), label: "heredoc" };
+	}
+	if (redir.op === RedirOperator.WordHdoc && redir.word !== null) {
+		return { body: wordText(redir.word, reader), label: "here-string" };
+	}
+	if (READ_REDIR_OPS.has(redir.op) && redir.word !== null) {
+		const target = wordText(redir.word, reader);
+		const loaded = loadScriptContent(target, ctx);
+		return loaded === undefined ? undefined : { body: loaded.text, label: `script ${loaded.path}` };
+	}
+	return undefined;
+};
+
+/** Inspects heredoc, here-string (`<<<`), and `< file` inputs fed directly to shell/script runners. */
+const inspectStatementInputs = async (
 	stmt: Stmt,
 	reader: SourceReader,
 	ctx: InspectContext,
@@ -315,10 +394,11 @@ const inspectStatementHeredocs = async (
 		return undefined;
 	}
 	for (const redir of stmt.redirs) {
-		if (redir.hdoc === null) {
+		const input = resolveRedirInput(redir, reader, ctx);
+		if (input === undefined) {
 			continue;
 		}
-		const hit = await inspectRunnerBody(cmdName, wordText(redir.hdoc, reader), "heredoc", ctx);
+		const hit = await inspectRunnerBody(cmdName, input.body, input.label, ctx);
 		if (hit !== undefined) {
 			return hit;
 		}
@@ -393,7 +473,7 @@ const inspectParsedAst = async (
 	const ctx: InspectContext = {
 		cwd,
 		depth,
-		inlineFiles: collectInlineFiles(stmts, reader, cwd),
+		inlineFiles: collectInlineFiles(stmts, pipes, reader, cwd),
 	};
 	for (const call of calls) {
 		const hit = await inspectCall(
@@ -405,7 +485,7 @@ const inspectParsedAst = async (
 		}
 	}
 	for (const stmt of stmts) {
-		const hit = await inspectStatementHeredocs(stmt, reader, ctx);
+		const hit = await inspectStatementInputs(stmt, reader, ctx);
 		if (hit !== undefined) {
 			return hit;
 		}

@@ -223,6 +223,12 @@ try {
 		"printf 'tmux kill-server\\n' | tee /tmp/x.sh | bash",
 		"{ printf 'tmux kill-server\\n'; } | bash",
 		"{ cat <<'EOF'\ntmux kill-server\nEOF\n} | bash",
+		`cat <<'EOF' | tee hdoc-tee.mjs\n${makeSpawnLine("['tmux','kill-server']")}\nEOF\nnode hdoc-tee.mjs`,
+		`cat <<'EOF' | sudo tee -a hdoc-sudo-tee.mjs >/dev/null && node hdoc-sudo-tee.mjs\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		"printf 'tmux kill-server\\n' | tee cleanup-tee.sh && bash cleanup-tee.sh",
+		`cat <<'EOF' | tee hdoc-stdin.mjs >/dev/null\n${makeSpawnLine("['tmux','kill-server']")}\nEOF\nnode < hdoc-stdin.mjs`,
+		'bash <<< "tmux kill-server"',
+		`node <<< "${makeSpawnLine("['tmux','kill-server']")}"`,
 	];
 	for (const cmd of pureBlocked) {
 		const reason = await inspectShellCommand(cmd, cwd);
