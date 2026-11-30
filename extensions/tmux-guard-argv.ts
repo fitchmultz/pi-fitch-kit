@@ -382,7 +382,7 @@ const runnerInlineFlags = (runner: string): Set<string> =>
 const runnerStartIndex = (runner: string, args: readonly string[]): number =>
 	(runner === "bun" || runner === "deno") && (args[0] === "run" || args[0] === "test") ? 1 : 0;
 
-const RUNNER_VALUE_FLAGS = new Set([
+const JS_RUNNER_VALUE_FLAGS = new Set([
 	"-r",
 	"--require",
 	"--import",
@@ -394,23 +394,28 @@ const RUNNER_VALUE_FLAGS = new Set([
 	"--env-file-if-exists",
 	"--preload",
 	"--config",
-	"-X",
-	"-W",
-	"-I",
 	"--title",
 	"--max-old-space-size",
 ]);
+const PYTHON_VALUE_FLAGS = new Set(["-W", "-X"]);
+const PERL_VALUE_FLAGS = new Set(["-I"]);
+const RUBY_VALUE_FLAGS = new Set(["-I", "-r", "-C", "-E", "--encoding"]);
+const DENO_VALUE_FLAGS = new Set(["-c", "--config", "--import-map", "--env-file"]);
 
-const hasExplicitStdinArg = (args: readonly string[], startIndex: number): boolean => {
-	for (let index = startIndex; index < args.length; index += 1) {
-		if (args[index] === "--") {
-			return args[index + 1] === "-";
-		}
-		if (args[index] === "-") {
-			return true;
-		}
+const runnerValueFlags = (runner: string): ReadonlySet<string> => {
+	if (runner.startsWith("python")) {
+		return PYTHON_VALUE_FLAGS;
 	}
-	return false;
+	if (runner === "perl") {
+		return PERL_VALUE_FLAGS;
+	}
+	if (runner === "ruby") {
+		return RUBY_VALUE_FLAGS;
+	}
+	if (runner === "deno") {
+		return DENO_VALUE_FLAGS;
+	}
+	return JS_RUNNER_VALUE_FLAGS;
 };
 
 /** Extracts inline script code (`-e`, `--eval`, `-c`) and first local script path from runner args. */
@@ -420,6 +425,7 @@ export const parseRunnerArgs = (
 ): { inlineCodes: string[]; scriptPath: string | undefined } => {
 	const inlineCodes: string[] = [];
 	const inlineFlags = runnerInlineFlags(runner);
+	const valueFlags = runnerValueFlags(runner);
 	for (let index = runnerStartIndex(runner, args); index < args.length; index += 1) {
 		const arg = args[index] ?? "";
 		if (inlineFlags.has(arg)) {
@@ -427,7 +433,7 @@ export const parseRunnerArgs = (
 			index += 1;
 			continue;
 		}
-		if (RUNNER_VALUE_FLAGS.has(arg)) {
+		if (valueFlags.has(arg)) {
 			index += 1;
 			continue;
 		}
@@ -435,10 +441,7 @@ export const parseRunnerArgs = (
 			return { inlineCodes, scriptPath: args[index + 1] };
 		}
 		if (!arg.startsWith("-")) {
-			return {
-				inlineCodes,
-				scriptPath: hasExplicitStdinArg(args, index + 1) ? undefined : arg,
-			};
+			return { inlineCodes, scriptPath: arg };
 		}
 	}
 	return { inlineCodes, scriptPath: undefined };

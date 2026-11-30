@@ -249,6 +249,12 @@ try {
 		"node -r ./safe.sh < existing-danger.mjs",
 		"python3 -X utf8 - <<'EOF'\nimport os\nos.system('tmux kill-server')\nEOF",
 		"python3 -W ignore - < existing-danger.mjs",
+		"python3 -I -c 'import os; os.system(\"tmux kill-server\")'",
+		"python3 -I existing-danger.mjs",
+		"perl -W -e 'system(\"tmux kill-server\")'",
+		"perl -X existing-danger.mjs",
+		"deno run -r existing-danger.mjs",
+		"node existing-danger.mjs -",
 	];
 	const pureAllowed = [
 		"tmux -L isolated-qa kill-server",
@@ -261,6 +267,8 @@ try {
 		"sh -c 'cat' < cases.txt",
 		"node -e 'console.log(1)' < data.json",
 		"python3 -c 'print(1)' < data.json",
+		"python3 -W ignore safe.sh < data.json",
+		"node safe.sh - < data.json",
 		'bash safe.sh <<< "tmux kill-server"',
 		'printf "tmux kill-server\\n" | sh -c "cat"',
 	];
