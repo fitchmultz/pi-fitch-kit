@@ -26,9 +26,10 @@ const TIMEOUT_VALUE_FLAGS = new Set(["-k", "-s", "--kill-after", "--signal"]);
 const ENV_VALUE_FLAGS = new Set(["-C", "-P", "-S", "-u"]);
 const SANDBOX_VALUE_FLAGS = new Set(["-D", "-f", "-p"]);
 
-/** Matches subprocess/shell calls in JS/TS/Python/Ruby/Perl source for token-based tmux inspection. */
+/** Matches subprocess/shell calls in JS/TS/Python/Ruby/Perl source. */
 const SCRIPT_SPAWN_RE =
-	/(?:\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|run|Popen|check_call|check_output|call|system|popen)\s*\(([^()]*)\)|\$`([^`]*)`)/g;
+	/(?:\b(spawn|spawnSync|exec|execSync|execFile|execFileSync|run|Popen|check_call|check_output|call|system|popen)\s*\(([^()]*)\)|\$`([^`]*)`)/g;
+const SHELL_STRING_FNS = new Set(["exec", "execSync", "system", "popen"]);
 
 /** True when a socket name or path explicitly targets an isolated, non-default tmux server. */
 export const isIsolatedSocket = (flag: "L" | "S", value: string): boolean => {
@@ -233,34 +234,46 @@ export const unwrapCommand = (argv: readonly string[]): readonly string[] => {
 	return current;
 };
 
-/** Tokenizes a spawn/exec argument list or shell string so `inspectTmuxArgs` is the single source of truth. */
-const extractScriptCallTokens = (rawArgs: string): string[] => {
-	const tokens: string[] = [];
-	const tokenRe = /'([^']*)'|"([^"]*)"|`([^`]*)`|([^\s,[\]{}()]+)/g;
+/** Decodes common JS/Python string literal escape sequences for shell parsing. */
+const decodeStringEscapes = (raw: string): string =>
+	raw.replace(/\\([nrt'"\\])/g, (_, ch: string) => {
+		if (ch === "n") {
+			return "\n";
+		}
+		if (ch === "r") {
+			return "\r";
+		}
+		if (ch === "t") {
+			return "\t";
+		}
+		return ch;
+	});
+
+/** Extracts quoted string literals (with escapes decoded) and bare identifier tokens. */
+const parseCallTokens = (rawArgs: string): { strings: string[]; argv: string[] } => {
+	const strings: string[] = [];
+	const argv: string[] = [];
+	const tokenRe = /'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|`((?:\\.|[^`\\])*)`|([^\s,[\]{}()]+)/g;
 	for (const match of rawArgs.matchAll(tokenRe)) {
-		const quoted = match[1] ?? match[2] ?? match[3];
-		if (quoted !== undefined) {
-			const trimmed = quoted.replace(/\\;/g, ";").trim();
-			if (trimmed.includes(" ") || trimmed.includes("\t")) {
-				tokens.push(...trimmed.split(/\s+/));
-			} else if (trimmed.length > 0) {
-				tokens.push(trimmed);
-			}
+		const rawQuoted = match[1] ?? match[2] ?? match[3];
+		if (rawQuoted !== undefined) {
+			const decoded = decodeStringEscapes(rawQuoted);
+			strings.push(decoded);
+			argv.push(decoded.trim());
 		} else if (match[4] !== undefined) {
-			tokens.push(match[4].replace(/\\;/g, ";"));
+			argv.push(match[4]);
 		}
 	}
-	return tokens;
+	return { strings, argv };
 };
 
-const inspectScriptTokens = (tokens: readonly string[], label: string): string | undefined => {
+const inspectArgvTokens = (tokens: readonly string[], label: string): string | undefined => {
 	for (let index = 0; index < tokens.length; index += 1) {
 		const token = tokens[index];
 		if (token === undefined) {
 			continue;
 		}
-		const name = basename(token.replace(/^\\+/, ""));
-		if (name !== "tmux") {
+		if (basename(token.replace(/^\\+/, "")) !== "tmux") {
 			continue;
 		}
 		const hit = inspectTmuxArgs(tokens.slice(index + 1));
@@ -271,17 +284,94 @@ const inspectScriptTokens = (tokens: readonly string[], label: string): string |
 	return undefined;
 };
 
-/** Inspects JS/TS/Python/Ruby/Perl source for subprocess calls that kill an unisolated tmux server. */
-export const inspectScriptSource = (source: string, label: string): string | undefined => {
+const inspectSpawnMatch = async (
+	match: RegExpExecArray,
+	label: string,
+	inspectShell: (cmd: string) => Promise<string | undefined>,
+): Promise<string | undefined> => {
+	const templateShell = match[3];
+	if (templateShell !== undefined) {
+		const hit = await inspectShell(decodeStringEscapes(templateShell));
+		return hit?.replace("Blocked: ", `Blocked in ${label}: `);
+	}
+	const { strings, argv } = parseCallTokens(match[2] ?? "");
+	const isShellCall = match[1] !== undefined && SHELL_STRING_FNS.has(match[1]);
+	for (const candidate of strings) {
+		if (!isShellCall && !/\s/.test(candidate)) {
+			continue;
+		}
+		const hit = await inspectShell(candidate);
+		if (hit !== undefined) {
+			return hit.replace("Blocked: ", `Blocked in ${label}: `);
+		}
+	}
+	return inspectArgvTokens(argv, label);
+};
+
+/**
+ * Inspects JS/TS/Python/Ruby/Perl source for subprocess calls killing an unisolated tmux server.
+ * Shell-string calls (`execSync('...')`, `` $`...` ``, or strings containing spaces) are parsed
+ * with `inspectShell` (`sh-syntax`), while argv-array calls share `inspectTmuxArgs`.
+ */
+export const inspectScriptSourceWithShell = async (
+	source: string,
+	label: string,
+	inspectShell: (cmd: string) => Promise<string | undefined>,
+): Promise<string | undefined> => {
 	if (!source.includes("tmux") || (!source.includes("kill-ser") && !source.includes("kill-ses"))) {
 		return undefined;
 	}
 	for (const match of source.matchAll(SCRIPT_SPAWN_RE)) {
-		const inner = match[1] ?? match[2] ?? "";
-		const hit = inspectScriptTokens(extractScriptCallTokens(inner), label);
+		const hit = await inspectSpawnMatch(match, label, inspectShell);
 		if (hit !== undefined) {
 			return hit;
 		}
 	}
 	return undefined;
+};
+
+const formatEchoCall = (args: readonly string[]): string => {
+	let index = 0;
+	while (index < args.length && /^-[neE]+$/.test(args[index] ?? "")) {
+		index += 1;
+	}
+	return decodeStringEscapes(args.slice(index).join(" "));
+};
+
+const formatPrintfCall = (args: readonly string[]): string => {
+	const start = args[0] === "--" ? 1 : 0;
+	const fmt = args[start];
+	if (fmt === undefined) {
+		return "";
+	}
+	const params = args.slice(start + 1);
+	const decodedFmt = decodeStringEscapes(fmt);
+	if (!/%[sb%]/.test(decodedFmt)) {
+		return decodedFmt;
+	}
+	const chunks: string[] = [];
+	let consumed = 0;
+	for (let pass = 0; pass <= params.length; pass += 1) {
+		let usedInPass = 0;
+		chunks.push(
+			decodedFmt.replace(/%([sb%])/g, (_, spec: string) => {
+				if (spec === "%") {
+					return "%";
+				}
+				const value = params[consumed + usedInPass] ?? "";
+				usedInPass += 1;
+				return spec === "b" ? decodeStringEscapes(value) : value;
+			}),
+		);
+		consumed += usedInPass;
+		if (usedInPass === 0 || consumed >= params.length) {
+			break;
+		}
+	}
+	return chunks.join("");
+};
+
+/** Evaluates `printf` format/arguments and `echo` flags into the text written to a redirect or pipe. */
+export const formatShellOutputCall = (head: string, args: readonly string[]): string => {
+	return head === "echo" ? formatEchoCall(args) : formatPrintfCall(args);
 };

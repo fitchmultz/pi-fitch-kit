@@ -1,10 +1,12 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import {
+	BinCmdOperator,
 	createSourceIndex,
 	parse,
 	RedirOperator,
 	walk,
+	type BinaryCmd,
 	type CallExpr,
 	type Node,
 	type Stmt,
@@ -13,13 +15,14 @@ import {
 } from "sh-syntax";
 import {
 	ADVICE,
+	formatShellOutputCall,
 	inspectProcessKill,
-	inspectScriptSource,
+	inspectScriptSourceWithShell,
 	inspectTmuxArgs,
 	unwrapCommand,
 } from "./tmux-guard-argv.ts";
 
-export { inspectScriptSource, inspectTmuxArgs } from "./tmux-guard-argv.ts";
+export { inspectTmuxArgs } from "./tmux-guard-argv.ts";
 
 /** Bounds cyclic shell invocations (e.g. `sh a.sh` invoking `sh a.sh`). */
 const MAX_INSPECT_DEPTH = 3;
@@ -65,6 +68,25 @@ const wordPartText = (part: WordPart, reader: SourceReader, inDoubleQuotes: bool
 
 const wordText = (word: Word, reader: SourceReader): string =>
 	word.parts.map((part) => wordPartText(part, reader, false)).join("");
+
+const statementArgv = (stmt: Stmt, reader: SourceReader): string[] =>
+	stmt.cmd?.type === "CallExpr" ? stmt.cmd.args.map((word) => wordText(word, reader)) : [];
+
+const statementCommandName = (stmt: Stmt, reader: SourceReader): string => {
+	const unwrapped = unwrapCommand(statementArgv(stmt, reader));
+	return unwrapped[0] === undefined ? "" : basename(unwrapped[0]);
+};
+
+/** Inspects script source using `sh-syntax` for shell-string subprocess calls and shared tmux argv checks. */
+export const inspectScriptSource = async (
+	source: string,
+	label: string,
+	cwd = process.cwd(),
+	depth = 0,
+): Promise<string | undefined> =>
+	await inspectScriptSourceWithShell(source, label, async (shellCmd) =>
+		depth < MAX_INSPECT_DEPTH ? await inspectShellCommand(shellCmd, cwd, depth + 1) : undefined,
+	);
 
 /** Reads a script from inline redirects collected earlier in the same command, or from disk. */
 const loadScriptContent = (
@@ -163,20 +185,23 @@ const inspectShellRunner = async (
 	return undefined;
 };
 
-const inspectScriptRunnerCall = (
+const inspectScriptRunnerCall = async (
 	cmd: string,
 	args: readonly string[],
 	ctx: InspectContext,
-): string | undefined => {
+): Promise<string | undefined> => {
 	const { inlineCodes, scriptPath } = parseRunnerArgs(cmd, args);
 	for (const code of inlineCodes) {
-		const hit = inspectScriptSource(code, `${cmd} inline script`);
+		const hit = await inspectScriptSource(code, `${cmd} inline script`, ctx.cwd, ctx.depth);
 		if (hit !== undefined) {
 			return hit;
 		}
 	}
 	const loaded = scriptPath === undefined ? undefined : loadScriptContent(scriptPath, ctx);
-	return loaded === undefined ? undefined : inspectScriptSource(loaded.text, scriptPath ?? "");
+	if (loaded === undefined) {
+		return undefined;
+	}
+	return await inspectScriptSource(loaded.text, scriptPath ?? "", dirname(loaded.path), ctx.depth);
 };
 
 const inspectNestedShell = async (
@@ -218,7 +243,7 @@ const inspectCall = async (
 		return inspectProcessKill(cmd, args);
 	}
 	if (SCRIPT_RUNNERS.has(cmd)) {
-		return inspectScriptRunnerCall(cmd, args, ctx);
+		return await inspectScriptRunnerCall(cmd, args, ctx);
 	}
 	return await inspectNestedShell(cmd, args, ctx);
 };
@@ -232,26 +257,17 @@ const extractRedirectTarget = (stmt: Stmt, reader: SourceReader): string | undef
 	return undefined;
 };
 
-const extractWrittenBody = (stmt: Stmt, reader: SourceReader): string | undefined => {
+/** Extracts body text produced by a statement via heredoc, `printf`, or `echo`. */
+const extractProducedBody = (stmt: Stmt, reader: SourceReader): string | undefined => {
 	for (const redir of stmt.redirs) {
 		if (redir.hdoc !== null) {
 			return wordText(redir.hdoc, reader);
 		}
 	}
-	if (stmt.cmd?.type !== "CallExpr" || stmt.cmd.args.length < 2) {
-		return undefined;
-	}
-	const firstArg = stmt.cmd.args[0];
-	if (firstArg === undefined) {
-		return undefined;
-	}
-	const head = basename(wordText(firstArg, reader));
-	if (head === "printf" || head === "echo") {
-		const raw = stmt.cmd.args
-			.slice(1)
-			.map((word) => wordText(word, reader))
-			.join(" ");
-		return raw.replace(/\\n/g, "\n");
+	const argv = statementArgv(stmt, reader);
+	const head = argv[0] === undefined ? "" : basename(argv[0]);
+	if ((head === "printf" || head === "echo") && argv.length >= 2) {
+		return formatShellOutputCall(head, argv.slice(1));
 	}
 	return undefined;
 };
@@ -265,7 +281,7 @@ const collectInlineFiles = (
 	const files = new Map<string, string>();
 	for (const stmt of stmts) {
 		const target = extractRedirectTarget(stmt, reader);
-		const body = target === undefined ? undefined : extractWrittenBody(stmt, reader);
+		const body = target === undefined ? undefined : extractProducedBody(stmt, reader);
 		if (target !== undefined && body !== undefined) {
 			files.set(resolve(cwd, target), body);
 		}
@@ -273,14 +289,22 @@ const collectInlineFiles = (
 	return files;
 };
 
-const statementCommandName = (stmt: Stmt, reader: SourceReader): string => {
-	if (stmt.cmd?.type !== "CallExpr" || stmt.cmd.args[0] === undefined) {
-		return "";
+const inspectRunnerBody = async (
+	cmdName: string,
+	body: string,
+	label: string,
+	ctx: InspectContext,
+): Promise<string | undefined> => {
+	if (SCRIPT_RUNNERS.has(cmdName)) {
+		return await inspectScriptSource(body, `${cmdName} ${label}`, ctx.cwd, ctx.depth);
 	}
-	return basename(wordText(stmt.cmd.args[0], reader));
+	if (SHELL_RUNNERS.has(cmdName) && ctx.depth < MAX_INSPECT_DEPTH) {
+		return await inspectShellCommand(body, ctx.cwd, ctx.depth + 1);
+	}
+	return undefined;
 };
 
-/** Inspects heredoc bodies fed directly to shells (`sh <<EOF`) or script runners (`node - <<EOF`). */
+/** Inspects heredoc bodies fed directly to wrapped/direct shells (`sh <<EOF`) or script runners (`env ... node - <<EOF`). */
 const inspectStatementHeredocs = async (
 	stmt: Stmt,
 	reader: SourceReader,
@@ -294,13 +318,7 @@ const inspectStatementHeredocs = async (
 		if (redir.hdoc === null) {
 			continue;
 		}
-		const body = wordText(redir.hdoc, reader);
-		let hit: string | undefined;
-		if (SCRIPT_RUNNERS.has(cmdName)) {
-			hit = inspectScriptSource(body, `${cmdName} heredoc`);
-		} else if (ctx.depth < MAX_INSPECT_DEPTH) {
-			hit = await inspectShellCommand(body, ctx.cwd, ctx.depth + 1);
-		}
+		const hit = await inspectRunnerBody(cmdName, wordText(redir.hdoc, reader), "heredoc", ctx);
 		if (hit !== undefined) {
 			return hit;
 		}
@@ -308,17 +326,80 @@ const inspectStatementHeredocs = async (
 	return undefined;
 };
 
-const collectAstTargets = (ast: Node): { calls: CallExpr[]; stmts: Stmt[] } => {
+/** Inspects pipelines feeding a heredoc/`printf`/`echo` body into a shell or script runner (`cat <<EOF | node`). */
+const inspectPipeline = async (
+	pipe: BinaryCmd,
+	reader: SourceReader,
+	ctx: InspectContext,
+): Promise<string | undefined> => {
+	if (pipe.x === null || pipe.y === null) {
+		return undefined;
+	}
+	const consumer = statementCommandName(pipe.y, reader);
+	if (!SCRIPT_RUNNERS.has(consumer) && !SHELL_RUNNERS.has(consumer)) {
+		return undefined;
+	}
+	const body = extractProducedBody(pipe.x, reader);
+	if (body === undefined) {
+		return undefined;
+	}
+	return await inspectRunnerBody(consumer, body, "piped script", ctx);
+};
+
+const collectAstTargets = (ast: Node): { calls: CallExpr[]; stmts: Stmt[]; pipes: BinaryCmd[] } => {
 	const calls: CallExpr[] = [];
 	const stmts: Stmt[] = [];
+	const pipes: BinaryCmd[] = [];
 	walk(ast, (node) => {
 		if (node.type === "CallExpr") {
 			calls.push(node);
 		} else if (node.type === "Stmt" && node.redirs.length > 0) {
 			stmts.push(node);
+		} else if (
+			node.type === "BinaryCmd" &&
+			(node.op === BinCmdOperator.Pipe || node.op === BinCmdOperator.PipeAll)
+		) {
+			pipes.push(node);
 		}
 	});
-	return { calls, stmts };
+	return { calls, stmts, pipes };
+};
+
+const inspectParsedAst = async (
+	ast: Node,
+	command: string,
+	cwd: string,
+	depth: number,
+): Promise<string | undefined> => {
+	const reader: SourceReader = { source: command, charIndex: createSourceIndex(command) };
+	const { calls, stmts, pipes } = collectAstTargets(ast);
+	const ctx: InspectContext = {
+		cwd,
+		depth,
+		inlineFiles: collectInlineFiles(stmts, reader, cwd),
+	};
+	for (const call of calls) {
+		const hit = await inspectCall(
+			call.args.map((word) => wordText(word, reader)),
+			ctx,
+		);
+		if (hit !== undefined) {
+			return hit;
+		}
+	}
+	for (const stmt of stmts) {
+		const hit = await inspectStatementHeredocs(stmt, reader, ctx);
+		if (hit !== undefined) {
+			return hit;
+		}
+	}
+	for (const pipe of pipes) {
+		const hit = await inspectPipeline(pipe, reader, ctx);
+		if (hit !== undefined) {
+			return hit;
+		}
+	}
+	return undefined;
 };
 
 /** Parses a shell command with `sh-syntax` and returns a refusal reason if it kills an unisolated tmux server. */
@@ -340,26 +421,5 @@ export const inspectShellCommand = async (
 		const message = error instanceof Error ? error.message : String(error);
 		return `Blocked: unreadable command referencing tmux server termination (${message}). ${ADVICE}`;
 	}
-
-	const reader: SourceReader = { source: command, charIndex: createSourceIndex(command) };
-	const { calls, stmts } = collectAstTargets(ast);
-	const ctx: InspectContext = {
-		cwd,
-		depth,
-		inlineFiles: collectInlineFiles(stmts, reader, cwd),
-	};
-	for (const call of calls) {
-		const argv = call.args.map((word) => wordText(word, reader));
-		const hit = await inspectCall(argv, ctx);
-		if (hit !== undefined) {
-			return hit;
-		}
-	}
-	for (const stmt of stmts) {
-		const hit = await inspectStatementHeredocs(stmt, reader, ctx);
-		if (hit !== undefined) {
-			return hit;
-		}
-	}
-	return undefined;
+	return await inspectParsedAst(ast, command, cwd, depth);
 };

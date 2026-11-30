@@ -209,7 +209,16 @@ try {
 		"tmux kill-session -at keep",
 		"cat <<'EOF' > cleanup.sh\ntmux kill-server\nEOF\nbash cleanup.sh",
 		"printf 'tmux kill-server\\n' > cleanup2.sh && bash cleanup2.sh",
+		"printf '%s' 'tmux kill-server' > cleanup.sh && bash cleanup.sh",
+		"printf '%s %s' tmux kill-server > cleanup.sh && bash cleanup.sh",
+		"printf -- 'tmux kill-server' > cleanup.sh && bash cleanup.sh",
+		"echo -n 'tmux kill-server' > cleanup.sh && bash cleanup.sh",
 		"bash -c 'printf \"tmux kill-server\\n\" > c3.sh; bash c3.sh'",
+		"printf 'tmux kill-server\\n' | bash",
+		`env FOO=1 node - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		`sudo -u alice node - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		`cat <<'EOF' | node\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		`cat <<'EOF' | sudo -u alice node\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
 	];
 	for (const cmd of pureBlocked) {
 		const reason = await inspectShellCommand(cmd, cwd);
@@ -234,9 +243,13 @@ try {
 		makeSpawnLine("['tmux', '-L', 'default', 'kill-server']"),
 		"execSync('tmux -L default kill-server');",
 		"execSync('tmux -S /tmp/tmux-501/default kill-server');",
+		"execSync('tmux -S \"/tmp/tmux-501/default\" kill-server');",
+		"execSync('tmux kill-server; echo done');",
+		"execSync('tmux kill-server\\necho done');",
+		"execSync('tmux kill-session \"-a\"');",
 	];
 	for (const src of scriptBlocked) {
-		const reason = inspectScriptSource(src, "fixture");
+		const reason = await inspectScriptSource(src, "fixture", cwd);
 		assert.ok(
 			reason !== undefined && reason.startsWith("Blocked"),
 			`script check must refuse: ${src}`,
@@ -244,11 +257,12 @@ try {
 	}
 	const scriptAllowed = [
 		"execSync('tmux -S /tmp/pi-qa.sock kill-server');",
+		"execSync('tmux -S \"/tmp/pi-qa.sock\" kill-server');",
 		makeSpawnLine("['tmux', '-S', '/tmp/pi-qa.sock', 'kill-server']"),
 		makeSpawnLine("['tmux', '-L', sock, 'kill-server']"),
 	];
 	for (const src of scriptAllowed) {
-		const reason = inspectScriptSource(src, "fixture");
+		const reason = await inspectScriptSource(src, "fixture", cwd);
 		assert.equal(reason, undefined, `script check must allow: ${src}`);
 	}
 	console.log("PASS pure inspection checks (escapes, absolute paths, chained commands, sockets)");
