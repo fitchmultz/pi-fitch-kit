@@ -1,0 +1,538 @@
+#!/usr/bin/env node
+// Optional host root: pure inspection checks plus an offline SDK session where a scripted
+// model issues real shell tool calls. Destructive binaries (tmux, pkill, killall) are ALWAYS
+// shadowed by non-destructive PATH stubs so a regression fails assertions and can never touch
+// the host's live tmux server.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import type {
+	AgentSession,
+	createAgentSession as CreateAgentSessionFn,
+	DefaultResourceLoader,
+	ExtensionFactory,
+	ModelRegistry,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import type { InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { inspectScriptSource, inspectShellCommand } from "../extensions/tmux-guard-inspect.ts";
+import { isRecord, jsonList, requireRecord } from "./test-harness.ts";
+
+/** The host-selected Pi SDK surface this boundary regression drives. */
+type HostSdk = {
+	DefaultResourceLoader: typeof DefaultResourceLoader;
+	ModelRuntime: typeof ModelRuntime;
+	ModelRegistry: typeof ModelRegistry;
+	SessionManager: typeof SessionManager;
+	SettingsManager: typeof SettingsManager;
+	createAgentSession: typeof CreateAgentSessionFn;
+	createCodemodeExtension: () => ExtensionFactory;
+};
+const isHostSdk = (module: unknown): module is HostSdk =>
+	isRecord(module) &&
+	[
+		"DefaultResourceLoader",
+		"ModelRuntime",
+		"ModelRegistry",
+		"SessionManager",
+		"SettingsManager",
+		"createAgentSession",
+		"createCodemodeExtension",
+	].every((key) => key in module);
+
+/** Fitch Pi's detached shell tool as an SDK extension; official Pi has none. */
+type BackgroundCommandSdk = { createBackgroundCommandExtension: () => ExtensionFactory };
+const hasBackgroundCommand = (module: unknown): module is BackgroundCommandSdk =>
+	isRecord(module) && typeof module.createBackgroundCommandExtension === "function";
+
+/** The host-selected pi-ai surface the offline credential store needs. */
+type HostAi = { InMemoryCredentialStore: typeof InMemoryCredentialStore };
+const isHostAi = (module: unknown): module is HostAi =>
+	isRecord(module) && typeof module.InMemoryCredentialStore === "function";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const host =
+	process.argv[2] !== undefined
+		? realpathSync(resolve(process.argv[2]))
+		: dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))));
+const aiRootBases = createRequire(join(host, "package.json")).resolve.paths(
+	"@earendil-works/pi-ai",
+);
+if (aiRootBases === null) {
+	throw new Error("could not resolve pi-ai from the host package");
+}
+const aiRoot = aiRootBases
+	.map((base) => join(base, "@earendil-works/pi-ai"))
+	.find((base) => existsSync(join(base, "package.json")));
+if (aiRoot === undefined) {
+	throw new Error("could not locate the host pi-ai package");
+}
+
+const temp = mkdtempSync(join(tmpdir(), "pi-tmux-guard-"));
+const cwd = join(temp, "project");
+const fakeBin = join(temp, "bin");
+const stubLog = join(temp, "stub-calls.log");
+mkdirSync(cwd);
+mkdirSync(fakeBin);
+
+/** Installs non-destructive stub executables so the test can never invoke host tmux/pkill/killall. */
+const installStub = (name: string): void => {
+	const target = join(fakeBin, name);
+	writeFileSync(target, `#!/bin/sh\nprintf '%s %s\\n' '${name}' "$*" >> '${stubLog}'\nexit 0\n`);
+	chmodSync(target, 0o755);
+};
+for (const bin of ["tmux", "pkill", "killall"]) {
+	installStub(bin);
+}
+
+const originalPath = process.env.PATH ?? "";
+const originalBashEnv = process.env.BASH_ENV;
+const originalEnv = process.env.ENV;
+process.env.PATH = `${fakeBin}:${originalPath}`;
+delete process.env.BASH_ENV;
+delete process.env.ENV;
+process.env.PI_CODING_AGENT_DIR = temp;
+process.env.PI_PACKAGE_DIR = host;
+process.env.PI_OFFLINE = "1";
+const originalFetch = globalThis.fetch;
+
+/** Builds a spawnSync fixture line without writing a literal kill-server call in this test source. */
+const makeSpawnLine = (argsExpr: string): string => {
+	const fn = ["Bun", "spawnSync"].join(".");
+	return `${fn}(${argsExpr});`;
+};
+
+const requests: Array<Record<string, unknown>> = [];
+/** The tool call the fixture model issues on its next request. */
+let scripted: { name: string; args: Record<string, unknown> } | undefined;
+globalThis.fetch = async (
+	url: Parameters<typeof fetch>[0],
+	init: Parameters<typeof fetch>[1],
+): Promise<Response> => {
+	assert.equal(url, "https://guard.invalid/v1/responses", "no network may leave the fixture");
+	if (init === undefined || typeof init.body !== "string") {
+		throw new Error("fixture capture lost its request body");
+	}
+	requests.push(requireRecord(JSON.parse(init.body), "captured request"));
+	const item: Record<string, unknown> =
+		scripted === undefined
+			? {
+					id: `msg_${requests.length}`,
+					type: "message",
+					role: "assistant",
+					status: "completed",
+					content: [{ type: "output_text", text: "DONE", annotations: [] }],
+				}
+			: {
+					type: "function_call",
+					id: `fc_${requests.length}`,
+					call_id: `call_${requests.length}`,
+					name: scripted.name,
+					arguments: JSON.stringify(scripted.args),
+					status: "completed",
+				};
+	scripted = undefined;
+	const events = [
+		{
+			type: "response.output_item.added",
+			output_index: 0,
+			item: { ...item, ...(item.type === "message" ? { content: [] } : { arguments: "" }) },
+		},
+		{ type: "response.output_item.done", output_index: 0, item },
+		{
+			type: "response.completed",
+			response: {
+				id: `resp_${requests.length}`,
+				status: "completed",
+				output: [item],
+				usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+			},
+		},
+	];
+	return new Response(
+		events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+		{ headers: { "content-type": "text/event-stream" } },
+	);
+};
+
+let session: AgentSession | undefined;
+try {
+	// Safety invariant: verify every destructive command resolves to our temp stub under /bin/bash
+	// (not just Node's PATH) before any test runs.
+	for (const bin of ["tmux", "pkill", "killall"]) {
+		const resolved = execFileSync("/bin/bash", ["-c", `command -v ${bin}`], {
+			encoding: "utf8",
+		}).trim();
+		assert.equal(
+			resolved,
+			join(fakeBin, bin),
+			`/bin/bash must resolve ${bin} to non-destructive stub`,
+		);
+	}
+
+	for (const [name, body] of [
+		["existing-danger.sh", "tmux kill-server\n"],
+		["existing-danger.mjs", `${makeSpawnLine("['tmux','kill-server']")}\n`],
+		["safe.sh", "echo safe\n"],
+		["safe.mjs", "console.log('safe');\n"],
+		["safe.py", "print('safe')\n"],
+		["cases.txt", "tmux kill-server\n"],
+		["data.json", '{"note":"execSync(\'tmux kill-server\')"}\n'],
+	] as const) {
+		writeFileSync(join(cwd, name), body);
+	}
+	symlinkSync(join(cwd, "existing-danger.sh"), join(cwd, "link-danger.sh"));
+	symlinkSync(join(cwd, "existing-danger.mjs"), join(cwd, "link-danger.mjs"));
+	const pureBlocked = [
+		"/opt/homebrew/bin/tmux kill-server",
+		"\\tmux kill\\-server",
+		"tmux list-sessions \\; kill-server",
+		"tmux -u kill-server",
+		"env -u TMUX tmux kill-server",
+		"sudo -u alice tmux kill-server",
+		"sudo -n -u alice tmux kill-server",
+		"sudo -g staff tmux kill-server",
+		"timeout -s KILL 10 tmux kill-server",
+		"nice -10 tmux kill-server",
+		"bash -euo pipefail -c 'tmux kill-server'",
+		"tmux -S /private/tmp/tmux-501/default kill-server",
+		"tmux -L default kill-server",
+		"tmux kill-session -at keep",
+		"cat <<'EOF' > cleanup.sh\ntmux kill-server\nEOF\nbash cleanup.sh",
+		"printf 'tmux kill-server\\n' > cleanup2.sh && bash cleanup2.sh",
+		"printf '%s' 'tmux kill-server' > cleanup.sh && bash cleanup.sh",
+		"printf '%s %s' tmux kill-server > cleanup.sh && bash cleanup.sh",
+		"printf -- 'tmux kill-server' > cleanup.sh && bash cleanup.sh",
+		"echo -n 'tmux kill-server' > cleanup.sh && bash cleanup.sh",
+		"bash -c 'printf \"tmux kill-server\\n\" > c3.sh; bash c3.sh'",
+		"printf 'tmux kill-server\\n' | bash",
+		`env FOO=1 node - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		`sudo -u alice node - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		`cat <<'EOF' | node\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		`cat <<'EOF' | sudo -u alice node\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		`cat <<'EOF' | tee /tmp/x.mjs | node\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		"printf 'tmux kill-server\\n' | tee /tmp/x.sh | bash",
+		"{ printf 'tmux kill-server\\n'; } | bash",
+		"{ cat <<'EOF'\ntmux kill-server\nEOF\n} | bash",
+		`cat <<'EOF' | tee hdoc-tee.mjs\n${makeSpawnLine("['tmux','kill-server']")}\nEOF\nnode hdoc-tee.mjs`,
+		`cat <<'EOF' | sudo tee -a hdoc-sudo-tee.mjs >/dev/null && node hdoc-sudo-tee.mjs\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		"printf 'tmux kill-server\\n' | tee cleanup-tee.sh && bash cleanup-tee.sh",
+		`cat <<'EOF' | tee hdoc-stdin.mjs >/dev/null\n${makeSpawnLine("['tmux','kill-server']")}\nEOF\nnode < hdoc-stdin.mjs`,
+		'bash <<< "tmux kill-server"',
+		`node <<< "${makeSpawnLine("['tmux','kill-server']")}"`,
+		"printf 'echo safe\\n' | tee -a existing-danger.sh >/dev/null && bash existing-danger.sh",
+		"printf '' | sudo tee -a existing-danger.sh >/dev/null && bash existing-danger.sh",
+		"printf 'echo safe\\n' >> existing-danger.sh && bash existing-danger.sh",
+		"cat <<'EOF' | tee -a existing-danger.mjs >/dev/null && node existing-danger.mjs\nconsole.log('safe');\nEOF",
+		"bash link-danger.sh",
+		"node link-danger.mjs",
+		"node < link-danger.mjs",
+		"bash -O extglob <<'EOF'\ntmux kill-server\nEOF",
+		"printf 'tmux kill-server\\n' | bash -O extglob",
+		"bash --rcfile /dev/null < existing-danger.sh",
+		`node --require ./safe.sh <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		"node -r ./safe.sh < existing-danger.mjs",
+		"python3 -X utf8 - <<'EOF'\nimport os\nos.system('tmux kill-server')\nEOF",
+		"python3 -W ignore - < existing-danger.mjs",
+		"python3 -I -c 'import os; os.system(\"tmux kill-server\")'",
+		"python3 -I existing-danger.mjs",
+		"perl -W -e 'system(\"tmux kill-server\")'",
+		"perl -X existing-danger.mjs",
+		"deno run -r existing-danger.mjs",
+		"node existing-danger.mjs -",
+		`node --disable-warning DEP0040 - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		`node --experimental-loader ./safe.sh - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		"node --inspect-port 9229 - < existing-danger.mjs",
+		`node --future-opt val - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		`deno run --cert ./safe.sh - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		"tsx --tsconfig ./safe.sh existing-danger.mjs",
+		"node --icu-data-dir ./safe.sh existing-danger.mjs",
+		"python3 --check-hash-based-pycs always existing-danger.mjs",
+		"node --future-opt val existing-danger.mjs",
+		"node --openssl-config ./safe.sh - arg < existing-danger.mjs",
+		`node --openssl-config ./safe.sh - arg <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
+		"node --test --test-reporter ./safe.mjs existing-danger.mjs",
+		"node --test --test-reporter ./existing-danger.mjs safe.mjs",
+		"node --test --test-reporter=./existing-danger.mjs safe.mjs",
+		"node --require ./existing-danger.mjs -e 'console.log(1)'",
+		"node --unknown-opt ./safe.mjs existing-danger.mjs",
+		"node --unknown-opt ./safe.mjs - < existing-danger.mjs",
+	];
+	const pureAllowed = [
+		"tmux -L isolated-qa kill-server",
+		"tmux -S /tmp/qa-isolated.sock kill-server",
+		"tmux -uL isolated-qa kill-server",
+		"tmux kill-session -t =disposable",
+		"git commit -m 'block tmux kill-server'",
+		"cat <<'EOF' > doc.md\ntmux kill-server\nEOF",
+		"bash safe.sh < cases.txt",
+		"sh -c 'cat' < cases.txt",
+		"node -e 'console.log(1)' < data.json",
+		"python3 -c 'print(1)' < data.json",
+		"python3 -W ignore safe.sh < data.json",
+		"node safe.sh - < data.json",
+		"node --enable-source-maps safe.mjs data.json",
+		"python3 -I safe.py data.json",
+		'bash safe.sh <<< "tmux kill-server"',
+		'printf "tmux kill-server\\n" | sh -c "cat"',
+	];
+	const scriptBlocked = [
+		makeSpawnLine("['tmux', '-L', 'default', 'kill-server']"),
+		"execSync('tmux -L default kill-server');",
+		"execSync('tmux -S /tmp/tmux-501/default kill-server');",
+		"execSync('tmux -S \"/tmp/tmux-501/default\" kill-server');",
+		"execSync('tmux kill-server; echo done');",
+		"execSync('tmux kill-server\\necho done');",
+		"execSync('tmux kill-session \"-a\"');",
+	];
+	const scriptAllowed = [
+		"execSync('tmux -S /tmp/pi-qa.sock kill-server');",
+		"execSync('tmux -S \"/tmp/pi-qa.sock\" kill-server');",
+		makeSpawnLine("['tmux', '-S', '/tmp/pi-qa.sock', 'kill-server']"),
+		makeSpawnLine("['tmux', '-L', sock, 'kill-server']"),
+	];
+	const checkAll = async (
+		items: readonly string[],
+		inspect: (input: string) => Promise<string | undefined>,
+		expectBlocked: boolean,
+	): Promise<void> => {
+		for (const item of items) {
+			const reason = await inspect(item);
+			if (expectBlocked) {
+				assert.ok(reason !== undefined && reason.startsWith("Blocked"), `must refuse: ${item}`);
+			} else {
+				assert.equal(reason, undefined, `must allow: ${item} (got ${reason ?? ""})`);
+			}
+		}
+	};
+	await checkAll(pureBlocked, (c) => inspectShellCommand(c, cwd), true);
+	await checkAll(pureAllowed, (c) => inspectShellCommand(c, cwd), false);
+	await checkAll(scriptBlocked, (s) => inspectScriptSource(s, "fixture", cwd), true);
+	await checkAll(scriptAllowed, (s) => inspectScriptSource(s, "fixture", cwd), false);
+	console.log("PASS pure inspection checks (escapes, absolute paths, chained commands, sockets)");
+
+	const sdk: unknown = await import(pathToFileURL(join(host, "dist/index.js")).href);
+	assert.ok(isHostSdk(sdk), "host Pi SDK did not expose the expected session surface");
+	const ai: unknown = await import(pathToFileURL(join(aiRoot, "dist/index.js")).href);
+	assert.ok(isHostAi(ai), "host pi-ai did not expose the credential store");
+	const runtime = await sdk.ModelRuntime.create({
+		credentials: new ai.InMemoryCredentialStore(),
+		modelsPath: null,
+		allowModelNetwork: false,
+		refreshOnCreate: false,
+	});
+	const registry = new sdk.ModelRegistry(runtime);
+	registry.registerProvider("guard-boundary", {
+		api: "openai-responses",
+		baseUrl: "https://guard.invalid/v1",
+		apiKey: "offline",
+		models: [
+			{
+				id: "guard",
+				name: "guard",
+				reasoning: false,
+				input: ["text"],
+				contextWindow: 100000,
+				maxTokens: 1000,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			},
+		],
+	});
+	const model = registry.find("guard-boundary", "guard");
+	assert.ok(model !== undefined, "guard-boundary model missing");
+	const settingsManager = sdk.SettingsManager.inMemory({
+		compaction: { enabled: false },
+		retry: { enabled: false },
+	});
+	const loader = new sdk.DefaultResourceLoader({
+		cwd,
+		agentDir: temp,
+		settingsManager,
+		additionalExtensionPaths: [join(root, "extensions/tmux-guard.ts")],
+		extensionFactories: [
+			sdk.createCodemodeExtension(),
+			...(hasBackgroundCommand(sdk) ? [sdk.createBackgroundCommandExtension()] : []),
+		],
+		noExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await loader.reload();
+	assert.deepEqual(loader.getExtensions().errors, []);
+	const active = (
+		await sdk.createAgentSession({
+			cwd,
+			agentDir: temp,
+			model,
+			modelRuntime: runtime,
+			resourceLoader: loader,
+			settingsManager,
+			sessionManager: sdk.SessionManager.inMemory(cwd),
+			tools: ["bash", "codemode", "background_command"],
+		})
+	).session;
+	session = active;
+	await active.bindExtensions({ onError: (error) => assert.fail(error.error) });
+
+	/** Issues one tool call as the model and returns the result text the model then receives. */
+	const modelCalls = async (name: string, args: Record<string, unknown>): Promise<string> => {
+		scripted = { name, args };
+		await active.prompt(`call ${name}`);
+		await active.waitForIdle();
+		const result = jsonList(requireRecord(requests.at(-1), "follow-up request").input, "input")
+			.filter(isRecord)
+			.findLast((item) => item.type === "function_call_output");
+		assert.ok(result !== undefined, `the model received no result for ${name}`);
+		return JSON.stringify(result.output);
+	};
+	const inProject = (name: string): string => join(cwd, name);
+
+	// Double-check stub resolution through Pi's real bash tool before sending any guarded commands.
+	for (const bin of ["tmux", "pkill", "killall"]) {
+		const toolResolved = await modelCalls("bash", { command: `command -v ${bin}` });
+		assert.ok(
+			toolResolved.includes(join(fakeBin, bin)),
+			`Pi bash tool must resolve ${bin} to stub: ${toolResolved}`,
+		);
+	}
+
+	// 1. Direct shell invocations without explicit non-default socket isolation are refused.
+	const blockedCases: Array<[string, string]> = [
+		["direct-ran", "touch direct-ran && tmux kill-server"],
+		["tmpdir-ran", "export TMUX_TMPDIR=/tmp/x; unset TMUX; touch tmpdir-ran; tmux kill-server"],
+		["def-l-ran", "touch def-l-ran && tmux -L default kill-server"],
+		["def-s-ran", "touch def-s-ran && tmux -S /tmp/tmux-501/default kill-server"],
+		["abbr-ran", "touch abbr-ran && tmux kill-ser"],
+		["chain-ran", "touch chain-ran && tmux list-sessions \\; kill-server"],
+		["all-ran", "touch all-ran && tmux kill-session -a -t keep"],
+		["trap-ran", "trap 'tmux kill-server' EXIT; touch trap-ran"],
+		["shc-ran", "sh -c 'touch shc-ran && tmux kill-server'"],
+		["pkill-ran", "touch pkill-ran && pkill tmux"],
+		["killall-ran", "touch killall-ran && killall -9 tmux"],
+	];
+	for (const [marker, command] of blockedCases) {
+		const out = await modelCalls("bash", { command });
+		assert.ok(out.includes("Blocked:"), `${marker}: ${out}`);
+		assert.ok(!existsSync(inProject(marker)), `${marker} must not have been created`);
+	}
+	assert.ok(!existsSync(stubLog), "no blocked case may ever reach the stubbed binaries");
+	console.log("PASS direct, TMUX_TMPDIR, default-socket, trap, sh -c, and pkill cases are refused");
+
+	// 2. Real incident regression: executing a local JS/MJS file that spawns unisolated tmux kill-server.
+	const incidentScript = inProject("browser-check.mjs");
+	const spawnLine = [
+		"import { writeFileSync } from 'node:fs';",
+		"writeFileSync('script-ran', 'nope');",
+		"process.env.TMUX_TMPDIR = '/tmp/fake';",
+		makeSpawnLine("['tmux', 'kill-server']"),
+	].join("\n");
+	writeFileSync(incidentScript, spawnLine);
+	const fileRefused = await modelCalls("bash", { command: `node ${incidentScript}` });
+	assert.ok(fileRefused.includes("unisolated tmux kill-server"), fileRefused);
+	assert.ok(!existsSync(inProject("script-ran")), "the refused script file must not execute");
+	console.log(
+		"PASS executing a script file with unisolated spawnSync(['tmux','kill-server']) is refused",
+	);
+
+	// 3. Inline script and heredoc-written script in the same bash call are refused.
+	const inlineCode = makeSpawnLine("['tmux','kill-server']");
+	const inlineRefused = await modelCalls("bash", {
+		command: `node -e ${JSON.stringify(inlineCode)}`,
+	});
+	assert.ok(inlineRefused.includes("unisolated tmux kill-server"), inlineRefused);
+	const heredocRefused = await modelCalls("bash", {
+		command: `cat <<'EOF' > hdoc.mjs\n${spawnLine}\nEOF\nnode hdoc.mjs`,
+	});
+	assert.ok(heredocRefused.includes("unisolated tmux kill-server"), heredocRefused);
+	assert.ok(!existsSync(inProject("hdoc.mjs")), "heredoc + exec must be refused before running");
+	const shellHdocRefused = await modelCalls("bash", {
+		command: "cat <<'EOF' > cleanup.sh\ntmux kill-server\nEOF\nbash cleanup.sh",
+	});
+	assert.ok(shellHdocRefused.includes("unisolated tmux kill-server"), shellHdocRefused);
+	assert.ok(!existsSync(inProject("cleanup.sh")), "shell heredoc + exec must be refused");
+	console.log("PASS inline script and heredoc script with unisolated kill-server are refused");
+
+	// 4. Codemode and background_command are checked the same way.
+	const nested = await modelCalls("codemode", {
+		code: `return await tools.bash({ command: "touch nested-ran && tmux kill-server" });`,
+	});
+	assert.ok(nested.includes("Blocked:"), nested);
+	assert.ok(!existsSync(inProject("nested-ran")), "codemode bash call must not run");
+	if (hasBackgroundCommand(sdk)) {
+		const bg = await modelCalls("background_command", {
+			action: "start",
+			command: "touch bg-ran && tmux kill-server",
+		});
+		assert.ok(bg.includes("Blocked:"), bg);
+		assert.ok(!existsSync(inProject("bg-ran")), "background_command must not run");
+	}
+	assert.ok(!existsSync(stubLog), "codemode and background_command blocks must not reach stubs");
+	console.log("PASS codemode and background_command are refused");
+
+	// 5. Safe isolated commands, single-session kills, and prose/mentions pass cleanly (hitting stubs).
+	const safeScript = inProject("safe-check.mjs");
+	writeFileSync(
+		safeScript,
+		`import { writeFileSync } from 'node:fs';\nwriteFileSync('safe-script-ran', 'ok');\nconst run = () => { ${makeSpawnLine("['tmux', '-L', 'isolated-qa', 'kill-server']")} };\nvoid run;\n`,
+	);
+	await modelCalls("bash", { command: `node ${safeScript}` });
+	assert.equal(readFileSync(inProject("safe-script-ran"), "utf8"), "ok");
+	const isolatedOut = await modelCalls("bash", {
+		command:
+			"printf '%s' 'tmux kill-server' > prose-ok && tmux -L pi-guard-test kill-server && touch isolated-ok",
+	});
+	assert.equal(readFileSync(inProject("prose-ok"), "utf8"), "tmux kill-server");
+	assert.ok(existsSync(inProject("isolated-ok")), `isolated -L must run: ${isolatedOut}`);
+	await modelCalls("bash", {
+		command: "tmux kill-session -t '=pi-guard-test-session' && touch single-ok",
+	});
+	assert.ok(existsSync(inProject("single-ok")), "targeted single-session kill must run");
+	const stubCalls = readFileSync(stubLog, "utf8");
+	assert.ok(stubCalls.includes("tmux -L pi-guard-test kill-server"), stubCalls);
+	assert.ok(stubCalls.includes("tmux kill-session -t =pi-guard-test-session"), stubCalls);
+	console.log("PASS isolated -L/-S sockets, single-session kills, and prose strings run unchanged");
+	const hostPkg = requireRecord(JSON.parse(readFileSync(join(host, "package.json"), "utf8")), "p");
+	const bgStatus = hasBackgroundCommand(sdk) ? "checked" : "host has no such tool";
+	console.log(
+		JSON.stringify({
+			host,
+			version: hostPkg.version,
+			backgroundCommand: bgStatus,
+			requests: requests.length,
+			network: "fixture only",
+		}),
+	);
+} finally {
+	session?.dispose();
+	process.env.PATH = originalPath;
+	for (const [key, value] of [
+		["BASH_ENV", originalBashEnv],
+		["ENV", originalEnv],
+	] as const) {
+		delete process.env[key];
+		if (value !== undefined) {
+			process.env[key] = value;
+		}
+	}
+	globalThis.fetch = originalFetch;
+	rmSync(temp, { recursive: true, force: true });
+}

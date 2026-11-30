@@ -14,6 +14,7 @@
     "check:compat": "npm run check && npm run smoke",
     "typecheck": "tsc --noEmit",
     "regression:backtick-guard": "node scripts/backtick-guard-boundary.ts",
+    "regression:tmux-guard": "node scripts/tmux-guard-boundary.ts",
     "regression:clean-footer": "node scripts/clean-footer-regression.ts",
     "regression:fast-mode": "node scripts/fast-mode-regression.ts",
     "regression:session-name": "node scripts/session-name-regression.ts",
@@ -38,6 +39,7 @@
       "./extensions/fast-mode.ts",
       "./extensions/session-name.ts",
       "./extensions/setup-models.ts",
+      "./extensions/tmux-guard.ts",
       "./extensions/watch-video.ts",
       "./extensions/write-prompt.ts"
     ],
