@@ -615,6 +615,7 @@ const tool: ToolDefinition<typeof parameters> = {
 	description:
 		"Ask the active model to analyze a local video with native video input. Returns text only.",
 	parameters,
+	// oxlint-disable-next-line eslint/max-params -- QX-001: Pi's documented five-parameter tool execute callback.
 	async execute(_toolCallId, { path, question }, signal, _onUpdate, ctx) {
 		const { model } = ctx;
 		const route = resolveVideoRoute(model);
