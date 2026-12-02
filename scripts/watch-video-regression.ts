@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { constants } from "node:buffer";
 import { test } from "node:test";
-import { checkVideoBudget } from "../extensions/watch-video-file.ts";
-import { resolveVideoRoute } from "../extensions/watch-video-routes.ts";
+import { checkVideoBudget, resolveVideoRoute } from "../extensions/watch-video.ts";
 
 const google = "https://generativelanguage.googleapis.com/v1beta";
 const vertex = "https://{location}-aiplatform.googleapis.com";

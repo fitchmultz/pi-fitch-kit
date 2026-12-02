@@ -2,12 +2,15 @@
   "name": "@fitch/pi-kit",
   "version": "0.18.2",
   "private": true,
+  "keywords": [
+    "pi-package"
+  ],
+  "homepage": "https://github.com/fitchmultz/pi-fitch-kit#readme",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/fitchmultz/pi-fitch-kit.git"
   },
-  "homepage": "https://github.com/fitchmultz/pi-fitch-kit#readme",
   "type": "module",
   "scripts": {
     "check": "node scripts/run-gates.ts",
@@ -28,41 +31,18 @@
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check ."
   },
-  "keywords": [
-    "pi-package"
-  ],
-  "pi": {
-    "extensions": [
-      "./extensions/anthropic-image-guard.ts",
-      "./extensions/backtick-guard.ts",
-      "./extensions/clean-footer.ts",
-      "./extensions/fast-mode.ts",
-      "./extensions/session-name.ts",
-      "./extensions/setup-models.ts",
-      "./extensions/tmux-guard.ts",
-      "./extensions/watch-video.ts",
-      "./extensions/write-prompt.ts"
-    ],
-    "prompts": [
-      "./prompts/fitch-setup.md",
-      "./prompts/audit/github-open-issues-prs.md"
-    ],
-    "themes": [
-      "./themes/calm.json"
-    ]
+  "dependencies": {
+    "file-type": "22.3.0",
+    "sh-syntax": "0.8.7"
   },
-  "engines": {
-    "node": "^24.22.3 || >=26.13.1"
-  },
-  "packageManager": "npm@12.2.0",
   "devDependencies": {
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
     "@earendil-works/pi-tui": "1.7.0",
     "@types/node": "24.19.1",
-    "oxfmt": "0.79.0",
-    "oxlint": "1.94.0",
-    "tsrs": "7.1.0-beta.tsrs2",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "tsrs": "7.1.0-beta.tsrs8",
     "typebox": "1.3.27",
     "typescript": "7.0.2"
   },
@@ -86,8 +66,28 @@
       "optional": true
     }
   },
-  "dependencies": {
-    "file-type": "22.3.0",
-    "sh-syntax": "0.8.7"
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1"
+  },
+  "packageManager": "npm@12.2.0",
+  "pi": {
+    "extensions": [
+      "./extensions/anthropic-image-guard.ts",
+      "./extensions/backtick-guard.ts",
+      "./extensions/clean-footer.ts",
+      "./extensions/fast-mode.ts",
+      "./extensions/session-name.ts",
+      "./extensions/setup-models.ts",
+      "./extensions/tmux-guard.ts",
+      "./extensions/watch-video.ts",
+      "./extensions/write-prompt.ts"
+    ],
+    "prompts": [
+      "./prompts/fitch-setup.md",
+      "./prompts/audit/github-open-issues-prs.md"
+    ],
+    "themes": [
+      "./themes/calm.json"
+    ]
   }
 }

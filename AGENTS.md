@@ -33,8 +33,8 @@
 
 ## Engineering standard
 
-- Follow `docs/engineering-standard.md` (Strict Oxlint and Oxfmt Engineering Standard, v5.1.2). `npm run check` is the normal acceptance command.
-- Relaxing any applicable rule, option, or threshold requires a quality exception recorded in `docs/engineering-records.md` with the evidence the standard's Section 2 requires.
+- Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md). `npm run check` is the normal acceptance command (`npm run check:compat` adds package load smoke).
+- Local adoption and Section 2 quality-exception records live in `docs/engineering-records.md`.
 
 ## Editing rules
 
