@@ -19,8 +19,7 @@ import {
 	SettingsManager,
 	type AgentSession,
 } from "@earendil-works/pi-coding-agent";
-import { injectVideo } from "../extensions/watch-video-payload.ts";
-import { resolveVideoRoute } from "../extensions/watch-video-routes.ts";
+import { injectVideo, resolveVideoRoute } from "../extensions/watch-video.ts";
 import { jsonList, requireRecord } from "./test-harness.ts";
 
 const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-"));

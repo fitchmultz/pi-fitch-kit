@@ -32,7 +32,7 @@ import type {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { inspectScriptSource, inspectShellCommand } from "../extensions/tmux-guard-inspect.ts";
+import { inspectScriptSource, inspectShellCommand } from "../extensions/tmux-guard.ts";
 import { isRecord, jsonList, requireRecord } from "./test-harness.ts";
 
 /** The host-selected Pi SDK surface this boundary regression drives. */
