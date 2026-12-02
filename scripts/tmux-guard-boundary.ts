@@ -93,13 +93,10 @@ mkdirSync(cwd);
 mkdirSync(fakeBin);
 
 /** Installs non-destructive stub executables so the test can never invoke host tmux/pkill/killall. */
-const installStub = (name: string): void => {
+for (const name of ["tmux", "pkill", "killall"]) {
 	const target = join(fakeBin, name);
 	writeFileSync(target, `#!/bin/sh\nprintf '%s %s\\n' '${name}' "$*" >> '${stubLog}'\nexit 0\n`);
 	chmodSync(target, 0o755);
-};
-for (const bin of ["tmux", "pkill", "killall"]) {
-	installStub(bin);
 }
 
 const originalPath = process.env.PATH ?? "";
@@ -177,15 +174,97 @@ try {
 	// Safety invariant: verify every destructive command resolves to our temp stub under /bin/bash
 	// (not just Node's PATH) before any test runs.
 	for (const bin of ["tmux", "pkill", "killall"]) {
-		const resolved = execFileSync("/bin/bash", ["-c", `command -v ${bin}`], {
-			encoding: "utf8",
-		}).trim();
 		assert.equal(
-			resolved,
+			execFileSync("/bin/bash", ["-c", `command -v ${bin}`], { encoding: "utf8" }).trim(),
 			join(fakeBin, bin),
 			`/bin/bash must resolve ${bin} to non-destructive stub`,
 		);
 	}
+
+	const sdk: unknown = await import(pathToFileURL(join(host, "dist/index.js")).href);
+	assert.ok(isHostSdk(sdk), "host Pi SDK did not expose the expected session surface");
+	const ai: unknown = await import(pathToFileURL(join(aiRoot, "dist/index.js")).href);
+	assert.ok(isHostAi(ai), "host pi-ai did not expose the credential store");
+	const runtime = await sdk.ModelRuntime.create({
+		credentials: new ai.InMemoryCredentialStore(),
+		modelsPath: null,
+		allowModelNetwork: false,
+		refreshOnCreate: false,
+	});
+	const registry = new sdk.ModelRegistry(runtime);
+	registry.registerProvider("guard-boundary", {
+		api: "openai-responses",
+		baseUrl: "https://guard.invalid/v1",
+		apiKey: "offline",
+		models: [
+			{
+				id: "guard",
+				name: "guard",
+				reasoning: false,
+				input: ["text"],
+				contextWindow: 100000,
+				maxTokens: 1000,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			},
+		],
+	});
+	const model = registry.find("guard-boundary", "guard");
+	assert.ok(model !== undefined, "guard-boundary model missing");
+	const settingsManager = sdk.SettingsManager.inMemory({
+		compaction: { enabled: false },
+		retry: { enabled: false },
+	});
+	const loader = new sdk.DefaultResourceLoader({
+		cwd,
+		agentDir: temp,
+		settingsManager,
+		additionalExtensionPaths: [join(root, "extensions/tmux-guard.ts")],
+		extensionFactories: [
+			sdk.createCodemodeExtension(),
+			...(hasBackgroundCommand(sdk) ? [sdk.createBackgroundCommandExtension()] : []),
+		],
+		noExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await loader.reload();
+	assert.deepEqual(loader.getExtensions().errors, []);
+	const active = (
+		await sdk.createAgentSession({
+			cwd,
+			agentDir: temp,
+			model,
+			modelRuntime: runtime,
+			resourceLoader: loader,
+			settingsManager,
+			sessionManager: sdk.SessionManager.inMemory(cwd),
+			tools: ["bash", "codemode", "background_command"],
+		})
+	).session;
+	session = active;
+	await active.bindExtensions({ onError: (error) => assert.fail(error.error) });
+
+	/** Issues one tool call as the model and returns the result text the model then receives. */
+	const modelCalls = async (name: string, args: Record<string, unknown>): Promise<string> => {
+		scripted = { name, args };
+		await active.prompt(`call ${name}`);
+		await active.waitForIdle();
+		const result = jsonList(requireRecord(requests.at(-1), "follow-up request").input, "input")
+			.filter(isRecord)
+			.findLast((item) => item.type === "function_call_output");
+		assert.ok(result !== undefined, `the model received no result for ${name}`);
+		return JSON.stringify(result.output);
+	};
+
+	assert.equal("Go" in globalThis, false, "loading tmux-guard must not load sh-syntax");
+	for (const command of ["ls -la", "git status"]) {
+		assert.equal(await inspectShellCommand(command, cwd), undefined);
+		await modelCalls("bash", { command });
+	}
+	assert.equal("Go" in globalThis, false, "plain commands must not load sh-syntax");
+	console.log("PASS plain commands do not load sh-syntax");
 
 	for (const [name, body] of [
 		["existing-danger.sh", "tmux kill-server\n"],
@@ -323,87 +402,12 @@ try {
 		}
 	};
 	await checkAll(pureBlocked, (c) => inspectShellCommand(c, cwd), true);
+	assert.equal("Go" in globalThis, true, "matching commands load sh-syntax on demand");
 	await checkAll(pureAllowed, (c) => inspectShellCommand(c, cwd), false);
 	await checkAll(scriptBlocked, (s) => inspectScriptSource(s, "fixture", cwd), true);
 	await checkAll(scriptAllowed, (s) => inspectScriptSource(s, "fixture", cwd), false);
 	console.log("PASS pure inspection checks (escapes, absolute paths, chained commands, sockets)");
 
-	const sdk: unknown = await import(pathToFileURL(join(host, "dist/index.js")).href);
-	assert.ok(isHostSdk(sdk), "host Pi SDK did not expose the expected session surface");
-	const ai: unknown = await import(pathToFileURL(join(aiRoot, "dist/index.js")).href);
-	assert.ok(isHostAi(ai), "host pi-ai did not expose the credential store");
-	const runtime = await sdk.ModelRuntime.create({
-		credentials: new ai.InMemoryCredentialStore(),
-		modelsPath: null,
-		allowModelNetwork: false,
-		refreshOnCreate: false,
-	});
-	const registry = new sdk.ModelRegistry(runtime);
-	registry.registerProvider("guard-boundary", {
-		api: "openai-responses",
-		baseUrl: "https://guard.invalid/v1",
-		apiKey: "offline",
-		models: [
-			{
-				id: "guard",
-				name: "guard",
-				reasoning: false,
-				input: ["text"],
-				contextWindow: 100000,
-				maxTokens: 1000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			},
-		],
-	});
-	const model = registry.find("guard-boundary", "guard");
-	assert.ok(model !== undefined, "guard-boundary model missing");
-	const settingsManager = sdk.SettingsManager.inMemory({
-		compaction: { enabled: false },
-		retry: { enabled: false },
-	});
-	const loader = new sdk.DefaultResourceLoader({
-		cwd,
-		agentDir: temp,
-		settingsManager,
-		additionalExtensionPaths: [join(root, "extensions/tmux-guard.ts")],
-		extensionFactories: [
-			sdk.createCodemodeExtension(),
-			...(hasBackgroundCommand(sdk) ? [sdk.createBackgroundCommandExtension()] : []),
-		],
-		noExtensions: true,
-		noSkills: true,
-		noPromptTemplates: true,
-		noThemes: true,
-		noContextFiles: true,
-	});
-	await loader.reload();
-	assert.deepEqual(loader.getExtensions().errors, []);
-	const active = (
-		await sdk.createAgentSession({
-			cwd,
-			agentDir: temp,
-			model,
-			modelRuntime: runtime,
-			resourceLoader: loader,
-			settingsManager,
-			sessionManager: sdk.SessionManager.inMemory(cwd),
-			tools: ["bash", "codemode", "background_command"],
-		})
-	).session;
-	session = active;
-	await active.bindExtensions({ onError: (error) => assert.fail(error.error) });
-
-	/** Issues one tool call as the model and returns the result text the model then receives. */
-	const modelCalls = async (name: string, args: Record<string, unknown>): Promise<string> => {
-		scripted = { name, args };
-		await active.prompt(`call ${name}`);
-		await active.waitForIdle();
-		const result = jsonList(requireRecord(requests.at(-1), "follow-up request").input, "input")
-			.filter(isRecord)
-			.findLast((item) => item.type === "function_call_output");
-		assert.ok(result !== undefined, `the model received no result for ${name}`);
-		return JSON.stringify(result.output);
-	};
 	const inProject = (name: string): string => join(cwd, name);
 
 	// Double-check stub resolution through Pi's real bash tool before sending any guarded commands.
@@ -510,13 +514,12 @@ try {
 	assert.ok(stubCalls.includes("tmux -L pi-guard-test kill-server"), stubCalls);
 	assert.ok(stubCalls.includes("tmux kill-session -t =pi-guard-test-session"), stubCalls);
 	console.log("PASS isolated -L/-S sockets, single-session kills, and prose strings run unchanged");
-	const hostPkg = requireRecord(JSON.parse(readFileSync(join(host, "package.json"), "utf8")), "p");
-	const bgStatus = hasBackgroundCommand(sdk) ? "checked" : "host has no such tool";
 	console.log(
 		JSON.stringify({
 			host,
-			version: hostPkg.version,
-			backgroundCommand: bgStatus,
+			version: requireRecord(JSON.parse(readFileSync(join(host, "package.json"), "utf8")), "p")
+				.version,
+			backgroundCommand: hasBackgroundCommand(sdk) ? "checked" : "host has no such tool",
 			requests: requests.length,
 			network: "fixture only",
 		}),

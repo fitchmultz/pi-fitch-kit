@@ -114,11 +114,17 @@ class FooterSnapshot {
 	hasCacheActivity = false;
 	latestCacheHitRate: number | undefined;
 	dirty = true;
-	private identity: string | undefined;
+	private sessionId: string | undefined;
+	private sessionFile: string | undefined;
 	private entryCount = 0;
 	private factsDirty = false;
 	private pendingLeaf: string | null | undefined;
-	private usageKey: string | undefined;
+	private leaf: string | null = null;
+	private modelProvider: string | undefined;
+	private modelId: string | undefined;
+	private modelApi: unknown;
+	private modelBaseUrl: string | undefined;
+	private modelContextWindow: number | undefined;
 	private usage: ContextUsage | undefined;
 
 	invalidateFacts(ctx?: ExtensionContext): void {
@@ -154,39 +160,53 @@ class FooterSnapshot {
 
 	read(ctx: ExtensionContext): ContextUsage | undefined {
 		const manager = ctx.sessionManager;
-		const identity = JSON.stringify([manager.getSessionId(), manager.getSessionFile()]);
-		const bootstrap = identity !== this.identity;
+		const sessionId = manager.getSessionId();
+		const sessionFile = manager.getSessionFile();
+		const bootstrap = sessionId !== this.sessionId || sessionFile !== this.sessionFile;
 		const leaf = manager.getLeafId();
 		if (bootstrap) {
-			this.resetFacts(identity);
+			this.resetFacts(sessionId, sessionFile);
 		}
 		if (bootstrap || this.factsDue(leaf)) {
 			this.reconcileFacts(manager, leaf);
 		}
-		const key = this.usageKeyFor(ctx, identity, leaf);
-		if (this.dirty || key !== this.usageKey) {
+		if (this.dirty || leaf !== this.leaf || !this.modelMatches(ctx.model)) {
 			this.usage = ctx.getContextUsage();
-			this.usageKey = key;
+			this.recordUsageKey(leaf, ctx.model);
 			this.dirty = false;
 		}
 		return this.usage;
 	}
 
-	private usageKeyFor(ctx: ExtensionContext, identity: string, leaf: string | null): string {
-		const model = ctx.model;
-		const modelKey =
-			model === undefined
-				? null
-				: [model.provider, model.id, model.api, model.baseUrl, model.contextWindow];
-		return JSON.stringify([identity, leaf, modelKey]);
+	private modelMatches(model: ExtensionContext["model"]): boolean {
+		if (model === undefined) {
+			return this.modelId === undefined;
+		}
+		return (
+			model.provider === this.modelProvider &&
+			model.id === this.modelId &&
+			model.api === this.modelApi &&
+			model.baseUrl === this.modelBaseUrl &&
+			model.contextWindow === this.modelContextWindow
+		);
 	}
 
-	private resetFacts(identity: string): void {
+	private recordUsageKey(leaf: string | null, model: ExtensionContext["model"]): void {
+		this.leaf = leaf;
+		this.modelProvider = model?.provider;
+		this.modelId = model?.id;
+		this.modelApi = model?.api;
+		this.modelBaseUrl = model?.baseUrl;
+		this.modelContextWindow = model?.contextWindow;
+	}
+
+	private resetFacts(sessionId: string, sessionFile: string | undefined): void {
 		this.sessionName = undefined;
 		this.hasCacheActivity = false;
 		this.latestCacheHitRate = undefined;
 		this.entryCount = 0;
-		this.identity = identity;
+		this.sessionId = sessionId;
+		this.sessionFile = sessionFile;
 		this.dirty = true;
 	}
 
@@ -199,8 +219,11 @@ class FooterSnapshot {
 		// after the leaf advances (or settlement/tree navigation confirms finalization).
 		// ponytail: getEntries copies history once per reconciliation; Pi 1.0 has no public file-wide suffix iterator or out-of-band edit signal.
 		const entries = manager.getEntries();
-		for (const entry of entries.slice(this.entryCount)) {
-			this.apply(entry);
+		for (let i = this.entryCount; i < entries.length; i++) {
+			const entry = entries[i];
+			if (entry !== undefined) {
+				this.apply(entry);
+			}
 		}
 		this.entryCount = entries.length;
 		// Another handler may append before the assistant is persisted. Keep pending
