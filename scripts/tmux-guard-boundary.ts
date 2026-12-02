@@ -514,6 +514,61 @@ try {
 	assert.ok(stubCalls.includes("tmux -L pi-guard-test kill-server"), stubCalls);
 	assert.ok(stubCalls.includes("tmux kill-session -t =pi-guard-test-session"), stubCalls);
 	console.log("PASS isolated -L/-S sockets, single-session kills, and prose strings run unchanged");
+
+	mkdirSync(inProject("scripts"));
+	mkdirSync(inProject("glob"));
+	writeFileSync(inProject("glob/default"), "");
+	writeFileSync(inProject("cleanup.sh"), "tmux kill-server\n");
+	writeFileSync(inProject("scripts/outer.sh"), "bash cleanup.sh\n");
+	writeFileSync(
+		inProject("scripts/outer.mjs"),
+		`import { execSync } from 'node:child_process';\nexecSync('echo "tmux kill-server"; bash cleanup.sh');\n`,
+	);
+	const regressions = [
+		["tmux -L audit -L default kill-server", "blocked"],
+		["tmux -S /tmp/audit.sock -S /tmp/tmux-501/default kill-server", "blocked"],
+		["tmux -S /tmp/tmux-501/default -L audit kill-server", "blocked"],
+		["tmux -S /tmp/audit.sock -L default kill-server", "ran"],
+		["tmux list-sessions\\; kill-server", "blocked"],
+		["tmux set-environment 'AUDIT_VALUE\\;' kill-server", "ran"],
+		["bash scripts/outer.sh", "blocked"],
+		["node scripts/outer.mjs", "blocked"],
+		["pkill -0 tmux", "ran"],
+		["pkill --signal 0 tmux", "ran"],
+		["pkill --signal=0 tmux", "ran"],
+		["killall -0 tmux", "ran"],
+		["killall -s 0 tmux", "ran"],
+		["killall --signal 0 tmux", "ran"],
+		["killall --signal=0 tmux", "ran"],
+		["pkill -s 0 tmux", "blocked"],
+		["pkill -0 --signal TERM tmux", "blocked"],
+		['SIGNAL=--signal=TERM; pkill -0 "$SIGNAL" tmux', "blocked"],
+		['SOCK=default; tmux -L "$SOCK" kill-server', "blocked"],
+		['tmux -S"$(printf /tmp/tmux-501/default)" kill-server', "blocked"],
+		["tmux -S glob/d* kill-server", "blocked"],
+		["tmux -L '$SOCK' kill-server", "ran"],
+	] as const;
+	const observed: Array<readonly [string, string]> = [];
+	for (const [command] of regressions) {
+		const marker = inProject("audit-ran");
+		rmSync(marker, { force: true });
+		const previousLog = readFileSync(stubLog, "utf8");
+		const result = await modelCalls("bash", { command: `touch audit-ran; ${command}` });
+		const calls = readFileSync(stubLog, "utf8").slice(previousLog.length).trim();
+		const refused = /^"Blocked(?::| in )/.test(result);
+		if (!existsSync(marker) && calls === "" && refused) {
+			observed.push([command, "blocked"]);
+		} else if (existsSync(marker) && calls !== "" && !refused) {
+			observed.push([command, "ran"]);
+		} else {
+			observed.push([command, `unexpected: ${result}; stub log: ${calls}`]);
+		}
+	}
+	assert.deepEqual(observed, regressions);
+	console.log(
+		`PASS ${regressions.length} tmux and process-signal cases through the real bash tool`,
+	);
+
 	console.log(
 		JSON.stringify({
 			host,

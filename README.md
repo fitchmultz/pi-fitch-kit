@@ -80,7 +80,7 @@ Complete core is the set of public packages I run on every device. Each one is a
 | [`pi-agent-skills`](https://github.com/fitchmultz/pi-agent-skills)                 | Skills for review, QA, diagrams, handoffs, and Pi development                            |
 | [`pi-pstack`](https://github.com/fitchmultz/pi-pstack)                             | Engineering workflow skills adapted from Cursor's `pstack`                               |
 
-[`macuse`](https://github.com/fitchmultz/macuse) is an optional, experimental macOS package. It controls native apps through the Computer Use runtime installed with ChatGPT. OpenAI can change that runtime's private interfaces without notice. Read its limits before you install it.
+[`macuse`](https://github.com/fitchmultz/macuse) is an optional macOS package. Its signed Swift helper, `MacuseHelper.app`, controls native apps through macOS Accessibility and captures windows through ScreenCaptureKit. See the [installation and permissions guide](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) before you install it.
 
 The [setup manifest](setup-manifest.json) is the source of truth for this list. It uses the Git sources I run. Several packages also publish to npm and document that channel in their own READMEs. Pi treats npm and Git as different packages, so install only one channel for each package.
 

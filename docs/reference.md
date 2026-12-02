@@ -200,13 +200,15 @@ The guard parses the shell command with [`sh-syntax`](https://github.com/un-ts/s
 | `tmux kill-server` (or `kill-ser` prefix) without `-L <name>` or `-S <path>`      | Refused |
 | `TMUX_TMPDIR=... tmux kill-server` without `-L` or `-S`                           | Refused |
 | `tmux -L default kill-server` or `tmux -S .../default kill-server`                | Refused |
+| `tmux -L "$SOCK" kill-server` (the socket depends on shell expansion)             | Refused |
 | `tmux kill-session -a` without `-L` or `-S`, `pkill tmux`, `killall tmux`         | Refused |
 | Inline, heredoc, or local file script calling `spawnSync(['tmux','kill-server'])` | Refused |
 | `tmux -L <unique-name> kill-server` or `tmux -S <temp-path> kill-server`          | Runs    |
 | `tmux kill-session -t "=<name>"` (single named session)                           | Runs    |
+| `pkill -0 tmux` or `killall -0 tmux` (signal-zero process checks)                 | Runs    |
 | Prose or arguments mentioning `tmux kill-server` (e.g. `git commit`, `rg`)        | Runs    |
 
-The refusal tells the model to pass an explicit non-default `-L`/`-S` socket or kill only its named session with `tmux kill-session -t =<name>`. The guard adds no text to the system prompt or tool declarations, and does not check commands you type with `!`.
+The guard checks the effective socket: the last `-S` takes precedence over any `-L`; without `-S`, the last `-L` applies. The refusal tells the model to pass a literal non-default socket or kill only its named session with `tmux kill-session -t =<name>`. The guard adds no text to the system prompt or tool declarations, and does not check commands you type with `!`.
 
 To turn the guard off, run `pi config`, or add `-extensions/tmux-guard.ts` to the `extensions` list of the kit's package entry in your settings.
 

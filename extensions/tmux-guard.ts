@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import {
 	type ExtensionAPI,
 	isToolCallEventType,
@@ -101,6 +101,33 @@ const wordPartText = (part: WordPart, reader: SourceReader, inDoubleQuotes: bool
 const wordText = (word: Word, reader: SourceReader): string =>
 	word.parts.map((part) => wordPartText(part, reader, false)).join("");
 
+const isLiteralWordPart = (part: WordPart, quoted = false): boolean => {
+	switch (part.type) {
+		case "Lit":
+			// Globs and brace patterns can be represented as unquoted Lit nodes.
+			return quoted || !/[*?[{]/.test(part.value.replaceAll(/\\[\s\S]/g, ""));
+		case "SglQuoted":
+			return !part.dollar || !part.value.includes("\\");
+		case "DblQuoted":
+			return !part.dollar && part.parts.every((inner) => isLiteralWordPart(inner, true));
+		case "ArithmExp":
+		case "BraceExp":
+		case "CmdSubst":
+		case "ExtGlob":
+		case "ParamExp":
+		case "ProcSubst":
+			return false;
+	}
+};
+
+const isLiteralWord = (word: Word): boolean => {
+	const first = word.parts[0];
+	return (
+		!(first?.type === "Lit" && first.value.startsWith("~")) &&
+		word.parts.every((part) => isLiteralWordPart(part))
+	);
+};
+
 const statementArgv = (stmt: Stmt, reader: SourceReader): string[] =>
 	stmt.cmd?.type === "CallExpr" ? stmt.cmd.args.map((word) => wordText(word, reader)) : [];
 
@@ -160,7 +187,7 @@ const inspectShellRunner = async (
 	const loaded = scriptPath === undefined ? undefined : loadScriptContent(scriptPath, ctx);
 	return loaded === undefined
 		? undefined
-		: await inspectShellCommand(loaded.text, dirname(loaded.path), ctx.depth + 1);
+		: await inspectShellCommand(loaded.text, ctx.cwd, ctx.depth + 1);
 };
 
 const inspectScriptRunnerCall = async (
@@ -180,7 +207,7 @@ const inspectScriptRunnerCall = async (
 		if (loaded === undefined) {
 			continue;
 		}
-		const hit = await inspectScriptSource(loaded.text, scriptPath, dirname(loaded.path), ctx.depth);
+		const hit = await inspectScriptSource(loaded.text, scriptPath, ctx.cwd, ctx.depth);
 		if (hit !== undefined) {
 			return hit;
 		}
@@ -210,21 +237,27 @@ const inspectNestedShell = async (
 
 /** Inspects a single parsed shell CallExpr. */
 const inspectCall = async (
-	argv: readonly string[],
+	call: CallExpr,
+	reader: SourceReader,
 	ctx: InspectContext,
 ): Promise<string | undefined> => {
-	const unwrapped = unwrapCommand(argv);
+	const unwrapped = unwrapCommand(call.args.map((word) => wordText(word, reader)));
 	const rawCmd = unwrapped[0];
 	if (rawCmd === undefined) {
 		return undefined;
 	}
 	const cmd = basename(rawCmd);
 	const args = unwrapped.slice(1);
+	const argsStart = call.args.length - args.length;
+	const isLiteral = (index: number): boolean => {
+		const word = call.args[argsStart + index];
+		return word !== undefined && isLiteralWord(word);
+	};
 	if (cmd === "tmux") {
-		return inspectTmuxArgs(args);
+		return inspectTmuxArgs(args, isLiteral);
 	}
 	if (cmd === "pkill" || cmd === "killall") {
-		return inspectProcessKill(cmd, args);
+		return inspectProcessKill(cmd, args, isLiteral);
 	}
 	if (SCRIPT_RUNNERS.has(cmd)) {
 		return await inspectScriptRunnerCall(cmd, args, ctx);
@@ -482,10 +515,7 @@ const inspectParsedAst = async (
 		inlineFiles: collectInlineFiles(stmts, pipes, reader, cwd),
 	};
 	for (const call of calls) {
-		const hit = await inspectCall(
-			call.args.map((word) => wordText(word, reader)),
-			ctx,
-		);
+		const hit = await inspectCall(call, reader, ctx);
 		if (hit !== undefined) {
 			return hit;
 		}

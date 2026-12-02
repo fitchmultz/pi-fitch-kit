@@ -7,7 +7,7 @@ const KILL_SERVER_RE = /^kill-ser(?:v(?:e(?:r)?)?)?$/;
 const KILL_SESSION_RE = /^kill-ses(?:s(?:i(?:o(?:n)?)?)?)?$/;
 
 const SIMPLE_WRAPPERS = new Set(["command", "exec", "builtin", "nohup"]);
-const TMUX_VALUE_FLAGS = new Set(["c", "f", "L", "S", "T"]);
+const TMUX_VALUE_FLAG_RE = /[cfLST]/;
 const SUDO_VALUE_FLAGS = new Set("-C -D -R -T -U -c -g -h -p -r -t -u".split(" "));
 const TIMEOUT_VALUE_FLAGS = new Set(["-k", "-s", "--kill-after", "--signal"]);
 const ENV_VALUE_FLAGS = new Set(["-C", "-P", "-S", "-u"]);
@@ -27,26 +27,35 @@ export const isIsolatedSocket = (flag: "L" | "S", value: string): boolean => {
 	return flag === "L" || !trimmed.endsWith("/default");
 };
 
-const consumeTmuxFlagCluster = (
-	cluster: string,
-	nextArg: string | undefined,
-): { isolated: boolean; advance: number } => {
-	for (let pos = 0; pos < cluster.length; pos += 1) {
-		const ch = cluster[pos];
-		if (ch === undefined || !TMUX_VALUE_FLAGS.has(ch)) {
-			continue;
-		}
-		const inlineValue = cluster.slice(pos + 1);
-		const value = inlineValue.length > 0 ? inlineValue : (nextArg ?? "");
-		const isolated = (ch === "L" || ch === "S") && isIsolatedSocket(ch, value);
-		return { isolated, advance: inlineValue.length > 0 ? 1 : 2 };
+const consumeTmuxClientOption = (
+	arg: string,
+	args: readonly string[],
+	index: number,
+	isLiteral: (index: number) => boolean,
+): { next: number; socket?: { flag: "L" | "S"; isolated: boolean } } => {
+	const flagIndex = arg.slice(1).search(TMUX_VALUE_FLAG_RE) + 1;
+	if (flagIndex === 0) {
+		return { next: index + 1 };
 	}
-	return { isolated: false, advance: 1 };
+	const flag = arg[flagIndex];
+	const inlineValue = arg.slice(flagIndex + 1);
+	const attached = inlineValue.length > 0;
+	const valueIndex = attached ? index : index + 1;
+	const next = valueIndex + 1;
+	if (flag !== "L" && flag !== "S") {
+		return { next };
+	}
+	const value = attached ? inlineValue : (args[valueIndex] ?? "");
+	const isolated = isLiteral(index) && isLiteral(valueIndex) && isIsolatedSocket(flag, value);
+	return { next, socket: { flag, isolated } };
 };
 
 /** Parses leading tmux client flags and returns isolation status plus command start index. */
-const parseTmuxClientFlags = (args: readonly string[]): { isolated: boolean; cmdIndex: number } => {
-	let isolated = false;
+const parseTmuxClientFlags = (
+	args: readonly string[],
+	isLiteral: (index: number) => boolean,
+): { isolated: boolean; cmdIndex: number } => {
+	const socketIsolation: { L: boolean; S?: boolean } = { L: false };
 	let index = 0;
 	while (index < args.length) {
 		const arg = args[index];
@@ -54,13 +63,17 @@ const parseTmuxClientFlags = (args: readonly string[]): { isolated: boolean; cmd
 			break;
 		}
 		if (arg === "--") {
-			return { isolated, cmdIndex: index + 1 };
+			index += 1;
+			break;
 		}
-		const consumed = consumeTmuxFlagCluster(arg.slice(1), args[index + 1]);
-		isolated = isolated || consumed.isolated;
-		index += consumed.advance;
+		const { next, socket } = consumeTmuxClientOption(arg, args, index, isLiteral);
+		if (socket !== undefined) {
+			socketIsolation[socket.flag] = socket.isolated;
+		}
+		index = next;
 	}
-	return { isolated, cmdIndex: index };
+	// tmux takes the last value for each option; any -S overrides -L.
+	return { isolated: socketIsolation.S ?? socketIsolation.L, cmdIndex: index };
 };
 
 /** True when kill-session arguments include `-a` (kill all other sessions on the server). */
@@ -90,7 +103,12 @@ const hasKillSessionAllFlag = (args: readonly string[]): boolean => {
 const splitTmuxCommands = (args: readonly string[]): string[][] => {
 	const commands: string[][] = [[]];
 	for (const arg of args) {
-		if (arg === ";") {
+		if (arg.endsWith("\\;")) {
+			commands.at(-1)?.push(`${arg.slice(0, -2)};`);
+		} else if (arg.endsWith(";")) {
+			if (arg.length > 1) {
+				commands.at(-1)?.push(arg.slice(0, -1));
+			}
 			commands.push([]);
 		} else {
 			commands.at(-1)?.push(arg);
@@ -99,9 +117,12 @@ const splitTmuxCommands = (args: readonly string[]): string[][] => {
 	return commands;
 };
 
-/** Splits chained tmux commands separated by `;` arguments and detects server-wide kills. */
-export const inspectTmuxArgs = (args: readonly string[]): string | undefined => {
-	const { isolated, cmdIndex } = parseTmuxClientFlags(args);
+/** Detects server-wide kills, including in command chains. Shell callers supply literal-word checks. */
+export const inspectTmuxArgs = (
+	args: readonly string[],
+	isLiteral: (index: number) => boolean = () => true,
+): string | undefined => {
+	const { isolated, cmdIndex } = parseTmuxClientFlags(args, isLiteral);
 	if (isolated) {
 		return undefined;
 	}
@@ -143,8 +164,57 @@ const collectProcessKillTargets = (
 	return { matchFull, targets };
 };
 
+const signalZeroOptionLength = (
+	cmd: string,
+	args: readonly string[],
+	isLiteral: (index: number) => boolean,
+): number | undefined => {
+	const [first, second] = args;
+	if (!isLiteral(0)) {
+		return undefined;
+	}
+	if (first === "-0" || first === "--signal=0") {
+		return 1;
+	}
+	// Linux pkill uses -s to select a session, not a signal.
+	const takesSignal = first === "--signal" || (cmd === "killall" && first === "-s");
+	return takesSignal && second === "0" && isLiteral(1) ? 2 : undefined;
+};
+
+const isSignalZeroProbe = (
+	cmd: string,
+	args: readonly string[],
+	isLiteral: (index: number) => boolean,
+): boolean => {
+	const optionLength = signalZeroOptionLength(cmd, args, isLiteral);
+	if (optionLength === undefined) {
+		return false;
+	}
+	// A later option can override signal zero, including one supplied by a shell expansion.
+	for (let index = optionLength; index < args.length; index += 1) {
+		const arg = args[index] ?? "";
+		if (!isLiteral(index)) {
+			return false;
+		}
+		if (arg === "--") {
+			break;
+		}
+		if (arg.startsWith("-")) {
+			return false;
+		}
+	}
+	return true;
+};
+
 /** Blocks `pkill` or `killall` invocations that would terminate the live tmux server. */
-export const inspectProcessKill = (cmd: string, args: readonly string[]): string | undefined => {
+export const inspectProcessKill = (
+	cmd: string,
+	args: readonly string[],
+	isLiteral: (index: number) => boolean,
+): string | undefined => {
+	if (isSignalZeroProbe(cmd, args, isLiteral)) {
+		return undefined;
+	}
 	const { matchFull, targets } = collectProcessKillTargets(args);
 	for (const target of targets) {
 		const trimmed = target.trim();
