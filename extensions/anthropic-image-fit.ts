@@ -94,6 +94,10 @@ const collectImages = (payload: object): ImageCapture[] => {
 	return images;
 };
 
+/** Native Anthropic streaming restores this field after onPayload replacements. */
+const payloadBytes = (payload: object): number =>
+	Buffer.byteLength(JSON.stringify({ ...payload, stream: true }));
+
 /** Runs one request-size resize and records it in the fits cache. */
 const startFit = (
 	source: Source,
@@ -137,26 +141,20 @@ const prefetchIdle = (
 class RequestFit {
 	private readonly payload: object;
 	private readonly images: ImageCapture[];
-	private readonly pool: ResizePool;
+	private readonly pool: ResizePool = resizePool();
 	private readonly cache: ImageGuardCache;
 	private bytes: number;
 	private readonly visited = new Set<string>();
 	private readonly captures: Set<string>;
 
-	constructor(payload: object, images: ImageCapture[], pool: ResizePool, cache: ImageGuardCache) {
+	constructor(payload: object, bytes: number, images: ImageCapture[], cache: ImageGuardCache) {
 		this.payload = payload;
+		this.bytes = bytes;
 		this.images = images;
-		this.pool = pool;
 		this.cache = cache;
 		// A capture keeps its earlier request-size result while that still fits its share, so
 		// repeated over-limit turns skip native work and resend identical, cacheable image bytes.
 		this.captures = new Set(images.map(({ image }) => image.source.data));
-		this.bytes = this.requestBytes();
-	}
-
-	/** Native Anthropic streaming restores this field after onPayload replacements. */
-	requestBytes(): number {
-		return Buffer.byteLength(JSON.stringify({ ...this.payload, stream: true }));
 	}
 
 	blockBytes(block: object): number {
@@ -197,7 +195,7 @@ class RequestFit {
 		}
 		// The running total is exact for well-formed sources; confirm it before stopping.
 		if (this.bytes <= MAX_REQUEST_BYTES) {
-			this.bytes = this.requestBytes();
+			this.bytes = payloadBytes(this.payload);
 		}
 		// Remember results only for this request's captures and their resized forms.
 		for (const data of this.cache.fits.keys()) {
@@ -331,10 +329,11 @@ export async function fitClaudeRequest(
 	if (images.length === 0) {
 		return payload;
 	}
-	const fit = new RequestFit(payload, images, resizePool(), cache);
-	if (fit.requestBytes() <= MAX_REQUEST_BYTES) {
+	const bytes = payloadBytes(payload);
+	if (bytes <= MAX_REQUEST_BYTES) {
 		return payload;
 	}
+	const fit = new RequestFit(payload, bytes, images, cache);
 	if (!fit.withoutImagesFits()) {
 		return payload;
 	}

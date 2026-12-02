@@ -233,7 +233,14 @@ try {
 		`printf '%s' "the check reads \`touch ${marker}\` first" > ${output}`;
 	const REFUSED = "Blocked: backtick command substitution";
 
+	assert.equal("Go" in globalThis, false, "loading backtick-guard must not load sh-syntax");
+	await modelCalls("bash", { command: "ls -la" });
+	await modelCalls("bash", { command: "git status" });
+	assert.equal("Go" in globalThis, false, "plain commands must not load sh-syntax");
+	console.log("PASS plain commands do not load sh-syntax");
+
 	const direct = await modelCalls("bash", { command: proseInDoubleQuotes("direct-ran", "direct") });
+	assert.equal("Go" in globalThis, true, "a command with a backtick loads sh-syntax");
 	assert.ok(direct.includes(REFUSED), direct);
 	assert.ok(direct.includes("`touch direct-ran`"), direct);
 	assert.ok(!existsSync(inProject("direct-ran")), "the code span must not run");

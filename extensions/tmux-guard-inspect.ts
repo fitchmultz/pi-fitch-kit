@@ -1,18 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
-import {
-	BinCmdOperator,
-	createSourceIndex,
-	parse,
-	RedirOperator,
-	walk,
-	type BinaryCmd,
-	type CallExpr,
-	type Node,
-	type Stmt,
-	type Word,
-	type WordPart,
-} from "sh-syntax";
+import type * as shSyntax from "sh-syntax";
 import {
 	ADVICE,
 	formatShellOutputCall,
@@ -27,6 +15,19 @@ import {
 
 export { inspectTmuxArgs } from "./tmux-guard-argv.ts";
 
+type BinaryCmd = shSyntax.BinaryCmd;
+type CallExpr = shSyntax.CallExpr;
+type Node = shSyntax.Node;
+type Stmt = shSyntax.Stmt;
+type Word = shSyntax.Word;
+type WordPart = shSyntax.WordPart;
+type ShRuntime = {
+	sh: typeof shSyntax;
+	writeRedirOps: ReadonlySet<number>;
+	appendRedirOps: ReadonlySet<number>;
+	readRedirOps: ReadonlySet<number>;
+};
+
 /** Bounds cyclic shell invocations (e.g. `sh a.sh` invoking `sh a.sh`). */
 const MAX_INSPECT_DEPTH = 3;
 /** Avoids reading large binary files passed to interpreters (e.g. archives or dumps). */
@@ -34,30 +35,44 @@ const MAX_SCRIPT_BYTES = 256 * 1024;
 
 const SHELL_RUNNERS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 const SCRIPT_RUNNERS = new Set(["bun", "node", "deno", "tsx", "python", "python3", "ruby", "perl"]);
-const WRITE_REDIR_OPS = new Set<number>([
-	RedirOperator.RdrOut,
-	RedirOperator.AppOut,
-	RedirOperator.ClbOut,
-	RedirOperator.AppClob,
-	RedirOperator.RdrAll,
-	RedirOperator.AppAll,
-	RedirOperator.RdrAllClob,
-	RedirOperator.AppAllClob,
-]);
-const APPEND_REDIR_OPS = new Set<number>([
-	RedirOperator.AppOut,
-	RedirOperator.AppClob,
-	RedirOperator.AppAll,
-	RedirOperator.AppAllClob,
-]);
-const READ_REDIR_OPS = new Set<number>([RedirOperator.RdrIn, RedirOperator.RdrInOut]);
+
+let shRuntime: ShRuntime | undefined;
+
+const loadShRuntime = async (): Promise<ShRuntime> => {
+	if (shRuntime !== undefined) {
+		return shRuntime;
+	}
+	const sh = await import("sh-syntax");
+	const { RedirOperator } = sh;
+	shRuntime = {
+		sh,
+		writeRedirOps: new Set<number>([
+			RedirOperator.RdrOut,
+			RedirOperator.AppOut,
+			RedirOperator.ClbOut,
+			RedirOperator.AppClob,
+			RedirOperator.RdrAll,
+			RedirOperator.AppAll,
+			RedirOperator.RdrAllClob,
+			RedirOperator.AppAllClob,
+		]),
+		appendRedirOps: new Set<number>([
+			RedirOperator.AppOut,
+			RedirOperator.AppClob,
+			RedirOperator.AppAll,
+			RedirOperator.AppAllClob,
+		]),
+		readRedirOps: new Set<number>([RedirOperator.RdrIn, RedirOperator.RdrInOut]),
+	};
+	return shRuntime;
+};
 
 const FAST_TRIGGER_RE =
 	/(?:tmux|pkill|killall|kill-ser|kill-ses|\b(?:bun|node|deno|tsx|python3?|sh|bash|zsh|dash|ksh|ruby|perl|eval|trap|env|exec|xargs)\b)/;
 const FALLBACK_DANGER_RE =
 	/(?:tmux[\s\S]*?(?:kill-ser|kill-ses[\s\S]*?-a)|(?:pkill|killall)[\s\S]*?tmux)/;
 
-type SourceReader = { source: string; charIndex: (n: number) => number };
+type SourceReader = { source: string; charIndex: (n: number) => number; runtime: ShRuntime };
 type InspectContext = { cwd: string; depth: number; inlineFiles: ReadonlyMap<string, string> };
 
 /** Unescapes bash backslash sequences inside an unquoted or double-quoted literal token. */
@@ -233,9 +248,10 @@ const extractRedirectTarget = (
 	stmt: Stmt,
 	reader: SourceReader,
 ): { target: string; append: boolean } | undefined => {
+	const { writeRedirOps, appendRedirOps } = reader.runtime;
 	for (const redir of stmt.redirs) {
-		if (redir.hdoc === null && redir.word !== null && WRITE_REDIR_OPS.has(redir.op)) {
-			return { target: wordText(redir.word, reader), append: APPEND_REDIR_OPS.has(redir.op) };
+		if (redir.hdoc === null && redir.word !== null && writeRedirOps.has(redir.op)) {
+			return { target: wordText(redir.word, reader), append: appendRedirOps.has(redir.op) };
 		}
 	}
 	return undefined;
@@ -243,6 +259,7 @@ const extractRedirectTarget = (
 
 /** Extracts body text produced by a statement via heredoc, here-string, `printf`, or `echo`. */
 const extractProducedBody = (stmt: Stmt, reader: SourceReader): string | undefined => {
+	const { RedirOperator } = reader.runtime.sh;
 	for (const redir of stmt.redirs) {
 		if (redir.hdoc !== null) {
 			return wordText(redir.hdoc, reader);
@@ -348,13 +365,17 @@ const resolveRedirInput = (
 	reader: SourceReader,
 	ctx: InspectContext,
 ): { body: string; label: string } | undefined => {
+	const {
+		sh: { RedirOperator },
+		readRedirOps,
+	} = reader.runtime;
 	if (redir.hdoc !== null) {
 		return { body: wordText(redir.hdoc, reader), label: "heredoc" };
 	}
 	if (redir.op === RedirOperator.WordHdoc && redir.word !== null) {
 		return { body: wordText(redir.word, reader), label: "here-string" };
 	}
-	if (READ_REDIR_OPS.has(redir.op) && redir.word !== null) {
+	if (readRedirOps.has(redir.op) && redir.word !== null) {
 		const target = wordText(redir.word, reader);
 		const loaded = loadScriptContent(target, ctx);
 		return loaded === undefined ? undefined : { body: loaded.text, label: `script ${loaded.path}` };
@@ -388,7 +409,7 @@ const inspectStatementInputs = async (
 /** Collects all heredoc/`printf`/`echo` bodies anywhere inside a pipeline's upstream producer subtree. */
 const collectProducedBodies = (root: Node, reader: SourceReader): string[] => {
 	const bodies: string[] = [];
-	walk(root, (node) => {
+	reader.runtime.sh.walk(root, (node) => {
 		if (node.type !== "Stmt") {
 			return;
 		}
@@ -422,7 +443,11 @@ const inspectPipeline = async (
 	return undefined;
 };
 
-const collectAstTargets = (ast: Node): { calls: CallExpr[]; stmts: Stmt[]; pipes: BinaryCmd[] } => {
+const collectAstTargets = (
+	ast: Node,
+	runtime: ShRuntime,
+): { calls: CallExpr[]; stmts: Stmt[]; pipes: BinaryCmd[] } => {
+	const { BinCmdOperator, walk } = runtime.sh;
 	const calls: CallExpr[] = [];
 	const stmts: Stmt[] = [];
 	const pipes: BinaryCmd[] = [];
@@ -443,12 +468,11 @@ const collectAstTargets = (ast: Node): { calls: CallExpr[]; stmts: Stmt[]; pipes
 
 const inspectParsedAst = async (
 	ast: Node,
-	command: string,
+	reader: SourceReader,
 	cwd: string,
 	depth: number,
 ): Promise<string | undefined> => {
-	const reader: SourceReader = { source: command, charIndex: createSourceIndex(command) };
-	const { calls, stmts, pipes } = collectAstTargets(ast);
+	const { calls, stmts, pipes } = collectAstTargets(ast, reader.runtime);
 	const ctx: InspectContext = {
 		cwd,
 		depth,
@@ -487,9 +511,10 @@ export const inspectShellCommand = async (
 	if (!FAST_TRIGGER_RE.test(command)) {
 		return undefined;
 	}
+	const runtime = await loadShRuntime();
 	let ast: Node;
 	try {
-		ast = await parse(command);
+		ast = await runtime.sh.parse(command);
 	} catch (error) {
 		if (!FALLBACK_DANGER_RE.test(command)) {
 			return undefined;
@@ -497,5 +522,10 @@ export const inspectShellCommand = async (
 		const message = error instanceof Error ? error.message : String(error);
 		return `Blocked: unreadable command referencing tmux server termination (${message}). ${ADVICE}`;
 	}
-	return await inspectParsedAst(ast, command, cwd, depth);
+	const reader: SourceReader = {
+		source: command,
+		charIndex: runtime.sh.createSourceIndex(command),
+		runtime,
+	};
+	return await inspectParsedAst(ast, reader, cwd, depth);
 };

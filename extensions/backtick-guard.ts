@@ -3,7 +3,6 @@ import {
 	isToolCallEventType,
 	type ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
-import { createSourceIndex, parse, walk } from "sh-syntax";
 
 // Longest substitution text quoted in a refusal; a span between two stray backticks can be long.
 const MAX_QUOTED_CHARS = 80;
@@ -28,6 +27,7 @@ const shellCommand = (event: ToolCallEvent): string | undefined => {
 
 /** The source text of each backtick command substitution that bash would run. */
 const backtickSubstitutions = async (command: string): Promise<string[]> => {
+	const { createSourceIndex, parse, walk } = await import("sh-syntax");
 	const file = await parse(command);
 	const charIndex = createSourceIndex(command);
 	const found: string[] = [];
