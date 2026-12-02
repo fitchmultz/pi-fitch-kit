@@ -101,7 +101,7 @@
     {
       "id": "macuse",
       "source": "git:github.com/fitchmultz/macuse",
-      "provides": "Experimental native macOS app control through the Computer Use runtime installed with ChatGPT",
+      "provides": "Native macOS app control through MacuseHelper.app using Accessibility and ScreenCaptureKit",
       "platform": "darwin"
     }
   ],
