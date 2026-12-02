@@ -310,7 +310,6 @@ export default function sessionName(pi: ExtensionAPI): void {
 				},
 				{ additionalProperties: false },
 			),
-			// oxlint-disable-next-line eslint/max-params -- QX-001: Pi's documented five-parameter tool execute callback.
 			async execute(_toolCallId, { name }, signal, _onUpdate, ctx) {
 				// Naming calls queue here because a sequential tool serializes every sibling call in its batch.
 				const outcome = await queue.run(() => applyNaming(pi, name, signal, ctx));
