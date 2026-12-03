@@ -4,7 +4,7 @@ import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, resolve } from "node:path";
 import { buffer } from "node:stream/consumers";
-import { contentText, type Api, type Model } from "@earendil-works/pi-ai";
+import { contentText, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -590,6 +590,7 @@ type VideoCompletion = {
 	video: VideoFile;
 	question: string;
 	signal: AbortSignal | undefined;
+	recordUsage: (response: AssistantMessage) => void;
 };
 
 async function completeVideo({
@@ -599,6 +600,7 @@ async function completeVideo({
 	video,
 	question,
 	signal,
+	recordUsage,
 }: VideoCompletion): Promise<string> {
 	const injection: { attached?: true; error?: Error } = {};
 	const response = await registry
@@ -627,6 +629,7 @@ async function completeVideo({
 			},
 		)
 		.result();
+	recordUsage(response);
 	if (injection.error !== undefined) {
 		throw injection.error;
 	}
@@ -648,7 +651,9 @@ async function completeVideo({
 	return answer;
 }
 
-const tool: ToolDefinition<typeof parameters> = {
+const videoTool = (
+	pi: Partial<Pick<ExtensionAPI, "appendUsage">>,
+): ToolDefinition<typeof parameters> => ({
 	name,
 	label: "Watch video",
 	description:
@@ -672,6 +677,16 @@ const tool: ToolDefinition<typeof parameters> = {
 			video,
 			question: prompt,
 			signal,
+			recordUsage(response) {
+				if (response.stopReason !== "error" && response.stopReason !== "aborted") {
+					pi.appendUsage?.({
+						kind: "watch_video",
+						provider: response.provider,
+						model: response.responseModel ?? response.model,
+						usage: response.usage,
+					});
+				}
+			},
 		});
 		return {
 			content: [{ type: "text", text: answer }],
@@ -682,9 +697,10 @@ const tool: ToolDefinition<typeof parameters> = {
 			},
 		};
 	},
-};
+});
 
 export default function watchVideo(pi: ExtensionAPI): void {
+	const tool = videoTool(pi);
 	let exposure: "hidden" | "direct" = "hidden";
 	pi.registerTool({ ...tool, exposure });
 	const reconcile = (model: ExtensionContext["model"]): void => {

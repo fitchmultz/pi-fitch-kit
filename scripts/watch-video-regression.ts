@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { constants } from "node:buffer";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { fauxAssistantMessage, type Model } from "@earendil-works/pi-ai";
+import {
+	discoverAndLoadExtensions,
+	type ModelRegistry,
+	type UsageRecord,
+} from "@earendil-works/pi-coding-agent";
+import { soleExtension, toolContextFrom } from "./test-harness.ts";
 import { checkVideoBudget, injectVideo, resolveVideoRoute } from "../extensions/watch-video.ts";
 
 const google = "https://generativelanguage.googleapis.com/v1beta";
@@ -93,6 +104,84 @@ const hidden = [
 	["openai-responses", "https://api.z.ai/api/v1", "glm-5.3-flash"],
 	["anthropic-messages", minimax, "MiniMax-M2.7"],
 ] as const;
+
+await test("watch_video records completed provider usage but skips error and abort", async (t) => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-usage-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	const path = join(cwd, "clip.mp4");
+	await writeFile(path, Buffer.from("000000186674797069736f6dfbffffff69736f6d6d703431", "hex"));
+	const loaded = await discoverAndLoadExtensions(
+		[fileURLToPath(new URL("../extensions/watch-video.ts", import.meta.url))],
+		cwd,
+		cwd,
+	);
+	assert.deepEqual(loaded.errors, []);
+	const tool = soleExtension(loaded).tools.get("watch_video")?.definition;
+	assert.ok(tool);
+	const records: UsageRecord[] = [];
+	loaded.runtime.appendUsage = (record) => {
+		records.push(record);
+	};
+
+	const model = {
+		id: "google/gemini-4-neon",
+		provider: "openrouter",
+		api: "openai-completions",
+		baseUrl: openRouter,
+		name: "Gemini 4 Neon",
+		input: ["text", "image"],
+		reasoning: false,
+		contextWindow: 128_000,
+		maxTokens: 4096,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	} satisfies Model<"openai-completions">;
+	const usage = {
+		input: 100,
+		output: 20,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 120,
+		cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+	};
+	for (const stopReason of ["stop", "error", "aborted"] as const) {
+		const message = {
+			...fauxAssistantMessage("Video answer", { stopReason }),
+			provider: "openrouter",
+			model: model.id,
+			responseModel: "google/gemini-4-neon-actual",
+			usage,
+		};
+		const ctx = toolContextFrom({
+			cwd,
+			model,
+			modelRegistry: {
+				streamSimple: (
+					_model: unknown,
+					_context: unknown,
+					options: Parameters<ModelRegistry["streamSimple"]>[2],
+				) => ({
+					result: async () => {
+						await options?.onPayload?.(
+							{ messages: [{ role: "user", content: [{ type: "text", text: "question" }] }] },
+							model,
+						);
+						return message;
+					},
+				}),
+			},
+		});
+		const answer = tool.execute("watch", { path }, undefined, undefined, ctx);
+		if (stopReason === "stop") {
+			assert.deepEqual((await answer).content, [{ type: "text", text: "Video answer" }]);
+		} else {
+			await assert.rejects(answer, new RegExp(`\\(${stopReason}\\)`, "u"));
+		}
+	}
+
+	assert.deepEqual(records, [
+		{ kind: "watch_video", provider: "openrouter", model: "google/gemini-4-neon-actual", usage },
+	]);
+});
 
 await test("only documented native video model and endpoint pairs qualify", () => {
 	for (const [api, baseUrl, id, wire] of routes) {

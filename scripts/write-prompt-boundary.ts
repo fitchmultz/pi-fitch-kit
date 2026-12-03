@@ -660,10 +660,7 @@ try {
 		if (active === undefined) {
 			throw new Error("no open session");
 		}
-		const before = structuredClone(sm.getEntries());
-		const leaf = sm.getLeafId();
 		const file = sm.getSessionFile();
-		const journal = file !== undefined && existsSync(file) ? readFileSync(file) : undefined;
 		const first = requests.length;
 		const commandTable: Array<[string, string, string]> = [
 			["draft", "Tweak", "Deny"],
@@ -684,6 +681,9 @@ try {
 			ste: /ASD-STE100 Issue 9.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 		};
 		for (const [command, followup, dismiss] of commandTable) {
+			const before = structuredClone(sm.getEntries());
+			const messages = structuredClone(sm.buildSessionContext().messages);
+			const journal = file !== undefined && existsSync(file) ? readFileSync(file) : undefined;
 			const start = requests.length;
 			actions.push(followup, dismiss);
 			await active.prompt(`/${command} SOURCE_SENTINEL`);
@@ -718,18 +718,20 @@ try {
 			}
 			assert.match(JSON.stringify(requests[start + 1]), /WRITER_REPLY.*FOLLOWUP_SENTINEL/);
 			assert.equal(actions.length, 0);
-			assert.deepEqual(
-				sm.getEntries(),
-				before,
-				"off-transcript commands must not alter the journal",
-			);
-			assert.equal(sm.getLeafId(), leaf);
+			const after = sm.getEntries();
+			assert.deepEqual(after.slice(0, before.length), before);
+			const added = after.slice(before.length);
+			assert.equal(added.length, 2, "one usage entry per completion");
+			for (const entry of added) {
+				assert.ok(entry.type === "usage", "off-transcript commands only append usage");
+				assert.equal(entry.kind, command === "side-question" ? "side_question" : "write_prompt");
+				assert.equal(entry.provider, "writer-boundary");
+				assert.equal(entry.usage.totalTokens, responses ? 12 : 0);
+			}
+			assert.deepEqual(sm.buildSessionContext().messages, messages);
 			if (journal !== undefined && file !== undefined) {
-				assert.deepEqual(
-					readFileSync(file),
-					journal,
-					"off-transcript commands must not write to the main journal",
-				);
+				const usageLines = added.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+				assert.deepEqual(readFileSync(file), Buffer.concat([journal, Buffer.from(usageLines)]));
 			}
 			assert.equal(toolExecutions, 0);
 		}
@@ -863,7 +865,15 @@ try {
 		assert.match(errorNotice.text, /1800.*(?:characters|limit)/);
 		assert.equal(actions.length, 0);
 	}
-	assert.deepEqual(fresh.getEntries(), beforeLimits);
+	const limitEntries = fresh.getEntries();
+	assert.deepEqual(limitEntries.slice(0, beforeLimits.length), beforeLimits);
+	const limitUsage = limitEntries.slice(beforeLimits.length);
+	assert.equal(
+		limitUsage.length,
+		11,
+		"also count completions rejected for exceeding the draft limit",
+	);
+	assert.ok(limitUsage.every((entry) => entry.type === "usage" && entry.kind === "write_prompt"));
 	assert.equal(replies.length, 0);
 	// These expected guard errors must not mask unrelated fixture errors.
 	assert.equal(notices.filter((notice) => notice.level === "error").length, 2);
