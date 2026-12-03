@@ -1,4 +1,4 @@
-import { basename } from "node:path";
+import { basename, posix } from "node:path";
 
 export const ADVICE =
 	"Nothing ran. Never kill the default tmux server or all sessions: TMUX_TMPDIR is ignored when TMUX is set or when Bun.spawnSync omits env, which wipes live sessions. Pass an explicit non-default socket (-L <unique-name> or -S <temp-socket-path>), or remove only your disposable session with tmux kill-session -t =<name>.";
@@ -18,42 +18,16 @@ const SCRIPT_SPAWN_RE =
 	/(?:\b(spawn|spawnSync|exec|execSync|execFile|execFileSync|run|Popen|check_call|check_output|call|system|popen)\s*\(([^()]*)\)|\$`([^`]*)`)/g;
 const SHELL_STRING_FNS = new Set(["exec", "execSync", "system", "popen"]);
 
-/** Collapses lexical `.` and `..` segments and repeated/trailing `/` for socket comparisons. */
-const normalizeSocketPath = (raw: string): string => {
-	const trimmed = raw.trim();
-	const absolute = trimmed.startsWith("/");
-	const stack: string[] = [];
-	for (const seg of trimmed.split("/")) {
-		if (seg.length === 0 || seg === ".") {
-			continue;
-		}
-		if (seg === "..") {
-			if (stack.length > 0 && stack.at(-1) !== "..") {
-				stack.pop();
-			} else if (!absolute) {
-				stack.push("..");
-			}
-			continue;
-		}
-		stack.push(seg);
-	}
-	return `${absolute ? "/" : ""}${stack.join("/")}`;
-};
+const INVALID_SOCKET_NAMES = new Set(["", ".", "..", "default"]);
 
 /** True when a socket name or path explicitly targets an isolated, non-default tmux server. */
-export const isIsolatedSocket = (flag: "L" | "S", value: string): boolean => {
-	const normalized = normalizeSocketPath(value);
-	if (
-		normalized.length === 0 ||
-		normalized === "/" ||
-		normalized === ".." ||
-		normalized.endsWith("/..") ||
-		normalized === "default" ||
-		normalized.endsWith("/default")
-	) {
-		return false;
-	}
-	return flag === "L" || normalized.length > 0;
+export const isIsolatedSocket = (_flag: "L" | "S", value: string): boolean => {
+	const normalized = posix.normalize(value.trim()).replace(/\/+$/, "");
+	return (
+		!INVALID_SOCKET_NAMES.has(normalized) &&
+		!normalized.endsWith("/..") &&
+		!normalized.endsWith("/default")
+	);
 };
 
 const consumeTmuxClientOption = (
