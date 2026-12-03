@@ -27,7 +27,7 @@ process.once("exit", () => rmSync(cwd, { recursive: true, force: true }));
 const extension = fileURLToPath(new URL("../extensions/watch-video.ts", import.meta.url));
 const filename = "clip.MP4";
 // An ISO BMFF file-type box is sufficient to exercise the file-signature check and byte-preserving transport.
-const clip = Buffer.from("000000186674797069736f6d0000020069736f6d6d703431", "hex");
+const clip = Buffer.from("000000186674797069736f6dfbffffff69736f6d6d703431", "hex");
 const data = clip.toString("base64");
 const answer = "Video analysis text.";
 await writeFile(join(cwd, filename), clip);
@@ -372,7 +372,7 @@ await test("local file and base64 request budgets reject before the provider sen
 
 const dataUrl = `data:video/mp4;base64,${data}`;
 const inline = { inlineData: { mimeType: "video/mp4", data } };
-const nativeVideo = { type: "video", mime_type: "video/mp4", data, processing: "agentic" };
+const nativeVideo = { type: "video", mime_type: "video/mp4", data };
 const wireFixtures = [
 	{
 		model: google,
@@ -430,7 +430,10 @@ for (const fixture of wireFixtures) {
 			await assert.rejects(
 				executeVideo(session, filename, "What color is it?"),
 				(error: Error) =>
-					error.message.startsWith("Video analysis failed") && !error.message.includes(data),
+					error.message.startsWith("Video analysis failed") &&
+					error.message.includes("Provider error:") &&
+					error.message.includes("Rejected: [redacted]") &&
+					!error.message.includes(data),
 			);
 			assert.equal(requests.length, 1);
 			const [request] = requests;
@@ -502,4 +505,101 @@ await test("Bedrock Converse SDK serializes original bytes using its native vide
 		{ text: "What color is it?" },
 		{ video: { format: "mp4", source: { bytes: data } } },
 	]);
+});
+
+await test("provider failure messages are single-line, media-redacted, and bounded", async (t) => {
+	const { session } = await createSession(completions);
+	t.after(() => session.dispose());
+	const longBase64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".repeat(3);
+	const shortPrefix = data.slice(0, 16);
+	const wrappedEscapedClip = `${data.slice(0, 20).replaceAll("/", "\\/")}\n  ${data.slice(20)}`;
+	const replies: Array<() => Response> = [
+		() =>
+			new Response(`Line one\n\tLine two data:video/mp4;base64,SHORTDATA and ${longBase64} end`, {
+				status: 422,
+				headers: { "content-type": "text/plain" },
+			}),
+		() =>
+			Response.json(
+				{
+					error: {
+						message: `Invalid value at 'inline_data.data' (TYPE_BYTES), Base64 decoding failed for "${shortPrefix}..."`,
+					},
+				},
+				{ status: 400 },
+			),
+		() =>
+			new Response(`Wrapped echo: "${wrappedEscapedClip}" rejected`, {
+				status: 400,
+				headers: { "content-type": "text/plain" },
+			}),
+		() =>
+			Response.json(
+				{ error: { message: `Quota exceeded: ${"detail ".repeat(60)}` } },
+				{ status: 429 },
+			),
+		() => completion({ content: "truncated" }, "length"),
+	];
+	let index = 0;
+	t.mock.method(
+		globalThis,
+		"fetch",
+		captureFetch(() => {
+			const reply = replies[index];
+			index += 1;
+			assert.ok(reply);
+			return reply();
+		}),
+	);
+
+	await assert.rejects(executeVideo(session, filename, "Check error"), (error: Error) => {
+		assert.doesNotMatch(error.message, /[\r\n]/u);
+		assert.match(
+			error.message,
+			/Provider error:.*Line one Line two \[redacted\] and \[redacted\] end/u,
+		);
+		assert.ok(!error.message.includes("SHORTDATA"));
+		assert.ok(!error.message.includes(longBase64));
+		return true;
+	});
+
+	await assert.rejects(
+		executeVideo(session, filename, "Check Google 16-char prefix"),
+		(error: Error) => {
+			assert.match(
+				error.message,
+				/Provider error:.*Base64 decoding failed for \\?"\[redacted\]\\?"/u,
+			);
+			assert.ok(!error.message.includes(data.slice(0, 8)));
+			assert.ok(!error.message.includes(shortPrefix));
+			return true;
+		},
+	);
+
+	await assert.rejects(
+		executeVideo(session, filename, "Check wrapped/escaped echo"),
+		(error: Error) => {
+			assert.match(error.message, /Provider error:.*Wrapped echo: "\[redacted\]" rejected/u);
+			assert.ok(!error.message.includes(data.slice(2, 14)));
+			assert.ok(!error.message.includes(data.slice(16, 28)));
+			return true;
+		},
+	);
+
+	await assert.rejects(executeVideo(session, filename, "Check cap"), (error: Error) => {
+		const marker = " Provider error: ";
+		const start = error.message.indexOf(marker);
+		assert.ok(start !== -1);
+		const preview = error.message.slice(start + marker.length);
+		assert.equal(preview.length, 240);
+		assert.ok(preview.endsWith("…"));
+		assert.match(preview, /Quota exceeded:/u);
+		return true;
+	});
+
+	await assert.rejects(executeVideo(session, filename, "Check empty error"), (error: Error) => {
+		assert.match(error.message, /\(length\)\. Check this route's access and video limits\.$/u);
+		assert.ok(!error.message.includes("Provider error:"));
+		return true;
+	});
 });
