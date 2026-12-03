@@ -10,7 +10,7 @@ const SIMPLE_WRAPPERS = new Set(["command", "exec", "builtin", "nohup"]);
 const TMUX_VALUE_FLAG_RE = /[cfLST]/;
 const SUDO_VALUE_FLAGS = new Set("-C -D -R -T -U -c -g -h -p -r -t -u".split(" "));
 const TIMEOUT_VALUE_FLAGS = new Set(["-k", "-s", "--kill-after", "--signal"]);
-const ENV_VALUE_FLAGS = new Set(["-C", "-P", "-S", "-u"]);
+const ENV_VALUE_FLAGS = new Set(["-C", "--chdir", "-P", "-S", "-u", "--unset"]);
 const SANDBOX_VALUE_FLAGS = new Set(["-D", "-f", "-p"]);
 
 /** Matches subprocess/shell calls in JS/TS/Python/Ruby/Perl source. */
@@ -18,28 +18,42 @@ const SCRIPT_SPAWN_RE =
 	/(?:\b(spawn|spawnSync|exec|execSync|execFile|execFileSync|run|Popen|check_call|check_output|call|system|popen)\s*\(([^()]*)\)|\$`([^`]*)`)/g;
 const SHELL_STRING_FNS = new Set(["exec", "execSync", "system", "popen"]);
 
-/** Strips trailing slashes and `/.` segments before comparing socket paths. */
-const trimSocketSuffix = (raw: string): string => {
-	let current = raw.trim();
-	while (current.length > 1) {
-		if (current.endsWith("/")) {
-			current = current.slice(0, -1);
-		} else if (current.endsWith("/.")) {
-			current = current.slice(0, -2);
-		} else {
-			break;
+/** Collapses lexical `.` and `..` segments and repeated/trailing `/` for socket comparisons. */
+const normalizeSocketPath = (raw: string): string => {
+	const trimmed = raw.trim();
+	const absolute = trimmed.startsWith("/");
+	const stack: string[] = [];
+	for (const seg of trimmed.split("/")) {
+		if (seg.length === 0 || seg === ".") {
+			continue;
 		}
+		if (seg === "..") {
+			if (stack.length > 0 && stack.at(-1) !== "..") {
+				stack.pop();
+			} else if (!absolute) {
+				stack.push("..");
+			}
+			continue;
+		}
+		stack.push(seg);
 	}
-	return current;
+	return `${absolute ? "/" : ""}${stack.join("/")}`;
 };
 
 /** True when a socket name or path explicitly targets an isolated, non-default tmux server. */
 export const isIsolatedSocket = (flag: "L" | "S", value: string): boolean => {
-	const trimmed = flag === "S" ? trimSocketSuffix(value) : value.trim();
-	if (trimmed.length === 0 || trimmed === "default") {
+	const normalized = normalizeSocketPath(value);
+	if (
+		normalized.length === 0 ||
+		normalized === "/" ||
+		normalized === ".." ||
+		normalized.endsWith("/..") ||
+		normalized === "default" ||
+		normalized.endsWith("/default")
+	) {
 		return false;
 	}
-	return flag === "L" || !trimmed.endsWith("/default");
+	return flag === "L" || normalized.length > 0;
 };
 
 const consumeTmuxClientOption = (
@@ -249,117 +263,69 @@ export const inspectProcessKill = (
 	return undefined;
 };
 
-/** Matches inline `--chdir=<dir>` or attached `-C<dir>` wrapper flags. */
-const extractInlineChdir = (arg: string, chdirFlags: ReadonlySet<string>): string | undefined => {
-	const eq = arg.indexOf("=");
-	if (eq > 0 && chdirFlags.has(arg.slice(0, eq))) {
-		return arg.slice(eq + 1);
-	}
-	if (arg.startsWith("-C") && arg.length > 2 && chdirFlags.has("-C")) {
-		return arg.slice(2);
-	}
-	return undefined;
-};
-
-const isStandaloneWrapperOption = (arg: string, allowAssignments: boolean): boolean =>
-	(arg.startsWith("-") && arg !== "-") || (allowAssignments && /^[A-Za-z_]\w*=/.test(arg));
-
-const stepWrapperOption = (
-	args: readonly string[],
-	index: number,
-	valueFlags: ReadonlySet<string>,
-	allowAssignments: boolean,
-	chdirFlags: ReadonlySet<string> | undefined,
-): { advance: number; chdir?: string | undefined } => {
-	const arg = args[index] ?? "";
-	if (valueFlags.has(arg)) {
-		const chdir = chdirFlags !== undefined && chdirFlags.has(arg) ? args[index + 1] : undefined;
-		return chdir === undefined ? { advance: 2 } : { advance: 2, chdir };
-	}
-	const inlineChdir = chdirFlags === undefined ? undefined : extractInlineChdir(arg, chdirFlags);
-	if (inlineChdir !== undefined) {
-		return { advance: 1, chdir: inlineChdir };
-	}
-	return isStandaloneWrapperOption(arg, allowAssignments) ? { advance: 1 } : { advance: 0 };
-};
-
-/** Skips flags before a wrapped command, recording `-C` / `--chdir` when `chdirFlags` is supplied. */
-const skipFlagsWithChdir = (
+/** Skips flags before a wrapped command, consuming option values for flags in `valueFlags`. */
+const skipFlagsWithValues = (
 	args: readonly string[],
 	valueFlags: ReadonlySet<string>,
 	allowAssignments = false,
-	chdirFlags?: ReadonlySet<string>,
-): { rest: readonly string[]; chdir: string | undefined } => {
+): readonly string[] => {
 	let index = 0;
-	let chdir: string | undefined;
 	while (index < args.length) {
 		const arg = args[index];
-		if (arg === undefined || arg === "--") {
-			return { rest: args.slice(arg === "--" ? index + 1 : index), chdir };
-		}
-		const step = stepWrapperOption(args, index, valueFlags, allowAssignments, chdirFlags);
-		if (step.advance === 0) {
+		if (arg === undefined) {
 			break;
 		}
-		if (step.chdir !== undefined) {
-			chdir = step.chdir;
+		if (arg === "--") {
+			return args.slice(index + 1);
 		}
-		index += step.advance;
+		if (valueFlags.has(arg)) {
+			index += 2;
+			continue;
+		}
+		if ((arg.startsWith("-") && arg !== "-") || (allowAssignments && /^[A-Za-z_]\w*=/.test(arg))) {
+			index += 1;
+			continue;
+		}
+		break;
 	}
-	return { rest: args.slice(index), chdir };
+	return args.slice(index);
 };
 
-const ENV_CHDIR_FLAGS = new Set(["-C", "--chdir"]);
-const SUDO_CHDIR_FLAGS = new Set(["-D", "--chdir"]);
-
-const unwrapOneLayer = (
-	head: string,
-	rest: readonly string[],
-): { rest: readonly string[]; chdir: string | undefined } | undefined => {
+const unwrapOneLayer = (head: string, rest: readonly string[]): readonly string[] | undefined => {
 	if (SIMPLE_WRAPPERS.has(head)) {
-		return skipFlagsWithChdir(rest, new Set());
+		return skipFlagsWithValues(rest, new Set());
 	}
 	if (head === "env") {
-		return skipFlagsWithChdir(rest, ENV_VALUE_FLAGS, true, ENV_CHDIR_FLAGS);
+		return skipFlagsWithValues(rest, ENV_VALUE_FLAGS, true);
 	}
 	if (head === "sudo") {
-		return skipFlagsWithChdir(rest, SUDO_VALUE_FLAGS, true, SUDO_CHDIR_FLAGS);
+		return skipFlagsWithValues(rest, SUDO_VALUE_FLAGS, true);
 	}
 	if (head === "timeout") {
-		return { rest: skipFlagsWithChdir(rest, TIMEOUT_VALUE_FLAGS).rest.slice(1), chdir: undefined };
+		return skipFlagsWithValues(rest, TIMEOUT_VALUE_FLAGS).slice(1);
 	}
 	if (head === "nice") {
-		return skipFlagsWithChdir(rest, new Set(["-n"]));
+		return skipFlagsWithValues(rest, new Set(["-n"]));
 	}
 	if (head === "sandbox-exec") {
-		return skipFlagsWithChdir(rest, SANDBOX_VALUE_FLAGS);
+		return skipFlagsWithValues(rest, SANDBOX_VALUE_FLAGS);
 	}
 	return undefined;
 };
 
-/** Strips transparent command wrappers and collects any directory changes (`env -C`, `sudo -D`). */
-export const unwrapCommandWithChdir = (
-	argv: readonly string[],
-): { argv: readonly string[]; chdirs: readonly string[] } => {
+/** Strips transparent command wrappers like `env`, `exec`, `command`, `timeout`, `nice`, `sudo`. */
+export const unwrapCommand = (argv: readonly string[]): readonly string[] => {
 	let current = argv;
-	const chdirs: string[] = [];
 	while (current.length > 0) {
 		const head = basename(current[0] ?? "");
 		const next = unwrapOneLayer(head, current.slice(1));
 		if (next === undefined) {
-			return { argv: current, chdirs };
+			return current;
 		}
-		if (next.chdir !== undefined && next.chdir.length > 0) {
-			chdirs.push(next.chdir);
-		}
-		current = next.rest;
+		current = next;
 	}
-	return { argv: current, chdirs };
+	return current;
 };
-
-/** Strips transparent command wrappers like `env`, `exec`, `command`, `timeout`, `nice`, `sudo`. */
-export const unwrapCommand = (argv: readonly string[]): readonly string[] =>
-	unwrapCommandWithChdir(argv).argv;
 
 /** Decodes common JS/Python string literal escape sequences for shell parsing. */
 const STRING_ESCAPES: Readonly<Record<string, string>> = { n: "\n", r: "\r", t: "\t" };

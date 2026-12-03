@@ -289,8 +289,6 @@ try {
 	for (const [name, body] of [
 		["existing-danger.sh", "tmux kill-server\n"],
 		["existing-danger.mjs", `${makeSpawnLine("['tmux','kill-server']")}\n`],
-		["shebang-danger", `#!/bin/sh\ntmux kill-server\n`],
-		["shebang-node-danger", `#!/usr/bin/env node\n${makeSpawnLine("['tmux','kill-server']")}\n`],
 		["safe.sh", "echo safe\n"],
 		["safe.mjs", "console.log('safe');\n"],
 		["safe.py", "print('safe')\n"],
@@ -299,15 +297,8 @@ try {
 	] as const) {
 		writeFileSync(join(cwd, name), body);
 	}
-	chmodSync(join(cwd, "shebang-danger"), 0o755);
-	chmodSync(join(cwd, "shebang-node-danger"), 0o755);
 	symlinkSync(join(cwd, "existing-danger.sh"), join(cwd, "link-danger.sh"));
 	symlinkSync(join(cwd, "existing-danger.mjs"), join(cwd, "link-danger.mjs"));
-	mkdirSync(join(cwd, "sub/nested"), { recursive: true });
-	writeFileSync(join(cwd, "sub/cleanup.sh"), "tmux kill-server\n");
-	writeFileSync(join(cwd, "sub/nuke.mjs"), `${makeSpawnLine("['tmux','kill-server']")}\n`);
-	writeFileSync(join(cwd, "sub/nested/deep.sh"), "tmux kill-server\n");
-	writeFileSync(join(cwd, "sub/chain.sh"), 'cd "$(dirname "$0")" && bash nested/deep.sh\n');
 	writeFileSync(join(movedDir, "moved-cleanup.sh"), "tmux kill-server\n");
 	mkdirSync(join(movedDir, "child"));
 	writeFileSync(join(movedDir, "child/child-cleanup.sh"), "tmux kill-server\n");
@@ -318,6 +309,7 @@ try {
 		"tmux list-sessions \\; kill-server",
 		"tmux -u kill-server",
 		"env -u TMUX tmux kill-server",
+		"env --unset TMUX --chdir /tmp tmux kill-server",
 		"sudo -u alice tmux kill-server",
 		"sudo -n -u alice tmux kill-server",
 		"sudo -g staff tmux kill-server",
@@ -327,31 +319,16 @@ try {
 		"tmux -S /private/tmp/tmux-501/default kill-server",
 		"tmux -S /private/tmp/tmux-501/default/ kill-server",
 		"tmux -S /private/tmp/tmux-501/default/. kill-server",
+		"tmux -S /private/tmp/tmux-501/./default kill-server",
+		"tmux -S /private/tmp/tmux-501/sub/../default kill-server",
 		"tmux -L default kill-server",
+		"tmux -L ./default kill-server",
+		"tmux -L .//default kill-server",
+		"tmux -L sub/../default kill-server",
+		"tmux -L .. kill-server",
 		"tmux kill-session -at keep",
 		"tmux kill-session -C -a -t keep",
 		"tmux kill-session -ga -t keep",
-		"./existing-danger.sh",
-		"./existing-danger.mjs",
-		"./shebang-danger",
-		"./shebang-node-danger",
-		". existing-danger.sh",
-		"source existing-danger.sh",
-		"source -- existing-danger.sh",
-		"cd sub && bash cleanup.sh",
-		"cd -P -- sub && ./cleanup.sh",
-		"cd sub && node nuke.mjs",
-		"cd sub && source cleanup.sh",
-		"cd sub && bash < cleanup.sh",
-		"pushd sub >/dev/null && bash cleanup.sh",
-		"(cd sub && bash cleanup.sh)",
-		"(cd sub) && bash existing-danger.sh",
-		"cd sub && cd - >/dev/null && bash existing-danger.sh",
-		"pushd sub >/dev/null && popd >/dev/null && bash existing-danger.sh",
-		"env -C sub bash cleanup.sh",
-		"env --chdir=sub node nuke.mjs",
-		"sudo -D sub bash cleanup.sh",
-		"cd sub && printf 'tmux kill-server\\n' > gen.sh && bash gen.sh",
 		"cat <<'EOF' > cleanup.sh\ntmux kill-server\nEOF\nbash cleanup.sh",
 		"printf 'tmux kill-server\\n' > cleanup2.sh && bash cleanup2.sh",
 		"printf '%s' 'tmux kill-server' > cleanup.sh && bash cleanup.sh",
@@ -630,7 +607,6 @@ try {
 		["tmux set-environment 'AUDIT_VALUE\\;' kill-server", "ran"],
 		["bash scripts/outer.sh", "blocked"],
 		["node scripts/outer.mjs", "blocked"],
-		["bash sub/chain.sh", "blocked"],
 		["pkill -0 tmux", "ran"],
 		["pkill --signal 0 tmux", "ran"],
 		["pkill --signal=0 tmux", "ran"],

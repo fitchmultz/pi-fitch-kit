@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { basename, isAbsolute, resolve } from "node:path";
 import {
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -18,7 +18,6 @@ import {
 	parseShellRunnerArgs,
 	parseTeeArgs,
 	unwrapCommand,
-	unwrapCommandWithChdir,
 } from "./tmux-guard-argv.ts";
 
 type BinaryCmd = shSyntax.BinaryCmd;
@@ -43,11 +42,6 @@ const RESOLVE_CWD_EVENT = "pi-change-working-dir:resolve-execution-cwd";
 
 const SHELL_RUNNERS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 const SCRIPT_RUNNERS = new Set(["bun", "node", "deno", "tsx", "python", "python3", "ruby", "perl"]);
-const DIRECT_SHELL_EXT_RE = /\.(?:sh|bash|zsh|ksh)$/i;
-const DIRECT_SCRIPT_EXT_RE = /\.(?:[cm]?[jt]sx?|py|rb|pl)$/i;
-const SHEBANG_SCRIPT_RE = /\b(?:node|bun|deno|tsx|python3?|ruby|perl)\b/;
-const SHEBANG_SHELL_RE = /\b(?:sh|bash|zsh|dash|ksh)\b/;
-const DIRECTORY_CHANGERS = new Set(["cd", "pushd", "popd"]);
 
 let shRuntime: ShRuntime | undefined;
 
@@ -81,17 +75,12 @@ const loadShRuntime = async (): Promise<ShRuntime> => {
 };
 
 const FAST_TRIGGER_RE =
-	/(?:tmux|pkill|killall|kill-ser|kill-ses|\b(?:bun|node|deno|tsx|python3?|sh|bash|zsh|dash|ksh|ruby|perl|eval|trap|env|exec|xargs|source)\b|(?:^|[;\s&|()])(?:\.\s|\.?\.?\/|~\b))/;
+	/(?:tmux|pkill|killall|kill-ser|kill-ses|\b(?:bun|node|deno|tsx|python3?|sh|bash|zsh|dash|ksh|ruby|perl|eval|trap|env|exec|xargs)\b)/;
 const FALLBACK_DANGER_RE =
 	/(?:tmux[\s\S]*?(?:kill-ser|kill-ses[\s\S]*?-a)|(?:pkill|killall)[\s\S]*?tmux)/;
 
 type SourceReader = { source: string; charIndex: (n: number) => number; runtime: ShRuntime };
-type InspectContext = {
-	cwd: string;
-	scriptPath?: string | undefined;
-	depth: number;
-	inlineFiles: ReadonlyMap<string, string>;
-};
+type InspectContext = { cwd: string; depth: number; inlineFiles: ReadonlyMap<string, string> };
 
 /** Expands `~` or `~/...` and resolves relative paths against `baseDir`. */
 const resolveAgainstDir = (baseDir: string, rawPath: string): string => {
@@ -154,10 +143,6 @@ const isLiteralWord = (word: Word): boolean => {
 	);
 };
 
-/** True when a directory operand has no shell expansions (leading `~` is safe to expand). */
-const isStaticPathWord = (word: Word): boolean =>
-	word.parts.every((part) => isLiteralWordPart(part));
-
 const statementArgv = (stmt: Stmt, reader: SourceReader): string[] =>
 	stmt.cmd?.type === "CallExpr" ? stmt.cmd.args.map((word) => wordText(word, reader)) : [];
 
@@ -217,7 +202,7 @@ const inspectShellRunner = async (
 	const loaded = scriptPath === undefined ? undefined : loadScriptContent(scriptPath, ctx);
 	return loaded === undefined
 		? undefined
-		: await inspectShellCommand(loaded.text, ctx.cwd, ctx.depth + 1, loaded.path);
+		: await inspectShellCommand(loaded.text, ctx.cwd, ctx.depth + 1);
 };
 
 const inspectScriptRunnerCall = async (
@@ -245,58 +230,7 @@ const inspectScriptRunnerCall = async (
 	return undefined;
 };
 
-/** Inspects a sourced shell file (`. file` or `source file`). */
-const inspectSourcedShell = async (
-	args: readonly string[],
-	ctx: InspectContext,
-): Promise<string | undefined> => {
-	if (ctx.depth >= MAX_INSPECT_DEPTH) {
-		return undefined;
-	}
-	const target = args[0] === "--" ? args[1] : args[0];
-	const loaded = target === undefined ? undefined : loadScriptContent(target, ctx);
-	return loaded === undefined
-		? undefined
-		: await inspectShellCommand(loaded.text, ctx.cwd, ctx.depth + 1, loaded.path);
-};
-
-/** Classifies a direct local script by extension or shebang interpreter. */
-const classifyDirectScript = (rawCmd: string, text: string): "script" | "shell" | undefined => {
-	const newline = text.indexOf("\n");
-	const firstLine = newline >= 0 ? text.slice(0, newline) : text;
-	const hasShebang = firstLine.startsWith("#!");
-	if (DIRECT_SCRIPT_EXT_RE.test(rawCmd) || (hasShebang && SHEBANG_SCRIPT_RE.test(firstLine))) {
-		return "script";
-	}
-	if (DIRECT_SHELL_EXT_RE.test(rawCmd) || (hasShebang && SHEBANG_SHELL_RE.test(firstLine))) {
-		return "shell";
-	}
-	return undefined;
-};
-
-/** Inspects a directly executed local script (`./cleanup.sh`, `./nuke.mjs`, `~/bin/clean`). */
-const inspectDirectLocalCommand = async (
-	rawCmd: string,
-	ctx: InspectContext,
-): Promise<string | undefined> => {
-	if (ctx.depth >= MAX_INSPECT_DEPTH || (!rawCmd.includes("/") && !rawCmd.startsWith("~"))) {
-		return undefined;
-	}
-	const loaded = loadScriptContent(rawCmd, ctx);
-	if (loaded === undefined || loaded.text.includes("\0")) {
-		return undefined;
-	}
-	const kind = classifyDirectScript(rawCmd, loaded.text);
-	if (kind === "script") {
-		return await inspectScriptSource(loaded.text, rawCmd, ctx.cwd, ctx.depth);
-	}
-	return kind === "shell"
-		? await inspectShellCommand(loaded.text, ctx.cwd, ctx.depth + 1, loaded.path)
-		: undefined;
-};
-
 const inspectNestedShell = async (
-	rawCmd: string,
 	cmd: string,
 	args: readonly string[],
 	ctx: InspectContext,
@@ -310,33 +244,23 @@ const inspectNestedShell = async (
 	if (cmd === "eval" && args.length > 0) {
 		return await inspectShellCommand(args.join(" "), ctx.cwd, ctx.depth + 1);
 	}
-	if ((rawCmd === "." || cmd === "source") && args.length > 0) {
-		return await inspectSourcedShell(args, ctx);
-	}
 	if (SHELL_RUNNERS.has(cmd)) {
 		return await inspectShellRunner(args, ctx);
 	}
-	return await inspectDirectLocalCommand(rawCmd, ctx);
+	return undefined;
 };
 
-/** Inspects a single parsed shell CallExpr, applying wrapper chdirs (`env -C`, `sudo -D`). */
+/** Inspects a single parsed shell CallExpr. */
 const inspectCall = async (
 	call: CallExpr,
 	reader: SourceReader,
-	baseCtx: InspectContext,
+	ctx: InspectContext,
 ): Promise<string | undefined> => {
-	const { argv: unwrapped, chdirs } = unwrapCommandWithChdir(
-		call.args.map((word) => wordText(word, reader)),
-	);
+	const unwrapped = unwrapCommand(call.args.map((word) => wordText(word, reader)));
 	const rawCmd = unwrapped[0];
 	if (rawCmd === undefined) {
 		return undefined;
 	}
-	let effectiveCwd = baseCtx.cwd;
-	for (const chdir of chdirs) {
-		effectiveCwd = resolveAgainstDir(effectiveCwd, chdir);
-	}
-	const ctx = effectiveCwd === baseCtx.cwd ? baseCtx : { ...baseCtx, cwd: effectiveCwd };
 	const cmd = basename(rawCmd);
 	const args = unwrapped.slice(1);
 	const argsStart = call.args.length - args.length;
@@ -353,7 +277,7 @@ const inspectCall = async (
 	if (SCRIPT_RUNNERS.has(cmd)) {
 		return await inspectScriptRunnerCall(cmd, args, ctx);
 	}
-	return await inspectNestedShell(rawCmd, cmd, args, ctx);
+	return await inspectNestedShell(cmd, args, ctx);
 };
 
 /** Resolves the unwrapped runner command only when it reads its program from stdin (no `-c`/`-e`/file operand). */
@@ -451,6 +375,27 @@ const recordTeeInlineFiles = (
 	}
 };
 
+/** Collects files created in-command via redirects or `tee` pipelines so later runners inspect them. */
+const collectInlineFiles = (
+	stmts: readonly Stmt[],
+	pipes: readonly BinaryCmd[],
+	reader: SourceReader,
+	cwd: string,
+): Map<string, string> => {
+	const files = new Map<string, string>();
+	for (const stmt of stmts) {
+		const redir = extractRedirectTarget(stmt, reader);
+		const body = redir === undefined ? undefined : extractProducedBody(stmt, reader);
+		if (redir !== undefined && body !== undefined) {
+			recordInlineFile(files, resolveAgainstDir(cwd, redir.target), body, redir.append);
+		}
+	}
+	for (const pipe of pipes) {
+		recordTeeInlineFiles(files, pipe, reader, cwd);
+	}
+	return files;
+};
+
 const inspectRunnerBody = async (
 	cmdName: string,
 	body: string,
@@ -461,7 +406,7 @@ const inspectRunnerBody = async (
 		return await inspectScriptSource(body, `${cmdName} ${label}`, ctx.cwd, ctx.depth);
 	}
 	if (SHELL_RUNNERS.has(cmdName) && ctx.depth < MAX_INSPECT_DEPTH) {
-		return await inspectShellCommand(body, ctx.cwd, ctx.depth + 1, ctx.scriptPath);
+		return await inspectShellCommand(body, ctx.cwd, ctx.depth + 1);
 	}
 	return undefined;
 };
@@ -470,7 +415,7 @@ const resolveRedirInput = (
 	redir: Stmt["redirs"][number],
 	reader: SourceReader,
 	ctx: InspectContext,
-): { body: string; label: string; scriptPath?: string | undefined } | undefined => {
+): { body: string; label: string } | undefined => {
 	const {
 		sh: { RedirOperator },
 		readRedirOps,
@@ -484,9 +429,7 @@ const resolveRedirInput = (
 	if (readRedirOps.has(redir.op) && redir.word !== null) {
 		const target = wordText(redir.word, reader);
 		const loaded = loadScriptContent(target, ctx);
-		return loaded === undefined
-			? undefined
-			: { body: loaded.text, label: `script ${loaded.path}`, scriptPath: loaded.path };
+		return loaded === undefined ? undefined : { body: loaded.text, label: `script ${loaded.path}` };
 	}
 	return undefined;
 };
@@ -506,12 +449,7 @@ const inspectStatementInputs = async (
 		if (input === undefined) {
 			continue;
 		}
-		const hit = await inspectRunnerBody(
-			cmdName,
-			input.body,
-			input.label,
-			input.scriptPath === undefined ? ctx : { ...ctx, scriptPath: input.scriptPath },
-		);
+		const hit = await inspectRunnerBody(cmdName, input.body, input.label, ctx);
 		if (hit !== undefined) {
 			return hit;
 		}
@@ -556,167 +494,27 @@ const inspectPipeline = async (
 	return undefined;
 };
 
-/** Tracks current shell directory and `pushd`/`popd`/`cd -` history during an AST walk. */
-type DirState = {
-	readonly cwd: string;
-	readonly oldPwd: string | undefined;
-	readonly stack: readonly string[];
-	readonly scriptPath: string | undefined;
-};
-
-const applyPopd = (state: DirState): DirState => {
-	const popped = state.stack.at(-1);
-	return popped === undefined
-		? state
-		: { ...state, cwd: popped, oldPwd: state.cwd, stack: state.stack.slice(0, -1) };
-};
-
-/** Extracts the target word of `cd` / `pushd`, skipping flags like `-L`, `-P`, `-e`, `--`. */
-const findDirOperand = (words: readonly Word[], reader: SourceReader): Word | undefined => {
-	for (let index = 0; index < words.length; index += 1) {
-		const word = words[index];
-		if (word === undefined) {
-			continue;
-		}
-		const text = wordText(word, reader);
-		if (text === "--") {
-			return words[index + 1];
-		}
-		if (text.startsWith("-") && text !== "-") {
-			continue;
-		}
-		return word;
-	}
-	return undefined;
-};
-
-/** Resolves `$(dirname "$0")` or `$(dirname "${BASH_SOURCE[0]}")` prefixes when `scriptPath` is known. */
-const SCRIPT_DIR_PREFIX_RE =
-	/^\$\(\s*dirname\s+(?:--\s+)?(?:"?(?:\$0|\$\{0\}|\$BASH_SOURCE|\$\{BASH_SOURCE(?:\[0\])?\})"?)\s*\)(?:\/(.*))?$/;
-
-const resolveScriptRelativeDir = (
-	raw: string,
-	scriptPath: string | undefined,
-): string | undefined => {
-	if (scriptPath === undefined) {
-		return undefined;
-	}
-	const match = SCRIPT_DIR_PREFIX_RE.exec(raw);
-	if (match === null) {
-		return undefined;
-	}
-	const base = dirname(scriptPath);
-	const suffix = match[1];
-	return suffix === undefined || suffix.length === 0 ? base : resolve(base, suffix);
-};
-
-const resolveDirTarget = (
-	cmd: string,
-	targetWord: Word | undefined,
-	reader: SourceReader,
-	state: DirState,
-): string | undefined => {
-	if (targetWord === undefined) {
-		return cmd === "cd" ? homedir() : undefined;
-	}
-	const raw = wordText(targetWord, reader);
-	const scriptRel = resolveScriptRelativeDir(raw, state.scriptPath);
-	if (scriptRel !== undefined) {
-		return scriptRel;
-	}
-	if (!isStaticPathWord(targetWord)) {
-		return undefined;
-	}
-	return raw === "-" ? state.oldPwd : resolveAgainstDir(state.cwd, raw);
-};
-
-/** Returns the updated `DirState` after `cd`, `pushd`, or `popd` when statically resolvable. */
-const nextDirStateForCall = (call: CallExpr, reader: SourceReader, state: DirState): DirState => {
-	const unwrapped = unwrapCommand(call.args.map((word) => wordText(word, reader)));
-	const cmd = unwrapped[0];
-	if (cmd === undefined || !DIRECTORY_CHANGERS.has(cmd)) {
-		return state;
-	}
-	if (cmd === "popd") {
-		return applyPopd(state);
-	}
-	const restWords = call.args.slice(call.args.length - (unwrapped.length - 1));
-	const nextCwd = resolveDirTarget(cmd, findDirOperand(restWords, reader), reader, state);
-	if (nextCwd === undefined) {
-		return state;
-	}
-	const stack = cmd === "pushd" ? [...state.stack, state.cwd] : state.stack;
-	return { ...state, cwd: nextCwd, oldPwd: state.cwd, stack };
-};
-
-const isPipeCmd = (node: Node, runtime: ShRuntime): node is BinaryCmd =>
-	node.type === "BinaryCmd" &&
-	(node.op === runtime.sh.BinCmdOperator.Pipe || node.op === runtime.sh.BinCmdOperator.PipeAll);
-
-/** True when entering `node` spawns a child subshell whose `cd` cannot mutate the parent shell. */
-const entersIsolatedSubshell = (node: Node, parent: Node | null, runtime: ShRuntime): boolean =>
-	node.type === "Subshell" ||
-	node.type === "CmdSubst" ||
-	node.type === "ProcSubst" ||
-	(parent !== null && isPipeCmd(parent, runtime));
-
-type CollectedTargets = {
-	calls: Array<{ call: CallExpr; cwd: string }>;
-	stmts: Array<{ stmt: Stmt; cwd: string }>;
-	pipes: Array<{ pipe: BinaryCmd; cwd: string }>;
-	inlineFiles: Map<string, string>;
-};
-
-/** Walks the AST in execution order, tracking `cd`/`pushd`/`popd` and subshell boundaries. */
 const collectAstTargets = (
 	ast: Node,
-	reader: SourceReader,
-	initialCwd: string,
-	scriptPath: string | undefined,
-): CollectedTargets => {
-	const calls: Array<{ call: CallExpr; cwd: string }> = [];
-	const stmts: Array<{ stmt: Stmt; cwd: string }> = [];
-	const pipes: Array<{ pipe: BinaryCmd; cwd: string }> = [];
-	const inlineFiles = new Map<string, string>();
-	let dirState: DirState = { cwd: initialCwd, oldPwd: undefined, stack: [], scriptPath };
-	const savedDirs = new Map<Node, DirState>();
-
-	reader.runtime.sh.walk(ast, {
-		enter: (node, parent) => {
-			if (entersIsolatedSubshell(node, parent, reader.runtime)) {
-				savedDirs.set(node, dirState);
-			}
-			if (node.type === "Stmt" && node.redirs.length > 0) {
-				stmts.push({ stmt: node, cwd: dirState.cwd });
-				const redir = extractRedirectTarget(node, reader);
-				const body = redir === undefined ? undefined : extractProducedBody(node, reader);
-				if (redir !== undefined && body !== undefined) {
-					recordInlineFile(
-						inlineFiles,
-						resolveAgainstDir(dirState.cwd, redir.target),
-						body,
-						redir.append,
-					);
-				}
-			} else if (isPipeCmd(node, reader.runtime)) {
-				pipes.push({ pipe: node, cwd: dirState.cwd });
-				recordTeeInlineFiles(inlineFiles, node, reader, dirState.cwd);
-			} else if (node.type === "CallExpr") {
-				calls.push({ call: node, cwd: dirState.cwd });
-			}
-		},
-		exit: (node) => {
-			if (node.type === "CallExpr") {
-				dirState = nextDirStateForCall(node, reader, dirState);
-			}
-			const saved = savedDirs.get(node);
-			if (saved !== undefined) {
-				dirState = saved;
-				savedDirs.delete(node);
-			}
-		},
+	runtime: ShRuntime,
+): { calls: CallExpr[]; stmts: Stmt[]; pipes: BinaryCmd[] } => {
+	const { BinCmdOperator, walk } = runtime.sh;
+	const calls: CallExpr[] = [];
+	const stmts: Stmt[] = [];
+	const pipes: BinaryCmd[] = [];
+	walk(ast, (node) => {
+		if (node.type === "CallExpr") {
+			calls.push(node);
+		} else if (node.type === "Stmt" && node.redirs.length > 0) {
+			stmts.push(node);
+		} else if (
+			node.type === "BinaryCmd" &&
+			(node.op === BinCmdOperator.Pipe || node.op === BinCmdOperator.PipeAll)
+		) {
+			pipes.push(node);
+		}
 	});
-	return { calls, stmts, pipes, inlineFiles };
+	return { calls, stmts, pipes };
 };
 
 const inspectParsedAst = async (
@@ -724,33 +522,27 @@ const inspectParsedAst = async (
 	reader: SourceReader,
 	cwd: string,
 	depth: number,
-	scriptPath: string | undefined,
 ): Promise<string | undefined> => {
-	const { calls, stmts, pipes, inlineFiles } = collectAstTargets(ast, reader, cwd, scriptPath);
-	for (const { call, cwd: callCwd } of calls) {
-		const hit = await inspectCall(call, reader, { cwd: callCwd, scriptPath, depth, inlineFiles });
+	const { calls, stmts, pipes } = collectAstTargets(ast, reader.runtime);
+	const ctx: InspectContext = {
+		cwd,
+		depth,
+		inlineFiles: collectInlineFiles(stmts, pipes, reader, cwd),
+	};
+	for (const call of calls) {
+		const hit = await inspectCall(call, reader, ctx);
 		if (hit !== undefined) {
 			return hit;
 		}
 	}
-	for (const { stmt, cwd: stmtCwd } of stmts) {
-		const hit = await inspectStatementInputs(stmt, reader, {
-			cwd: stmtCwd,
-			scriptPath,
-			depth,
-			inlineFiles,
-		});
+	for (const stmt of stmts) {
+		const hit = await inspectStatementInputs(stmt, reader, ctx);
 		if (hit !== undefined) {
 			return hit;
 		}
 	}
-	for (const { pipe, cwd: pipeCwd } of pipes) {
-		const hit = await inspectPipeline(pipe, reader, {
-			cwd: pipeCwd,
-			scriptPath,
-			depth,
-			inlineFiles,
-		});
+	for (const pipe of pipes) {
+		const hit = await inspectPipeline(pipe, reader, ctx);
 		if (hit !== undefined) {
 			return hit;
 		}
@@ -763,7 +555,6 @@ export const inspectShellCommand = async (
 	command: string,
 	cwd: string,
 	depth = 0,
-	scriptPath?: string,
 ): Promise<string | undefined> => {
 	if (!FAST_TRIGGER_RE.test(command)) {
 		return undefined;
@@ -784,7 +575,7 @@ export const inspectShellCommand = async (
 		charIndex: runtime.sh.createSourceIndex(command),
 		runtime,
 	};
-	return await inspectParsedAst(ast, reader, cwd, depth, scriptPath);
+	return await inspectParsedAst(ast, reader, cwd, depth);
 };
 
 /** Resolves the active shell execution directory, honoring `pi-change-working-dir` when loaded. */
@@ -830,8 +621,8 @@ const shellCall = (
 /**
  * Refuses shell tool calls that kill an unisolated tmux server (`tmux kill-server`,
  * `tmux kill-session -a`, `pkill tmux`, `killall tmux`), including inside `sh -c`, `eval`,
- * `trap`, `source`/`.`, inline scripts, heredocs, and local script files executed directly
- * or by `bun`/`node`/`python` across `change_dir`, `background_command(cwd)`, and `cd`.
+ * `trap`, inline scripts, heredocs, and local script files executed by `bun`/`node`/`python`
+ * across `pi-change-working-dir` and `background_command(cwd)`.
  *
  * Explicit non-default socket isolation (`-L <unique-name>` or `-S <temp-socket-path>`) passes.
  * `TMUX_TMPDIR` alone is intentionally NOT treated as safe because `TMUX` overrides it and
