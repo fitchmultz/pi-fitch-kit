@@ -13,6 +13,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { soleExtension, toolContextFrom } from "./test-harness.ts";
 import { checkVideoBudget, injectVideo, resolveVideoRoute } from "../extensions/watch-video.ts";
+import {
+	collectContextVideos,
+	injectToolResultVideos,
+	MAX_VIDEO_CACHE_BYTES,
+	VideoContextCache,
+} from "../extensions/watch-video-context.ts";
 
 const google = "https://generativelanguage.googleapis.com/v1beta";
 const vertex = "https://{location}-aiplatform.googleapis.com";
@@ -123,12 +129,24 @@ await test("watch_video records completed provider usage but skips error and abo
 		records.push(record);
 	};
 
-	const model = {
+	const fallbackModel = {
 		id: "google/gemini-4-neon",
 		provider: "openrouter",
 		api: "openai-completions",
 		baseUrl: openRouter,
 		name: "Gemini 4 Neon",
+		input: ["text", "image"],
+		reasoning: false,
+		contextWindow: 128_000,
+		maxTokens: 4096,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	} satisfies Model<"openai-completions">;
+	const activeNonVideoModel = {
+		id: "anthropic/claude-sonnet-4-6",
+		provider: "openrouter",
+		api: "openai-completions",
+		baseUrl: openRouter,
+		name: "Claude Sonnet 4.6",
 		input: ["text", "image"],
 		reasoning: false,
 		contextWindow: 128_000,
@@ -147,14 +165,15 @@ await test("watch_video records completed provider usage but skips error and abo
 		const message = {
 			...fauxAssistantMessage("Video answer", { stopReason }),
 			provider: "openrouter",
-			model: model.id,
+			model: fallbackModel.id,
 			responseModel: "google/gemini-4-neon-actual",
 			usage,
 		};
 		const ctx = toolContextFrom({
 			cwd,
-			model,
+			model: activeNonVideoModel,
 			modelRegistry: {
+				getAvailable: () => [fallbackModel],
 				streamSimple: (
 					_model: unknown,
 					_context: unknown,
@@ -163,7 +182,7 @@ await test("watch_video records completed provider usage but skips error and abo
 					result: async () => {
 						await options?.onPayload?.(
 							{ messages: [{ role: "user", content: [{ type: "text", text: "question" }] }] },
-							model,
+							fallbackModel,
 						);
 						return message;
 					},
@@ -271,4 +290,381 @@ await test("OpenRouter uses its configured request ceiling instead of the 10 MB 
 			maxRequestBytes,
 		);
 	}
+});
+
+await test("injectToolResultVideos attaches videos across all six provider wire formats and admits newest clips within budget", () => {
+	const bytes = Buffer.from("000000186674797069736f6d0000020069736f6d6d703431", "hex");
+	const b64 = bytes.toString("base64");
+	const video = { bytes, format: "mp4" as const, mimeType: "video/mp4" };
+	const prepared = [{ toolCallId: "call_1|item_1", ordinal: 0, video }];
+
+	// 1. Google Interactions: function_result.result content array
+	const interactionsOut = injectToolResultVideos(
+		{
+			model: "gemini-4-neon",
+			input: [
+				{ type: "function_result", call_id: "call_1", name: "watch_video", result: "Attached" },
+			],
+		},
+		{ wire: "interactions", maxRequestBytes: 1_000_000, formats: ["mp4"] },
+		"google/gemini-4-neon",
+		prepared,
+	);
+	assert.deepEqual(interactionsOut, {
+		model: "gemini-4-neon",
+		input: [
+			{
+				type: "function_result",
+				call_id: "call_1",
+				name: "watch_video",
+				result: [
+					{ type: "text", text: "Attached" },
+					{ type: "video", mime_type: "video/mp4", data: b64 },
+				],
+			},
+		],
+	});
+
+	// 2a. Google GenerateContent (Gemini 3/4): functionResponse.parts
+	const gen4Out = injectToolResultVideos(
+		{
+			contents: [
+				{
+					role: "user",
+					parts: [
+						{ functionResponse: { id: "call_1", name: "watch_video", response: { output: "ok" } } },
+					],
+				},
+			],
+		},
+		{ wire: "generate-content", maxRequestBytes: 1_000_000, formats: ["mp4"] },
+		"google/gemini-4-carbon",
+		prepared,
+	);
+	assert.deepEqual(gen4Out, {
+		contents: [
+			{
+				role: "user",
+				parts: [
+					{
+						functionResponse: {
+							id: "call_1",
+							name: "watch_video",
+							response: { output: "ok" },
+							parts: [{ inlineData: { mimeType: "video/mp4", data: b64 } }],
+						},
+					},
+				],
+			},
+		],
+	});
+
+	// 2b. Google GenerateContent (Gemini 2.5): synthetic user turn with inlineData
+	const gen25Out = injectToolResultVideos(
+		{
+			contents: [
+				{
+					role: "user",
+					parts: [
+						{ functionResponse: { id: "call_1", name: "watch_video", response: { output: "ok" } } },
+					],
+				},
+			],
+		},
+		{ wire: "generate-content", maxRequestBytes: 1_000_000, formats: ["mp4"] },
+		"gemini-2.5-flash",
+		prepared,
+	);
+	assert.ok(gen25Out !== undefined && Array.isArray(gen25Out.contents));
+	assert.equal(gen25Out.contents.length, 2);
+
+	// 3. Bedrock Converse: toolResult.content[].video
+	const converseOut = injectToolResultVideos(
+		{
+			messages: [
+				{
+					role: "user",
+					content: [{ toolResult: { toolUseId: "call_1", content: [{ text: "Attached" }] } }],
+				},
+			],
+		},
+		{ wire: "converse", maxRequestBytes: 1_000_000, formats: ["mp4"] },
+		"amazon.nova-pro-v1:0",
+		prepared,
+	);
+	assert.deepEqual(converseOut, {
+		messages: [
+			{
+				role: "user",
+				content: [
+					{
+						toolResult: {
+							toolUseId: "call_1",
+							content: [{ text: "Attached" }, { video: { format: "mp4", source: { bytes } } }],
+						},
+					},
+				],
+			},
+		],
+	});
+
+	// 4. OpenAI Responses: synthetic user message after function_call_output
+	const responsesOut = injectToolResultVideos(
+		{
+			input: [{ type: "function_call_output", call_id: "call_1", output: "Attached" }],
+		},
+		{ wire: "responses", maxRequestBytes: 1_000_000, formats: ["mp4"] },
+		"google/gemini-4-neon",
+		prepared,
+	);
+	assert.deepEqual(responsesOut, {
+		input: [
+			{ type: "function_call_output", call_id: "call_1", output: "Attached" },
+			{
+				role: "user",
+				content: [
+					{ type: "input_text", text: "Attached video from watch_video:" },
+					{ type: "input_video", video_url: `data:video/mp4;base64,${b64}` },
+				],
+			},
+		],
+	});
+
+	// 5. MiniMax Anthropic-compatible: tool_result.content[].video
+	const minimaxOut = injectToolResultVideos(
+		{
+			messages: [
+				{
+					role: "user",
+					content: [{ type: "tool_result", tool_use_id: "call_1", content: "Attached" }],
+				},
+			],
+		},
+		{ wire: "minimax", maxRequestBytes: 1_000_000, formats: ["mp4"] },
+		"MiniMax-M3",
+		prepared,
+	);
+	assert.deepEqual(minimaxOut, {
+		messages: [
+			{
+				role: "user",
+				content: [
+					{ type: "tool_result", tool_use_id: "call_1", content: "Attached" },
+					{ type: "video", source: { type: "base64", media_type: "video/mp4", data: b64 } },
+				],
+			},
+		],
+	});
+
+	// 6. Newest-first budget admission drops older clips when cumulative encoded size exceeds maxRequestBytes
+	const twoClips = [
+		{ toolCallId: "call_old", ordinal: 0, video },
+		{ toolCallId: "call_new", ordinal: 1, video },
+	];
+	const tightOut = injectToolResultVideos(
+		{
+			input: [
+				{ type: "function_result", call_id: "call_old", name: "watch_video", result: "Old" },
+				{ type: "function_result", call_id: "call_new", name: "watch_video", result: "New" },
+			],
+		},
+		{ wire: "interactions", maxRequestBytes: 500, formats: ["mp4"] },
+		"google/gemini-4-neon",
+		twoClips,
+	);
+	const tightInput: unknown = tightOut?.input;
+	assert.ok(Array.isArray(tightInput) && tightInput.length === 2);
+	const firstTight: unknown = tightInput[0];
+	const secondTight: unknown = tightInput[1];
+	assert.ok(
+		typeof firstTight === "object" &&
+			firstTight !== null &&
+			JSON.stringify(firstTight).includes("Video attachment omitted"),
+	);
+	assert.ok(
+		typeof secondTight === "object" &&
+			secondTight !== null &&
+			"result" in secondTight &&
+			Array.isArray(Reflect.get(secondTight, "result")),
+	);
+
+	// 6b. When even the newest clip exceeds remaining request budget, injectToolResultVideos
+	// returns an updated payload with an explicit omission notice instead of returning undefined.
+	const noneFitOut = injectToolResultVideos(
+		{
+			messages: [
+				{ role: "tool", tool_call_id: "call_1", content: "Attached video clip.mp4" },
+				{ role: "user", content: "x".repeat(900) },
+			],
+		},
+		{ wire: "completions", maxRequestBytes: 950, formats: ["mp4"] },
+		"google/gemini-4-neon",
+		prepared,
+	);
+	assert.ok(
+		noneFitOut !== undefined,
+		"must not silently return undefined when newest clip is omitted",
+	);
+	assert.match(JSON.stringify(noneFitOut), /Video attachment omitted/u);
+
+	// 7. LRU cache validates byte length and clears cleanly
+	assert.equal(MAX_VIDEO_CACHE_BYTES, 256_000_000);
+	const cache = new VideoContextCache();
+	cache.set("/tmp/clip.mp4", video);
+	assert.equal(cache.get("/tmp/clip.mp4", bytes.length)?.mimeType, "video/mp4");
+	assert.equal(cache.get("/tmp/clip.mp4", bytes.length + 1), undefined);
+	cache.clear();
+	assert.equal(cache.get("/tmp/clip.mp4", bytes.length), undefined);
+});
+
+await test("native execute rejects upfront on full context, context rewrites missing/unsupported clips, and delegated fallback advances past route-capability rejections", async (t) => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-omission-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	const mp4Path = join(cwd, "clip.mp4");
+	await writeFile(mp4Path, Buffer.from("000000186674797069736f6dfbffffff69736f6d6d703431", "hex"));
+	// ISO BMFF 3GP container (ftyp3gp4) — OpenRouter Gemini rejects .3gp while MiniMax M3 accepts it.
+	const threeGpBytes = Buffer.from("0000001466747970336770340000020069736f6d", "hex");
+	const threeGpPath = join(cwd, "clip.3gp");
+	await writeFile(threeGpPath, threeGpBytes);
+
+	const loaded = await discoverAndLoadExtensions(
+		[fileURLToPath(new URL("../extensions/watch-video.ts", import.meta.url))],
+		cwd,
+		cwd,
+	);
+	assert.deepEqual(loaded.errors, []);
+	const tool = soleExtension(loaded).tools.get("watch_video")?.definition;
+	assert.ok(tool);
+	const fallbackUsage: UsageRecord[] = [];
+	loaded.runtime.appendUsage = (record) => {
+		fallbackUsage.push(record);
+	};
+
+	// A. Native execute rejects upfront when existing session context + clip exceeds route.maxRequestBytes
+	const nativeOpenRouter = {
+		id: "google/gemini-4-neon",
+		provider: "openrouter",
+		api: "openai-completions",
+		baseUrl: openRouter,
+		name: "Gemini 4 Neon",
+		input: ["text", "image"],
+		reasoning: false,
+		contextWindow: 128_000,
+		maxTokens: 4096,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	} satisfies Model<"openai-completions">;
+	const fullCtx = {
+		...toolContextFrom({ cwd, model: nativeOpenRouter }),
+		sessionManager: {
+			...toolContextFrom({ cwd, model: nativeOpenRouter }).sessionManager,
+			buildSessionContext: () => ({
+				messages: [{ role: "user", content: "x".repeat(9_999_900), timestamp: 1 }],
+				thinkingLevel: "off",
+				model: null,
+			}),
+		},
+	};
+	await assert.rejects(
+		tool.execute("call-full", { path: mp4Path }, undefined, undefined, fullCtx),
+		/can fit at most 0 file bytes inline/u,
+	);
+
+	// B. collectContextVideos rewrites toolResult when format is unsupported or file cannot reload
+	const threeGpToolResult = {
+		role: "toolResult" as const,
+		toolCallId: "call-3gp",
+		toolName: "watch_video",
+		content: [{ type: "text" as const, text: "Attached video clip.3gp" }],
+		details: {
+			mode: "native",
+			path: threeGpPath,
+			format: "3gp",
+			mimeType: "video/3gpp",
+			bytes: threeGpBytes.length,
+			model: "minimax/MiniMax-M3",
+		},
+		isError: false,
+		timestamp: 1,
+	};
+	const unsupportedCollected = await collectContextVideos(
+		[threeGpToolResult],
+		"watch_video",
+		(fmt): fmt is "mp4" | "3gp" => fmt === "mp4" || fmt === "3gp",
+		{ wire: "completions", maxRequestBytes: 10_000_000, formats: ["mp4"] },
+		async () => undefined,
+	);
+	assert.equal(unsupportedCollected.videos.length, 0);
+	assert.match(JSON.stringify(unsupportedCollected.messages), /does not accept \.3gp inline/u);
+
+	const missingCollected = await collectContextVideos(
+		[threeGpToolResult],
+		"watch_video",
+		(fmt): fmt is "mp4" | "3gp" => fmt === "mp4" || fmt === "3gp",
+		{ wire: "minimax", maxRequestBytes: 64_000_000, formats: ["mp4", "3gp"] },
+		async () => undefined,
+	);
+	assert.equal(missingCollected.videos.length, 0);
+	assert.match(JSON.stringify(missingCollected.messages), /could not be reloaded from disk/u);
+
+	// C. Delegated fallback advances past a candidate that rejects .3gp (OpenRouter) and succeeds on Gemini API
+	const activeNonVideo = {
+		id: "anthropic/claude-sonnet-4-6",
+		provider: "openrouter",
+		api: "openai-completions",
+		baseUrl: openRouter,
+		name: "Claude Sonnet 4.6",
+		input: ["text", "image"],
+		reasoning: false,
+		contextWindow: 128_000,
+		maxTokens: 4096,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	} satisfies Model<"openai-completions">;
+	const googleCandidate = {
+		id: "gemini-3-flash-preview",
+		provider: "google",
+		api: "google-generative-ai",
+		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+		name: "Gemini 3 Flash Preview",
+		input: ["text", "image"],
+		reasoning: false,
+		contextWindow: 128_000,
+		maxTokens: 4096,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	} satisfies Model<"google-generative-ai">;
+	const delegatedCtx = toolContextFrom({
+		cwd,
+		model: activeNonVideo,
+		modelRegistry: {
+			getAvailable: () => [nativeOpenRouter, googleCandidate],
+			streamSimple: (
+				chosen: Model<never>,
+				_context: unknown,
+				options: Parameters<ModelRegistry["streamSimple"]>[2],
+			) => ({
+				result: async () => {
+					assert.equal(chosen.id, "gemini-3-flash-preview");
+					await options?.onPayload?.(
+						{ contents: [{ role: "user", parts: [{ text: "question" }] }] },
+						chosen,
+					);
+					return {
+						...fauxAssistantMessage("3GP analyzed via Gemini API fallback"),
+						provider: "google",
+						model: "gemini-3-flash-preview",
+					};
+				},
+			}),
+		},
+	});
+	const threeGpAnswer = await tool.execute(
+		"call-fallback",
+		{ path: threeGpPath },
+		undefined,
+		undefined,
+		delegatedCtx,
+	);
+	assert.deepEqual(threeGpAnswer.content, [
+		{ type: "text", text: "3GP analyzed via Gemini API fallback" },
+	]);
+	assert.equal(fallbackUsage.length, 1);
 });
