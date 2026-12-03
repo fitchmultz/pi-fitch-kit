@@ -21,16 +21,8 @@ const SHELL_STRING_FNS = new Set(["exec", "execSync", "system", "popen"]);
 const INVALID_SOCKET_NAMES = new Set(["", ".", "..", "default"]);
 
 /** True when a socket name or path explicitly targets an isolated, non-default tmux server. */
-export const isIsolatedSocket = (flag: "L" | "S", value: string, cwd = "/"): boolean => {
-	const trimmed = value.trim();
-	if (trimmed.length === 0) {
-		return false;
-	}
-	if (flag === "S") {
-		const resolved = posix.resolve(cwd, trimmed);
-		return resolved !== "/" && !resolved.endsWith("/default");
-	}
-	const normalized = posix.normalize(trimmed).replace(/\/+$/, "");
+export const isIsolatedSocket = (_flag: "L" | "S", value: string): boolean => {
+	const normalized = posix.normalize(value.trim()).replace(/\/+$/, "");
 	return (
 		!INVALID_SOCKET_NAMES.has(normalized) &&
 		!normalized.endsWith("/..") &&
@@ -43,7 +35,6 @@ const consumeTmuxClientOption = (
 	args: readonly string[],
 	index: number,
 	isLiteral: (index: number) => boolean,
-	cwd: string,
 ): { next: number; socket?: { flag: "L" | "S"; isolated: boolean } } => {
 	const flagIndex = arg.slice(1).search(TMUX_VALUE_FLAG_RE) + 1;
 	if (flagIndex === 0) {
@@ -58,7 +49,7 @@ const consumeTmuxClientOption = (
 		return { next };
 	}
 	const value = attached ? inlineValue : (args[valueIndex] ?? "");
-	const isolated = isLiteral(index) && isLiteral(valueIndex) && isIsolatedSocket(flag, value, cwd);
+	const isolated = isLiteral(index) && isLiteral(valueIndex) && isIsolatedSocket(flag, value);
 	return { next, socket: { flag, isolated } };
 };
 
@@ -66,7 +57,6 @@ const consumeTmuxClientOption = (
 const parseTmuxClientFlags = (
 	args: readonly string[],
 	isLiteral: (index: number) => boolean,
-	cwd: string,
 ): { isolated: boolean; cmdIndex: number } => {
 	const socketIsolation: { L: boolean; S?: boolean } = { L: false };
 	let index = 0;
@@ -79,7 +69,7 @@ const parseTmuxClientFlags = (
 			index += 1;
 			break;
 		}
-		const { next, socket } = consumeTmuxClientOption(arg, args, index, isLiteral, cwd);
+		const { next, socket } = consumeTmuxClientOption(arg, args, index, isLiteral);
 		if (socket !== undefined) {
 			socketIsolation[socket.flag] = socket.isolated;
 		}
@@ -141,9 +131,8 @@ const splitTmuxCommands = (args: readonly string[]): string[][] => {
 export const inspectTmuxArgs = (
 	args: readonly string[],
 	isLiteral: (index: number) => boolean = () => true,
-	cwd = "/",
 ): string | undefined => {
-	const { isolated, cmdIndex } = parseTmuxClientFlags(args, isLiteral, cwd);
+	const { isolated, cmdIndex } = parseTmuxClientFlags(args, isLiteral);
 	if (isolated) {
 		return undefined;
 	}
@@ -336,17 +325,13 @@ const parseCallTokens = (rawArgs: string): { strings: string[]; argv: string[] }
 	return { strings, argv };
 };
 
-const inspectArgvTokens = (
-	tokens: readonly string[],
-	label: string,
-	cwd: string,
-): string | undefined => {
+const inspectArgvTokens = (tokens: readonly string[], label: string): string | undefined => {
 	for (let index = 0; index < tokens.length; index += 1) {
 		const token = tokens[index];
 		if (token === undefined || basename(token.replace(/^\\+/, "")) !== "tmux") {
 			continue;
 		}
-		const hit = inspectTmuxArgs(tokens.slice(index + 1), () => true, cwd);
+		const hit = inspectTmuxArgs(tokens.slice(index + 1));
 		if (hit !== undefined) {
 			return hit.replace("Blocked: ", `Blocked in ${label}: `);
 		}
@@ -358,7 +343,6 @@ const inspectSpawnMatch = async (
 	match: RegExpExecArray,
 	label: string,
 	inspectShell: (cmd: string) => Promise<string | undefined>,
-	cwd: string,
 ): Promise<string | undefined> => {
 	const templateShell = match[3];
 	if (templateShell !== undefined) {
@@ -376,7 +360,7 @@ const inspectSpawnMatch = async (
 			return hit.replace("Blocked: ", `Blocked in ${label}: `);
 		}
 	}
-	return inspectArgvTokens(argv, label, cwd);
+	return inspectArgvTokens(argv, label);
 };
 
 /**
@@ -388,13 +372,12 @@ export const inspectScriptSourceWithShell = async (
 	source: string,
 	label: string,
 	inspectShell: (cmd: string) => Promise<string | undefined>,
-	cwd = "/",
 ): Promise<string | undefined> => {
 	if (!source.includes("tmux") || (!source.includes("kill-ser") && !source.includes("kill-ses"))) {
 		return undefined;
 	}
 	for (const match of source.matchAll(SCRIPT_SPAWN_RE)) {
-		const hit = await inspectSpawnMatch(match, label, inspectShell, cwd);
+		const hit = await inspectSpawnMatch(match, label, inspectShell);
 		if (hit !== undefined) {
 			return hit;
 		}

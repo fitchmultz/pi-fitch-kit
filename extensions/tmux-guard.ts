@@ -153,12 +153,8 @@ export const inspectScriptSource = async (
 	cwd = process.cwd(),
 	depth = 0,
 ): Promise<string | undefined> =>
-	await inspectScriptSourceWithShell(
-		source,
-		label,
-		async (shellCmd) =>
-			depth < MAX_INSPECT_DEPTH ? await inspectShellCommand(shellCmd, cwd, depth + 1) : undefined,
-		cwd,
+	await inspectScriptSourceWithShell(source, label, async (shellCmd) =>
+		depth < MAX_INSPECT_DEPTH ? await inspectShellCommand(shellCmd, cwd, depth + 1) : undefined,
 	);
 
 /** Reads a regular file (following symlinks) from disk up to MAX_SCRIPT_BYTES. */
@@ -273,7 +269,7 @@ const inspectCall = async (
 		return word !== undefined && isLiteralWord(word);
 	};
 	if (cmd === "tmux") {
-		return inspectTmuxArgs(args, isLiteral, ctx.cwd);
+		return inspectTmuxArgs(args, isLiteral);
 	}
 	if (cmd === "pkill" || cmd === "killall") {
 		return inspectProcessKill(cmd, args, isLiteral);
