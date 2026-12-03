@@ -556,7 +556,13 @@ Preserve tenant isolation. Do not introduce new dependencies.
 			});
 			const before = structuredClone(manager.getEntries());
 			await session.prompt(`/${command} ${fixture.source}`);
-			assert.deepEqual(manager.getEntries(), before, "rewrite must stay off transcript");
+			const after = manager.getEntries();
+			assert.deepEqual(after.slice(0, before.length), before, "rewrite must stay off transcript");
+			const appended = after.slice(before.length);
+			assert.ok(
+				appended.every((entry) => entry.type === "usage" && entry.kind === "write_prompt"),
+				"rewrite may append only write_prompt usage entries",
+			);
 			assert.ok(draft !== undefined, `No draft: ${notices.join("; ")}`);
 			const errors = collectErrors(draft, fixture, command);
 			failures += errors.length;
