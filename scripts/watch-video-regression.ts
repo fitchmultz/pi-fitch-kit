@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { constants } from "node:buffer";
 import { test } from "node:test";
-import { checkVideoBudget, resolveVideoRoute } from "../extensions/watch-video.ts";
+import { checkVideoBudget, injectVideo, resolveVideoRoute } from "../extensions/watch-video.ts";
 
 const google = "https://generativelanguage.googleapis.com/v1beta";
 const vertex = "https://{location}-aiplatform.googleapis.com";
@@ -142,15 +142,35 @@ await test("Fireworks rejects clips that would exceed Node's string limit before
 	);
 });
 
-await test("Neon agentic mode and configurable request byte ceilings", () => {
+await test("Google Interactions uses default video processing and honors configurable request byte ceilings", () => {
 	const model = { api: "google-interactions", baseUrl: gateway, id: "google/gemini-4-neon" };
-	assert.equal(resolveVideoRoute(model)?.agentic, true);
-	assert.equal(resolveVideoRoute({ ...model, id: "gemini-4-carbon" })?.agentic, undefined);
-	assert.equal(resolveVideoRoute(model)?.maxRequestBytes, 32 * 1024 * 1024);
+	const route = resolveVideoRoute(model);
+	assert.ok(route);
+	assert.equal(route.wire, "interactions");
+	assert.equal(route.maxRequestBytes, 32 * 1024 * 1024);
 	assert.equal(
 		resolveVideoRoute({ ...model, inputLimits: { maxRequestBytes: 600 } })?.maxRequestBytes,
 		600,
 	);
+	const bytes = Buffer.from("000000186674797069736f6d0000020069736f6d6d703431", "hex");
+	const payload = injectVideo(
+		{
+			model: "gemini-4-neon",
+			input: [{ type: "user_input", content: [{ type: "text", text: "Summarize" }] }],
+		},
+		route,
+		{ bytes, format: "mp4", mimeType: "video/mp4" },
+	);
+	assert.equal(payload.store, false);
+	assert.deepEqual(payload.input, [
+		{
+			type: "user_input",
+			content: [
+				{ type: "text", text: "Summarize" },
+				{ type: "video", mime_type: "video/mp4", data: bytes.toString("base64") },
+			],
+		},
+	]);
 });
 
 await test("OpenRouter uses its configured request ceiling instead of the 10 MB fallback", () => {
