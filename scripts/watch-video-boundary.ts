@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
-import { mkdtemp, truncate, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, truncate, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +23,8 @@ import { injectVideo, resolveVideoRoute } from "../extensions/watch-video.ts";
 import { jsonList, requireRecord } from "./test-harness.ts";
 
 const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-"));
+let activeVideoExecCwd: string | undefined;
+let activeVideoExecError: string | undefined;
 process.once("exit", () => rmSync(cwd, { recursive: true, force: true }));
 const extension = fileURLToPath(new URL("../extensions/watch-video.ts", import.meta.url));
 const filename = "clip.MP4";
@@ -31,6 +33,9 @@ const clip = Buffer.from("000000186674797069736f6dfbffffff69736f6d6d703431", "he
 const data = clip.toString("base64");
 const answer = "Video analysis text.";
 await writeFile(join(cwd, filename), clip);
+const movedVideoDir = join(cwd, "moved-video");
+await mkdir(movedVideoDir, { recursive: true });
+await writeFile(join(movedVideoDir, "moved.mp4"), clip);
 
 const runtime = await ModelRuntime.create({
 	credentials: new InMemoryCredentialStore(),
@@ -129,7 +134,20 @@ async function createSession(
 		noSkills: true,
 		noContextFiles: true,
 		additionalExtensionPaths: [extension],
-		extensionFactories: [createCodemodeExtension({ models: false })],
+		extensionFactories: [
+			(pi) => {
+				pi.events.on("pi-change-working-dir:resolve-execution-cwd", (req: unknown) => {
+					if (typeof req === "object" && req !== null) {
+						if (activeVideoExecError !== undefined) {
+							Object.assign(req, { result: { error: activeVideoExecError } });
+						} else if (activeVideoExecCwd !== undefined) {
+							Object.assign(req, { result: { cwd: activeVideoExecCwd } });
+						}
+					}
+				});
+			},
+			createCodemodeExtension({ models: false }),
+		],
 	});
 	await loader.reload();
 	assert.deepEqual(loader.getExtensions().errors, []);
@@ -152,10 +170,19 @@ function toolOf(session: AgentSession) {
 	return tool;
 }
 
-function executeVideo(session: AgentSession, path = filename, question?: string) {
+function executeVideo(
+	session: AgentSession,
+	path = filename,
+	question?: string,
+	callId = "verify",
+) {
 	const signal = AbortSignal.timeout(5000);
-	const context = session.extensionRunner.createToolContext("verify", signal);
-	return toolOf(session).execute("verify", { path, question }, signal, undefined, context);
+	const context = session.extensionRunner.createToolContext(callId, signal);
+	return toolOf(session).execute(callId, { path, question }, signal, undefined, context);
+}
+
+function executeDelegatedVideo(session: AgentSession, path = filename, question?: string) {
+	return executeVideo(session, path, question, "codemode/verify");
 }
 
 type Wire = { url: URL; body: Record<string, unknown> };
@@ -233,23 +260,17 @@ function expectExposure(session: AgentSession, expected: "hidden" | "direct"): v
 	);
 }
 
-await test("native Pi hides the tool across model changes and before a run, including from real Codemode", async (t) => {
+await test("watch_video stays directly exposed across non-video and video models, delegates on non-video models, and works in Codemode", async (t) => {
 	const { session, journal } = await createSession(stillImage);
 	t.after(() => session.dispose());
 	session.setActiveToolsByName(["read", "codemode", "watch_video"]);
-	expectExposure(session, "hidden");
-	assert.deepEqual(session.getActiveToolNames(), ["read", "codemode"]);
+	expectExposure(session, "direct");
+	assert.deepEqual(session.getActiveToolNames(), ["read", "watch_video", "codemode"]);
 	await session.setModel(completions);
 	expectExposure(session, "direct");
-	assert.deepEqual(session.getActiveToolNames(), ["read", "codemode", "watch_video"]);
 	await session.setModel(stillImage);
-	expectExposure(session, "hidden");
-	assert.deepEqual(session.getActiveToolNames(), ["read", "codemode"]);
-	await session.setModel(completions);
+	expectExposure(session, "direct");
 
-	// SDK model changes can bypass model_select. The next run must still withdraw the declaration.
-	session.agent.state.model = stillImage;
-	await assert.rejects(executeVideo(session), /does not support native video/u);
 	const requests: Wire[] = [];
 	t.mock.method(
 		globalThis,
@@ -257,33 +278,64 @@ await test("native Pi hides the tool across model changes and before a run, incl
 		captureFetch((request) => {
 			requests.push(request);
 			if (requests.length === 1) {
+				return callTool("watch_video", { path: filename, question: "What happens?" });
+			}
+			if (requests.length === 2) {
+				// Delegated fallback request to the configured Gemini 4 route (google = gemini-4-carbon, or neon on Fitch Pi).
+				return neon !== undefined && request.url.pathname.endsWith("/interactions")
+					? sse([
+							{
+								event_type: "interaction.completed",
+								interaction: {
+									id: "inter-fallback-1",
+									model: neon.id,
+									status: "completed",
+									outputs: [{ type: "text", text: answer }],
+									usage: { total_input_tokens: 10, total_output_tokens: 5, total_tokens: 15 },
+								},
+							},
+						])
+					: sse([
+							{
+								candidates: [
+									{
+										content: { role: "model", parts: [{ text: answer }] },
+										finishReason: "STOP",
+									},
+								],
+							},
+						]);
+			}
+			if (requests.length === 3) {
+				return completion({ content: "Delegated complete." });
+			}
+			if (requests.length === 4) {
 				return callTool("codemode", {
-					code: 'text(ALL_TOOLS.includes("watch_video")); try { await tools.watch_video({path:"clip.MP4"}); } catch (error) { text(String(error)); }',
+					code: 'text(ALL_TOOLS.includes("watch_video")); text(await tools.watch_video({path:"clip.MP4"}));',
 				});
 			}
-			return completion({ content: "Done" });
+			if (requests.length === 5) {
+				return completion({ content: answer });
+			}
+			return completion({ content: "Codemode complete." });
 		}),
 	);
-	await session.prompt("Try to use the unavailable tool via Codemode.");
-	expectExposure(session, "hidden");
-	assert.equal(requests.length, 2);
-	const declared = JSON.stringify(requests[0]?.body.tools);
-	assert.match(declared, /"name":"codemode"/u);
-	assert.doesNotMatch(declared, /watch_video/u);
-	const result = journal
-		.getEntries()
-		.find((entry) => entry.type === "message" && entry.message.role === "toolResult");
-	const transcript = JSON.stringify(result);
-	assert.match(transcript, /false/u);
-	assert.match(transcript, /tools\.watch_video does not exist/u);
-	assert.deepEqual(session.getActiveToolNames(), ["read", "codemode"]);
-	session.agent.state.model = completions;
-	await session.prompt("Use the video-capable model.");
-	expectExposure(session, "direct");
-	assert.match(JSON.stringify(requests[2]?.body.tools), /"name":"watch_video"/u);
+
+	await session.prompt("Analyze the clip on a non-video model.");
+	assert.equal(requests.length, 3);
+	assert.match(JSON.stringify(requests[0]?.body.tools), /"name":"watch_video"/u);
+	assert.ok(JSON.stringify(requests[1]?.body).includes(data));
+	assert.ok(!JSON.stringify(requests[2]?.body).includes(data));
+
+	await session.setModel(completions);
+	await session.prompt("Use watch_video inside Codemode.");
+	assert.equal(requests.length, 6);
+	const entriesText = JSON.stringify(journal.getEntries());
+	assert.ok(entriesText.includes(answer));
+	assert.ok(!entriesText.includes(data));
 });
 
-await test("a native Chat Completions tool call sends one off-transcript video and journals only text", async (t) => {
+await test("a native video-capable model attaches the clip in-context, keeps bytes out of journal, and omits video after switching to a non-video model", async (t) => {
 	const { session, journal } = await createSession(completions);
 	t.after(() => session.dispose());
 	expectExposure(session, "direct");
@@ -296,26 +348,28 @@ await test("a native Chat Completions tool call sends one off-transcript video a
 			if (requests.length === 1) {
 				return callTool("watch_video", { path: filename });
 			}
-			return completion({ content: requests.length === 2 ? answer : "Done" });
+			return completion({ content: requests.length === 2 ? answer : "Switched cleanly" });
 		}),
 	);
 	await session.prompt("Watch the example clip.");
-	assert.equal(requests.length, 3);
-	const nested = requests[1]?.body;
-	assert.ok(nested);
-	assert.equal(nested.model, completions.id);
-	assert.equal(nested.tools, undefined);
-	assert.equal(nested.prompt_cache_key, undefined);
-	const parts = userParts(nested, "messages", "content");
-	assert.equal(parts.length, 2);
-	assert.match(JSON.stringify(parts[0]), /timestamps.*visual scenes.*audio or speech/u);
+	// Only 2 requests (no blind sidecar completion!): 1) tool_call, 2) main turn with in-context video.
+	assert.equal(requests.length, 2);
+	const inContext = requests[1]?.body;
+	assert.ok(inContext);
+	assert.equal(inContext.model, completions.id);
+	assert.ok(Array.isArray(inContext.tools), "main session keeps its full tool declarations");
+	const parts = userParts(inContext, "messages", "content");
 	assert.deepEqual(parts[1], {
 		type: "video_url",
 		video_url: { url: `data:video/mp4;base64,${data}` },
 	});
 	const entries = JSON.stringify(journal.getEntries());
-	assert.ok(entries.includes(answer));
-	assert.ok(!entries.includes(data));
+	assert.ok(!entries.includes(data), "persisted journal must never contain base64 video bytes");
+
+	// Switch mid-session to a non-video model: raw video bytes must be omitted so it never 400s.
+	await session.setModel(stillImage);
+	await session.prompt("Follow up on a non-video model.");
+	assert.equal(requests.length, 3);
 	assert.ok(!JSON.stringify(requests[2]?.body).includes(data));
 });
 
@@ -339,7 +393,7 @@ for (const suffix of ["mp4", "m4v"]) {
 				return completion({ content: answer });
 			}),
 		);
-		const result = await executeVideo(session, path);
+		const result = await executeDelegatedVideo(session, path);
 		assert.deepEqual(result.content, [{ type: "text", text: answer }]);
 		assert.equal(requests.length, 1);
 		const [request] = requests;
@@ -428,7 +482,7 @@ for (const fixture of wireFixtures) {
 				}),
 			);
 			await assert.rejects(
-				executeVideo(session, filename, "What color is it?"),
+				executeDelegatedVideo(session, filename, "What color is it?"),
 				(error: Error) =>
 					error.message.startsWith("Video analysis failed") &&
 					error.message.includes("Provider error: 400") &&
@@ -561,7 +615,7 @@ await test("provider failure messages surface only status/error codes and never 
 		}),
 	);
 
-	await assert.rejects(executeVideo(session, filename, "Check error"), (error: Error) => {
+	await assert.rejects(executeDelegatedVideo(session, filename, "Check error"), (error: Error) => {
 		assert.doesNotMatch(error.message, /[\r\n]/u);
 		assert.match(error.message, /Provider error: 422$/u);
 		assert.ok(!error.message.includes("SHORTDATA"));
@@ -570,7 +624,7 @@ await test("provider failure messages surface only status/error codes and never 
 	});
 
 	await assert.rejects(
-		executeVideo(session, filename, "Check Google 16-char prefix"),
+		executeDelegatedVideo(session, filename, "Check Google 16-char prefix"),
 		(error: Error) => {
 			assert.match(error.message, /Provider error: 400 INVALID_ARGUMENT$/u);
 			assert.ok(!error.message.includes(shortPrefix));
@@ -579,19 +633,25 @@ await test("provider failure messages surface only status/error codes and never 
 		},
 	);
 
-	await assert.rejects(executeVideo(session, filename, "Check rate limit"), (error: Error) => {
-		assert.match(error.message, /Provider error: 429 rate_limit_error$/u);
-		assert.ok(!error.message.includes(data));
-		return true;
-	});
-
-	await assert.rejects(executeVideo(session, filename, "Check content filter"), (error: Error) => {
-		assert.match(error.message, /Provider error: content_filter$/u);
-		return true;
-	});
+	await assert.rejects(
+		executeDelegatedVideo(session, filename, "Check rate limit"),
+		(error: Error) => {
+			assert.match(error.message, /Provider error: 429 rate_limit_error$/u);
+			assert.ok(!error.message.includes(data));
+			return true;
+		},
+	);
 
 	await assert.rejects(
-		executeVideo(googleSession, filename, "Check Google safety prompt block"),
+		executeDelegatedVideo(session, filename, "Check content filter"),
+		(error: Error) => {
+			assert.match(error.message, /Provider error: content_filter$/u);
+			return true;
+		},
+	);
+
+	await assert.rejects(
+		executeDelegatedVideo(googleSession, filename, "Check Google safety prompt block"),
 		(error: Error) => {
 			assert.match(error.message, /Provider error: SAFETY HARM_CATEGORY_DANGEROUS_CONTENT$/u);
 			return true;
@@ -599,7 +659,7 @@ await test("provider failure messages surface only status/error codes and never 
 	);
 
 	await assert.rejects(
-		executeVideo(responsesSession, filename, "Check responses 429"),
+		executeDelegatedVideo(responsesSession, filename, "Check responses 429"),
 		(error: Error) => {
 			assert.match(error.message, /Provider error: 429$/u);
 			assert.ok(!error.message.includes(data));
@@ -607,9 +667,35 @@ await test("provider failure messages surface only status/error codes and never 
 		},
 	);
 
-	await assert.rejects(executeVideo(session, filename, "Check empty error"), (error: Error) => {
-		assert.match(error.message, /\(length\)\. Check this route's access and video limits\.$/u);
-		assert.ok(!error.message.includes("Provider error:"));
-		return true;
+	await assert.rejects(
+		executeDelegatedVideo(session, filename, "Check empty error"),
+		(error: Error) => {
+			assert.match(error.message, /\(length\)\. Check this route's access and video limits\.$/u);
+			assert.ok(!error.message.includes("Provider error:"));
+			return true;
+		},
+	);
+});
+
+await test("watch_video resolves relative paths against pi-change-working-dir and surfaces cwd errors", async (t) => {
+	const { session } = await createSession(completions);
+	t.after(() => session.dispose());
+
+	const previousFetch = globalThis.fetch;
+	t.after(() => {
+		globalThis.fetch = previousFetch;
+		activeVideoExecCwd = undefined;
+		activeVideoExecError = undefined;
 	});
+	globalThis.fetch = captureFetch(() => completion({ content: answer }));
+
+	activeVideoExecCwd = movedVideoDir;
+	const result = await executeDelegatedVideo(session, "moved.mp4", "Check moved cwd");
+	assert.deepEqual(result.content, [{ type: "text", text: answer }]);
+
+	activeVideoExecError = "Active working directory was removed.";
+	await assert.rejects(
+		executeVideo(session, "moved.mp4", "Check cwd error"),
+		/Active working directory was removed\./u,
+	);
 });

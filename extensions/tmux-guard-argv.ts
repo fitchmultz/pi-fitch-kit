@@ -10,15 +10,27 @@ const SIMPLE_WRAPPERS = new Set(["command", "exec", "builtin", "nohup"]);
 const TMUX_VALUE_FLAG_RE = /[cfLST]/;
 const SUDO_VALUE_FLAGS = new Set("-C -D -R -T -U -c -g -h -p -r -t -u".split(" "));
 const TIMEOUT_VALUE_FLAGS = new Set(["-k", "-s", "--kill-after", "--signal"]);
-const ENV_VALUE_FLAGS = new Set(["-C", "--chdir", "-P", "-S", "-u", "--unset"]);
+const ENV_OTHER_VALUE_FLAGS = new Set(["-P", "-u", "--unset"]);
 const SANDBOX_VALUE_FLAGS = new Set(["-D", "-f", "-p"]);
-
-/** Matches subprocess/shell calls in JS/TS/Python/Ruby/Perl source. */
-const SCRIPT_SPAWN_RE =
-	/(?:\b(spawn|spawnSync|exec|execSync|execFile|execFileSync|run|Popen|check_call|check_output|call|system|popen)\s*\(([^()]*)\)|\$`([^`]*)`)/g;
-const SHELL_STRING_FNS = new Set(["exec", "execSync", "system", "popen"]);
+const XARGS_VALUE_FLAGS = new Set(
+	"-I -J -L -n -P -s -d -a -E -R -S --arg-file --delimiter --eof --max-args --max-lines --max-procs --max-chars --process-slot-var".split(
+		" ",
+	),
+);
 
 const INVALID_SOCKET_NAMES = new Set(["", ".", "..", "default"]);
+
+export interface UnwrappedCommand {
+	readonly argv: readonly string[];
+	readonly chdirs: readonly string[];
+	readonly splitStrings: readonly string[];
+}
+
+export interface XargsParsed {
+	readonly targetArgv: readonly string[];
+	readonly argFile: string | undefined;
+	readonly replaceStr: string | undefined;
+}
 
 /** True when a socket name or path explicitly targets an isolated, non-default tmux server. */
 export const isIsolatedSocket = (_flag: "L" | "S", value: string): boolean => {
@@ -265,12 +277,90 @@ const skipFlagsWithValues = (
 	return args.slice(index);
 };
 
-const unwrapOneLayer = (head: string, rest: readonly string[]): readonly string[] | undefined => {
+const parseInlineOptionValue = (
+	arg: string,
+	shortPrefix: string,
+	longPrefix: string,
+): string | undefined => {
+	if (arg.startsWith(shortPrefix) && arg.length > shortPrefix.length) {
+		return arg.slice(shortPrefix.length);
+	}
+	if (arg.startsWith(longPrefix)) {
+		return arg.slice(longPrefix.length);
+	}
+	return undefined;
+};
+
+const consumeEnvFlag = (
+	arg: string,
+	next: string | undefined,
+	chdirs: string[],
+	splitStrings: string[],
+): number | undefined => {
+	if (arg === "-C" || arg === "--chdir") {
+		if (next !== undefined) {
+			chdirs.push(next);
+		}
+		return 2;
+	}
+	if (arg === "-S" || arg === "--split-string") {
+		if (next !== undefined) {
+			splitStrings.push(next);
+		}
+		return 2;
+	}
+	const inlineChdir = parseInlineOptionValue(arg, "-C", "--chdir=");
+	if (inlineChdir !== undefined) {
+		chdirs.push(inlineChdir);
+		return 1;
+	}
+	const inlineSplit = parseInlineOptionValue(arg, "-S", "--split-string=");
+	if (inlineSplit !== undefined) {
+		splitStrings.push(inlineSplit);
+		return 1;
+	}
+	return ENV_OTHER_VALUE_FLAGS.has(arg) ? 2 : undefined;
+};
+
+const unwrapEnvLayer = (
+	args: readonly string[],
+	chdirs: string[],
+	splitStrings: string[],
+): readonly string[] => {
+	let index = 0;
+	while (index < args.length) {
+		const arg = args[index];
+		if (arg === undefined) {
+			break;
+		}
+		if (arg === "--") {
+			return args.slice(index + 1);
+		}
+		const consumed = consumeEnvFlag(arg, args[index + 1], chdirs, splitStrings);
+		if (consumed !== undefined) {
+			index += consumed;
+			continue;
+		}
+		if ((arg.startsWith("-") && arg !== "-") || /^[A-Za-z_]\w*=/.test(arg)) {
+			index += 1;
+			continue;
+		}
+		break;
+	}
+	return args.slice(index);
+};
+
+const unwrapOneLayer = (
+	head: string,
+	rest: readonly string[],
+	chdirs: string[],
+	splitStrings: string[],
+): readonly string[] | undefined => {
 	if (SIMPLE_WRAPPERS.has(head)) {
 		return skipFlagsWithValues(rest, new Set());
 	}
 	if (head === "env") {
-		return skipFlagsWithValues(rest, ENV_VALUE_FLAGS, true);
+		return unwrapEnvLayer(rest, chdirs, splitStrings);
 	}
 	if (head === "sudo") {
 		return skipFlagsWithValues(rest, SUDO_VALUE_FLAGS, true);
@@ -287,148 +377,97 @@ const unwrapOneLayer = (head: string, rest: readonly string[]): readonly string[
 	return undefined;
 };
 
-/** Strips transparent command wrappers like `env`, `exec`, `command`, `timeout`, `nice`, `sudo`. */
-export const unwrapCommand = (argv: readonly string[]): readonly string[] => {
+/** Unwraps command wrappers while preserving `env -C`/`--chdir` and `env -S`/`--split-string`. */
+export const unwrapCommandDetail = (argv: readonly string[]): UnwrappedCommand => {
 	let current = argv;
+	const chdirs: string[] = [];
+	const splitStrings: string[] = [];
 	while (current.length > 0) {
 		const head = basename(current[0] ?? "");
-		const next = unwrapOneLayer(head, current.slice(1));
+		const next = unwrapOneLayer(head, current.slice(1), chdirs, splitStrings);
 		if (next === undefined) {
-			return current;
+			return { argv: current, chdirs, splitStrings };
 		}
 		current = next;
 	}
-	return current;
+	return { argv: current, chdirs, splitStrings };
 };
 
-/** Decodes common JS/Python string literal escape sequences for shell parsing. */
-const STRING_ESCAPES: Readonly<Record<string, string>> = { n: "\n", r: "\r", t: "\t" };
+/** Strips transparent command wrappers like `env`, `exec`, `command`, `timeout`, `nice`, `sudo`. */
+export const unwrapCommand = (argv: readonly string[]): readonly string[] =>
+	unwrapCommandDetail(argv).argv;
 
-const decodeStringEscapes = (raw: string): string =>
-	raw.replace(/\\([nrt'"\\])/g, (_, ch: string) => STRING_ESCAPES[ch] ?? ch);
+type XargsFlagStep = {
+	readonly step: number;
+	readonly argFile?: string;
+	readonly replaceStr?: string;
+};
 
-/** Extracts quoted string literals (with escapes decoded) and bare identifier tokens. */
-const parseCallTokens = (rawArgs: string): { strings: string[]; argv: string[] } => {
-	const strings: string[] = [];
-	const argv: string[] = [];
-	const tokenRe = /'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|`((?:\\.|[^`\\])*)`|([^\s,[\]{}()]+)/g;
-	for (const match of rawArgs.matchAll(tokenRe)) {
-		const rawQuoted = match[1] ?? match[2] ?? match[3];
-		if (rawQuoted !== undefined) {
-			const decoded = decodeStringEscapes(rawQuoted);
-			strings.push(decoded);
-			argv.push(decoded.trim());
-		} else if (match[4] !== undefined) {
-			argv.push(match[4]);
-		}
+const parseXargsReplaceFlag = (
+	arg: string,
+	next: string | undefined,
+): XargsFlagStep | undefined => {
+	if (arg === "-I") {
+		return { step: 2, replaceStr: next ?? "{}" };
 	}
-	return { strings, argv };
-};
-
-const inspectArgvTokens = (tokens: readonly string[], label: string): string | undefined => {
-	for (let index = 0; index < tokens.length; index += 1) {
-		const token = tokens[index];
-		if (token === undefined || basename(token.replace(/^\\+/, "")) !== "tmux") {
-			continue;
-		}
-		const hit = inspectTmuxArgs(tokens.slice(index + 1));
-		if (hit !== undefined) {
-			return hit.replace("Blocked: ", `Blocked in ${label}: `);
-		}
+	if (arg === "-i" || arg === "--replace") {
+		return { step: 1, replaceStr: "{}" };
+	}
+	const inlineUpper = parseInlineOptionValue(arg, "-I", "--replace=");
+	if (inlineUpper !== undefined) {
+		return { step: 1, replaceStr: inlineUpper.length > 0 ? inlineUpper : "{}" };
+	}
+	if (arg.startsWith("-i") && arg.length > 2) {
+		return { step: 1, replaceStr: arg.slice(2) };
 	}
 	return undefined;
 };
 
-const inspectSpawnMatch = async (
-	match: RegExpExecArray,
-	label: string,
-	inspectShell: (cmd: string) => Promise<string | undefined>,
-): Promise<string | undefined> => {
-	const templateShell = match[3];
-	if (templateShell !== undefined) {
-		const hit = await inspectShell(decodeStringEscapes(templateShell));
-		return hit?.replace("Blocked: ", `Blocked in ${label}: `);
+const consumeXargsFlag = (arg: string, next: string | undefined): XargsFlagStep => {
+	if (arg === "-a" || arg === "--arg-file") {
+		return { step: 2, ...(next === undefined ? {} : { argFile: next }) };
 	}
-	const { strings, argv } = parseCallTokens(match[2] ?? "");
-	const isShellCall = match[1] !== undefined && SHELL_STRING_FNS.has(match[1]);
-	for (const candidate of strings) {
-		if (!isShellCall && !/\s/.test(candidate)) {
-			continue;
-		}
-		const hit = await inspectShell(candidate);
-		if (hit !== undefined) {
-			return hit.replace("Blocked: ", `Blocked in ${label}: `);
-		}
+	const inlineArgFile = parseInlineOptionValue(arg, "-a", "--arg-file=");
+	if (inlineArgFile !== undefined) {
+		return { step: 1, argFile: inlineArgFile };
 	}
-	return inspectArgvTokens(argv, label);
+	const replaceStep = parseXargsReplaceFlag(arg, next);
+	if (replaceStep !== undefined) {
+		return replaceStep;
+	}
+	if (/^-[0prt]+[IJLnPsdaERS]$/.test(arg)) {
+		const tail = `-${arg.at(-1) ?? ""}`;
+		return consumeXargsFlag(tail, next);
+	}
+	return { step: XARGS_VALUE_FLAGS.has(arg) ? 2 : 1 };
 };
 
-/**
- * Inspects JS/TS/Python/Ruby/Perl source for subprocess calls killing an unisolated tmux server.
- * Shell-string calls (`execSync('...')`, `` $`...` ``, or strings containing spaces) are parsed
- * with `inspectShell` (`sh-syntax`), while argv-array calls share `inspectTmuxArgs`.
- */
-export const inspectScriptSourceWithShell = async (
-	source: string,
-	label: string,
-	inspectShell: (cmd: string) => Promise<string | undefined>,
-): Promise<string | undefined> => {
-	if (!source.includes("tmux") || (!source.includes("kill-ser") && !source.includes("kill-ses"))) {
-		return undefined;
-	}
-	for (const match of source.matchAll(SCRIPT_SPAWN_RE)) {
-		const hit = await inspectSpawnMatch(match, label, inspectShell);
-		if (hit !== undefined) {
-			return hit;
-		}
-	}
-	return undefined;
-};
-
-const formatEchoCall = (args: readonly string[]): string => {
+/** Parses `xargs` options and returns the target utility argv plus optional `-a` file and `-I` placeholder. */
+export const parseXargsArgs = (args: readonly string[]): XargsParsed => {
+	let argFile: string | undefined;
+	let replaceStr: string | undefined;
 	let index = 0;
-	while (index < args.length && /^-[neE]+$/.test(args[index] ?? "")) {
-		index += 1;
-	}
-	return decodeStringEscapes(args.slice(index).join(" "));
-};
-
-const formatPrintfCall = (args: readonly string[]): string => {
-	const start = args[0] === "--" ? 1 : 0;
-	const fmt = args[start];
-	if (fmt === undefined) {
-		return "";
-	}
-	const params = args.slice(start + 1);
-	const decodedFmt = decodeStringEscapes(fmt);
-	if (!/%[sb%]/.test(decodedFmt)) {
-		return decodedFmt;
-	}
-	const chunks: string[] = [];
-	let consumed = 0;
-	for (let pass = 0; pass <= params.length; pass += 1) {
-		let usedInPass = 0;
-		chunks.push(
-			decodedFmt.replace(/%([sb%])/g, (_, spec: string) => {
-				if (spec === "%") {
-					return "%";
-				}
-				const value = params[consumed + usedInPass] ?? "";
-				usedInPass += 1;
-				return spec === "b" ? decodeStringEscapes(value) : value;
-			}),
-		);
-		consumed += usedInPass;
-		if (usedInPass === 0 || consumed >= params.length) {
+	while (index < args.length) {
+		const arg = args[index];
+		if (arg === undefined) {
 			break;
 		}
+		if (arg === "--") {
+			return { targetArgv: args.slice(index + 1), argFile, replaceStr };
+		}
+		if (!arg.startsWith("-") || arg === "-") {
+			return { targetArgv: args.slice(index), argFile, replaceStr };
+		}
+		const parsed = consumeXargsFlag(arg, args[index + 1]);
+		if (parsed.argFile !== undefined) {
+			argFile = parsed.argFile;
+		}
+		if (parsed.replaceStr !== undefined) {
+			replaceStr = parsed.replaceStr;
+		}
+		index += parsed.step;
 	}
-	return chunks.join("");
-};
-
-/** Evaluates `printf` format/arguments and `echo` flags into the text written to a redirect or pipe. */
-export const formatShellOutputCall = (head: string, args: readonly string[]): string => {
-	return head === "echo" ? formatEchoCall(args) : formatPrintfCall(args);
+	return { targetArgv: [], argFile, replaceStr };
 };
 
 const runnerInlineFlags = (runner: string): Set<string> =>
@@ -449,9 +488,6 @@ const EMPTY_FLAGS = new Set<string>();
 const RUNNER_SCRIPT_FLAG_MAP: Readonly<Record<string, ReadonlySet<string>>> = {
 	ruby: new Set(["-r"]),
 };
-const scriptFlagsForRunner = (runner: string): ReadonlySet<string> =>
-	RUNNER_SCRIPT_FLAG_MAP[runner] ??
-	(RUNNER_VALUE_FLAG_MAP[runner] === undefined ? JS_RUNNER_SCRIPT_FLAGS : EMPTY_FLAGS);
 const RUNNER_VALUE_FLAG_MAP: Readonly<Record<string, ReadonlySet<string>>> = {
 	python: new Set(["-W", "-X", "--check-hash-based-pycs"]),
 	python3: new Set(["-W", "-X", "--check-hash-based-pycs"]),
@@ -459,6 +495,9 @@ const RUNNER_VALUE_FLAG_MAP: Readonly<Record<string, ReadonlySet<string>>> = {
 	ruby: new Set(["-I", "-C", "-E", "--encoding"]),
 	deno: new Set(["-c", "--config", "--import-map", "--env-file", "--cert", "--location"]),
 };
+const scriptFlagsForRunner = (runner: string): ReadonlySet<string> =>
+	RUNNER_SCRIPT_FLAG_MAP[runner] ??
+	(RUNNER_VALUE_FLAG_MAP[runner] === undefined ? JS_RUNNER_SCRIPT_FLAGS : EMPTY_FLAGS);
 
 interface RunnerParseState {
 	inlineCodes: string[];
@@ -514,7 +553,11 @@ const consumeKnownFlag = (
 	return flags.valueFlags.has(arg);
 };
 
-const collectInlineFlagValue = (arg: string, flags: RunnerFlagSets, state: RunnerParseState) => {
+const collectInlineFlagValue = (
+	arg: string,
+	flags: RunnerFlagSets,
+	state: RunnerParseState,
+): void => {
 	const eq = arg.indexOf("=");
 	if (eq <= 0) {
 		return;
@@ -528,7 +571,11 @@ const collectInlineFlagValue = (arg: string, flags: RunnerFlagSets, state: Runne
 	}
 };
 
-const finishOperand = (state: RunnerParseState, arg: string, hadScriptCandidate: boolean) => {
+const finishOperand = (
+	state: RunnerParseState,
+	arg: string,
+	hadScriptCandidate: boolean,
+): { inlineCodes: string[]; scriptPaths: string[]; mayReadStdin: boolean } => {
 	if (!hadScriptCandidate || SCRIPT_EXT_RE.test(arg)) {
 		state.scriptPaths.push(arg);
 	}

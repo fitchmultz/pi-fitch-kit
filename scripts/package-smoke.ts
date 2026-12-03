@@ -385,8 +385,8 @@ try {
 	) {
 		throw new Error(`Unexpected kit tools: ${JSON.stringify(toolNames)}`);
 	}
-	if (kitTools.find(({ name }) => name === "watch_video")?.exposure !== "hidden") {
-		throw new Error("watch_video must be hidden until a video-capable route is selected");
+	if (kitTools.find(({ name }) => name === "watch_video")?.exposure !== "direct") {
+		throw new Error("watch_video must remain directly exposed across model routes");
 	}
 	const sessionContext = sessionName.handlers.get("before_agent_start")?.[0];
 	if (!sessionContext) {
@@ -552,8 +552,8 @@ try {
 			(total, extension) => total + (extension.handlers.get(event)?.length ?? 0),
 			0,
 		);
-		if (count !== 2) {
-			throw new Error(`Expected two ${event} handlers, got ${count}`);
+		if (count !== 3) {
+			throw new Error(`Expected three ${event} handlers, got ${count}`);
 		}
 	}
 

@@ -13,6 +13,23 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { fileTypeFromBuffer } from "file-type";
 import { Type } from "typebox";
+import { resolveExecutionCwd } from "./execution-cwd.ts";
+import {
+	collectContextVideos,
+	injectToolResultVideos,
+	minimalWirePayload,
+	type NativeVideoDetails,
+	type PreparedToolVideo,
+	rankFallbackCandidate,
+	recordWatchVideoUsage,
+	VideoContextCache,
+	type VideoFile,
+	type VideoFormat,
+	type VideoRoute,
+	videoWireMime,
+} from "./watch-video-context.ts";
+
+export type { VideoFile, VideoFormat, VideoRoute } from "./watch-video-context.ts";
 
 // OpenRouter /api/v1/models?input_modalities=video, checked 2026-11-25.
 // Keep explicit IDs: the same model can be video-capable on its direct API and image-only here.
@@ -95,14 +112,6 @@ const openRouterVideoModels: ReadonlySet<string> = new Set([
 	"z-ai/glm-5.3-flashx-legal",
 	"z-ai/glm-5v-turbo",
 ]);
-
-export type VideoFormat = "mp4" | "mov" | "webm" | "mpeg" | "avi" | "mkv" | "wmv" | "3gp" | "flv";
-
-export type VideoRoute = {
-	wire: "interactions" | "generate-content" | "converse" | "completions" | "responses" | "minimax";
-	maxRequestBytes: number;
-	formats: readonly VideoFormat[];
-};
 
 type VideoModel = Pick<Model<Api>, "baseUrl" | "id" | "inputLimits"> & { api: string };
 
@@ -327,12 +336,6 @@ const videoMimes = {
 	flv: "video/x-flv",
 } satisfies Record<VideoFormat, string>;
 
-type VideoFile = {
-	bytes: Buffer;
-	format: VideoFormat;
-	mimeType: string;
-};
-
 type ReadVideoRequest = {
 	path: string;
 	cwd: string;
@@ -450,21 +453,6 @@ function appendToUserTurn(
 	};
 }
 
-function videoMime({ format, mimeType }: VideoFile, wire: VideoRoute["wire"]): string {
-	if (format === "mov" && wire !== "converse") {
-		return "video/mov";
-	}
-	if (wire === "generate-content" || wire === "interactions" || wire === "minimax") {
-		if (format === "avi") {
-			return "video/avi";
-		}
-		if (format === "wmv") {
-			return "video/wmv";
-		}
-	}
-	return mimeType;
-}
-
 /** Pi's provider hooks see SDK inputs, before translation to the HTTP request. */
 export function injectVideo(
 	payload: unknown,
@@ -488,7 +476,7 @@ function appendVideo(
 	{ data, bytes }: { data: string; bytes: Uint8Array | "" },
 ): Record<string, unknown> {
 	const msg = { turns: "messages", roleKey: "role", userRole: "user", parts: "content" };
-	const mime = videoMime(video, route.wire);
+	const mime = videoWireMime(video, route.wire);
 	switch (route.wire) {
 		case "interactions": {
 			const shape = { turns: "input", roleKey: "type", userRole: "user_input", parts: "content" };
@@ -590,7 +578,7 @@ type VideoCompletion = {
 	video: VideoFile;
 	question: string;
 	signal: AbortSignal | undefined;
-	recordUsage: (response: AssistantMessage) => void;
+	recordUsage?: (response: AssistantMessage) => void;
 };
 
 async function completeVideo({
@@ -629,7 +617,7 @@ async function completeVideo({
 			},
 		)
 		.result();
-	recordUsage(response);
+	recordUsage?.(response);
 	if (injection.error !== undefined) {
 		throw injection.error;
 	}
@@ -651,74 +639,197 @@ async function completeVideo({
 	return answer;
 }
 
-const videoTool = (
-	pi: Partial<Pick<ExtensionAPI, "appendUsage">>,
+const resolveFallbackCandidates = (
+	registry: ModelRegistry,
+): Array<{ model: Model<Api>; route: VideoRoute }> => {
+	const candidates: Array<{ model: Model<Api>; route: VideoRoute; rank: number }> = [];
+	for (const candidate of registry.getAvailable()) {
+		const route = resolveVideoRoute(candidate);
+		if (route !== undefined) {
+			candidates.push({ model: candidate, route, rank: rankFallbackCandidate(candidate) });
+		}
+	}
+	candidates.sort((a, b) => a.rank - b.rank);
+	return candidates.map(({ model, route }) => ({ model, route }));
+};
+
+const isTransientServiceError = (error: unknown): boolean =>
+	error instanceof Error && /\b(?:502|503|504|service_unavailable)\b/iu.test(error.message);
+
+const runDelegatedVideo = async (
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	candidates: ReadonlyArray<{ model: Model<Api>; route: VideoRoute }>,
+	request: { path: string; cwd: string; prompt: string; signal: AbortSignal | undefined },
+): Promise<{ answer: string; video: VideoFile; model: Model<Api> }> => {
+	const recordUsage = (response: AssistantMessage): void => recordWatchVideoUsage(pi, response);
+	let lastError: unknown;
+	for (let index = 0; index < candidates.length; index += 1) {
+		const entry = candidates[index];
+		if (entry === undefined) {
+			continue;
+		}
+		const video = await readVideo({
+			path: request.path,
+			cwd: request.cwd,
+			route: entry.route,
+			question: request.prompt,
+			signal: request.signal,
+		});
+		try {
+			const answer = await completeVideo({
+				registry: ctx.modelRegistry,
+				model: entry.model,
+				route: entry.route,
+				video,
+				question: request.prompt,
+				signal: request.signal,
+				recordUsage,
+			});
+			return { answer, video, model: entry.model };
+		} catch (error) {
+			lastError = error;
+			if (!isTransientServiceError(error) || index === candidates.length - 1) {
+				throw error;
+			}
+		}
+	}
+	throw lastError instanceof Error
+		? lastError
+		: new Error(
+				"The active model does not support native video and no configured video-capable fallback route (such as google/gemini-4-neon) is available.",
+			);
+};
+
+const formatAttachmentNotice = (
+	rawPath: string,
+	video: VideoFile,
+	requestedQuestion: string,
+): string => {
+	const base = `Attached video ${rawPath} (${video.mimeType}, ${video.bytes.length.toLocaleString("en-US")} bytes) for native video inspection.`;
+	return requestedQuestion === "" ? base : `${base}\nFocus: ${requestedQuestion}`;
+};
+
+const createTool = (
+	pi: ExtensionAPI,
+	cache: VideoContextCache,
 ): ToolDefinition<typeof parameters> => ({
 	name,
 	label: "Watch video",
 	description:
-		"Ask the active model to analyze a local video with native video input. Returns text only.",
+		"Attach a local video for direct native inspection when the active model supports video, or delegate video analysis to Gemini 4 when it does not.",
 	parameters,
-	async execute(_toolCallId, { path, question }, signal, _onUpdate, ctx) {
-		const { model } = ctx;
-		const route = resolveVideoRoute(model);
-		if (!hasModelApi(model) || route === undefined) {
-			throw new Error(
-				"The active model route does not support native video. Select a video-capable route first.",
-			);
+	async execute(toolCallId, { path, question }, signal, _onUpdate, ctx) {
+		const resolvedCwd = resolveExecutionCwd(pi, ctx);
+		if (!resolvedCwd.ok) {
+			throw new Error(resolvedCwd.error);
 		}
 		const requested = question?.trim() ?? "";
 		const prompt = requested === "" ? questionDefault : requested;
-		const video = await readVideo({ path, cwd: ctx.cwd, route, question: prompt, signal });
-		const answer = await completeVideo({
-			registry: ctx.modelRegistry,
-			model,
-			route,
-			video,
-			question: prompt,
+		const { model } = ctx;
+		const route = resolveVideoRoute(model);
+		const isNestedCodemodeCall = toolCallId.includes("/");
+		if (hasModelApi(model) && route !== undefined && !isNestedCodemodeCall) {
+			const resolvedPath = resolve(resolvedCwd.cwd, path.replace(/^~(?=\/|$)/u, homedir()));
+			const video = await readVideo({
+				path,
+				cwd: resolvedCwd.cwd,
+				route,
+				question: prompt,
+				signal,
+			});
+			// Reject oversized inline requests immediately before claiming the clip is attached.
+			injectVideo(minimalWirePayload(route.wire, model.id, prompt), route, video);
+			cache.set(resolvedPath, video);
+			const details: NativeVideoDetails = {
+				mode: "native",
+				path: resolvedPath,
+				format: video.format,
+				mimeType: video.mimeType,
+				bytes: video.bytes.length,
+				model: `${model.provider}/${model.id}`,
+			};
+			return {
+				content: [{ type: "text", text: formatAttachmentNotice(path, video, requested) }],
+				details,
+			};
+		}
+		const candidates =
+			hasModelApi(model) && route !== undefined
+				? [{ model, route }]
+				: resolveFallbackCandidates(ctx.modelRegistry);
+		const delegated = await runDelegatedVideo(pi, ctx, candidates, {
+			path,
+			cwd: resolvedCwd.cwd,
+			prompt,
 			signal,
-			recordUsage(response) {
-				if (response.stopReason !== "error" && response.stopReason !== "aborted") {
-					pi.appendUsage?.({
-						kind: "watch_video",
-						provider: response.provider,
-						model: response.responseModel ?? response.model,
-						usage: response.usage,
-					});
-				}
-			},
 		});
 		return {
-			content: [{ type: "text", text: answer }],
+			content: [{ type: "text", text: delegated.answer }],
 			details: {
-				bytes: video.bytes.length,
-				mimeType: video.mimeType,
-				model: `${model.provider}/${model.id}`,
+				mode: "delegated",
+				bytes: delegated.video.bytes.length,
+				mimeType: delegated.video.mimeType,
+				model: `${delegated.model.provider}/${delegated.model.id}`,
 			},
 		};
 	},
 });
 
+const loadCachedOrDiskVideo = async (
+	details: NativeVideoDetails,
+	route: VideoRoute,
+	cache: VideoContextCache,
+): Promise<VideoFile | undefined> => {
+	if (!route.formats.includes(details.format)) {
+		return undefined;
+	}
+	const cached = cache.get(details.path, details.bytes);
+	if (cached !== undefined) {
+		return cached;
+	}
+	try {
+		const loaded = await readVideo({
+			path: details.path,
+			cwd: "/",
+			route,
+			question: "",
+			signal: undefined,
+		});
+		cache.set(details.path, loaded);
+		return loaded;
+	} catch {
+		return undefined;
+	}
+};
+
 export default function watchVideo(pi: ExtensionAPI): void {
-	const tool = videoTool(pi);
-	let exposure: "hidden" | "direct" = "hidden";
-	pi.registerTool({ ...tool, exposure });
-	const reconcile = (model: ExtensionContext["model"]): void => {
-		const next = resolveVideoRoute(model) === undefined ? "hidden" : "direct";
-		if (next === exposure) {
+	const cache = new VideoContextCache();
+	let requestVideos: PreparedToolVideo[] = [];
+	const resetState = (): void => {
+		cache.clear();
+		requestVideos = [];
+	};
+	pi.registerTool({ ...createTool(pi, cache), exposure: "direct" });
+	pi.on("session_start", resetState);
+	pi.on("session_tree", resetState);
+	pi.on("session_compact", resetState);
+	pi.on("session_shutdown", resetState);
+	pi.on("context", async (event, ctx) => {
+		const route = resolveVideoRoute(ctx.model);
+		if (!hasModelApi(ctx.model) || route === undefined) {
+			requestVideos = [];
 			return;
 		}
-		const others = pi.getActiveTools().filter((active) => active !== name);
-		exposure = next;
-		pi.registerTool({ ...tool, exposure });
-		const active = pi.getActiveTools();
-		const intended = active.includes(name) && next === "direct" ? [...others, name] : others;
-		if (active.length !== intended.length || active.some((item) => !intended.includes(item))) {
-			pi.setActiveTools(intended);
+		requestVideos = await collectContextVideos(event.messages, name, isVideoFormat, (details) =>
+			loadCachedOrDiskVideo(details, route, cache),
+		);
+	});
+	pi.on("before_provider_request", (event, ctx) => {
+		const route = resolveVideoRoute(ctx.model);
+		if (!hasModelApi(ctx.model) || route === undefined || requestVideos.length === 0) {
+			return;
 		}
-	};
-	const reconcileContext = (_event: unknown, ctx: ExtensionContext): void => reconcile(ctx.model);
-	pi.on("session_start", reconcileContext);
-	pi.on("model_select", reconcileContext);
-	pi.on("before_agent_start", reconcileContext);
+		return injectToolResultVideos(event.payload, route, ctx.model.id, requestVideos);
+	});
 }

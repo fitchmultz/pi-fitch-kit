@@ -98,6 +98,7 @@ mkdirSync(bgDir);
 mkdirSync(fakeBin);
 mkdirSync(isolatedTmuxTmp);
 let activeExecCwd: string | undefined;
+let activeExecError: string | undefined;
 
 /** Installs non-destructive stub executables so the test can never invoke host tmux/pkill/killall. */
 for (const name of ["tmux", "pkill", "killall"]) {
@@ -235,7 +236,9 @@ try {
 		extensionFactories: [
 			(pi) => {
 				pi.events.on("pi-change-working-dir:resolve-execution-cwd", (req: unknown) => {
-					if (activeExecCwd !== undefined && isRecord(req)) {
+					if (activeExecError !== undefined && isRecord(req)) {
+						Object.assign(req, { result: { error: activeExecError } });
+					} else if (activeExecCwd !== undefined && isRecord(req)) {
 						Object.assign(req, { result: { cwd: activeExecCwd } });
 					}
 				});
@@ -305,6 +308,27 @@ try {
 	writeFileSync(join(bgDir, "bg-cleanup.sh"), "tmux kill-server\n");
 	const pureBlocked = [
 		"/opt/homebrew/bin/tmux kill-server",
+		'env -S "tmux kill-server"',
+		'env -S"tmux kill-server"',
+		'env --split-string="tmux kill-server"',
+		'env --split-string "tmux kill-server"',
+		'env -S "-u TMUX tmux" kill-server',
+		`env -C ${movedDir} bash moved-cleanup.sh`,
+		`env --chdir=${movedDir} bash moved-cleanup.sh`,
+		`cd ${movedDir} && bash moved-cleanup.sh`,
+		`cd ${movedDir}/child && bash child-cleanup.sh`,
+		`(cd ${movedDir} && bash moved-cleanup.sh) && bash safe.sh`,
+		"cd /tmp || bash existing-danger.sh",
+		"cd ./missing-subdir; bash existing-danger.sh",
+		"echo kill-server | xargs tmux",
+		"printf 'kill-server\\n' | xargs -0n 1 /opt/homebrew/bin/tmux",
+		"printf 'kill-server\\n' | xargs -n1 /opt/homebrew/bin/tmux",
+		"printf 'kill-server\\n' | xargs -I{} tmux {}",
+		"xargs tmux <<< 'kill-server'",
+		"cat <<'EOF' > xargs-args.txt\nkill-server\nEOF\nxargs -a xargs-args.txt tmux",
+		"node -e \"require('node:child_process').spawnSync('pkill', ['tmux'])\"",
+		"python3 -c \"import subprocess, os; subprocess.run(['killall', 'tmux'], env=os.environ.copy())\"",
+		"node -e \"require('node:child_process').spawnSync('tmux', ['kill-server'], { cwd: process.cwd() })\"",
 		"\\tmux kill\\-server",
 		"tmux list-sessions \\; kill-server",
 		"tmux -u kill-server",
@@ -420,6 +444,10 @@ try {
 	];
 	const scriptBlocked = [
 		makeSpawnLine("['tmux', '-L', 'default', 'kill-server']"),
+		makeSpawnLine("['tmux', 'kill-server'], { cwd: process.cwd() }"),
+		makeSpawnLine("['pkill', 'tmux'], { env: Object.assign({}, process.env) }"),
+		"subprocess.run(['killall', 'tmux'], env=os.environ.copy())",
+		"execSync('pkill tmux', { cwd: process.cwd() });",
 		"execSync('tmux -L default kill-server');",
 		"execSync('tmux -S /tmp/tmux-501/default kill-server');",
 		"execSync('tmux -S \"/tmp/tmux-501/default\" kill-server');",
@@ -569,6 +597,23 @@ try {
 			assert.ok(!existsSync(join(movedDir, "child/moved-rel-ran")));
 		} finally {
 			activeExecCwd = undefined;
+		}
+		activeExecError = "Restored working directory is missing";
+		try {
+			const errScript = await modelCalls("bash", {
+				command: "touch err-bash-ran && bash safe.sh",
+			});
+			assert.ok(errScript.includes("Blocked: Restored working directory is missing"), errScript);
+			assert.ok(!existsSync(inProject("err-bash-ran")));
+			const nonRelativeAllowedByGuard = await modelCalls("bash", {
+				command: 'node -e "process.stdout.write(String(1 + 1))"',
+			});
+			assert.ok(
+				!nonRelativeAllowedByGuard.includes("Blocked: Restored working directory is missing"),
+				nonRelativeAllowedByGuard,
+			);
+		} finally {
+			activeExecError = undefined;
 		}
 	}
 	assert.ok(!existsSync(stubLog), "codemode and background_command blocks must not reach stubs");
