@@ -321,10 +321,14 @@ try {
 		"tmux -S /private/tmp/tmux-501/default/. kill-server",
 		"tmux -S /private/tmp/tmux-501/./default kill-server",
 		"tmux -S /private/tmp/tmux-501/sub/../default kill-server",
+		"tmux -S ./default kill-server",
+		"tmux -S sub/../default kill-server",
 		"tmux -L default kill-server",
 		"tmux -L ./default kill-server",
 		"tmux -L .//default kill-server",
 		"tmux -L sub/../default kill-server",
+		"tmux -L default/ kill-server",
+		"tmux -L . kill-server",
 		"tmux -L .. kill-server",
 		"tmux kill-session -at keep",
 		"tmux kill-session -C -a -t keep",
@@ -442,6 +446,18 @@ try {
 	await checkAll(pureBlocked, (c) => inspectShellCommand(c, cwd), true);
 	assert.equal("Go" in globalThis, true, "matching commands load sh-syntax on demand");
 	await checkAll(pureAllowed, (c) => inspectShellCommand(c, cwd), false);
+	const defaultNamedDir = join(temp, "default");
+	mkdirSync(defaultNamedDir);
+	const dotInDefaultDir = await inspectShellCommand("tmux -S . kill-server", defaultNamedDir);
+	assert.ok(
+		dotInDefaultDir !== undefined && dotInDefaultDir.startsWith("Blocked"),
+		"relative -S . in a directory named default resolves to .../default and must be refused",
+	);
+	const parentDefault = await inspectShellCommand("tmux -S ../default kill-server", cwd);
+	assert.ok(
+		parentDefault !== undefined && parentDefault.startsWith("Blocked"),
+		"relative -S ../default resolved against tool cwd must be refused",
+	);
 	await checkAll(scriptBlocked, (s) => inspectScriptSource(s, "fixture", cwd), true);
 	await checkAll(scriptAllowed, (s) => inspectScriptSource(s, "fixture", cwd), false);
 	console.log("PASS pure inspection checks (escapes, absolute paths, chained commands, sockets)");

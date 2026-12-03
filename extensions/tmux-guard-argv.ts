@@ -1,4 +1,4 @@
-import { basename } from "node:path";
+import { basename, posix } from "node:path";
 
 export const ADVICE =
 	"Nothing ran. Never kill the default tmux server or all sessions: TMUX_TMPDIR is ignored when TMUX is set or when Bun.spawnSync omits env, which wipes live sessions. Pass an explicit non-default socket (-L <unique-name> or -S <temp-socket-path>), or remove only your disposable session with tmux kill-session -t =<name>.";
@@ -18,42 +18,24 @@ const SCRIPT_SPAWN_RE =
 	/(?:\b(spawn|spawnSync|exec|execSync|execFile|execFileSync|run|Popen|check_call|check_output|call|system|popen)\s*\(([^()]*)\)|\$`([^`]*)`)/g;
 const SHELL_STRING_FNS = new Set(["exec", "execSync", "system", "popen"]);
 
-/** Collapses lexical `.` and `..` segments and repeated/trailing `/` for socket comparisons. */
-const normalizeSocketPath = (raw: string): string => {
-	const trimmed = raw.trim();
-	const absolute = trimmed.startsWith("/");
-	const stack: string[] = [];
-	for (const seg of trimmed.split("/")) {
-		if (seg.length === 0 || seg === ".") {
-			continue;
-		}
-		if (seg === "..") {
-			if (stack.length > 0 && stack.at(-1) !== "..") {
-				stack.pop();
-			} else if (!absolute) {
-				stack.push("..");
-			}
-			continue;
-		}
-		stack.push(seg);
-	}
-	return `${absolute ? "/" : ""}${stack.join("/")}`;
-};
+const INVALID_SOCKET_NAMES = new Set(["", ".", "..", "default"]);
 
 /** True when a socket name or path explicitly targets an isolated, non-default tmux server. */
-export const isIsolatedSocket = (flag: "L" | "S", value: string): boolean => {
-	const normalized = normalizeSocketPath(value);
-	if (
-		normalized.length === 0 ||
-		normalized === "/" ||
-		normalized === ".." ||
-		normalized.endsWith("/..") ||
-		normalized === "default" ||
-		normalized.endsWith("/default")
-	) {
+export const isIsolatedSocket = (flag: "L" | "S", value: string, cwd = "/"): boolean => {
+	const trimmed = value.trim();
+	if (trimmed.length === 0) {
 		return false;
 	}
-	return flag === "L" || normalized.length > 0;
+	if (flag === "S") {
+		const resolved = posix.resolve(cwd, trimmed);
+		return resolved !== "/" && !resolved.endsWith("/default");
+	}
+	const normalized = posix.normalize(trimmed).replace(/\/+$/, "");
+	return (
+		!INVALID_SOCKET_NAMES.has(normalized) &&
+		!normalized.endsWith("/..") &&
+		!normalized.endsWith("/default")
+	);
 };
 
 const consumeTmuxClientOption = (
@@ -61,6 +43,7 @@ const consumeTmuxClientOption = (
 	args: readonly string[],
 	index: number,
 	isLiteral: (index: number) => boolean,
+	cwd: string,
 ): { next: number; socket?: { flag: "L" | "S"; isolated: boolean } } => {
 	const flagIndex = arg.slice(1).search(TMUX_VALUE_FLAG_RE) + 1;
 	if (flagIndex === 0) {
@@ -75,7 +58,7 @@ const consumeTmuxClientOption = (
 		return { next };
 	}
 	const value = attached ? inlineValue : (args[valueIndex] ?? "");
-	const isolated = isLiteral(index) && isLiteral(valueIndex) && isIsolatedSocket(flag, value);
+	const isolated = isLiteral(index) && isLiteral(valueIndex) && isIsolatedSocket(flag, value, cwd);
 	return { next, socket: { flag, isolated } };
 };
 
@@ -83,6 +66,7 @@ const consumeTmuxClientOption = (
 const parseTmuxClientFlags = (
 	args: readonly string[],
 	isLiteral: (index: number) => boolean,
+	cwd: string,
 ): { isolated: boolean; cmdIndex: number } => {
 	const socketIsolation: { L: boolean; S?: boolean } = { L: false };
 	let index = 0;
@@ -95,7 +79,7 @@ const parseTmuxClientFlags = (
 			index += 1;
 			break;
 		}
-		const { next, socket } = consumeTmuxClientOption(arg, args, index, isLiteral);
+		const { next, socket } = consumeTmuxClientOption(arg, args, index, isLiteral, cwd);
 		if (socket !== undefined) {
 			socketIsolation[socket.flag] = socket.isolated;
 		}
@@ -157,8 +141,9 @@ const splitTmuxCommands = (args: readonly string[]): string[][] => {
 export const inspectTmuxArgs = (
 	args: readonly string[],
 	isLiteral: (index: number) => boolean = () => true,
+	cwd = "/",
 ): string | undefined => {
-	const { isolated, cmdIndex } = parseTmuxClientFlags(args, isLiteral);
+	const { isolated, cmdIndex } = parseTmuxClientFlags(args, isLiteral, cwd);
 	if (isolated) {
 		return undefined;
 	}
@@ -351,13 +336,17 @@ const parseCallTokens = (rawArgs: string): { strings: string[]; argv: string[] }
 	return { strings, argv };
 };
 
-const inspectArgvTokens = (tokens: readonly string[], label: string): string | undefined => {
+const inspectArgvTokens = (
+	tokens: readonly string[],
+	label: string,
+	cwd: string,
+): string | undefined => {
 	for (let index = 0; index < tokens.length; index += 1) {
 		const token = tokens[index];
 		if (token === undefined || basename(token.replace(/^\\+/, "")) !== "tmux") {
 			continue;
 		}
-		const hit = inspectTmuxArgs(tokens.slice(index + 1));
+		const hit = inspectTmuxArgs(tokens.slice(index + 1), () => true, cwd);
 		if (hit !== undefined) {
 			return hit.replace("Blocked: ", `Blocked in ${label}: `);
 		}
@@ -369,6 +358,7 @@ const inspectSpawnMatch = async (
 	match: RegExpExecArray,
 	label: string,
 	inspectShell: (cmd: string) => Promise<string | undefined>,
+	cwd: string,
 ): Promise<string | undefined> => {
 	const templateShell = match[3];
 	if (templateShell !== undefined) {
@@ -386,7 +376,7 @@ const inspectSpawnMatch = async (
 			return hit.replace("Blocked: ", `Blocked in ${label}: `);
 		}
 	}
-	return inspectArgvTokens(argv, label);
+	return inspectArgvTokens(argv, label, cwd);
 };
 
 /**
@@ -398,12 +388,13 @@ export const inspectScriptSourceWithShell = async (
 	source: string,
 	label: string,
 	inspectShell: (cmd: string) => Promise<string | undefined>,
+	cwd = "/",
 ): Promise<string | undefined> => {
 	if (!source.includes("tmux") || (!source.includes("kill-ser") && !source.includes("kill-ses"))) {
 		return undefined;
 	}
 	for (const match of source.matchAll(SCRIPT_SPAWN_RE)) {
-		const hit = await inspectSpawnMatch(match, label, inspectShell);
+		const hit = await inspectSpawnMatch(match, label, inspectShell, cwd);
 		if (hit !== undefined) {
 			return hit;
 		}
