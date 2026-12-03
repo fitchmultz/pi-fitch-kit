@@ -85,7 +85,7 @@ export function boxedTask(instruction: string, source: string): string {
 }
 
 function prepare(
-	pi: Pick<ExtensionAPI, "getThinkingLevel"> & Partial<Pick<ExtensionAPI, "appendUsage">>,
+	pi: ExtensionAPI,
 	ctx: ExtensionCommandContext,
 	kind: "write_prompt" | "side_question",
 ): WriterRequest | undefined {
@@ -109,7 +109,7 @@ function prepare(
 		sessionId: writerSessionId(ctx),
 		recordUsage(response) {
 			if (response.stopReason !== "error" && response.stopReason !== "aborted") {
-				pi.appendUsage?.({
+				pi.appendUsage({
 					kind,
 					provider: response.provider,
 					model: response.responseModel ?? response.model,

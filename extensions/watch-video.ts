@@ -4,7 +4,7 @@ import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, resolve } from "node:path";
 import { buffer } from "node:stream/consumers";
-import { contentText, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
+import { contentText, type Api, type Model } from "@earendil-works/pi-ai";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -19,8 +19,8 @@ import {
 	estimateSessionContextBytes,
 	formatAttachmentNotice,
 	injectToolResultVideos,
-	minimalWirePayload,
 	type NativeVideoDetails,
+	nativeVideoTurnEnvelopeBytes,
 	type PreparedToolVideo,
 	rankFallbackCandidate,
 	recordWatchVideoUsage,
@@ -578,23 +578,23 @@ function extractProviderErrorCode(
 }
 
 type VideoCompletion = {
+	pi: ExtensionAPI;
 	registry: ModelRegistry;
 	model: Model<Api>;
 	route: VideoRoute;
 	video: VideoFile;
 	question: string;
 	signal: AbortSignal | undefined;
-	recordUsage?: (response: AssistantMessage) => void;
 };
 
 async function completeVideo({
+	pi,
 	registry,
 	model,
 	route,
 	video,
 	question,
 	signal,
-	recordUsage,
 }: VideoCompletion): Promise<string> {
 	const injection: { attached?: true; error?: Error } = {};
 	const response = await registry
@@ -623,7 +623,7 @@ async function completeVideo({
 			},
 		)
 		.result();
-	recordUsage?.(response);
+	recordWatchVideoUsage(pi, response);
 	if (injection.error !== undefined) {
 		throw injection.error;
 	}
@@ -671,7 +671,6 @@ const runDelegatedVideo = async (
 	candidates: ReadonlyArray<{ model: Model<Api>; route: VideoRoute }>,
 	request: { path: string; cwd: string; prompt: string; signal: AbortSignal | undefined },
 ): Promise<{ answer: string; video: VideoFile; model: Model<Api> }> => {
-	const recordUsage = (response: AssistantMessage): void => recordWatchVideoUsage(pi, response);
 	let lastError: unknown;
 	for (let index = 0; index < candidates.length; index += 1) {
 		const entry = candidates[index];
@@ -687,13 +686,13 @@ const runDelegatedVideo = async (
 				signal: request.signal,
 			});
 			const answer = await completeVideo({
+				pi,
 				registry: ctx.modelRegistry,
 				model: entry.model,
 				route: entry.route,
 				video,
 				question: request.prompt,
 				signal: request.signal,
-				recordUsage,
 			});
 			return { answer, video, model: entry.model };
 		} catch (error) {
@@ -738,27 +737,24 @@ const createTool = (
 				question: prompt,
 				signal,
 			});
-			// Reject oversized inline requests immediately against both the wire envelope and
-			// the active session's conversation overhead before claiming the clip is attached.
-			const envelopePayload = minimalWirePayload(route.wire, model.id, prompt);
-			injectVideo(envelopePayload, route, video);
-			checkVideoBudget(
-				video.bytes.length,
-				estimateSessionContextBytes(ctx) + Buffer.byteLength(JSON.stringify(envelopePayload)) + 512,
-				route.maxRequestBytes,
-			);
+			const attachmentNotice = formatAttachmentNotice(path, video, requested);
+			// Reject oversized inline requests immediately against the active session's projected
+			// context messages plus the exact serialized tool-result turn and video wrapper envelope.
+			const overhead =
+				estimateSessionContextBytes(ctx) +
+				nativeVideoTurnEnvelopeBytes(route.wire, model.id, toolCallId, attachmentNotice, video);
+			checkVideoBudget(video.bytes.length, overhead, route.maxRequestBytes);
 			cache.set(resolvedPath, video);
-			const details: NativeVideoDetails = {
-				mode: "native",
-				path: resolvedPath,
-				format: video.format,
-				mimeType: video.mimeType,
-				bytes: video.bytes.length,
-				model: `${model.provider}/${model.id}`,
-			};
 			return {
-				content: [{ type: "text", text: formatAttachmentNotice(path, video, requested) }],
-				details,
+				content: [{ type: "text", text: attachmentNotice }],
+				details: {
+					mode: "native",
+					path: resolvedPath,
+					format: video.format,
+					mimeType: video.mimeType,
+					bytes: video.bytes.length,
+					model: `${model.provider}/${model.id}`,
+				} satisfies NativeVideoDetails,
 			};
 		}
 		const candidates =
