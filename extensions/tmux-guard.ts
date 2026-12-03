@@ -1,7 +1,9 @@
 import { readFileSync, statSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, isAbsolute, resolve } from "node:path";
 import {
 	type ExtensionAPI,
+	type ExtensionContext,
 	isToolCallEventType,
 	type ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -35,6 +37,8 @@ type ShRuntime = {
 const MAX_INSPECT_DEPTH = 3;
 /** Avoids reading large binary files passed to interpreters (e.g. archives or dumps). */
 const MAX_SCRIPT_BYTES = 256 * 1024;
+/** Event emitted to resolve the active directory from `pi-change-working-dir`. */
+const RESOLVE_CWD_EVENT = "pi-change-working-dir:resolve-execution-cwd";
 
 const SHELL_RUNNERS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 const SCRIPT_RUNNERS = new Set(["bun", "node", "deno", "tsx", "python", "python3", "ruby", "perl"]);
@@ -77,6 +81,17 @@ const FALLBACK_DANGER_RE =
 
 type SourceReader = { source: string; charIndex: (n: number) => number; runtime: ShRuntime };
 type InspectContext = { cwd: string; depth: number; inlineFiles: ReadonlyMap<string, string> };
+
+/** Expands `~` or `~/...` and resolves relative paths against `baseDir`. */
+const resolveAgainstDir = (baseDir: string, rawPath: string): string => {
+	if (rawPath === "~") {
+		return homedir();
+	}
+	if (rawPath.startsWith("~/")) {
+		return resolve(homedir(), rawPath.slice(2));
+	}
+	return resolve(baseDir, rawPath);
+};
 
 /** Unescapes bash backslash sequences inside an unquoted or double-quoted literal token. */
 const unescapeLit = (value: string, inDoubleQuotes: boolean): string =>
@@ -163,7 +178,7 @@ const loadScriptContent = (
 	if (rawPath.length === 0 || rawPath.startsWith("-") || rawPath.includes("\0")) {
 		return undefined;
 	}
-	const fullPath = resolve(ctx.cwd, rawPath);
+	const fullPath = resolveAgainstDir(ctx.cwd, rawPath);
 	const inlineText = ctx.inlineFiles.get(fullPath);
 	if (inlineText !== undefined) {
 		return { path: fullPath, text: inlineText };
@@ -356,7 +371,7 @@ const recordTeeInlineFiles = (
 	}
 	const combined = bodies.join("\n");
 	for (const target of targets) {
-		recordInlineFile(files, resolve(cwd, target), combined, append);
+		recordInlineFile(files, resolveAgainstDir(cwd, target), combined, append);
 	}
 };
 
@@ -372,7 +387,7 @@ const collectInlineFiles = (
 		const redir = extractRedirectTarget(stmt, reader);
 		const body = redir === undefined ? undefined : extractProducedBody(stmt, reader);
 		if (redir !== undefined && body !== undefined) {
-			recordInlineFile(files, resolve(cwd, redir.target), body, redir.append);
+			recordInlineFile(files, resolveAgainstDir(cwd, redir.target), body, redir.append);
 		}
 	}
 	for (const pipe of pipes) {
@@ -563,17 +578,42 @@ export const inspectShellCommand = async (
 	return await inspectParsedAst(ast, reader, cwd, depth);
 };
 
-/** The command of a call that hands one to the shell. */
-const shellCommand = (event: ToolCallEvent): string | undefined => {
+/** Resolves the active shell execution directory, honoring `pi-change-working-dir` when loaded. */
+const resolveExecutionDir = (pi: ExtensionAPI, ctx: ExtensionContext): string => {
+	const request: { sessionManager: unknown; result?: unknown } = {
+		sessionManager: ctx.sessionManager,
+	};
+	pi.events.emit(RESOLVE_CWD_EVENT, request);
+	const { result } = request;
+	if (typeof result === "object" && result !== null && "cwd" in result) {
+		const { cwd } = result;
+		if (typeof cwd === "string" && isAbsolute(cwd) && !cwd.includes("\0")) {
+			return cwd;
+		}
+	}
+	return ctx.cwd;
+};
+
+/** Extracts the shell command and optional `cwd` override from `bash` or `background_command`. */
+const shellCall = (
+	event: ToolCallEvent,
+): { command: string; cwdOverride: string | undefined } | undefined => {
 	if (isToolCallEventType("bash", event)) {
-		return event.input.command;
+		return { command: event.input.command, cwdOverride: undefined };
 	}
 	// Fitch Pi's detached shell tool. Its status and cancel calls carry no command.
 	if (
-		isToolCallEventType<"background_command", { command?: unknown }>("background_command", event) &&
+		isToolCallEventType<"background_command", { command?: unknown; cwd?: unknown }>(
+			"background_command",
+			event,
+		) &&
 		typeof event.input.command === "string"
 	) {
-		return event.input.command;
+		const { cwd } = event.input;
+		return {
+			command: event.input.command,
+			cwdOverride: typeof cwd === "string" && cwd.length > 0 ? cwd : undefined,
+		};
 	}
 	return undefined;
 };
@@ -581,7 +621,8 @@ const shellCommand = (event: ToolCallEvent): string | undefined => {
 /**
  * Refuses shell tool calls that kill an unisolated tmux server (`tmux kill-server`,
  * `tmux kill-session -a`, `pkill tmux`, `killall tmux`), including inside `sh -c`, `eval`,
- * `trap`, inline scripts, heredocs, and local script files executed by `bun`/`node`/`python`.
+ * `trap`, inline scripts, heredocs, and local script files executed by `bun`/`node`/`python`
+ * across `pi-change-working-dir` and `background_command(cwd)`.
  *
  * Explicit non-default socket isolation (`-L <unique-name>` or `-S <temp-socket-path>`) passes.
  * `TMUX_TMPDIR` alone is intentionally NOT treated as safe because `TMUX` overrides it and
@@ -589,11 +630,14 @@ const shellCommand = (event: ToolCallEvent): string | undefined => {
  */
 export default function tmuxGuard(pi: ExtensionAPI): void {
 	pi.on("tool_call", async (event, ctx) => {
-		const command = shellCommand(event);
-		if (command === undefined) {
+		const call = shellCall(event);
+		if (call === undefined) {
 			return;
 		}
-		const reason = await inspectShellCommand(command, ctx.cwd);
+		const baseDir = resolveExecutionDir(pi, ctx);
+		const targetDir =
+			call.cwdOverride === undefined ? baseDir : resolveAgainstDir(baseDir, call.cwdOverride);
+		const reason = await inspectShellCommand(call.command, targetDir);
 		if (reason === undefined) {
 			return;
 		}

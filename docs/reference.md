@@ -203,6 +203,7 @@ The guard parses the shell command with [`sh-syntax`](https://github.com/un-ts/s
 | `tmux -L "$SOCK" kill-server` (the socket depends on shell expansion)             | Refused |
 | `tmux kill-session -a` without `-L` or `-S`, `pkill tmux`, `killall tmux`         | Refused |
 | Inline, heredoc, or local file script calling `spawnSync(['tmux','kill-server'])` | Refused |
+| Local script in `change_dir` or `background_command(cwd)` directory               | Refused |
 | `tmux -L <unique-name> kill-server` or `tmux -S <temp-path> kill-server`          | Runs    |
 | `tmux kill-session -t "=<name>"` (single named session)                           | Runs    |
 | `pkill -0 tmux` or `killall -0 tmux` (signal-zero process checks)                 | Runs    |

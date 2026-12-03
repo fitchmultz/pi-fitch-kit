@@ -87,10 +87,17 @@ if (aiRoot === undefined) {
 
 const temp = mkdtempSync(join(tmpdir(), "pi-tmux-guard-"));
 const cwd = join(temp, "project");
+const movedDir = join(temp, "moved");
+const bgDir = join(temp, "bg-dir");
 const fakeBin = join(temp, "bin");
+const isolatedTmuxTmp = join(temp, "tmux-tmp");
 const stubLog = join(temp, "stub-calls.log");
 mkdirSync(cwd);
+mkdirSync(movedDir);
+mkdirSync(bgDir);
 mkdirSync(fakeBin);
+mkdirSync(isolatedTmuxTmp);
+let activeExecCwd: string | undefined;
 
 /** Installs non-destructive stub executables so the test can never invoke host tmux/pkill/killall. */
 for (const name of ["tmux", "pkill", "killall"]) {
@@ -102,9 +109,15 @@ for (const name of ["tmux", "pkill", "killall"]) {
 const originalPath = process.env.PATH ?? "";
 const originalBashEnv = process.env.BASH_ENV;
 const originalEnv = process.env.ENV;
+const originalTmux = process.env.TMUX;
+const originalTmuxPane = process.env.TMUX_PANE;
+const originalTmuxTmpdir = process.env.TMUX_TMPDIR;
 process.env.PATH = `${fakeBin}:${originalPath}`;
 delete process.env.BASH_ENV;
 delete process.env.ENV;
+delete process.env.TMUX;
+delete process.env.TMUX_PANE;
+process.env.TMUX_TMPDIR = isolatedTmuxTmp;
 process.env.PI_CODING_AGENT_DIR = temp;
 process.env.PI_PACKAGE_DIR = host;
 process.env.PI_OFFLINE = "1";
@@ -220,6 +233,13 @@ try {
 		settingsManager,
 		additionalExtensionPaths: [join(root, "extensions/tmux-guard.ts")],
 		extensionFactories: [
+			(pi) => {
+				pi.events.on("pi-change-working-dir:resolve-execution-cwd", (req: unknown) => {
+					if (activeExecCwd !== undefined && isRecord(req)) {
+						Object.assign(req, { result: { cwd: activeExecCwd } });
+					}
+				});
+			},
 			sdk.createCodemodeExtension(),
 			...(hasBackgroundCommand(sdk) ? [sdk.createBackgroundCommandExtension()] : []),
 		],
@@ -279,12 +299,17 @@ try {
 	}
 	symlinkSync(join(cwd, "existing-danger.sh"), join(cwd, "link-danger.sh"));
 	symlinkSync(join(cwd, "existing-danger.mjs"), join(cwd, "link-danger.mjs"));
+	writeFileSync(join(movedDir, "moved-cleanup.sh"), "tmux kill-server\n");
+	mkdirSync(join(movedDir, "child"));
+	writeFileSync(join(movedDir, "child/child-cleanup.sh"), "tmux kill-server\n");
+	writeFileSync(join(bgDir, "bg-cleanup.sh"), "tmux kill-server\n");
 	const pureBlocked = [
 		"/opt/homebrew/bin/tmux kill-server",
 		"\\tmux kill\\-server",
 		"tmux list-sessions \\; kill-server",
 		"tmux -u kill-server",
 		"env -u TMUX tmux kill-server",
+		"env --unset TMUX --chdir /tmp tmux kill-server",
 		"sudo -u alice tmux kill-server",
 		"sudo -n -u alice tmux kill-server",
 		"sudo -g staff tmux kill-server",
@@ -292,8 +317,18 @@ try {
 		"nice -10 tmux kill-server",
 		"bash -euo pipefail -c 'tmux kill-server'",
 		"tmux -S /private/tmp/tmux-501/default kill-server",
+		"tmux -S /private/tmp/tmux-501/default/ kill-server",
+		"tmux -S /private/tmp/tmux-501/default/. kill-server",
+		"tmux -S /private/tmp/tmux-501/./default kill-server",
+		"tmux -S /private/tmp/tmux-501/sub/../default kill-server",
 		"tmux -L default kill-server",
+		"tmux -L ./default kill-server",
+		"tmux -L .//default kill-server",
+		"tmux -L sub/../default kill-server",
+		"tmux -L .. kill-server",
 		"tmux kill-session -at keep",
+		"tmux kill-session -C -a -t keep",
+		"tmux kill-session -ga -t keep",
 		"cat <<'EOF' > cleanup.sh\ntmux kill-server\nEOF\nbash cleanup.sh",
 		"printf 'tmux kill-server\\n' > cleanup2.sh && bash cleanup2.sh",
 		"printf '%s' 'tmux kill-server' > cleanup.sh && bash cleanup.sh",
@@ -359,6 +394,9 @@ try {
 		"tmux -S /tmp/qa-isolated.sock kill-server",
 		"tmux -uL isolated-qa kill-server",
 		"tmux kill-session -t =disposable",
+		"tmux kill-session -t -a",
+		"tmux kill-session -f -a -t =disposable",
+		"tmux kill-session -fa -t =disposable",
 		"git commit -m 'block tmux kill-server'",
 		"cat <<'EOF' > doc.md\ntmux kill-server\nEOF",
 		"bash safe.sh < cases.txt",
@@ -488,6 +526,42 @@ try {
 		});
 		assert.ok(bg.includes("Blocked:"), bg);
 		assert.ok(!existsSync(inProject("bg-ran")), "background_command must not run");
+
+		// Real incident regression: background_command with explicit cwd (absolute & relative)
+		// and after pi-change-working-dir moved the session's execution directory.
+		const bgExplicitAbs = await modelCalls("background_command", {
+			action: "start",
+			cwd: bgDir,
+			command: "touch bg-abs-ran && bash bg-cleanup.sh",
+		});
+		assert.ok(bgExplicitAbs.includes("Blocked:"), bgExplicitAbs);
+		assert.ok(!existsSync(join(bgDir, "bg-abs-ran")), "background_command(cwd) must not run");
+
+		activeExecCwd = movedDir;
+		try {
+			const bashMoved = await modelCalls("bash", {
+				command: "touch moved-bash-ran && bash moved-cleanup.sh",
+			});
+			assert.ok(bashMoved.includes("Blocked:"), bashMoved);
+			assert.ok(!existsSync(join(movedDir, "moved-bash-ran")));
+
+			const bgInheritedMoved = await modelCalls("background_command", {
+				action: "start",
+				command: "touch moved-bg-ran && bash moved-cleanup.sh",
+			});
+			assert.ok(bgInheritedMoved.includes("Blocked:"), bgInheritedMoved);
+			assert.ok(!existsSync(join(movedDir, "moved-bg-ran")));
+
+			const bgRelativeMoved = await modelCalls("background_command", {
+				action: "start",
+				cwd: "child",
+				command: "touch moved-rel-ran && bash child-cleanup.sh",
+			});
+			assert.ok(bgRelativeMoved.includes("Blocked:"), bgRelativeMoved);
+			assert.ok(!existsSync(join(movedDir, "child/moved-rel-ran")));
+		} finally {
+			activeExecCwd = undefined;
+		}
 	}
 	assert.ok(!existsSync(stubLog), "codemode and background_command blocks must not reach stubs");
 	console.log("PASS codemode and background_command are refused");
@@ -585,6 +659,9 @@ try {
 	for (const [key, value] of [
 		["BASH_ENV", originalBashEnv],
 		["ENV", originalEnv],
+		["TMUX", originalTmux],
+		["TMUX_PANE", originalTmuxPane],
+		["TMUX_TMPDIR", originalTmuxTmpdir],
 	] as const) {
 		delete process.env[key];
 		if (value !== undefined) {

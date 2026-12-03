@@ -10,7 +10,7 @@ const SIMPLE_WRAPPERS = new Set(["command", "exec", "builtin", "nohup"]);
 const TMUX_VALUE_FLAG_RE = /[cfLST]/;
 const SUDO_VALUE_FLAGS = new Set("-C -D -R -T -U -c -g -h -p -r -t -u".split(" "));
 const TIMEOUT_VALUE_FLAGS = new Set(["-k", "-s", "--kill-after", "--signal"]);
-const ENV_VALUE_FLAGS = new Set(["-C", "-P", "-S", "-u"]);
+const ENV_VALUE_FLAGS = new Set(["-C", "--chdir", "-P", "-S", "-u", "--unset"]);
 const SANDBOX_VALUE_FLAGS = new Set(["-D", "-f", "-p"]);
 
 /** Matches subprocess/shell calls in JS/TS/Python/Ruby/Perl source. */
@@ -18,13 +18,42 @@ const SCRIPT_SPAWN_RE =
 	/(?:\b(spawn|spawnSync|exec|execSync|execFile|execFileSync|run|Popen|check_call|check_output|call|system|popen)\s*\(([^()]*)\)|\$`([^`]*)`)/g;
 const SHELL_STRING_FNS = new Set(["exec", "execSync", "system", "popen"]);
 
+/** Collapses lexical `.` and `..` segments and repeated/trailing `/` for socket comparisons. */
+const normalizeSocketPath = (raw: string): string => {
+	const trimmed = raw.trim();
+	const absolute = trimmed.startsWith("/");
+	const stack: string[] = [];
+	for (const seg of trimmed.split("/")) {
+		if (seg.length === 0 || seg === ".") {
+			continue;
+		}
+		if (seg === "..") {
+			if (stack.length > 0 && stack.at(-1) !== "..") {
+				stack.pop();
+			} else if (!absolute) {
+				stack.push("..");
+			}
+			continue;
+		}
+		stack.push(seg);
+	}
+	return `${absolute ? "/" : ""}${stack.join("/")}`;
+};
+
 /** True when a socket name or path explicitly targets an isolated, non-default tmux server. */
 export const isIsolatedSocket = (flag: "L" | "S", value: string): boolean => {
-	const trimmed = value.trim();
-	if (trimmed.length === 0 || trimmed === "default") {
+	const normalized = normalizeSocketPath(value);
+	if (
+		normalized.length === 0 ||
+		normalized === "/" ||
+		normalized === ".." ||
+		normalized.endsWith("/..") ||
+		normalized === "default" ||
+		normalized.endsWith("/default")
+	) {
 		return false;
 	}
-	return flag === "L" || !trimmed.endsWith("/default");
+	return flag === "L" || normalized.length > 0;
 };
 
 const consumeTmuxClientOption = (
@@ -76,6 +105,19 @@ const parseTmuxClientFlags = (
 	return { isolated: socketIsolation.S ?? socketIsolation.L, cmdIndex: index };
 };
 
+/** True when a flag cluster contains `-a` before any attached `-t` or `-f` option value. */
+const clusterHasKillAllFlag = (flags: string): boolean => {
+	for (const ch of flags) {
+		if (ch === "t" || ch === "f") {
+			return false;
+		}
+		if (ch === "a") {
+			return true;
+		}
+	}
+	return false;
+};
+
 /** True when kill-session arguments include `-a` (kill all other sessions on the server). */
 const hasKillSessionAllFlag = (args: readonly string[]): boolean => {
 	for (let index = 0; index < args.length; index += 1) {
@@ -83,17 +125,11 @@ const hasKillSessionAllFlag = (args: readonly string[]): boolean => {
 		if (arg === undefined || arg === "--") {
 			return false;
 		}
-		if (arg === "-t" || arg === "-C") {
+		if (arg === "-t" || arg === "-f") {
 			index += 1;
 			continue;
 		}
-		if (!arg.startsWith("-") || arg.length <= 1) {
-			continue;
-		}
-		const flags = arg.slice(1);
-		const tIndex = flags.indexOf("t");
-		const beforeTarget = tIndex >= 0 ? flags.slice(0, tIndex) : flags;
-		if (beforeTarget.includes("a")) {
+		if (arg.startsWith("-") && arg.length > 1 && clusterHasKillAllFlag(arg.slice(1))) {
 			return true;
 		}
 	}
