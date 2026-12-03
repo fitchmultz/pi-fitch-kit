@@ -1,4 +1,20 @@
+/**
+ * Transient in-context video attachment for `watch_video`.
+ *
+ * Architectural boundary:
+ * 1. `pi-fitch-kit` supports both official `@earendil-works/pi-coding-agent` (`1.8.0`, whose
+ *    `@earendil-works/pi-ai` `ToolResultMessage.content` union accepts only `TextContent | ImageContent`)
+ *    and Fitch Pi (`docs/development.md`), so fork-only `pi-ai` content union changes cannot replace
+ *    host-portable payload injection.
+ * 2. `SessionManager` persists `ToolResultMessage.content` verbatim into `.jsonl` session journals.
+ *    Recording only a `NativeVideoDetails` pointer in `details` and splicing video bytes transiently
+ *    in `before_provider_request` keeps multi-megabyte base64 strings out of `.jsonl` journals across
+ *    both hosts while giving native-video models full conversation context.
+ */
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { ContextEvent } from "@earendil-works/pi-coding-agent";
+
+export type ContextMessage = ContextEvent["messages"][number];
 
 export type VideoFormat = "mp4" | "mov" | "webm" | "mpeg" | "avi" | "mkv" | "wmv" | "3gp" | "flv";
 
@@ -14,9 +30,11 @@ export type VideoFile = {
 	mimeType: string;
 };
 
-// Retain up to 128 MiB of raw video bytes in memory across turns; evicted entries
-// reload from their local path if still active before Posthorse rollover.
-const MAX_VIDEO_CACHE_BYTES = 128 * 1024 * 1024;
+// Cap in-memory raw video retention at Google Vertex AI GenerateContent's documented 256 MB
+// inline-part limit (https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/2-5-pro),
+// the largest per-request inline video limit among our verified native-video routes (Z.ai is 200 MB,
+// Moonshot 100 MiB, Gemini API 100 MB, MiniMax 64 MB, Bedrock 25 MB, OpenRouter/Alibaba 10 MB).
+export const MAX_VIDEO_CACHE_BYTES = 256_000_000;
 
 export type NativeVideoDetails = {
 	mode: "native";
@@ -33,10 +51,21 @@ export type PreparedToolVideo = {
 	video: VideoFile;
 };
 
+type OmittedToolVideo = {
+	toolCallId: string;
+	ordinal: number;
+	notice: string;
+};
+
 type EncodedToolVideo = PreparedToolVideo & {
 	mime: string;
 	data: string;
 	rawBytes: Uint8Array | "";
+};
+
+type WireVideoPlan = {
+	encoded: readonly EncodedToolVideo[];
+	omitted: readonly OmittedToolVideo[];
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -51,7 +80,6 @@ export const isNativeVideoDetails = (
 	isRecord(value) &&
 	value.mode === "native" &&
 	typeof value.path === "string" &&
-	value.path.length > 0 &&
 	typeof value.format === "string" &&
 	isFormat(value.format) &&
 	typeof value.mimeType === "string" &&
@@ -101,33 +129,108 @@ export class VideoContextCache {
 	}
 }
 
+const formatContextOmissionNotice = (path: string, reason: string): string =>
+	`[Video ${path} is not attached to this request (${reason}). Call watch_video again or switch routes; do not guess video contents.]`;
+
+const formatBudgetOmissionNotice = (maxRequestBytes: number): string =>
+	`[Video attachment omitted: total request exceeded this route's ${maxRequestBytes.toLocaleString("en-US")}-byte inline cap. Trim or compress the clip, or compact context before retrying; do not guess video contents.]`;
+
+export const formatAttachmentNotice = (
+	rawPath: string,
+	video: VideoFile,
+	requestedQuestion: string,
+): string => {
+	const base = `Attached video ${rawPath} (${video.mimeType}, ${video.bytes.length.toLocaleString("en-US")} bytes) for native video inspection.`;
+	return requestedQuestion === "" ? base : `${base}\nFocus: ${requestedQuestion}`;
+};
+
+export const estimateSessionContextBytes = (ctx: object): number => {
+	const manager: unknown = Reflect.get(ctx, "sessionManager");
+	if (typeof manager !== "object" || manager === null) {
+		return 0;
+	}
+	const build: unknown = Reflect.get(manager, "buildSessionContext");
+	if (typeof build !== "function") {
+		return 0;
+	}
+	const built: unknown = Reflect.apply(build, manager, []);
+	if (typeof built !== "object" || built === null) {
+		return 0;
+	}
+	const messages: unknown = Reflect.get(built, "messages");
+	return Array.isArray(messages) ? Buffer.byteLength(JSON.stringify(messages)) : 0;
+};
+
+const resolveContextVideoOmission = async (
+	details: NativeVideoDetails,
+	activeRoute: VideoRoute | undefined,
+	loadVideo: (details: NativeVideoDetails) => Promise<VideoFile | undefined>,
+): Promise<{ video?: VideoFile; reason?: string }> => {
+	if (activeRoute === undefined) {
+		return {
+			reason:
+				"the active model does not support native inline video; call watch_video again for delegated analysis",
+		};
+	}
+	if (!activeRoute.formats.includes(details.format)) {
+		return {
+			reason: `this route does not accept .${details.format} inline; supported: ${activeRoute.formats.join(", ")}`,
+		};
+	}
+	const video = await loadVideo(details);
+	if (video === undefined) {
+		return {
+			reason:
+				"the video file could not be reloaded from disk because it was moved, deleted, or modified",
+		};
+	}
+	return { video };
+};
+
 export async function collectContextVideos(
-	messages: readonly unknown[],
+	messages: readonly ContextMessage[],
 	toolName: string,
 	isFormat: (fmt: string) => fmt is VideoFormat,
+	activeRoute: VideoRoute | undefined,
 	loadVideo: (details: NativeVideoDetails) => Promise<VideoFile | undefined>,
-): Promise<PreparedToolVideo[]> {
+): Promise<{ videos: PreparedToolVideo[]; messages?: ContextMessage[] }> {
 	const prepared: PreparedToolVideo[] = [];
+	const rewritten: ContextMessage[] = [];
+	let anyMessageChanged = false;
 	let watchOrdinal = 0;
 	for (const message of messages) {
-		if (!isRecord(message) || message.role !== "toolResult" || message.toolName !== toolName) {
+		if (message.role !== "toolResult" || message.toolName !== toolName) {
+			rewritten.push(message);
 			continue;
 		}
 		const currentOrdinal = watchOrdinal;
 		watchOrdinal += 1;
-		if (
-			Boolean(message.isError) ||
-			typeof message.toolCallId !== "string" ||
-			!isNativeVideoDetails(message.details, isFormat)
-		) {
+		if (message.isError || !isNativeVideoDetails(message.details, isFormat)) {
+			rewritten.push(message);
 			continue;
 		}
-		const video = await loadVideo(message.details);
-		if (video !== undefined) {
-			prepared.push({ toolCallId: message.toolCallId, ordinal: currentOrdinal, video });
+		const details = message.details;
+		const outcome = await resolveContextVideoOmission(details, activeRoute, loadVideo);
+		if (outcome.reason !== undefined) {
+			anyMessageChanged = true;
+			rewritten.push({
+				...message,
+				content: [
+					{ type: "text", text: formatContextOmissionNotice(details.path, outcome.reason) },
+				],
+			});
+			continue;
 		}
+		if (outcome.video !== undefined) {
+			prepared.push({
+				toolCallId: message.toolCallId,
+				ordinal: currentOrdinal,
+				video: outcome.video,
+			});
+		}
+		rewritten.push(message);
 	}
-	return prepared;
+	return anyMessageChanged ? { videos: prepared, messages: rewritten } : { videos: prepared };
 }
 
 export function videoWireMime(
@@ -217,14 +320,14 @@ const matchesCallId = (wireId: unknown, toolCallId: string): boolean => {
 	return wireId === toolCallId || wireId === primary || primary.startsWith(wireId);
 };
 
-const matchWireOrOrdinal = (
+const matchByCallOrOrdinal = <T extends { toolCallId: string; ordinal: number }>(
 	wireId: unknown,
 	ordinal: number,
-	videos: readonly EncodedToolVideo[],
-	byOrdinal: ReadonlyMap<number, EncodedToolVideo>,
-): EncodedToolVideo | undefined => {
+	items: readonly T[],
+	byOrdinal: ReadonlyMap<number, T>,
+): T | undefined => {
 	if (typeof wireId === "string" && wireId.length > 0) {
-		return videos.find((v) => matchesCallId(wireId, v.toolCallId));
+		return items.find((item) => matchesCallId(wireId, item.toolCallId));
 	}
 	return byOrdinal.get(ordinal);
 };
@@ -241,13 +344,14 @@ const interactionsResultArray = (existing: unknown): unknown[] => {
 
 const injectInteractionsVideos = (
 	payload: Record<string, unknown>,
-	videos: readonly EncodedToolVideo[],
+	plan: WireVideoPlan,
 ): Record<string, unknown> | undefined => {
 	const input = payload.input;
 	if (!isUnknownArray(input)) {
 		return undefined;
 	}
-	const byOrdinal = new Map<number, EncodedToolVideo>(videos.map((v) => [v.ordinal, v]));
+	const encodedByOrd = new Map<number, EncodedToolVideo>(plan.encoded.map((v) => [v.ordinal, v]));
+	const omittedByOrd = new Map<number, OmittedToolVideo>(plan.omitted.map((v) => [v.ordinal, v]));
 	const nextInput: unknown[] = [];
 	let seenWatchResults = 0;
 	let changed = false;
@@ -256,20 +360,39 @@ const injectInteractionsVideos = (
 			nextInput.push(step);
 			continue;
 		}
-		const matched = matchWireOrOrdinal(step.call_id, seenWatchResults, videos, byOrdinal);
+		const matched = matchByCallOrOrdinal(
+			step.call_id,
+			seenWatchResults,
+			plan.encoded,
+			encodedByOrd,
+		);
+		const dropped = matchByCallOrOrdinal(
+			step.call_id,
+			seenWatchResults,
+			plan.omitted,
+			omittedByOrd,
+		);
 		seenWatchResults += 1;
-		if (matched === undefined) {
-			nextInput.push(step);
+		if (matched !== undefined) {
+			changed = true;
+			nextInput.push({
+				...step,
+				result: [
+					...interactionsResultArray(step.result),
+					{ type: "video", mime_type: matched.mime, data: matched.data },
+				],
+			});
 			continue;
 		}
-		changed = true;
-		nextInput.push({
-			...step,
-			result: [
-				...interactionsResultArray(step.result),
-				{ type: "video", mime_type: matched.mime, data: matched.data },
-			],
-		});
+		if (dropped !== undefined) {
+			changed = true;
+			nextInput.push({
+				...step,
+				result: [...interactionsResultArray(step.result), { type: "text", text: dropped.notice }],
+			});
+			continue;
+		}
+		nextInput.push(step);
 	}
 	return changed ? { ...payload, input: nextInput } : undefined;
 };
@@ -286,12 +409,26 @@ const extractWatchFunctionResponse = (part: unknown): Record<string, unknown> | 
 	return part.functionResponse.name === "watch_video" ? part.functionResponse : undefined;
 };
 
+const withFunctionResponseNotice = (
+	fnResp: Record<string, unknown>,
+	notice: string,
+): Record<string, unknown> => {
+	const response = isRecord(fnResp.response) ? fnResp.response : {};
+	const prev = typeof response.output === "string" ? `${response.output}\n` : "";
+	return { ...fnResp, response: { ...response, output: `${prev}${notice}` } };
+};
+
+type GenContentTurnContext = {
+	plan: WireVideoPlan;
+	encodedByOrd: ReadonlyMap<number, EncodedToolVideo>;
+	omittedByOrd: ReadonlyMap<number, OmittedToolVideo>;
+	multimodalFnResponse: boolean;
+};
+
 const injectGenContentTurn = (
 	turn: Record<string, unknown>,
-	videos: readonly EncodedToolVideo[],
-	byOrdinal: ReadonlyMap<number, EncodedToolVideo>,
+	ctx: GenContentTurnContext,
 	startOrdinal: number,
-	multimodalFnResponse: boolean,
 ): {
 	turn: Record<string, unknown>;
 	followUps: Record<string, unknown>[];
@@ -312,27 +449,36 @@ const injectGenContentTurn = (
 			nextParts.push(part);
 			continue;
 		}
-		const matched = matchWireOrOrdinal(fnResp.id, seen, videos, byOrdinal);
+		const matched = matchByCallOrOrdinal(fnResp.id, seen, ctx.plan.encoded, ctx.encodedByOrd);
+		const dropped = matchByCallOrOrdinal(fnResp.id, seen, ctx.plan.omitted, ctx.omittedByOrd);
 		seen += 1;
-		if (matched === undefined) {
-			nextParts.push(part);
-			continue;
-		}
-		changed = true;
-		const inlinePart = { inlineData: { mimeType: matched.mime, data: matched.data } };
-		if (!multimodalFnResponse) {
-			followUps.push({
-				role: "user",
-				parts: [{ text: "Attached video from watch_video:" }, inlinePart],
+		if (matched !== undefined) {
+			changed = true;
+			const inlinePart = { inlineData: { mimeType: matched.mime, data: matched.data } };
+			if (!ctx.multimodalFnResponse) {
+				followUps.push({
+					role: "user",
+					parts: [{ text: "Attached video from watch_video:" }, inlinePart],
+				});
+				nextParts.push(part);
+				continue;
+			}
+			const existingParts = isUnknownArray(fnResp.parts) ? fnResp.parts : [];
+			nextParts.push({
+				...part,
+				functionResponse: { ...fnResp, parts: [...existingParts, inlinePart] },
 			});
-			nextParts.push(part);
 			continue;
 		}
-		const existingParts = isUnknownArray(fnResp.parts) ? fnResp.parts : [];
-		nextParts.push({
-			...part,
-			functionResponse: { ...fnResp, parts: [...existingParts, inlinePart] },
-		});
+		if (dropped !== undefined) {
+			changed = true;
+			nextParts.push({
+				...part,
+				functionResponse: withFunctionResponseNotice(fnResp, dropped.notice),
+			});
+			continue;
+		}
+		nextParts.push(part);
 	}
 	return {
 		turn: changed ? { ...turn, parts: nextParts } : turn,
@@ -345,14 +491,21 @@ const injectGenContentTurn = (
 const injectGenerateContentVideos = (
 	payload: Record<string, unknown>,
 	modelId: string,
-	videos: readonly EncodedToolVideo[],
+	plan: WireVideoPlan,
 ): Record<string, unknown> | undefined => {
 	const contents = payload.contents;
 	if (!isUnknownArray(contents)) {
 		return undefined;
 	}
 	const multimodalFnResponse = !isGemini2Model(modelId);
-	const byOrdinal = new Map<number, EncodedToolVideo>(videos.map((v) => [v.ordinal, v]));
+	const encodedByOrd = new Map<number, EncodedToolVideo>(plan.encoded.map((v) => [v.ordinal, v]));
+	const omittedByOrd = new Map<number, OmittedToolVideo>(plan.omitted.map((v) => [v.ordinal, v]));
+	const turnCtx: GenContentTurnContext = {
+		plan,
+		encodedByOrd,
+		omittedByOrd,
+		multimodalFnResponse,
+	};
 	let ordinal = 0;
 	const nextContents: unknown[] = [];
 	let anyChanged = false;
@@ -361,7 +514,7 @@ const injectGenerateContentVideos = (
 			nextContents.push(item);
 			continue;
 		}
-		const updated = injectGenContentTurn(item, videos, byOrdinal, ordinal, multimodalFnResponse);
+		const updated = injectGenContentTurn(item, turnCtx, ordinal);
 		ordinal = updated.nextOrdinal;
 		if (updated.changed) {
 			anyChanged = true;
@@ -373,29 +526,39 @@ const injectGenerateContentVideos = (
 
 const rewriteConverseBlock = (
 	block: unknown,
-	videos: readonly EncodedToolVideo[],
+	plan: WireVideoPlan,
 ): Record<string, unknown> | undefined => {
 	if (!isRecord(block) || !isRecord(block.toolResult)) {
 		return undefined;
 	}
 	const tr = block.toolResult;
-	const matched = videos.find((v) => matchesCallId(tr.toolUseId, v.toolCallId));
-	if (matched === undefined || !isUnknownArray(tr.content)) {
+	if (!isUnknownArray(tr.content)) {
 		return undefined;
 	}
-	const format = matched.video.format === "3gp" ? "three_gp" : matched.video.format;
-	return {
-		...block,
-		toolResult: {
-			...tr,
-			content: [...tr.content, { video: { format, source: { bytes: matched.rawBytes } } }],
-		},
-	};
+	const matched = plan.encoded.find((v) => matchesCallId(tr.toolUseId, v.toolCallId));
+	if (matched !== undefined) {
+		const format = matched.video.format === "3gp" ? "three_gp" : matched.video.format;
+		return {
+			...block,
+			toolResult: {
+				...tr,
+				content: [...tr.content, { video: { format, source: { bytes: matched.rawBytes } } }],
+			},
+		};
+	}
+	const dropped = plan.omitted.find((v) => matchesCallId(tr.toolUseId, v.toolCallId));
+	if (dropped !== undefined) {
+		return {
+			...block,
+			toolResult: { ...tr, content: [...tr.content, { text: dropped.notice }] },
+		};
+	}
+	return undefined;
 };
 
 const injectConverseVideos = (
 	payload: Record<string, unknown>,
-	videos: readonly EncodedToolVideo[],
+	plan: WireVideoPlan,
 ): Record<string, unknown> | undefined => {
 	const messages = payload.messages;
 	if (!isUnknownArray(messages)) {
@@ -411,7 +574,7 @@ const injectConverseVideos = (
 		const nextContent: unknown[] = [];
 		let msgChanged = false;
 		for (const block of msg.content) {
-			const updated = rewriteConverseBlock(block, videos);
+			const updated = rewriteConverseBlock(block, plan);
 			if (updated !== undefined) {
 				msgChanged = true;
 				changed = true;
@@ -425,9 +588,19 @@ const injectConverseVideos = (
 	return changed ? { ...payload, messages: nextMessages } : undefined;
 };
 
+const appendToolStringNotice = (existing: unknown, notice: string): unknown => {
+	if (typeof existing === "string") {
+		return existing.length > 0 ? `${existing}\n${notice}` : notice;
+	}
+	if (isUnknownArray(existing)) {
+		return [...existing, { type: "text", text: notice }];
+	}
+	return notice;
+};
+
 const injectCompletionsVideos = (
 	payload: Record<string, unknown>,
-	videos: readonly EncodedToolVideo[],
+	plan: WireVideoPlan,
 ): Record<string, unknown> | undefined => {
 	const messages = payload.messages;
 	if (!isUnknownArray(messages)) {
@@ -447,8 +620,14 @@ const injectCompletionsVideos = (
 	};
 	for (const msg of messages) {
 		if (isRecord(msg) && msg.role === "tool") {
+			const matched = plan.encoded.find((v) => matchesCallId(msg.tool_call_id, v.toolCallId));
+			const dropped = plan.omitted.find((v) => matchesCallId(msg.tool_call_id, v.toolCallId));
+			if (dropped !== undefined) {
+				changed = true;
+				nextMessages.push({ ...msg, content: appendToolStringNotice(msg.content, dropped.notice) });
+				continue;
+			}
 			nextMessages.push(msg);
-			const matched = videos.find((v) => matchesCallId(msg.tool_call_id, v.toolCallId));
 			if (matched !== undefined) {
 				changed = true;
 				pendingParts.push({
@@ -467,7 +646,7 @@ const injectCompletionsVideos = (
 
 const injectResponsesVideos = (
 	payload: Record<string, unknown>,
-	videos: readonly EncodedToolVideo[],
+	plan: WireVideoPlan,
 ): Record<string, unknown> | undefined => {
 	const input = payload.input;
 	if (!isUnknownArray(input)) {
@@ -476,12 +655,18 @@ const injectResponsesVideos = (
 	const nextInput: unknown[] = [];
 	let changed = false;
 	for (const item of input) {
-		nextInput.push(item);
 		if (
 			isRecord(item) &&
 			(item.type === "function_call_output" || item.type === "custom_tool_call_output")
 		) {
-			const matched = videos.find((v) => matchesCallId(item.call_id, v.toolCallId));
+			const matched = plan.encoded.find((v) => matchesCallId(item.call_id, v.toolCallId));
+			const dropped = plan.omitted.find((v) => matchesCallId(item.call_id, v.toolCallId));
+			if (dropped !== undefined) {
+				changed = true;
+				nextInput.push({ ...item, output: appendToolStringNotice(item.output, dropped.notice) });
+				continue;
+			}
+			nextInput.push(item);
 			if (matched !== undefined) {
 				changed = true;
 				nextInput.push({
@@ -492,34 +677,47 @@ const injectResponsesVideos = (
 					],
 				});
 			}
+			continue;
 		}
+		nextInput.push(item);
 	}
 	return changed ? { ...payload, input: nextInput } : undefined;
 };
 
-const collectMinimaxVideoBlocks = (
+const rewriteMinimaxBlocks = (
 	blocks: readonly unknown[],
-	videos: readonly EncodedToolVideo[],
-): unknown[] => {
+	plan: WireVideoPlan,
+): { blocks: unknown[]; changed: boolean } => {
+	const nextBlocks: unknown[] = [];
 	const extra: unknown[] = [];
+	let changed = false;
 	for (const block of blocks) {
 		if (!isRecord(block) || block.type !== "tool_result") {
+			nextBlocks.push(block);
 			continue;
 		}
-		const matched = videos.find((v) => matchesCallId(block.tool_use_id, v.toolCallId));
+		const matched = plan.encoded.find((v) => matchesCallId(block.tool_use_id, v.toolCallId));
+		const dropped = plan.omitted.find((v) => matchesCallId(block.tool_use_id, v.toolCallId));
+		if (dropped !== undefined) {
+			changed = true;
+			nextBlocks.push({ ...block, content: appendToolStringNotice(block.content, dropped.notice) });
+			continue;
+		}
+		nextBlocks.push(block);
 		if (matched !== undefined) {
+			changed = true;
 			extra.push({
 				type: "video",
 				source: { type: "base64", media_type: matched.mime, data: matched.data },
 			});
 		}
 	}
-	return extra;
+	return { blocks: [...nextBlocks, ...extra], changed };
 };
 
 const injectMinimaxVideos = (
 	payload: Record<string, unknown>,
-	videos: readonly EncodedToolVideo[],
+	plan: WireVideoPlan,
 ): Record<string, unknown> | undefined => {
 	const messages = payload.messages;
 	if (!isUnknownArray(messages)) {
@@ -532,36 +730,36 @@ const injectMinimaxVideos = (
 			nextMessages.push(msg);
 			continue;
 		}
-		const extra = collectMinimaxVideoBlocks(msg.content, videos);
-		if (extra.length === 0) {
+		const updated = rewriteMinimaxBlocks(msg.content, plan);
+		if (!updated.changed) {
 			nextMessages.push(msg);
 			continue;
 		}
 		changed = true;
-		nextMessages.push({ ...msg, content: [...msg.content, ...extra] });
+		nextMessages.push({ ...msg, content: updated.blocks });
 	}
 	return changed ? { ...payload, messages: nextMessages } : undefined;
 };
 
-const applyEncodedVideos = (
+const applyWireVideoPlan = (
 	payload: Record<string, unknown>,
 	route: VideoRoute,
 	modelId: string,
-	videos: readonly EncodedToolVideo[],
+	plan: WireVideoPlan,
 ): Record<string, unknown> | undefined => {
 	switch (route.wire) {
 		case "interactions":
-			return injectInteractionsVideos(payload, videos);
+			return injectInteractionsVideos(payload, plan);
 		case "generate-content":
-			return injectGenerateContentVideos(payload, modelId, videos);
+			return injectGenerateContentVideos(payload, modelId, plan);
 		case "converse":
-			return injectConverseVideos(payload, videos);
+			return injectConverseVideos(payload, plan);
 		case "completions":
-			return injectCompletionsVideos(payload, videos);
+			return injectCompletionsVideos(payload, plan);
 		case "responses":
-			return injectResponsesVideos(payload, videos);
+			return injectResponsesVideos(payload, plan);
 		case "minimax":
-			return injectMinimaxVideos(payload, videos);
+			return injectMinimaxVideos(payload, plan);
 	}
 };
 
@@ -569,9 +767,11 @@ const selectVideosWithinBudget = (
 	baseOverhead: number,
 	maxRequestBytes: number,
 	candidates: readonly PreparedToolVideo[],
-): PreparedToolVideo[] => {
+): { admitted: PreparedToolVideo[]; omitted: OmittedToolVideo[] } => {
 	let remaining = maxRequestBytes - baseOverhead;
 	const admitted: PreparedToolVideo[] = [];
+	const omitted: OmittedToolVideo[] = [];
+	const notice = formatBudgetOmissionNotice(maxRequestBytes);
 	for (let index = candidates.length - 1; index >= 0; index -= 1) {
 		const item = candidates[index];
 		if (item === undefined) {
@@ -581,10 +781,13 @@ const selectVideosWithinBudget = (
 		if (encodedCost <= remaining) {
 			remaining -= encodedCost;
 			admitted.push(item);
+		} else {
+			omitted.push({ toolCallId: item.toolCallId, ordinal: item.ordinal, notice });
 		}
 	}
 	admitted.reverse();
-	return admitted;
+	omitted.reverse();
+	return { admitted, omitted };
 };
 
 export function injectToolResultVideos(
@@ -597,12 +800,13 @@ export function injectToolResultVideos(
 		return undefined;
 	}
 	const baseOverhead = Buffer.byteLength(JSON.stringify(payload));
-	const selected = selectVideosWithinBudget(baseOverhead, route.maxRequestBytes, candidates);
-	if (selected.length === 0) {
-		return undefined;
-	}
+	const { admitted, omitted } = selectVideosWithinBudget(
+		baseOverhead,
+		route.maxRequestBytes,
+		candidates,
+	);
 	const encoded: EncodedToolVideo[] = [];
-	for (const item of selected) {
+	for (const item of admitted) {
 		encoded.push({
 			toolCallId: item.toolCallId,
 			ordinal: item.ordinal,
@@ -612,5 +816,5 @@ export function injectToolResultVideos(
 			rawBytes: route.wire === "converse" ? item.video.bytes : "",
 		});
 	}
-	return applyEncodedVideos(payload, route, modelId, encoded);
+	return applyWireVideoPlan(payload, route, modelId, { encoded, omitted });
 }

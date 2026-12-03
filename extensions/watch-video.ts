@@ -16,6 +16,8 @@ import { Type } from "typebox";
 import { resolveExecutionCwd } from "./execution-cwd.ts";
 import {
 	collectContextVideos,
+	estimateSessionContextBytes,
+	formatAttachmentNotice,
 	injectToolResultVideos,
 	minimalWirePayload,
 	type NativeVideoDetails,
@@ -356,10 +358,12 @@ function canonicalFormat(value: string): string {
 	}
 }
 
+export class RouteCapabilityError extends Error {}
+
 export function checkVideoBudget(size: number, overhead: number, limit: number): void {
 	if (Math.ceil(size / 3) * 4 + overhead > limit) {
 		const available = Math.max(0, Math.floor((limit - overhead) / 4) * 3);
-		throw new Error(
+		throw new RouteCapabilityError(
 			`This video is ${size.toLocaleString("en-US")} bytes; the selected route can fit at most ` +
 				`${available.toLocaleString("en-US")} file bytes inline for this request. Trim or compress the video and try again.`,
 		);
@@ -374,7 +378,9 @@ function videoFormatForPath(path: string, formats: readonly VideoFormat[]): Vide
 		);
 	}
 	if (!formats.includes(format)) {
-		throw new Error(`This route does not accept .${format} inline. Use ${formats.join(", ")}.`);
+		throw new RouteCapabilityError(
+			`This route does not accept .${format} inline. Use ${formats.join(", ")}.`,
+		);
 	}
 	return format;
 }
@@ -656,6 +662,9 @@ const resolveFallbackCandidates = (
 const isTransientServiceError = (error: unknown): boolean =>
 	error instanceof Error && /\b(?:502|503|504|service_unavailable)\b/iu.test(error.message);
 
+const shouldAdvanceFallbackCandidate = (error: unknown): boolean =>
+	error instanceof RouteCapabilityError || isTransientServiceError(error);
+
 const runDelegatedVideo = async (
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
@@ -669,14 +678,14 @@ const runDelegatedVideo = async (
 		if (entry === undefined) {
 			continue;
 		}
-		const video = await readVideo({
-			path: request.path,
-			cwd: request.cwd,
-			route: entry.route,
-			question: request.prompt,
-			signal: request.signal,
-		});
 		try {
+			const video = await readVideo({
+				path: request.path,
+				cwd: request.cwd,
+				route: entry.route,
+				question: request.prompt,
+				signal: request.signal,
+			});
 			const answer = await completeVideo({
 				registry: ctx.modelRegistry,
 				model: entry.model,
@@ -689,7 +698,7 @@ const runDelegatedVideo = async (
 			return { answer, video, model: entry.model };
 		} catch (error) {
 			lastError = error;
-			if (!isTransientServiceError(error) || index === candidates.length - 1) {
+			if (!shouldAdvanceFallbackCandidate(error) || index === candidates.length - 1) {
 				throw error;
 			}
 		}
@@ -699,15 +708,6 @@ const runDelegatedVideo = async (
 		: new Error(
 				"The active model does not support native video and no configured video-capable fallback route (such as google/gemini-4-neon) is available.",
 			);
-};
-
-const formatAttachmentNotice = (
-	rawPath: string,
-	video: VideoFile,
-	requestedQuestion: string,
-): string => {
-	const base = `Attached video ${rawPath} (${video.mimeType}, ${video.bytes.length.toLocaleString("en-US")} bytes) for native video inspection.`;
-	return requestedQuestion === "" ? base : `${base}\nFocus: ${requestedQuestion}`;
 };
 
 const createTool = (
@@ -738,8 +738,15 @@ const createTool = (
 				question: prompt,
 				signal,
 			});
-			// Reject oversized inline requests immediately before claiming the clip is attached.
-			injectVideo(minimalWirePayload(route.wire, model.id, prompt), route, video);
+			// Reject oversized inline requests immediately against both the wire envelope and
+			// the active session's conversation overhead before claiming the clip is attached.
+			const envelopePayload = minimalWirePayload(route.wire, model.id, prompt);
+			injectVideo(envelopePayload, route, video);
+			checkVideoBudget(
+				video.bytes.length,
+				estimateSessionContextBytes(ctx) + Buffer.byteLength(JSON.stringify(envelopePayload)) + 512,
+				route.maxRequestBytes,
+			);
 			cache.set(resolvedPath, video);
 			const details: NativeVideoDetails = {
 				mode: "native",
@@ -817,13 +824,19 @@ export default function watchVideo(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", resetState);
 	pi.on("context", async (event, ctx) => {
 		const route = resolveVideoRoute(ctx.model);
-		if (!hasModelApi(ctx.model) || route === undefined) {
-			requestVideos = [];
-			return;
-		}
-		requestVideos = await collectContextVideos(event.messages, name, isVideoFormat, (details) =>
-			loadCachedOrDiskVideo(details, route, cache),
+		const activeRoute = hasModelApi(ctx.model) ? route : undefined;
+		const collected = await collectContextVideos(
+			event.messages,
+			name,
+			isVideoFormat,
+			activeRoute,
+			(details) =>
+				activeRoute === undefined
+					? Promise.resolve(undefined)
+					: loadCachedOrDiskVideo(details, activeRoute, cache),
 		);
+		requestVideos = collected.videos;
+		return collected.messages === undefined ? undefined : { messages: collected.messages };
 	});
 	pi.on("before_provider_request", (event, ctx) => {
 		const route = resolveVideoRoute(ctx.model);

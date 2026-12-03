@@ -371,6 +371,7 @@ await test("a native video-capable model attaches the clip in-context, keeps byt
 	await session.prompt("Follow up on a non-video model.");
 	assert.equal(requests.length, 3);
 	assert.ok(!JSON.stringify(requests[2]?.body).includes(data));
+	assert.match(JSON.stringify(requests[2]?.body), /not attached to this request/u);
 });
 
 // ISO BMFF ftyp: major "M4V ", compatible isom/iso2/avc1/mp41, followed by moov.
