@@ -27,7 +27,7 @@ process.once("exit", () => rmSync(cwd, { recursive: true, force: true }));
 const extension = fileURLToPath(new URL("../extensions/watch-video.ts", import.meta.url));
 const filename = "clip.MP4";
 // An ISO BMFF file-type box is sufficient to exercise the file-signature check and byte-preserving transport.
-const clip = Buffer.from("000000186674797069736f6d0000020069736f6d6d703431", "hex");
+const clip = Buffer.from("000000186674797069736f6dfbffffff69736f6d6d703431", "hex");
 const data = clip.toString("base64");
 const answer = "Video analysis text.";
 await writeFile(join(cwd, filename), clip);
@@ -511,10 +511,26 @@ await test("provider failure messages are single-line, media-redacted, and bound
 	const { session } = await createSession(completions);
 	t.after(() => session.dispose());
 	const longBase64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".repeat(3);
+	const shortPrefix = data.slice(0, 16);
+	const wrappedEscapedClip = `${data.slice(0, 20).replaceAll("/", "\\/")}\n  ${data.slice(20)}`;
 	const replies: Array<() => Response> = [
 		() =>
 			new Response(`Line one\n\tLine two data:video/mp4;base64,SHORTDATA and ${longBase64} end`, {
 				status: 422,
+				headers: { "content-type": "text/plain" },
+			}),
+		() =>
+			Response.json(
+				{
+					error: {
+						message: `Invalid value at 'inline_data.data' (TYPE_BYTES), Base64 decoding failed for "${shortPrefix}..."`,
+					},
+				},
+				{ status: 400 },
+			),
+		() =>
+			new Response(`Wrapped echo: "${wrappedEscapedClip}" rejected`, {
+				status: 400,
 				headers: { "content-type": "text/plain" },
 			}),
 		() =>
@@ -546,6 +562,29 @@ await test("provider failure messages are single-line, media-redacted, and bound
 		assert.ok(!error.message.includes(longBase64));
 		return true;
 	});
+
+	await assert.rejects(
+		executeVideo(session, filename, "Check Google 16-char prefix"),
+		(error: Error) => {
+			assert.match(
+				error.message,
+				/Provider error:.*Base64 decoding failed for \\?"\[redacted\]\\?"/u,
+			);
+			assert.ok(!error.message.includes(data.slice(0, 8)));
+			assert.ok(!error.message.includes(shortPrefix));
+			return true;
+		},
+	);
+
+	await assert.rejects(
+		executeVideo(session, filename, "Check wrapped/escaped echo"),
+		(error: Error) => {
+			assert.match(error.message, /Provider error:.*Wrapped echo: "\[redacted\]" rejected/u);
+			assert.ok(!error.message.includes(data.slice(2, 14)));
+			assert.ok(!error.message.includes(data.slice(16, 28)));
+			return true;
+		},
+	);
 
 	await assert.rejects(executeVideo(session, filename, "Check cap"), (error: Error) => {
 		const marker = " Provider error: ";

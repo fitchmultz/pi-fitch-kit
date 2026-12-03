@@ -542,30 +542,68 @@ const hasModelApi = (model: ExtensionContext["model"]): model is Model<Api> =>
 	typeof model?.api === "string";
 
 const maxErrorPreviewChars = 240;
+const maxRedactedClipSampleBytes = 64 * 1024;
+const minClipPrefixChars = 8;
+const minClipSubstringChars = 12;
+const minGenericBase64Chars = 128;
 
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+function matchesClipSample(core: string, clipSample: string): boolean {
+	if (clipSample.length === 0) {
+		return false;
+	}
+	const minPrefix = Math.min(minClipPrefixChars, clipSample.length);
+	if (minPrefix >= 4 && core.length >= minPrefix) {
+		if (clipSample.startsWith(core) || core.startsWith(clipSample)) {
+			return true;
+		}
+	}
+	return core.length >= minClipSubstringChars && clipSample.includes(core);
+}
+
+function shouldRedactToken(match: string, clipSample: string): boolean {
+	if (match.length < 4) {
+		return false;
+	}
+	const clean = match
+		.replace(/(?:\.{3}|…)$/u, "")
+		.replace(/\\\//gu, "/")
+		.replace(/\\[rnt]|\s+/gu, "");
+	if (clean.length < 4) {
+		return false;
+	}
+	if (clean.length >= minGenericBase64Chars) {
+		return true;
+	}
+	return matchesClipSample(clean.replace(/=+$/u, ""), clipSample);
+}
+
+function redactMediaTokens(raw: string, videoBytes: Buffer): string {
+	const withoutDataUrls = raw.replace(
+		/\bdata:(?:[a-z0-9.+-]+\\?\/[a-z0-9.+-]+|;base64,)(?:[^\s"'<>)\]}]|\\\r?\n|\r?\n[ \t]*(?=[A-Za-z0-9+/=\\]))*/giu,
+		"[redacted]",
+	);
+	const clipSample = videoBytes
+		.subarray(0, Math.min(videoBytes.length, maxRedactedClipSampleBytes))
+		.toString("base64")
+		.replace(/=+$/u, "");
+	return withoutDataUrls.replace(
+		/(?:[A-Za-z0-9+/=]|\\\/)+(?:\s*\r?\n[ \t]*(?:[A-Za-z0-9+/=]|\\\/)+|\\[rnt](?:[A-Za-z0-9+/=]|\\\/)+)*(?:\.{3}|…)?/gu,
+		(match) => (shouldRedactToken(match, clipSample) ? "[redacted]" : match),
+	);
 }
 
 function formatProviderError(raw: string | undefined, videoBytes: Buffer): string | undefined {
 	if (raw === undefined) {
 		return undefined;
 	}
-	let text = raw.replace(/[\s\u0000-\u001f\u007f]+/gu, " ").trim();
+	const redacted = redactMediaTokens(raw, videoBytes);
+	const text = redacted
+		.replace(/[\s\u0000-\u001f\u007f]+/gu, " ")
+		.replace(/\[redacted\](?: \[redacted\])+/gu, "[redacted]")
+		.trim();
 	if (text === "") {
 		return undefined;
 	}
-	text = text.replace(
-		/\bdata:(?:[a-z0-9.+-]+\\?\/[a-z0-9.+-]+|;base64,)[^\s"'<>)\]}]*/giu,
-		"[redacted]",
-	);
-	if (videoBytes.length >= 12) {
-		const headBytes = Math.min(videoBytes.length, 18);
-		const aligned = headBytes - (headBytes % 3);
-		const head = videoBytes.subarray(0, aligned).toString("base64");
-		text = text.replace(new RegExp(`${escapeRegExp(head)}[A-Za-z0-9+/=]*`, "gu"), "[redacted]");
-	}
-	text = text.replace(/[A-Za-z0-9+/=]{128,}/gu, "[redacted]");
 	if (text.length > maxErrorPreviewChars) {
 		return `${text
 			.slice(0, maxErrorPreviewChars - 1)
