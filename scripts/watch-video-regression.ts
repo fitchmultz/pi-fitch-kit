@@ -9,6 +9,7 @@ import { fauxAssistantMessage, type Model } from "@earendil-works/pi-ai";
 import {
 	discoverAndLoadExtensions,
 	type ModelRegistry,
+	SessionManager,
 	type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { soleExtension, toolContextFrom } from "./test-harness.ts";
@@ -17,6 +18,8 @@ import {
 	collectContextVideos,
 	injectToolResultVideos,
 	MAX_VIDEO_CACHE_BYTES,
+	toolResultVideoEnvelopeBytes,
+	toolResultWirePayload,
 	VideoContextCache,
 } from "../extensions/watch-video-context.ts";
 
@@ -299,19 +302,21 @@ await test("injectToolResultVideos attaches videos across all six provider wire 
 	const prepared = [{ toolCallId: "call_1|item_1", ordinal: 0, video }];
 
 	// 1. Google Interactions: function_result.result content array
+	const interactionsBase = toolResultWirePayload(
+		"interactions",
+		"gemini-4-neon",
+		"call_1",
+		"Attached",
+	);
 	const interactionsOut = injectToolResultVideos(
-		{
-			model: "gemini-4-neon",
-			input: [
-				{ type: "function_result", call_id: "call_1", name: "watch_video", result: "Attached" },
-			],
-		},
+		interactionsBase,
 		{ wire: "interactions", maxRequestBytes: 1_000_000, formats: ["mp4"] },
 		"google/gemini-4-neon",
 		prepared,
 	);
 	assert.deepEqual(interactionsOut, {
 		model: "gemini-4-neon",
+		store: false,
 		input: [
 			{
 				type: "function_result",
@@ -324,19 +329,22 @@ await test("injectToolResultVideos attaches videos across all six provider wire 
 			},
 		],
 	});
+	assert.equal(
+		Buffer.byteLength(JSON.stringify(interactionsOut)),
+		Buffer.byteLength(JSON.stringify(interactionsBase)) +
+			b64.length +
+			toolResultVideoEnvelopeBytes("interactions", "google/gemini-4-neon", video),
+	);
 
 	// 2a. Google GenerateContent (Gemini 3/4): functionResponse.parts
+	const genBase = toolResultWirePayload(
+		"generate-content",
+		"google/gemini-4-carbon",
+		"call_1",
+		"ok",
+	);
 	const gen4Out = injectToolResultVideos(
-		{
-			contents: [
-				{
-					role: "user",
-					parts: [
-						{ functionResponse: { id: "call_1", name: "watch_video", response: { output: "ok" } } },
-					],
-				},
-			],
-		},
+		genBase,
 		{ wire: "generate-content", maxRequestBytes: 1_000_000, formats: ["mp4"] },
 		"google/gemini-4-carbon",
 		prepared,
@@ -358,36 +366,38 @@ await test("injectToolResultVideos attaches videos across all six provider wire 
 			},
 		],
 	});
+	assert.equal(
+		Buffer.byteLength(JSON.stringify(gen4Out)),
+		Buffer.byteLength(JSON.stringify(genBase)) +
+			b64.length +
+			toolResultVideoEnvelopeBytes("generate-content", "google/gemini-4-carbon", video),
+	);
 
 	// 2b. Google GenerateContent (Gemini 2.5): synthetic user turn with inlineData
 	const gen25Out = injectToolResultVideos(
-		{
-			contents: [
-				{
-					role: "user",
-					parts: [
-						{ functionResponse: { id: "call_1", name: "watch_video", response: { output: "ok" } } },
-					],
-				},
-			],
-		},
+		genBase,
 		{ wire: "generate-content", maxRequestBytes: 1_000_000, formats: ["mp4"] },
 		"gemini-2.5-flash",
 		prepared,
 	);
 	assert.ok(gen25Out !== undefined && Array.isArray(gen25Out.contents));
 	assert.equal(gen25Out.contents.length, 2);
+	assert.equal(
+		Buffer.byteLength(JSON.stringify(gen25Out)),
+		Buffer.byteLength(JSON.stringify(genBase)) +
+			b64.length +
+			toolResultVideoEnvelopeBytes("generate-content", "gemini-2.5-flash", video),
+	);
 
 	// 3. Bedrock Converse: toolResult.content[].video
+	const converseBase = toolResultWirePayload(
+		"converse",
+		"amazon.nova-pro-v1:0",
+		"call_1",
+		"Attached",
+	);
 	const converseOut = injectToolResultVideos(
-		{
-			messages: [
-				{
-					role: "user",
-					content: [{ toolResult: { toolUseId: "call_1", content: [{ text: "Attached" }] } }],
-				},
-			],
-		},
+		converseBase,
 		{ wire: "converse", maxRequestBytes: 1_000_000, formats: ["mp4"] },
 		"amazon.nova-pro-v1:0",
 		prepared,
@@ -407,17 +417,64 @@ await test("injectToolResultVideos attaches videos across all six provider wire 
 			},
 		],
 	});
+	const converseWire = {
+		messages: [
+			{
+				role: "user",
+				content: [
+					{
+						toolResult: {
+							toolUseId: "call_1",
+							content: [{ text: "Attached" }, { video: { format: "mp4", source: { bytes: b64 } } }],
+						},
+					},
+				],
+			},
+		],
+	};
+	assert.equal(
+		Buffer.byteLength(JSON.stringify(converseWire)),
+		Buffer.byteLength(JSON.stringify(converseBase)) +
+			b64.length +
+			toolResultVideoEnvelopeBytes("converse", "amazon.nova-pro-v1:0", video),
+	);
+
+	// 3b. OpenAI Chat Completions: synthetic user message after tool result
+	const completionsBase = toolResultWirePayload(
+		"completions",
+		"google/gemini-4-neon",
+		"call_1",
+		"Attached",
+	);
+	const completionsOut = injectToolResultVideos(
+		completionsBase,
+		{ wire: "completions", maxRequestBytes: 1_000_000, formats: ["mp4"] },
+		"google/gemini-4-neon",
+		prepared,
+	);
+	assert.equal(
+		Buffer.byteLength(JSON.stringify(completionsOut)),
+		Buffer.byteLength(JSON.stringify(completionsBase)) +
+			b64.length +
+			toolResultVideoEnvelopeBytes("completions", "google/gemini-4-neon", video),
+	);
 
 	// 4. OpenAI Responses: synthetic user message after function_call_output
+	const responsesBase = toolResultWirePayload(
+		"responses",
+		"google/gemini-4-neon",
+		"call_1",
+		"Attached",
+	);
 	const responsesOut = injectToolResultVideos(
-		{
-			input: [{ type: "function_call_output", call_id: "call_1", output: "Attached" }],
-		},
+		responsesBase,
 		{ wire: "responses", maxRequestBytes: 1_000_000, formats: ["mp4"] },
 		"google/gemini-4-neon",
 		prepared,
 	);
 	assert.deepEqual(responsesOut, {
+		model: "google/gemini-4-neon",
+		store: false,
 		input: [
 			{ type: "function_call_output", call_id: "call_1", output: "Attached" },
 			{
@@ -429,22 +486,23 @@ await test("injectToolResultVideos attaches videos across all six provider wire 
 			},
 		],
 	});
+	assert.equal(
+		Buffer.byteLength(JSON.stringify(responsesOut)),
+		Buffer.byteLength(JSON.stringify(responsesBase)) +
+			b64.length +
+			toolResultVideoEnvelopeBytes("responses", "google/gemini-4-neon", video),
+	);
 
 	// 5. MiniMax Anthropic-compatible: tool_result.content[].video
+	const minimaxBase = toolResultWirePayload("minimax", "MiniMax-M3", "call_1", "Attached");
 	const minimaxOut = injectToolResultVideos(
-		{
-			messages: [
-				{
-					role: "user",
-					content: [{ type: "tool_result", tool_use_id: "call_1", content: "Attached" }],
-				},
-			],
-		},
+		minimaxBase,
 		{ wire: "minimax", maxRequestBytes: 1_000_000, formats: ["mp4"] },
 		"MiniMax-M3",
 		prepared,
 	);
 	assert.deepEqual(minimaxOut, {
+		model: "MiniMax-M3",
 		messages: [
 			{
 				role: "user",
@@ -455,6 +513,12 @@ await test("injectToolResultVideos attaches videos across all six provider wire 
 			},
 		],
 	});
+	assert.equal(
+		Buffer.byteLength(JSON.stringify(minimaxOut)),
+		Buffer.byteLength(JSON.stringify(minimaxBase)) +
+			b64.length +
+			toolResultVideoEnvelopeBytes("minimax", "MiniMax-M3", video),
+	);
 
 	// 6. Newest-first budget admission drops older clips when cumulative encoded size exceeds maxRequestBytes
 	const twoClips = [
@@ -468,7 +532,7 @@ await test("injectToolResultVideos attaches videos across all six provider wire 
 				{ type: "function_result", call_id: "call_new", name: "watch_video", result: "New" },
 			],
 		},
-		{ wire: "interactions", maxRequestBytes: 500, formats: ["mp4"] },
+		{ wire: "interactions", maxRequestBytes: 350, formats: ["mp4"] },
 		"google/gemini-4-neon",
 		twoClips,
 	);
@@ -553,17 +617,23 @@ await test("native execute rejects upfront on full context, context rewrites mis
 		maxTokens: 4096,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	} satisfies Model<"openai-completions">;
-	const fullCtx = {
-		...toolContextFrom({ cwd, model: nativeOpenRouter }),
-		sessionManager: {
-			...toolContextFrom({ cwd, model: nativeOpenRouter }).sessionManager,
-			buildSessionContext: () => ({
-				messages: [{ role: "user", content: "x".repeat(9_999_900), timestamp: 1 }],
-				thinkingLevel: "off",
-				model: null,
-			}),
-		},
-	};
+	const smallSession = SessionManager.inMemory(cwd);
+	smallSession.appendMessage({ role: "user", content: "short turn", timestamp: 1 });
+	const smallCtx = toolContextFrom({
+		cwd,
+		model: nativeOpenRouter,
+		sessionManager: smallSession,
+	});
+	const okNative = await tool.execute("call-ok", { path: mp4Path }, undefined, undefined, smallCtx);
+	assert.match(JSON.stringify(okNative.content), /Attached video/u);
+
+	const fullSession = SessionManager.inMemory(cwd);
+	fullSession.appendMessage({ role: "user", content: "x".repeat(9_999_900), timestamp: 1 });
+	const fullCtx = toolContextFrom({
+		cwd,
+		model: nativeOpenRouter,
+		sessionManager: fullSession,
+	});
 	await assert.rejects(
 		tool.execute("call-full", { path: mp4Path }, undefined, undefined, fullCtx),
 		/can fit at most 0 file bytes inline/u,

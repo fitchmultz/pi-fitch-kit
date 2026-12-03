@@ -12,7 +12,7 @@
  *    both hosts while giving native-video models full conversation context.
  */
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { ContextEvent } from "@earendil-works/pi-coding-agent";
+import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export type ContextMessage = ContextEvent["messages"][number];
 
@@ -144,22 +144,8 @@ export const formatAttachmentNotice = (
 	return requestedQuestion === "" ? base : `${base}\nFocus: ${requestedQuestion}`;
 };
 
-export const estimateSessionContextBytes = (ctx: object): number => {
-	const manager: unknown = Reflect.get(ctx, "sessionManager");
-	if (typeof manager !== "object" || manager === null) {
-		return 0;
-	}
-	const build: unknown = Reflect.get(manager, "buildSessionContext");
-	if (typeof build !== "function") {
-		return 0;
-	}
-	const built: unknown = Reflect.apply(build, manager, []);
-	if (typeof built !== "object" || built === null) {
-		return 0;
-	}
-	const messages: unknown = Reflect.get(built, "messages");
-	return Array.isArray(messages) ? Buffer.byteLength(JSON.stringify(messages)) : 0;
-};
+export const estimateSessionContextBytes = (ctx: ExtensionContext): number =>
+	Buffer.byteLength(JSON.stringify(ctx.sessionManager.buildSessionProjection().messages));
 
 const resolveContextVideoOmission = async (
 	details: NativeVideoDetails,
@@ -251,30 +237,72 @@ export function videoWireMime(
 	return mimeType;
 }
 
-export function minimalWirePayload(
+const isGemini2Model = (modelId: string): boolean => {
+	const clean = modelId.replace(/^(?:(?:publishers\/)?google\/(?:models\/)?|models\/)/u, "");
+	return /^gemini-2(?:\.|$)/u.test(clean);
+};
+
+/**
+ * Wire envelope for a single `watch_video` tool-result turn before video bytes are spliced in:
+ * - interactions: `{"model":<id>,"store":false,"input":[{"type":"function_result","call_id":<callId>,"name":"watch_video","result":<notice>}]}`
+ * - generate-content: `{"contents":[{"role":"user","parts":[{"functionResponse":{"id":<callId>,"name":"watch_video","response":{"output":<notice>}}}]}]}`
+ * - converse: `{"messages":[{"role":"user","content":[{"toolResult":{"toolUseId":<callId>,"content":[{"text":<notice>}]}}]}]}`
+ * - completions: `{"model":<id>,"messages":[{"role":"tool","tool_call_id":<callId>,"content":<notice>}]}`
+ * - responses: `{"model":<id>,"store":false,"input":[{"type":"function_call_output","call_id":<callId>,"output":<notice>}]}`
+ * - minimax: `{"model":<id>,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":<callId>,"content":<notice>}]}]}`
+ */
+export function toolResultWirePayload(
 	wire: VideoRoute["wire"],
 	modelId: string,
-	prompt: string,
+	toolCallId: string,
+	notice: string,
 ): Record<string, unknown> {
 	switch (wire) {
 		case "interactions":
 			return {
 				model: modelId,
-				input: [{ type: "user_input", content: [{ type: "text", text: prompt }] }],
+				store: false,
+				input: [
+					{ type: "function_result", call_id: toolCallId, name: "watch_video", result: notice },
+				],
 			};
-		case "generate-content":
-			return { contents: [{ role: "user", parts: [{ text: prompt }] }] };
+		case "generate-content": {
+			const functionResponse = {
+				id: toolCallId,
+				name: "watch_video",
+				response: { output: notice },
+			};
+			return { contents: [{ role: "user", parts: [{ functionResponse }] }] };
+		}
+		case "converse":
+			return {
+				messages: [
+					{
+						role: "user",
+						content: [{ toolResult: { toolUseId: toolCallId, content: [{ text: notice }] } }],
+					},
+				],
+			};
+		case "completions":
+			return {
+				model: modelId,
+				messages: [{ role: "tool", tool_call_id: toolCallId, content: notice }],
+			};
 		case "responses":
 			return {
 				model: modelId,
-				input: [{ role: "user", content: [{ type: "input_text", text: prompt }] }],
+				store: false,
+				input: [{ type: "function_call_output", call_id: toolCallId, output: notice }],
 			};
-		case "converse":
-		case "completions":
 		case "minimax":
 			return {
 				model: modelId,
-				messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
+				messages: [
+					{
+						role: "user",
+						content: [{ type: "tool_result", tool_use_id: toolCallId, content: notice }],
+					},
+				],
 			};
 	}
 }
@@ -295,21 +323,16 @@ export function rankFallbackCandidate(model: { provider: string; id: string }): 
 	return 4;
 }
 
-export function recordWatchVideoUsage(pi: object, response: AssistantMessage): void {
+export function recordWatchVideoUsage(pi: ExtensionAPI, response: AssistantMessage): void {
 	if (response.stopReason === "error" || response.stopReason === "aborted") {
 		return;
 	}
-	const appendUsage: unknown = Reflect.get(pi, "appendUsage");
-	if (typeof appendUsage === "function") {
-		Reflect.apply(appendUsage, pi, [
-			{
-				kind: "watch_video",
-				provider: response.provider,
-				model: response.responseModel ?? response.model,
-				usage: response.usage,
-			},
-		]);
-	}
+	pi.appendUsage({
+		kind: "watch_video",
+		provider: response.provider,
+		model: response.responseModel ?? response.model,
+		usage: response.usage,
+	});
 }
 
 const matchesCallId = (wireId: unknown, toolCallId: string): boolean => {
@@ -395,11 +418,6 @@ const injectInteractionsVideos = (
 		nextInput.push(step);
 	}
 	return changed ? { ...payload, input: nextInput } : undefined;
-};
-
-const isGemini2Model = (modelId: string): boolean => {
-	const clean = modelId.replace(/^(?:(?:publishers\/)?google\/(?:models\/)?|models\/)/u, "");
-	return /^gemini-2(?:\.|$)/u.test(clean);
 };
 
 const extractWatchFunctionResponse = (part: unknown): Record<string, unknown> | undefined => {
@@ -763,21 +781,70 @@ const applyWireVideoPlan = (
 	}
 };
 
+const emptyEncodedVideo = (
+	wire: VideoRoute["wire"],
+	video: Pick<VideoFile, "format" | "mimeType">,
+): EncodedToolVideo => ({
+	toolCallId: "watch_video",
+	ordinal: 0,
+	video: { bytes: Buffer.alloc(0), format: video.format, mimeType: video.mimeType },
+	mime: videoWireMime(video, wire),
+	data: "",
+	rawBytes: "",
+});
+
+/**
+ * Exact UTF-8 JSON wrapper bytes added by `applyWireVideoPlan` per clip (excluding base64 payload bytes):
+ * - interactions: wraps scalar `"<result>"` in `[{"type":"text","text":<result>},{"type":"video","mime_type":<mime>,"data":""}]`
+ * - generate-content (Gemini 2): appends `,{"role":"user","parts":[{"text":"Attached video from watch_video:"},{"inlineData":{"mimeType":<mime>,"data":""}}]}`
+ * - generate-content (Gemini 3+): splices `,"parts":[{"inlineData":{"mimeType":<mime>,"data":""}}]` into `functionResponse`
+ * - converse: appends `,{"video":{"format":<format>,"source":{"bytes":""}}}`
+ * - completions: appends `,{"role":"user","content":[{"type":"text","text":"Attached video from watch_video:"},{"type":"video_url","video_url":{"url":"data:<mime>;base64,"}}]}`
+ * - responses: appends `,{"role":"user","content":[{"type":"input_text","text":"Attached video from watch_video:"},{"type":"input_video","video_url":"data:<mime>;base64,"}]}`
+ * - minimax: appends `,{"type":"video","source":{"type":"base64","media_type":<mime>,"data":""}}`
+ */
+export function toolResultVideoEnvelopeBytes(
+	wire: VideoRoute["wire"],
+	modelId: string,
+	video: Pick<VideoFile, "format" | "mimeType">,
+): number {
+	const base = toolResultWirePayload(wire, modelId, "watch_video", "x");
+	const injected = applyWireVideoPlan(
+		base,
+		{ wire, maxRequestBytes: Number.MAX_SAFE_INTEGER, formats: [video.format] },
+		modelId,
+		{ encoded: [emptyEncodedVideo(wire, video)], omitted: [] },
+	);
+	return (
+		Buffer.byteLength(JSON.stringify(injected ?? base)) - Buffer.byteLength(JSON.stringify(base))
+	);
+}
+
+/** Exact UTF-8 JSON bytes for a native `watch_video` tool-result turn plus its empty-data video wrapper. */
+export const nativeVideoTurnEnvelopeBytes = (
+	wire: VideoRoute["wire"],
+	modelId: string,
+	toolCallId: string,
+	notice: string,
+	video: Pick<VideoFile, "format" | "mimeType">,
+): number =>
+	Buffer.byteLength(JSON.stringify(toolResultWirePayload(wire, modelId, toolCallId, notice))) +
+	toolResultVideoEnvelopeBytes(wire, modelId, video);
+
 const selectVideosWithinBudget = (
 	baseOverhead: number,
-	maxRequestBytes: number,
+	route: VideoRoute,
+	modelId: string,
 	candidates: readonly PreparedToolVideo[],
 ): { admitted: PreparedToolVideo[]; omitted: OmittedToolVideo[] } => {
-	let remaining = maxRequestBytes - baseOverhead;
+	let remaining = route.maxRequestBytes - baseOverhead;
 	const admitted: PreparedToolVideo[] = [];
 	const omitted: OmittedToolVideo[] = [];
-	const notice = formatBudgetOmissionNotice(maxRequestBytes);
-	for (let index = candidates.length - 1; index >= 0; index -= 1) {
-		const item = candidates[index];
-		if (item === undefined) {
-			continue;
-		}
-		const encodedCost = Math.ceil(item.video.bytes.length / 3) * 4 + 256;
+	const notice = formatBudgetOmissionNotice(route.maxRequestBytes);
+	for (const item of candidates.toReversed()) {
+		const encodedCost =
+			Math.ceil(item.video.bytes.length / 3) * 4 +
+			toolResultVideoEnvelopeBytes(route.wire, modelId, item.video);
 		if (encodedCost <= remaining) {
 			remaining -= encodedCost;
 			admitted.push(item);
@@ -800,21 +867,14 @@ export function injectToolResultVideos(
 		return undefined;
 	}
 	const baseOverhead = Buffer.byteLength(JSON.stringify(payload));
-	const { admitted, omitted } = selectVideosWithinBudget(
-		baseOverhead,
-		route.maxRequestBytes,
-		candidates,
-	);
-	const encoded: EncodedToolVideo[] = [];
-	for (const item of admitted) {
-		encoded.push({
-			toolCallId: item.toolCallId,
-			ordinal: item.ordinal,
-			video: item.video,
-			mime: videoWireMime(item.video, route.wire),
-			data: route.wire === "converse" ? "" : item.video.bytes.toString("base64"),
-			rawBytes: route.wire === "converse" ? item.video.bytes : "",
-		});
-	}
+	const { admitted, omitted } = selectVideosWithinBudget(baseOverhead, route, modelId, candidates);
+	const encoded: EncodedToolVideo[] = admitted.map(({ toolCallId, ordinal, video }) => ({
+		toolCallId,
+		ordinal,
+		video,
+		mime: videoWireMime(video, route.wire),
+		data: route.wire === "converse" ? "" : video.bytes.toString("base64"),
+		rawBytes: route.wire === "converse" ? video.bytes : "",
+	}));
 	return applyWireVideoPlan(payload, route, modelId, { encoded, omitted });
 }
