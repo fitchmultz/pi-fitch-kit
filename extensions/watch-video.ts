@@ -541,76 +541,28 @@ const parameters = Type.Object({
 const hasModelApi = (model: ExtensionContext["model"]): model is Model<Api> =>
 	typeof model?.api === "string";
 
-const maxErrorPreviewChars = 240;
-const maxRedactedClipSampleBytes = 64 * 1024;
-const minClipPrefixChars = 8;
-const minClipSubstringChars = 12;
-const minGenericBase64Chars = 128;
-
-function matchesClipSample(core: string, clipSample: string): boolean {
-	if (clipSample.length === 0) {
-		return false;
-	}
-	const minPrefix = Math.min(minClipPrefixChars, clipSample.length);
-	if (minPrefix >= 4 && core.length >= minPrefix) {
-		if (clipSample.startsWith(core) || core.startsWith(clipSample)) {
-			return true;
-		}
-	}
-	return core.length >= minClipSubstringChars && clipSample.includes(core);
-}
-
-function shouldRedactToken(match: string, clipSample: string): boolean {
-	if (match.length < 4) {
-		return false;
-	}
-	const clean = match
-		.replace(/(?:\.{3}|…)$/u, "")
-		.replace(/\\\//gu, "/")
-		.replace(/\\[rnt]|\s+/gu, "");
-	if (clean.length < 4) {
-		return false;
-	}
-	if (clean.length >= minGenericBase64Chars) {
-		return true;
-	}
-	return matchesClipSample(clean.replace(/=+$/u, ""), clipSample);
-}
-
-function redactMediaTokens(raw: string, videoBytes: Buffer): string {
-	const withoutDataUrls = raw.replace(
-		/\bdata:(?:[a-z0-9.+-]+\\?\/[a-z0-9.+-]+|;base64,)(?:[^\s"'<>)\]}]|\\\r?\n|\r?\n[ \t]*(?=[A-Za-z0-9+/=\\]))*/giu,
-		"[redacted]",
-	);
-	const clipSample = videoBytes
-		.subarray(0, Math.min(videoBytes.length, maxRedactedClipSampleBytes))
-		.toString("base64")
-		.replace(/=+$/u, "");
-	return withoutDataUrls.replace(
-		/(?:[A-Za-z0-9+/=]|\\\/)+(?:\s*\r?\n[ \t]*(?:[A-Za-z0-9+/=]|\\\/)+|\\[rnt](?:[A-Za-z0-9+/=]|\\\/)+)*(?:\.{3}|…)?/gu,
-		(match) => (shouldRedactToken(match, clipSample) ? "[redacted]" : match),
-	);
-}
-
-function formatProviderError(raw: string | undefined, videoBytes: Buffer): string | undefined {
+function extractProviderErrorCode(raw: string | undefined): string | undefined {
 	if (raw === undefined) {
 		return undefined;
 	}
-	const redacted = redactMediaTokens(raw, videoBytes);
-	const text = redacted
-		.replace(/[\s\u0000-\u001f\u007f]+/gu, " ")
-		.replace(/\[redacted\](?: \[redacted\])+/gu, "[redacted]")
-		.trim();
-	if (text === "") {
-		return undefined;
+	const parts: string[] = [];
+	const httpMatch =
+		/(?:^|\bHTTP\/[\d.]+\s+|\b(?:status(?:\s+code)?|code)["':=\s]+)([45]\d{2})\b/iu.exec(raw);
+	if (httpMatch?.[1] !== undefined) {
+		parts.push(httpMatch[1]);
 	}
-	if (text.length > maxErrorPreviewChars) {
-		return `${text
-			.slice(0, maxErrorPreviewChars - 1)
-			.trimEnd()
-			.toWellFormed()}…`;
+	const apiCodeMatch =
+		/\b((?!TYPE_)[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+|[a-z][a-z0-9]*(?:_[a-z0-9]+)*_error)\b/u.exec(raw);
+	if (apiCodeMatch?.[1] !== undefined) {
+		parts.push(apiCodeMatch[1]);
 	}
-	return text;
+	if (parts.length === 0) {
+		const streamStatus = /\bstatus:\s*([a-z][a-z0-9_-]*)\b/iu.exec(raw);
+		if (streamStatus?.[1] !== undefined) {
+			parts.push(`status: ${streamStatus[1]}`);
+		}
+	}
+	return parts.length > 0 ? parts.join(" ") : undefined;
 }
 
 type VideoCompletion = {
@@ -662,9 +614,8 @@ async function completeVideo({
 	}
 	signal?.throwIfAborted();
 	if (response.stopReason !== "stop" || injection.attached !== true) {
-		// A provider's raw error can include the rejected request, including its media.
-		const detail = formatProviderError(response.errorMessage, video.bytes);
-		const suffix = detail === undefined ? "" : ` Provider error: ${detail}`;
+		const code = extractProviderErrorCode(response.errorMessage);
+		const suffix = code === undefined ? "" : ` Provider error: ${code}`;
 		throw new Error(
 			`Video analysis failed on ${model.provider}/${model.id} (${response.stopReason}). Check this route's access and video limits.${suffix}`,
 		);

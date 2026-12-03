@@ -431,8 +431,7 @@ for (const fixture of wireFixtures) {
 				executeVideo(session, filename, "What color is it?"),
 				(error: Error) =>
 					error.message.startsWith("Video analysis failed") &&
-					error.message.includes("Provider error:") &&
-					error.message.includes("Rejected: [redacted]") &&
+					error.message.includes("Provider error: 400") &&
 					!error.message.includes(data),
 			);
 			assert.equal(requests.length, 1);
@@ -507,12 +506,11 @@ await test("Bedrock Converse SDK serializes original bytes using its native vide
 	]);
 });
 
-await test("provider failure messages are single-line, media-redacted, and bounded", async (t) => {
+await test("provider failure messages surface only status/error codes and never echo media", async (t) => {
 	const { session } = await createSession(completions);
 	t.after(() => session.dispose());
 	const longBase64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".repeat(3);
 	const shortPrefix = data.slice(0, 16);
-	const wrappedEscapedClip = `${data.slice(0, 20).replaceAll("/", "\\/")}\n  ${data.slice(20)}`;
 	const replies: Array<() => Response> = [
 		() =>
 			new Response(`Line one\n\tLine two data:video/mp4;base64,SHORTDATA and ${longBase64} end`, {
@@ -523,19 +521,15 @@ await test("provider failure messages are single-line, media-redacted, and bound
 			Response.json(
 				{
 					error: {
+						status: "INVALID_ARGUMENT",
 						message: `Invalid value at 'inline_data.data' (TYPE_BYTES), Base64 decoding failed for "${shortPrefix}..."`,
 					},
 				},
 				{ status: 400 },
 			),
 		() =>
-			new Response(`Wrapped echo: "${wrappedEscapedClip}" rejected`, {
-				status: 400,
-				headers: { "content-type": "text/plain" },
-			}),
-		() =>
 			Response.json(
-				{ error: { message: `Quota exceeded: ${"detail ".repeat(60)}` } },
+				{ error: { code: "rate_limit_error", message: `Quota exceeded: ${data}` } },
 				{ status: 429 },
 			),
 		() => completion({ content: "truncated" }, "length"),
@@ -554,10 +548,7 @@ await test("provider failure messages are single-line, media-redacted, and bound
 
 	await assert.rejects(executeVideo(session, filename, "Check error"), (error: Error) => {
 		assert.doesNotMatch(error.message, /[\r\n]/u);
-		assert.match(
-			error.message,
-			/Provider error:.*Line one Line two \[redacted\] and \[redacted\] end/u,
-		);
+		assert.match(error.message, /Provider error: 422$/u);
 		assert.ok(!error.message.includes("SHORTDATA"));
 		assert.ok(!error.message.includes(longBase64));
 		return true;
@@ -566,34 +557,16 @@ await test("provider failure messages are single-line, media-redacted, and bound
 	await assert.rejects(
 		executeVideo(session, filename, "Check Google 16-char prefix"),
 		(error: Error) => {
-			assert.match(
-				error.message,
-				/Provider error:.*Base64 decoding failed for \\?"\[redacted\]\\?"/u,
-			);
-			assert.ok(!error.message.includes(data.slice(0, 8)));
+			assert.match(error.message, /Provider error: 400 INVALID_ARGUMENT$/u);
 			assert.ok(!error.message.includes(shortPrefix));
+			assert.ok(!error.message.includes("TYPE_BYTES"));
 			return true;
 		},
 	);
 
-	await assert.rejects(
-		executeVideo(session, filename, "Check wrapped/escaped echo"),
-		(error: Error) => {
-			assert.match(error.message, /Provider error:.*Wrapped echo: "\[redacted\]" rejected/u);
-			assert.ok(!error.message.includes(data.slice(2, 14)));
-			assert.ok(!error.message.includes(data.slice(16, 28)));
-			return true;
-		},
-	);
-
-	await assert.rejects(executeVideo(session, filename, "Check cap"), (error: Error) => {
-		const marker = " Provider error: ";
-		const start = error.message.indexOf(marker);
-		assert.ok(start !== -1);
-		const preview = error.message.slice(start + marker.length);
-		assert.equal(preview.length, 240);
-		assert.ok(preview.endsWith("…"));
-		assert.match(preview, /Quota exceeded:/u);
+	await assert.rejects(executeVideo(session, filename, "Check rate limit"), (error: Error) => {
+		assert.match(error.message, /Provider error: 429 rate_limit_error$/u);
+		assert.ok(!error.message.includes(data));
 		return true;
 	});
 
