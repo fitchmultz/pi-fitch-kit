@@ -43,6 +43,7 @@ export type WriterRequest = {
 	systemPrompt: string;
 	messages: piAi.Message[];
 	sessionId: string;
+	recordUsage: (response: piAi.AssistantMessage) => void;
 };
 
 /** Flattens one assistant message to plain text, dropping thinking blocks and tool calls. */
@@ -134,6 +135,7 @@ async function completeWriter(
 		...(request.thinkingLevel !== "off" ? { reasoning: request.thinkingLevel } : {}),
 	};
 	const response = await ctx.modelRegistry.streamSimple(request.model, context, options).result();
+	request.recordUsage(response);
 	if (response.stopReason === "aborted") {
 		return undefined;
 	}

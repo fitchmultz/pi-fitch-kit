@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as piAi from "@earendil-works/pi-ai";
-import type { RegisteredCommand } from "@earendil-works/pi-coding-agent";
+import type { RegisteredCommand, UsageRecord } from "@earendil-works/pi-coding-agent";
 import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { gate, type DrivenCommand } from "./test-harness.ts";
 
@@ -276,6 +276,7 @@ type SavedDraft = {
 	data: { source: string; draft: string };
 };
 const savedDrafts: Array<SavedDraft> = [];
+const usageRecords: UsageRecord[] = [];
 
 /* oxlint-disable typescript/no-unsafe-type-assertion -- QX-002: the write-prompt entry
  * demands the complete ExtensionAPI and its handlers demand the complete
@@ -291,6 +292,9 @@ writePrompt({
 		}
 		sent = content;
 		sendOptions = options;
+	},
+	appendUsage: (record: UsageRecord) => {
+		usageRecords.push(record);
 	},
 	appendEntry: (customType: string, data: { source: string; draft: string }) => {
 		savedDrafts.push({ type: "custom", customType, data: structuredClone(data) });
@@ -365,6 +369,42 @@ function ctx(overrides: Record<string, unknown> = {}) {
 		},
 	};
 }
+
+const writerUsage = {
+	input: 100,
+	output: 20,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 120,
+	cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+};
+for (const [command, stopReason] of [
+	["draft", "stop"],
+	["side-question", "stop"],
+	["draft", "error"],
+	["side-question", "aborted"],
+] as const) {
+	await writerCommand(command).handler(
+		"Help me plan the release",
+		ctx({
+			modelRegistry: {
+				hasConfiguredAuth: () => true,
+				complete: async () => ({
+					...piAi.fauxAssistantMessage("Release plan", { stopReason }),
+					provider: "xai",
+					model: "grok-4.6",
+					...(command === "draft" ? { responseModel: "grok-4.6-actual" } : {}),
+					usage: writerUsage,
+				}),
+			},
+		}),
+	);
+}
+assert.deepEqual(usageRecords, [
+	{ kind: "write_prompt", provider: "xai", model: "grok-4.6-actual", usage: writerUsage },
+	{ kind: "side_question", provider: "xai", model: "grok-4.6", usage: writerUsage },
+]);
+notices.length = 0;
 
 // Independent fields inherit from the session; the legacy provider/id form stays valid.
 for (const [config, expected] of [

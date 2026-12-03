@@ -7,7 +7,6 @@ import {
 	resolveWriter,
 	savedDraft,
 	sessionPrefix,
-	type ThinkingLevel,
 	writerSessionId,
 } from "./write-prompt-config.ts";
 import { pickAction } from "./write-prompt-dialog.ts";
@@ -86,19 +85,19 @@ export function boxedTask(instruction: string, source: string): string {
 }
 
 function prepare(
+	pi: Pick<ExtensionAPI, "getThinkingLevel"> & Partial<Pick<ExtensionAPI, "appendUsage">>,
 	ctx: ExtensionCommandContext,
-	sessionThinking: ThinkingLevel,
-	allowBusy = false,
+	kind: "write_prompt" | "side_question",
 ): WriterRequest | undefined {
 	if (!ctx.hasUI) {
 		ctx.ui.notify("Needs an interactive UI", "error");
 		return undefined;
 	}
-	if (!allowBusy && !ctx.isIdle()) {
+	if (kind === "side_question" && !ctx.isIdle()) {
 		ctx.ui.notify("Agent is busy", "warning");
 		return undefined;
 	}
-	const writer = resolveWriter(ctx, sessionThinking);
+	const writer = resolveWriter(ctx, ctx.thinkingLevel ?? pi.getThinkingLevel());
 	if (writer === undefined) {
 		return undefined;
 	}
@@ -108,6 +107,16 @@ function prepare(
 		messages: sessionPrefix(ctx),
 		systemPrompt: ctx.getSystemPrompt(),
 		sessionId: writerSessionId(ctx),
+		recordUsage(response) {
+			if (response.stopReason !== "error" && response.stopReason !== "aborted") {
+				pi.appendUsage?.({
+					kind,
+					provider: response.provider,
+					model: response.responseModel ?? response.model,
+					usage: response.usage,
+				});
+			}
+		},
 	};
 }
 
@@ -193,7 +202,7 @@ function rewriteFactory(session: RewriteSession): (task: string) => Promise<stri
 	return async (task: string): Promise<string | undefined> => {
 		let current = task;
 		for (let attempt = 0; attempt < 2; attempt++) {
-			ready ??= prepare(ctx, ctx.thinkingLevel ?? session.pi.getThinkingLevel(), true);
+			ready ??= prepare(session.pi, ctx, "write_prompt");
 			if (ready === undefined) {
 				return undefined;
 			}
@@ -286,7 +295,7 @@ function registerSideQuestion(pi: ExtensionAPI): void {
 				ctx.ui.notify("Usage: /side-question <text>", "warning");
 				return;
 			}
-			const ready = prepare(ctx, ctx.thinkingLevel ?? pi.getThinkingLevel());
+			const ready = prepare(pi, ctx, "side_question");
 			if (ready === undefined) {
 				return;
 			}
