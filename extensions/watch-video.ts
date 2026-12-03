@@ -541,25 +541,43 @@ const parameters = Type.Object({
 const hasModelApi = (model: ExtensionContext["model"]): model is Model<Api> =>
 	typeof model?.api === "string";
 
-function extractProviderErrorCode(raw: string | undefined): string | undefined {
-	if (raw === undefined) {
-		return undefined;
-	}
-	const parts: string[] = [];
+function collectRawErrorTokens(
+	raw: string,
+	pushUnique: (token: string | undefined) => void,
+): string | undefined {
 	const httpMatch =
-		/(?:^|\bHTTP\/[\d.]+\s+|\b(?:status(?:\s+code)?|code)["':=\s]+)([45]\d{2})\b/iu.exec(raw);
-	if (httpMatch?.[1] !== undefined) {
-		parts.push(httpMatch[1]);
-	}
+		/(?:^|\bHTTP\/[\d.]+\s+|\bAPI error\s*\(|\b(?:status(?:\s+code)?|code)["':=\s]+)([45]\d{2})\b/iu.exec(
+			raw,
+		);
+	pushUnique(httpMatch?.[1]);
+	const stopMatch =
+		/\b(?:Provider (?:stopped with|finish_reason)|prompt blocked):\s*([A-Za-z][A-Za-z0-9_.-]{0,63})\b/iu.exec(
+			raw,
+		);
+	pushUnique(stopMatch?.[1]);
 	const apiCodeMatch =
 		/\b((?!TYPE_)[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+|[a-z][a-z0-9]*(?:_[a-z0-9]+)*_error)\b/u.exec(raw);
-	if (apiCodeMatch?.[1] !== undefined) {
-		parts.push(apiCodeMatch[1]);
+	pushUnique(apiCodeMatch?.[1]);
+	return /\bstatus:\s*([a-z][a-z0-9_-]*)\b/iu.exec(raw)?.[1];
+}
+
+function extractProviderErrorCode(
+	raw: string | undefined,
+	rawStopReason?: string,
+): string | undefined {
+	const parts: string[] = [];
+	const pushUnique = (token: string | undefined): void => {
+		if (token !== undefined && token !== "" && !parts.includes(token)) {
+			parts.push(token);
+		}
+	};
+	if (rawStopReason !== undefined && /^[A-Za-z0-9_.-]{1,64}$/u.test(rawStopReason)) {
+		pushUnique(rawStopReason);
 	}
-	if (parts.length === 0) {
-		const streamStatus = /\bstatus:\s*([a-z][a-z0-9_-]*)\b/iu.exec(raw);
-		if (streamStatus?.[1] !== undefined) {
-			parts.push(`status: ${streamStatus[1]}`);
+	if (raw !== undefined) {
+		const streamStatus = collectRawErrorTokens(raw, pushUnique);
+		if (parts.length === 0 && streamStatus !== undefined) {
+			parts.push(`status: ${streamStatus}`);
 		}
 	}
 	return parts.length > 0 ? parts.join(" ") : undefined;
@@ -614,7 +632,10 @@ async function completeVideo({
 	}
 	signal?.throwIfAborted();
 	if (response.stopReason !== "stop" || injection.attached !== true) {
-		const code = extractProviderErrorCode(response.errorMessage);
+		const code = extractProviderErrorCode(
+			response.errorMessage,
+			response.stopReason === "error" ? response.rawStopReason : undefined,
+		);
 		const suffix = code === undefined ? "" : ` Provider error: ${code}`;
 		throw new Error(
 			`Video analysis failed on ${model.provider}/${model.id} (${response.stopReason}). Check this route's access and video limits.${suffix}`,

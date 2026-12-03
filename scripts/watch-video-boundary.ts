@@ -509,6 +509,10 @@ await test("Bedrock Converse SDK serializes original bytes using its native vide
 await test("provider failure messages surface only status/error codes and never echo media", async (t) => {
 	const { session } = await createSession(completions);
 	t.after(() => session.dispose());
+	const { session: googleSession } = await createSession(google);
+	t.after(() => googleSession.dispose());
+	const { session: responsesSession } = await createSession(responses);
+	t.after(() => responsesSession.dispose());
 	const longBase64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".repeat(3);
 	const shortPrefix = data.slice(0, 16);
 	const replies: Array<() => Response> = [
@@ -532,6 +536,17 @@ await test("provider failure messages surface only status/error codes and never 
 				{ error: { code: "rate_limit_error", message: `Quota exceeded: ${data}` } },
 				{ status: 429 },
 			),
+		() => completion({ content: "" }, "content_filter"),
+		() =>
+			sse([
+				{
+					promptFeedback: {
+						blockReason: "SAFETY",
+						safetyRatings: [{ category: "HARM_CATEGORY_DANGEROUS_CONTENT", probability: "HIGH" }],
+					},
+				},
+			]),
+		() => Response.json({ error: { message: `Quota exceeded: ${data}` } }, { status: 429 }),
 		() => completion({ content: "truncated" }, "length"),
 	];
 	let index = 0;
@@ -569,6 +584,28 @@ await test("provider failure messages surface only status/error codes and never 
 		assert.ok(!error.message.includes(data));
 		return true;
 	});
+
+	await assert.rejects(executeVideo(session, filename, "Check content filter"), (error: Error) => {
+		assert.match(error.message, /Provider error: content_filter$/u);
+		return true;
+	});
+
+	await assert.rejects(
+		executeVideo(googleSession, filename, "Check Google safety prompt block"),
+		(error: Error) => {
+			assert.match(error.message, /Provider error: SAFETY HARM_CATEGORY_DANGEROUS_CONTENT$/u);
+			return true;
+		},
+	);
+
+	await assert.rejects(
+		executeVideo(responsesSession, filename, "Check responses 429"),
+		(error: Error) => {
+			assert.match(error.message, /Provider error: 429$/u);
+			assert.ok(!error.message.includes(data));
+			return true;
+		},
+	);
 
 	await assert.rejects(executeVideo(session, filename, "Check empty error"), (error: Error) => {
 		assert.match(error.message, /\(length\)\. Check this route's access and video limits\.$/u);
