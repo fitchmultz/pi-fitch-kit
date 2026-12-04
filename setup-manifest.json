@@ -2,10 +2,10 @@
   "schemaVersion": 9,
   "runtime": {
     "pi": ">=1.8.0",
-    "node": "^24.22.3 || >=26.13.1"
+    "node": ">=24.22.3 <25 || >=26.13.1"
   },
   "kit": {
-    "packageName": "@fitch/pi-kit",
+    "packageName": "@fitchmultz/pi-fitch-kit",
     "repository": "https://github.com/fitchmultz/pi-fitch-kit",
     "installSource": "git:github.com/fitchmultz/pi-fitch-kit"
   },
