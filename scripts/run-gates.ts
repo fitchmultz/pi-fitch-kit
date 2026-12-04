@@ -12,6 +12,7 @@ const testFiles = [
 	"scripts/fast-mode-regression.ts",
 	"scripts/session-name-regression.ts",
 	"scripts/session-name-boundary.ts",
+	"scripts/stash-copy-calc-regression.ts",
 	"scripts/watch-video-regression.ts",
 	"scripts/watch-video-boundary.ts",
 	"scripts/write-prompt-regression.ts",
@@ -26,6 +27,7 @@ type Gate = { name: string; command: readonly string[] };
 
 const gates: readonly Gate[] = [
 	{ name: "typecheck", command: ["tsc", "--noEmit"] },
+	{ name: "declarations", command: ["tsc", "--noEmit", "-p", "tsconfig.declarations.json"] },
 	{ name: "lint", command: ["oxlint", "--deny-warnings", "."] },
 	{ name: "format", command: ["oxfmt", "--check", "."] },
 	{ name: "tests", command: ["node", "--test", ...testFiles] },

@@ -371,13 +371,21 @@ try {
 		throw new Error("Session-name session_start handler missing");
 	}
 	await sessionNameStart({}, {});
+	for (const ext of extensions.extensions.filter(({ path }) =>
+		/\/extensions\/(stash|copy-message|calculator)\.ts$/.test(path),
+	)) {
+		await ext.handlers.get("session_start")?.[0]?.(
+			{},
+			{ hasUI: false, cwd, sessionManager: SessionManager.inMemory(cwd) },
+		);
+	}
 	const kitTools = extensions.extensions.flatMap(({ tools }) =>
 		[...tools.values()].map(({ definition }) => definition),
 	);
 	const toolNames = kitTools.map(({ name }) => name).sort();
 	if (
 		JSON.stringify(toolNames) !==
-		JSON.stringify(["fitch_setup_models", "name_session", "watch_video"])
+		JSON.stringify(["calculator", "fitch_setup_models", "name_session", "watch_video"])
 	) {
 		throw new Error(`Unexpected kit tools: ${JSON.stringify(toolNames)}`);
 	}
@@ -512,10 +520,14 @@ try {
 		"anthropic-fast",
 		"clean-footer",
 		"codex-fast",
+		"copy-message",
+		"copy-user",
 		"draft",
 		"fast",
 		"google-tier",
 		"side-question",
+		"stash",
+		"stash-list",
 		"ste",
 		"ultrafast",
 		"unreasonable",

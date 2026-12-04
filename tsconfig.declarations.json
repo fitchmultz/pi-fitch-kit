@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "skipLibCheck": false
+  },
+  "include": ["extensions/**/*.d.ts", "extensions/calculator-eval.ts"]
+}

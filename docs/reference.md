@@ -22,6 +22,18 @@ The footer bootstraps file-wide name/cache facts once and reconciles appended fa
 
 [`setup-models`](../extensions/setup-models.ts) provides `fitch_setup_models` for `/fitch-setup` to check requested model routes in the running session's registry. It reads the current snapshot without opening credential files, making network calls, or starting another Pi process; a trusted project's models may be present, so the results describe this session rather than proving user-global availability.
 
+### Calculator
+
+[`calculator`](../extensions/calculator.ts) provides the `calculator` tool for deterministic 40-significant-digit decimal arithmetic, scientific functions (`sin`, `cos`, `tan`, `atan2`, `expm1`, `log1p`, `hypot`), factorials (`0–1000`), and sparse exact statistics (`sum`, `mean`, `median`, `stdev`, `stdevs`, `roundTo`, `percent`), returning a single decimal string or a flat array of decimal strings with bounded expression depth, work budgets, and 50 KiB output size. If the retired standalone `pi-calculator` package is still configured and installed, the bundled extension yields at load time.
+
+### Draft stash
+
+[`stash`](../extensions/stash.ts) provides `/stash [text]`, `/stash-list`, `Ctrl+Shift+S`, and `Ctrl+Shift+R` (configurable in `pi-stash.json`) to stash up to ten editor drafts per active working directory (following mid-session execution directory changes) under `pi-stash/<hash>.json` using atomic file replacement. Saving also removes any legacy lock directory. The picker supports keyboard and mouse wheel/click selection (`capturesViewportInput: true`), single-item `Ctrl+D` deletion, and `Ctrl+X` clear-all. Legacy session-entry drafts are imported with `{ images: "defer" }`. If the retired standalone `pi-stash` package is still configured and installed, the bundled extension yields at load time.
+
+### Message copy
+
+[`copy-message`](../extensions/copy-message.ts) provides `/copy-message [latest|last|newest|N] [--with-meta]` and `/copy-user [--with-meta]` to search, filter (`Ctrl+U`/`Ctrl+A`/`Ctrl+T`/`Alt+C`), peek (`Tab`), toggle metadata (`Alt+M`), and copy branch messages on macOS and Linux using `{ images: "defer" }` branch reads and verified clipboard readback. Its fullscreen/regular TUI picker sets `capturesViewportInput: true` and keeps the visible scroll window stable across mouse press-and-click selection. If the retired standalone `pi-copy-message` package is still configured and installed, the bundled extension yields at load time.
+
 ### Video analysis
 
 [`watch_video`](../extensions/watch-video.ts) stays directly available across all models, including in Codemode. Pass a path relative to Pi's working directory, an absolute path, or a `~/` path, plus an optional focus question.
