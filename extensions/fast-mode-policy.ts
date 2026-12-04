@@ -10,6 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { type AutocompleteItem, fuzzyFilter } from "@earendil-works/pi-tui";
 import { fitClaudeRequest, sharedImageCache } from "./anthropic-image-guard.ts";
+import { getDeferredEntries } from "./session-entries.ts";
 
 // Anthropic's fast-mode research preview bills double and rejects the `speed`
 // field without its beta header, so payload and header must travel together.
@@ -272,7 +273,7 @@ export function restoreSessionOpenAIMode(ctx: ExtensionContext): SessionOpenAIMo
 	const sessionId = ctx.sessionManager.getSessionId();
 	// This is session policy, not branch history: /tree must not silently change
 	// tiers, and copied entries in a fork must not enable its parent's override.
-	const entries = ctx.sessionManager.getEntries();
+	const entries = getDeferredEntries(ctx.sessionManager);
 	for (const entry of entries.toReversed()) {
 		const recorded = sessionModeFromEntry(entry, sessionId);
 		if (recorded !== undefined) {

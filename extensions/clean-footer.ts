@@ -15,6 +15,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { getDeferredEntries } from "./session-entries.ts";
 
 const CHECKPOINT_ENTRY = "clean-footer-checkpoint";
 
@@ -218,7 +219,7 @@ class FooterSnapshot {
 		// message_end is replaceable and precedes append. Read only the persisted suffix
 		// after the leaf advances (or settlement/tree navigation confirms finalization).
 		// ponytail: getEntries copies history once per reconciliation; Pi 1.0 has no public file-wide suffix iterator or out-of-band edit signal.
-		const entries = manager.getEntries();
+		const entries = getDeferredEntries(manager);
 		for (let i = this.entryCount; i < entries.length; i++) {
 			const entry = entries[i];
 			if (entry !== undefined) {
@@ -406,11 +407,9 @@ function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
 const readCheckpoint = (
 	manager: SessionManager,
 ): { sessionId: unknown; enabled: boolean } | undefined => {
-	const entry = manager
-		.getEntries()
-		.findLast(
-			(candidate) => candidate.type === "custom" && candidate.customType === CHECKPOINT_ENTRY,
-		);
+	const entry = getDeferredEntries(manager).findLast(
+		(candidate) => candidate.type === "custom" && candidate.customType === CHECKPOINT_ENTRY,
+	);
 	if (entry?.type !== "custom") {
 		return undefined;
 	}

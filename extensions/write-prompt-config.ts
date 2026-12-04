@@ -9,6 +9,7 @@ import {
 	type ExtensionCommandContext,
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
+import { getDeferredBranch } from "./session-entries.ts";
 
 export const WRITE_PROMPT_FILE = "write-prompt.json";
 
@@ -194,7 +195,7 @@ export function savedDraft(
 	ctx: ExtensionCommandContext,
 	customType: string,
 ): { source: string; draft: string } | undefined {
-	for (const entry of ctx.sessionManager.getBranch().toReversed()) {
+	for (const entry of getDeferredBranch(ctx.sessionManager).toReversed()) {
 		if (entry.type !== "custom" || entry.customType !== customType) {
 			continue;
 		}
