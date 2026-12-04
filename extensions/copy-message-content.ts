@@ -1,3 +1,4 @@
+import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { formatTime, roleLabel } from "./copy-message-display.ts";
 import { type DeferredBranchManager, getDeferredBranch } from "./session-entries.ts";
 
@@ -156,17 +157,19 @@ function keepsSnapshot(earlier: SessionRecord, latest: SessionRecord): boolean {
 	return stopReasonOf(earlier) === "pending" && contentLengthOf(earlier) <= contentLengthOf(latest);
 }
 
-export function collectCopyableMessages(ctx: {
-	sessionManager: CopyBranchManager;
-}): CopyableMessage[] {
+function isSavedForkBoundary(entry: SessionRecord): boolean {
+	return entry.type === "context_window";
+}
+
+function collectMessages(source: readonly unknown[]): CopyableMessage[] {
 	const entries: unknown[] = [];
 	const responses = new Map<string, number>();
-	for (const entry of getDeferredBranch(ctx.sessionManager)) {
+	for (const entry of source) {
 		if (!isRecord(entry)) {
 			entries.push(entry);
 			continue;
 		}
-		if (entry.type === "context_window") {
+		if (isSavedForkBoundary(entry)) {
 			responses.clear();
 		}
 		const responseId = responseIdOf(entry);
@@ -187,6 +190,25 @@ export function collectCopyableMessages(ctx: {
 		const message = entryToCopyableMessage(entry);
 		return message === undefined ? [] : [message];
 	});
+}
+
+export function collectCopyableMessages(ctx: {
+	sessionManager: CopyBranchManager;
+}): CopyableMessage[] {
+	return collectMessages(getDeferredBranch(ctx.sessionManager));
+}
+
+export function collectProjectedMessages(ctx: ExtensionCommandContext): CopyableMessage[] {
+	const entries = ctx.sessionManager
+		.buildSessionProjection()
+		.entries.flatMap(({ sourceEntry, messages }): unknown[] => {
+			// Keep saved fork boundaries for legacy assistant response snapshots.
+			if (isSavedForkBoundary(sourceEntry)) {
+				return [sourceEntry];
+			}
+			return messages.map((message) => ({ ...sourceEntry, type: "message", message }));
+		});
+	return collectMessages(entries);
 }
 
 export type MostRecentUserMessageResult =

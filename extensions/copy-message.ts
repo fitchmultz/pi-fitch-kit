@@ -7,6 +7,7 @@ import {
 } from "./copy-message-clipboard.ts";
 import {
 	collectCopyableMessages,
+	collectProjectedMessages,
 	type CopyableMessage,
 	type CopyFormat,
 	defaultVisibleMessages,
@@ -213,9 +214,13 @@ async function copyMessageCommand(
 	ctx: ExtensionCommandContext,
 ): Promise<void> {
 	const notify = session.notifications(ctx);
-	const messages = collectCopyableMessages(ctx);
+	const latest = parsed.selector === "latest";
+	const messages = latest ? collectProjectedMessages(ctx) : collectCopyableMessages(ctx);
 	if (messages.length === 0) {
-		notify("No copyable messages found in the current branch", "warning");
+		notify(
+			`No copyable messages found in the ${latest ? "active context" : "current branch"}`,
+			"warning",
+		);
 		return;
 	}
 	if (parsed.selector !== undefined) {

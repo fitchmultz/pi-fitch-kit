@@ -1,6 +1,6 @@
 import { hash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 import {
 	type ExtensionAPI,
@@ -11,6 +11,7 @@ import type { KeyId } from "@earendil-works/pi-tui";
 import { resolveExecutionCwd } from "./execution-cwd.ts";
 import { onStandaloneAbsent } from "./retired-standalone.ts";
 import { getDeferredBranch } from "./session-entries.ts";
+import { acquireStashLock } from "./stash-lock.ts";
 import { showDraftPicker } from "./stash-picker.ts";
 import {
 	countLabel,
@@ -118,8 +119,7 @@ function stashFile(cwd: string): string {
 	return join(getAgentDir(), "pi-stash", `${key}.json`);
 }
 
-function loadDrafts(cwd: string): string[] {
-	const file = stashFile(cwd);
+function loadDrafts(cwd: string, file: string = stashFile(cwd)): string[] {
 	let text: string;
 	try {
 		text = readFileSync(file, "utf8");
@@ -137,9 +137,7 @@ function loadDrafts(cwd: string): string[] {
 	return drafts;
 }
 
-function saveDrafts(cwd: string, drafts: readonly string[]): void {
-	const file = stashFile(cwd);
-	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+function saveDrafts(file: string, cwd: string, drafts: readonly string[]): void {
 	const temporary = `${file}.${randomUUID()}.tmp`;
 	try {
 		writeFileSync(temporary, `${JSON.stringify({ cwd, drafts })}\n`, { mode: 0o600 });
@@ -165,20 +163,34 @@ function notify(ctx: ExtensionContext, message: string, type: "info" | "warning"
 	}
 }
 
-function updateDrafts(
+async function updateDrafts(
 	cwd: string,
 	ctx: ExtensionContext,
+	signal: AbortSignal,
 	update: (drafts: string[]) => string[],
-): string[] {
-	const drafts = update(loadDrafts(cwd));
-	saveDrafts(cwd, drafts);
+): Promise<string[]> {
+	const file = stashFile(cwd);
+	const release = await acquireStashLock(file, signal);
+	let drafts: string[];
+	try {
+		signal.throwIfAborted();
+		drafts = update(loadDrafts(cwd, file));
+		saveDrafts(file, cwd, drafts);
+	} finally {
+		release();
+	}
 	updateStatus(ctx, drafts);
 	return drafts;
 }
 
-function stashDraft(cwd: string, ctx: ExtensionContext, draft: string): void {
+async function stashDraft(
+	cwd: string,
+	ctx: ExtensionContext,
+	draft: string,
+	signal: AbortSignal,
+): Promise<void> {
 	const outcome = { dropped: false };
-	const drafts = updateDrafts(cwd, ctx, (current) => {
+	const drafts = await updateDrafts(cwd, ctx, signal, (current) => {
 		outcome.dropped = current.length >= MAX_STASHED_DRAFTS;
 		return pushDraft(current, draft);
 	});
@@ -189,7 +201,7 @@ function stashDraft(cwd: string, ctx: ExtensionContext, draft: string): void {
 	);
 }
 
-function stashEditor(cwd: string, ctx: ExtensionContext): void {
+async function stashEditor(cwd: string, ctx: ExtensionContext, signal: AbortSignal): Promise<void> {
 	if (!ctx.hasUI) {
 		return;
 	}
@@ -198,8 +210,10 @@ function stashEditor(cwd: string, ctx: ExtensionContext): void {
 		notify(ctx, "Nothing to stash", "warning");
 		return;
 	}
-	stashDraft(cwd, ctx, draft);
-	ctx.ui.setEditorText("");
+	await stashDraft(cwd, ctx, draft, signal);
+	if (!signal.aborted && ctx.ui.getEditorText() === draft) {
+		ctx.ui.setEditorText("");
+	}
 }
 
 type StashSessionEnv = {
@@ -231,7 +245,7 @@ async function restoreDraft(
 			return;
 		}
 	}
-	updateDrafts(cwd, ctx, (current) => {
+	await updateDrafts(cwd, ctx, interaction.signal, (current) => {
 		if (ctx.mode === "rpc" || isBlankDraft(ctx.ui.getEditorText())) {
 			ctx.ui.setEditorText(draft);
 		} else {
@@ -280,7 +294,7 @@ async function clearStashes(env: StashSessionEnv): Promise<"cleared" | "kept" | 
 	if (!confirmed) {
 		return "kept";
 	}
-	updateDrafts(cwd, ctx, () => []);
+	await updateDrafts(cwd, ctx, interaction.signal, () => []);
 	notify(ctx, "Cleared stashed drafts", "info");
 	return "cleared";
 }
@@ -318,7 +332,9 @@ async function browseDrafts(
 			await restoreDraft(env, draft, result.index);
 			return;
 		}
-		drafts = updateDrafts(cwd, ctx, (current) => withoutDraft(current, draft, result.index));
+		drafts = await updateDrafts(cwd, ctx, interaction.signal, (current) =>
+			withoutDraft(current, draft, result.index),
+		);
 		notify(ctx, `Deleted stashed draft: ${previewDraft(draft)}`, "info");
 		selectedIndex = result.index;
 	}
@@ -361,7 +377,11 @@ async function restoreLatestOrPick(env: StashSessionEnv): Promise<void> {
 	await browseDrafts(env, drafts, "restore-latest");
 }
 
-function importSessionDrafts(pi: ExtensionAPI, ctx: ExtensionContext): void {
+async function importSessionDrafts(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	signal: AbortSignal,
+): Promise<void> {
 	const cwd = activeStashCwd(pi, ctx);
 	// Releases before 0.3.0 kept the stash in session entries.
 	const legacy = hydrateState(getDeferredBranch(ctx.sessionManager));
@@ -371,7 +391,7 @@ function importSessionDrafts(pi: ExtensionAPI, ctx: ExtensionContext): void {
 	}
 
 	const outcome = { imported: 0, dropped: 0 };
-	updateDrafts(cwd, ctx, (current) => {
+	await updateDrafts(cwd, ctx, signal, (current) => {
 		const added = legacy.filter((draft) => !current.includes(draft));
 		outcome.imported = added.length;
 		outcome.dropped = Math.max(0, current.length + added.length - MAX_STASHED_DRAFTS);
@@ -392,9 +412,14 @@ function importSessionDrafts(pi: ExtensionAPI, ctx: ExtensionContext): void {
 	);
 }
 
-function runStashCommand(cwd: string, args: string, ctx: ExtensionContext): void {
+async function runStashCommand(
+	cwd: string,
+	args: string,
+	ctx: ExtensionContext,
+	signal: AbortSignal,
+): Promise<void> {
 	if (args.length === 0) {
-		stashEditor(cwd, ctx);
+		await stashEditor(cwd, ctx, signal);
 		return;
 	}
 	if (isBlankDraft(args)) {
@@ -402,28 +427,41 @@ function runStashCommand(cwd: string, args: string, ctx: ExtensionContext): void
 		return;
 	}
 	try {
-		stashDraft(cwd, ctx, args);
+		await stashDraft(cwd, ctx, args, signal);
 	} catch (error) {
-		if (ctx.hasUI && isBlankDraft(ctx.ui.getEditorText())) {
+		if (!signal.aborted && ctx.hasUI && isBlankDraft(ctx.ui.getEditorText())) {
 			ctx.ui.setEditorText(args);
 		}
 		throw error;
 	}
 }
 
-type Enqueue = (operation: () => void | Promise<void>) => Promise<void>;
+type Enqueue = (operation: (signal: AbortSignal) => Promise<void>) => Promise<void>;
 type EnqueueInteraction = (
 	operation: (interaction: AbortController) => Promise<void>,
 ) => Promise<void>;
 
 async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext): Promise<void> {
 	let generation = 0;
+	let sessionController = new AbortController();
 	let pendingInteraction: AbortController | undefined;
 	let pendingOperation: Promise<null> = Promise.resolve(null);
 
 	const enqueue: Enqueue = (operation) => {
 		const requestedGeneration = generation;
-		const run = () => (requestedGeneration === generation ? operation() : undefined);
+		const { signal } = sessionController;
+		const run = async (): Promise<void> => {
+			if (requestedGeneration !== generation) {
+				return;
+			}
+			try {
+				await operation(signal);
+			} catch (error) {
+				if (!signal.aborted) {
+					throw error;
+				}
+			}
+		};
 		const result = pendingOperation.then(run, run);
 		// The serialization token settles to null regardless of outcome so later enqueues always run.
 		const settle = (): null => null;
@@ -450,6 +488,8 @@ async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext)
 
 	const reset = (): void => {
 		generation++;
+		sessionController.abort();
+		sessionController = new AbortController();
 		pendingInteraction?.abort();
 		pendingInteraction = undefined;
 	};
@@ -473,7 +513,7 @@ async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext)
 			description: "Stash the current draft and clear the editor",
 			handler: async (ctx) => {
 				const cwd = activeStashCwd(pi, ctx);
-				await enqueue(() => stashEditor(cwd, ctx));
+				await enqueue((signal) => stashEditor(cwd, ctx, signal));
 			},
 		});
 	}
@@ -492,7 +532,7 @@ async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext)
 		description: "Stash the current editor draft, or stash the provided text",
 		handler: async (args, ctx) => {
 			const cwd = activeStashCwd(pi, ctx);
-			await enqueue(() => runStashCommand(cwd, args, ctx));
+			await enqueue((signal) => runStashCommand(cwd, args, ctx, signal));
 		},
 	});
 
@@ -506,7 +546,7 @@ async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext)
 
 	const start = async (ctx: ExtensionContext): Promise<void> => {
 		reset();
-		await enqueue(() => importSessionDrafts(pi, ctx));
+		await enqueue((signal) => importSessionDrafts(pi, ctx, signal));
 	};
 	pi.on("session_start", (_event, ctx) => start(ctx));
 	await start(initialContext);

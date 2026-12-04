@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import { fork, spawn } from "node:child_process";
 import { hash } from "node:crypto";
+import { on, once } from "node:events";
 import {
 	closeSync,
 	existsSync,
@@ -9,11 +11,13 @@ import {
 	openSync,
 	readFileSync,
 	rmSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
 	createAgentSession,
 	DefaultPackageManager,
@@ -23,6 +27,7 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { getNativeClipboard } from "@earendil-works/pi-tui";
 import { evaluateExpression } from "../extensions/calculator-eval.ts";
 import {
 	collectCopyableMessages,
@@ -30,7 +35,13 @@ import {
 } from "../extensions/copy-message-content.ts";
 import { CopyMessagePickerState } from "../extensions/copy-message-state.ts";
 import type { DeferredImageOptions } from "../extensions/session-entries.ts";
-import { commandFor, drivenCommands, drivenHandlers, requireRecord } from "./test-harness.ts";
+import {
+	commandFor,
+	drivenCommands,
+	drivenHandlers,
+	requireRecord,
+	soleExtension,
+} from "./test-harness.ts";
 
 const root = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 initTheme("dark", false);
@@ -170,7 +181,178 @@ await test("copy-message preserves visible window on mouse press-and-click (>8 m
 	]);
 });
 
-await test("stash atomically saves by virtual cwd, preserves legacy locks, defers branch images, and wires TUI mouse", async () => {
+await test(
+	"stash serializes eight independent writers without losing drafts",
+	{ timeout: 30_000 },
+	async (t) => {
+		const agentDir = mkdtempSync(join(tmpdir(), "pi-kit-stash-writers-"));
+		const children = Array.from({ length: 8 }, () =>
+			fork(new URL("stash-process-fixture.ts", import.meta.url), [], {
+				env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+				stdio: ["ignore", "inherit", "inherit", "ipc"],
+			}),
+		);
+		t.after(async () => {
+			await Promise.all(
+				children.map(async (child) => {
+					if (child.exitCode === null && child.signalCode === null) {
+						const closed = once(child, "close");
+						child.kill();
+						await closed;
+					}
+				}),
+			);
+			rmSync(agentDir, { recursive: true, force: true });
+		});
+		const responses = children.map((child) =>
+			on(child, "message", { signal: t.signal, close: ["exit"] }),
+		);
+		const receive = async (index: number, expected: string): Promise<void> => {
+			const response = await responses[index]?.next();
+			assert.equal(response?.done, false, `writer ${index} exited before ${expected}`);
+			const message: unknown = response.value[0];
+			assert.equal(message, expected);
+		};
+		await Promise.all(children.map((_, index) => receive(index, "ready")));
+		const exited = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+		const deadPid = exited.pid;
+		assert.deepEqual(await once(exited, "exit"), [0, null]);
+		assert.notEqual(deadPid, undefined);
+		const lostPerRound: number[] = [];
+		for (let round = 0; round < 12; round++) {
+			const cwd = join(agentDir, `project-${round}`);
+			const drafts = children.map((_, index) => `worker-${index}`);
+			const key = hash("sha256", cwd, "hex").slice(0, 16);
+			const file = join(agentDir, "pi-stash", `${key}.json`);
+			const lock = `${file}.lock`;
+			if (round === 1) {
+				const owner = join(lock, "active", "exited-writer");
+				mkdirSync(owner, { recursive: true });
+				writeFileSync(
+					join(owner, "owner.json"),
+					JSON.stringify({ pid: deadPid, token: "exited-writer" }),
+				);
+			}
+			if (round === 2) {
+				mkdirSync(lock, { recursive: true });
+				utimesSync(lock, 0, 0);
+			}
+			await Promise.all(
+				children.map(async (child, index) => {
+					const saved = receive(index, "saved");
+					child.send({ cwd, draft: drafts[index] });
+					await saved;
+				}),
+			);
+			assert.equal(existsSync(lock), false);
+			const stored = requireRecord(JSON.parse(readFileSync(file, "utf8")), "stored stash");
+			assert.equal(stored.cwd, cwd);
+			assert.ok(Array.isArray(stored.drafts));
+			assert.equal(new Set(stored.drafts).size, stored.drafts.length);
+			assert.ok(
+				stored.drafts.every(
+					(draft: unknown) => typeof draft === "string" && drafts.includes(draft),
+				),
+			);
+			lostPerRound.push(drafts.length - stored.drafts.length);
+		}
+		t.diagnostic(`8 processes × 12 rounds; lost drafts by round: ${lostPerRound.join(", ")}`);
+		assert.deepEqual(
+			lostPerRound,
+			Array.from({ length: 12 }, () => 0),
+		);
+	},
+);
+
+await test("copy-message latest aliases copy the active projection rather than the stored branch", async (t) => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-kit-copy-projection-"));
+	const previousEnv = { ...process.env };
+	t.after(() => {
+		process.env = previousEnv;
+		rmSync(cwd, { recursive: true, force: true });
+	});
+	const clipboard = getNativeClipboard();
+	delete process.env.SSH_CONNECTION;
+	delete process.env.SSH_CLIENT;
+	delete process.env.MOSH_CONNECTION;
+	delete process.env.PI_CLIPBOARD_OSC52;
+	let readClipboard: () => string;
+	if (process.platform !== "linux" && clipboard?.setText !== undefined) {
+		let text = "";
+		const setText = clipboard.setText.bind(clipboard);
+		t.after(() => {
+			clipboard.setText = setText;
+		});
+		clipboard.setText = (value) => {
+			text = value;
+			return Promise.resolve();
+		};
+		t.mock.method(clipboard, "getText", () => Promise.resolve(text));
+		readClipboard = () => text;
+	} else {
+		const file = join(cwd, "clipboard");
+		const linux = process.platform === "linux";
+		process.env.PATH = `${cwd}:${process.env.PATH ?? ""}`;
+		process.env.TERMUX_VERSION = "fixture";
+		process.env.PI_TEST_CLIPBOARD = file;
+		writeFileSync(
+			join(cwd, linux ? "termux-clipboard-set" : "pbcopy"),
+			'#!/bin/sh\n/bin/cat > "$PI_TEST_CLIPBOARD"\n',
+			{ mode: 0o700 },
+		);
+		writeFileSync(
+			join(cwd, linux ? "termux-clipboard-get" : "pbpaste"),
+			'#!/bin/sh\n/bin/cat "$PI_TEST_CLIPBOARD"\n',
+			{ mode: 0o700 },
+		);
+		readClipboard = () => readFileSync(file, "utf8");
+	}
+	const loader = new DefaultResourceLoader({
+		cwd,
+		agentDir: cwd,
+		settingsManager: SettingsManager.inMemory({}),
+		additionalExtensionPaths: [join(root, "extensions/copy-message.ts")],
+		noExtensions: true,
+		noSkills: true,
+		noContextFiles: true,
+	});
+	await loader.reload();
+	const loaded = loader.getExtensions();
+	assert.deepEqual(loaded.errors, []);
+	loaded.runtime.getCommands = () => [];
+	const extension = soleExtension(loaded);
+	const sessionManager = SessionManager.inMemory(cwd);
+	const id = sessionManager.appendMessage({
+		role: "user",
+		content: "stored branch text",
+		timestamp: 1,
+	});
+	sessionManager.appendContextEdit(id, { content: "projected active text" });
+	const branch = t.mock.method(sessionManager, "getBranch");
+	const ctx = { cwd, hasUI: false, mode: "tui", sessionManager };
+	for (const handler of drivenHandlers(extension).session_start ?? []) {
+		await handler({}, ctx);
+	}
+	const copy = commandFor(drivenCommands(extension), "copy-message");
+	for (const selector of ["latest", "last", "newest"]) {
+		await copy.handler(selector, ctx);
+		assert.equal(readClipboard(), "projected active text", selector);
+	}
+	assert.equal(branch.mock.callCount(), 0);
+	await copy.handler("1", ctx);
+	assert.equal(readClipboard(), "stored branch text");
+	await commandFor(drivenCommands(extension), "copy-user").handler("", ctx);
+	assert.equal(readClipboard(), "stored branch text");
+	assert.deepEqual(
+		branch.mock.calls.map((call) => call.arguments),
+		[
+			[undefined, { images: "defer" }],
+			[undefined, { images: "defer" }],
+		],
+	);
+});
+
+await test("stash atomically saves by virtual cwd, defers branch images, and wires TUI mouse", async () => {
 	const temp = mkdtempSync(join(tmpdir(), "pi-kit-stash-"));
 	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const agentDir = join(temp, "agent");
@@ -229,11 +411,8 @@ await test("stash atomically saves by virtual cwd, preserves legacy locks, defer
 			join(agentDir, "pi-stash", `${hash("sha256", dir, "hex").slice(0, 16)}.json`);
 		const legacyLock = `${stashFile(cwdA)}.lock`;
 		mkdirSync(legacyLock, { recursive: true });
-		writeFileSync(
-			join(legacyLock, "owner.json"),
-			JSON.stringify({ pid: process.pid, token: "legacy", createdAt: Date.now() }),
-		);
-
+		writeFileSync(join(legacyLock, "owner.json"), JSON.stringify({ pid: process.pid }));
+		utimesSync(legacyLock, 0, 0);
 		let editorText = "draft in project A";
 		const statuses = new Map<string, string | undefined>();
 		const branchOptions: unknown[] = [];
@@ -353,10 +532,17 @@ await test("stash atomically saves by virtual cwd, preserves legacy locks, defer
 		const stashCmd = commandFor(drivenCommands(stashExt), "stash");
 		const stashListCmd = commandFor(drivenCommands(stashExt), "stash-list");
 
-		await stashCmd.handler("", makeCtx());
+		const save = stashCmd.handler("", makeCtx());
+		const releaseLiveLock = delay(50).then(() => {
+			assert.equal(editorText, "draft in project A");
+			assert.equal(existsSync(stashFile(cwdA)), false);
+			rmSync(legacyLock, { recursive: true });
+			return null;
+		});
+		await Promise.all([save, releaseLiveLock]);
 		assert.equal(editorText, "");
 		assert.match(statuses.get("pi-stash") ?? "", /1 draft/);
-		assert.equal(existsSync(join(legacyLock, "owner.json")), true);
+		assert.equal(existsSync(`${stashFile(cwdA)}.lock`), false);
 		assert.deepEqual(JSON.parse(readFileSync(stashFile(cwdA), "utf8")), {
 			cwd: cwdA,
 			drafts: ["draft in project A"],
@@ -411,8 +597,6 @@ await test("stash atomically saves by virtual cwd, preserves legacy locks, defer
 
 		const copyCmd = commandFor(drivenCommands(copyExt), "copy-message");
 		branchOptions.length = 0;
-		await copyCmd.handler("latest", makeCtx());
-		assert.deepEqual(branchOptions, [{ images: "defer" }]);
 		baseManager.appendMessage({
 			role: "user",
 			content: [{ type: "text", text: "copy target" }],
@@ -457,6 +641,7 @@ await test("stash atomically saves by virtual cwd, preserves legacy locks, defer
 		};
 		await copyCmd.handler("", copyCtx);
 		assert.equal(copyCapturesViewport, true);
+		assert.deepEqual(branchOptions, [{ images: "defer" }]);
 	} finally {
 		if (previousAgentDir === undefined) {
 			delete process.env.PI_CODING_AGENT_DIR;

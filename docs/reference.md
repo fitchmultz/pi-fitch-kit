@@ -28,11 +28,17 @@ The footer bootstraps file-wide name/cache facts once and reconciles appended fa
 
 ### Draft stash
 
-[`stash`](../extensions/stash.ts) provides `/stash [text]`, `/stash-list`, `Ctrl+Shift+S`, and `Ctrl+Shift+R` (configurable in `pi-stash.json`) to stash up to ten editor drafts per active working directory (following mid-session execution directory changes) under `pi-stash/<hash>.json` using atomic file replacement. Saving also removes any legacy lock directory. The picker supports keyboard and mouse wheel/click selection (`capturesViewportInput: true`), single-item `Ctrl+D` deletion, and `Ctrl+X` clear-all. Legacy session-entry drafts are imported with `{ images: "defer" }`. If the retired standalone `pi-stash` package is still configured and installed, the bundled extension yields at load time.
+[`stash`](../extensions/stash.ts) provides `/stash [text]`, `/stash-list`, `Ctrl+Shift+S`, and `Ctrl+Shift+R` (configurable in `pi-stash.json`). It stores up to ten editor drafts per active working directory in `pi-stash/<hash>.json`.
+
+Writers wait asynchronously for `<hash>.json.lock`. While holding the lock, each writer rereads the drafts, applies the change, and atomically replaces the file. Each owner records its PID in `owner.json` inside a unique directory within the lock. The next writer recovers a dead owner's lock or a lock that has had no readable owner for at least one second. It leaves live owners alone regardless of age. If the lock stays busy for one second, the command reports the error without clearing the editor. Writers release their lock after the update, including on failure.
+
+The picker supports keyboard and mouse wheel and click selection, `Ctrl+D` to delete one draft, and `Ctrl+X` to clear all drafts. Stash imports legacy session-entry drafts without hydrating archived images on Fitch Pi. If the retired standalone `pi-stash` package is still configured and installed, the bundled extension yields at load time.
 
 ### Message copy
 
-[`copy-message`](../extensions/copy-message.ts) provides `/copy-message [latest|last|newest|N] [--with-meta]` and `/copy-user [--with-meta]` to search, filter (`Ctrl+U`/`Ctrl+A`/`Ctrl+T`/`Alt+C`), peek (`Tab`), toggle metadata (`Alt+M`), and copy branch messages on macOS and Linux using `{ images: "defer" }` branch reads and verified clipboard readback. Its fullscreen/regular TUI picker sets `capturesViewportInput: true` and keeps the visible scroll window stable across mouse press-and-click selection. If the retired standalone `pi-copy-message` package is still configured and installed, the bundled extension yields at load time.
+[`copy-message`](../extensions/copy-message.ts) copies text on macOS and Linux and checks that it reached the clipboard. `/copy-message latest` and its aliases `last` and `newest` use Pi's active context, including context edits and compaction. The picker, `/copy-message N`, and `/copy-user` read the stored branch with `{ images: "defer" }` so Fitch Pi does not load archived images. Pass `--with-meta` to include the role and timestamp.
+
+In the picker, search or filter (`Ctrl+U`, `Ctrl+A`, `Ctrl+T`, `Alt+C`), peek (`Tab`), or toggle metadata (`Alt+M`). The visible list stays in place when you click a message. If the retired standalone `pi-copy-message` package is still configured and installed, the bundled extension yields at load time.
 
 ### Video analysis
 
