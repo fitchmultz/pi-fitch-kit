@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
 	DefaultPackageManager,
 	getAgentDir,
@@ -65,32 +65,47 @@ export async function hasStandaloneEmphasis(
 	const settingsManager = SettingsManager.inMemory(pi.getSettings(), {
 		projectTrusted: ctx.isProjectTrusted(),
 	});
-	const manager = new DefaultPackageManager({
-		cwd: ctx.cwd,
-		agentDir,
-		settingsManager,
-		commandOutput: "capture",
-	});
 
-	// Resolve only existing filesystem paths so Pi cannot install or refresh remote sources here.
-	const localSources = explicitSources
-		.map((source) => resolve(process.cwd(), source))
-		.filter((source) => existsSync(source));
-	if (localSources.length > 0) {
-		const { extensions } = await manager.resolveExtensionSources(localSources, { temporary: true });
-		if (
-			extensions.some(({ enabled, metadata }) => {
-				const root = metadata.packageRoot ?? metadata.baseDir;
-				return enabled && root !== undefined && isEmphasisPackage(root);
-			})
-		) {
-			return true;
+	if (explicitSources.length > 0) {
+		const explicitManager = new DefaultPackageManager({
+			cwd: process.cwd(),
+			agentDir,
+			settingsManager,
+			commandOutput: "capture",
+		});
+		// Pi already loaded explicit sources. Inspect its cache without installing or refreshing.
+		const previousOffline = process.env.PI_OFFLINE;
+		process.env.PI_OFFLINE = "1";
+		try {
+			const { extensions } = await explicitManager.resolveExtensionSources(explicitSources, {
+				temporary: true,
+			});
+			if (
+				extensions.some(({ enabled, metadata }) => {
+					const root = metadata.packageRoot ?? metadata.baseDir;
+					return enabled && root !== undefined && isEmphasisPackage(root);
+				})
+			) {
+				return true;
+			}
+		} finally {
+			if (previousOffline === undefined) {
+				delete process.env.PI_OFFLINE;
+			} else {
+				process.env.PI_OFFLINE = previousOffline;
+			}
 		}
 	}
 	if (noExtensions === true) {
 		return false;
 	}
 
+	const manager = new DefaultPackageManager({
+		cwd: ctx.cwd,
+		agentDir,
+		settingsManager,
+		commandOutput: "capture",
+	});
 	if (
 		!manager
 			.listConfiguredPackages()

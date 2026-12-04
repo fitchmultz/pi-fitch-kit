@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -103,10 +104,11 @@ const prompt = { messageType: "user", prompt: "Check the prepared prompt", image
 
 const kit = fileURLToPath(new URL("..", import.meta.url));
 const emphasisFixture = join(cwd, "standalone");
+const emphasisPackage = "@fitchmultz/pi-emphasis";
 mkdirSync(emphasisFixture);
 writeFileSync(
 	join(emphasisFixture, "package.json"),
-	JSON.stringify({ name: "@fitchmultz/pi-emphasis", pi: { extensions: ["./index.ts"] } }),
+	JSON.stringify({ name: emphasisPackage, version: "1.0.0", pi: { extensions: ["./index.ts"] } }),
 );
 writeFileSync(
 	join(emphasisFixture, "index.ts"),
@@ -155,10 +157,17 @@ function runPrint(agentDir: string, args: string[], command: string) {
 	);
 }
 
-await test("emphasis honors explicit CLI loads rather than suppressed disk packages", () => {
+await test("emphasis honors explicit CLI loads rather than suppressed disk packages", async (t) => {
 	const agentDir = join(cwd, "emphasis-cli");
 	mkdirSync(agentDir);
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [emphasisFixture] }));
+	// Seed Pi's temporary npm cache without a registry request.
+	const npmCacheKey = createHash("sha256").update("npm-").digest("hex").slice(0, 8);
+	cpSync(
+		emphasisFixture,
+		join(agentDir, "tmp", "extensions", "npm", npmCacheKey, "node_modules", emphasisPackage),
+		{ recursive: true },
+	);
 	const probe = join(cwd, "emphasis-probe.ts");
 	writeFileSync(
 		probe,
@@ -184,6 +193,17 @@ await test("emphasis honors explicit CLI loads rather than suppressed disk packa
 		);
 		assert.equal(status, 0, stderr);
 		assert.equal(stderr.trim(), expected, JSON.stringify(sources));
+	}
+	for (const source of ["~/standalone", `npm:${emphasisPackage}`]) {
+		await t.test(`yields to standalone loaded with -e ${source}`, () => {
+			const { status, stderr } = runPrint(
+				agentDir,
+				["-ne", "-e", kit, "-e", source, "-e", probe],
+				"/emphasis-probe",
+			);
+			assert.equal(status, 0, stderr);
+			assert.equal(stderr.trim(), "No inherited guidance");
+		});
 	}
 });
 
