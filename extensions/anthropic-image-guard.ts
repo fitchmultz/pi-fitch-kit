@@ -142,8 +142,24 @@ type ImageModel =
 	| ({ api?: string; id?: string } & Partial<Pick<Model<Api>, "inputLimits">>)
 	| undefined;
 
+const isPositiveNumber = (value: unknown): value is number =>
+	typeof value === "number" && Number.isFinite(value) && value > 0;
+
+/**
+ * True when the model carries Fitch Pi's request-wide image budget fields (`maxDimension` /
+ * `maxBase64Bytes`), enforced by `ModelRuntime` (`request-image-budget.ts`). Official Pi 1.8.0
+ * catalog entries declare only `maxPerRequest` + ingestion `resize`, so they return false here
+ * and keep the kit guard active.
+ */
 export function hasNativeImageBudget(model: ImageModel): boolean {
-	return model?.inputLimits?.images !== undefined;
+	const images: unknown = model?.inputLimits?.images;
+	if (typeof images !== "object" || images === null) {
+		return false;
+	}
+	return (
+		("maxDimension" in images && isPositiveNumber(images.maxDimension)) ||
+		("maxBase64Bytes" in images && isPositiveNumber(images.maxBase64Bytes))
+	);
 }
 
 function isClaude(model: ImageModel): boolean {
