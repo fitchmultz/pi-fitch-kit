@@ -70,10 +70,6 @@ try {
 		join(agentDir, "settings.json"),
 		`${JSON.stringify({ packages: [root] }, null, 2)}\n`,
 	);
-	writeFileSync(
-		join(agentDir, "verbosity.json"),
-		`${JSON.stringify({ showIndicator: true, models: { "openai-codex/gpt-6-astra": "low" } }, null, 2)}\n`,
-	);
 	process.env.HOME = home;
 	process.env.PI_CODING_AGENT_DIR = "~/agent";
 
@@ -453,7 +449,6 @@ try {
 	const statuses = new Map([
 		["mcp", "MCP: 13 servers enabled (2 connected)"],
 		["todo", "todo 0 active · 1 pending"],
-		["verbosity", "🗣  medium"],
 	]);
 	const createFooter = () =>
 		installedFooter(
@@ -477,11 +472,6 @@ try {
 	if (wideFooter.length !== 2) {
 		throw new Error(`Expected two wide footer lines, got ${JSON.stringify(wideFooter)}`);
 	}
-	if (!wideFooter.join("\n").includes("🗣 medium")) {
-		throw new Error(
-			`Clean footer lost the controller's native verbosity status: ${wideFooter.join("\n")}`,
-		);
-	}
 	const narrowFooter = footer.render(45);
 	const narrowText = narrowFooter.join("\n");
 	const normalizedNarrowText = narrowText.replace(/\s+/g, " ");
@@ -495,7 +485,7 @@ try {
 	}
 	for (const expected of [
 		"footer-smoke",
-		"(openai-codex) gpt-6-astra • high • 🗣 medium",
+		"(openai-codex) gpt-6-astra • high",
 		"74.0%/272k • CH0.0%",
 		"MCP: 13 servers enabled (2 connected)",
 		"todo 0 active · 1 pending",
@@ -503,17 +493,6 @@ try {
 		if (!normalizedNarrowText.includes(expected)) {
 			throw new Error(`Clean footer lost ${expected}: ${narrowText}`);
 		}
-	}
-	if (wideFooter.join("\n").split("🗣").length !== 2) {
-		throw new Error("Verbosity status was rendered twice");
-	}
-	statuses.set("verbosity", "🗣  high");
-	if (!footer.render(170).join("\n").includes("🗣 high")) {
-		throw new Error("Footer did not follow updated native status");
-	}
-	statuses.delete("verbosity");
-	if (footer.render(170).join("\n").includes("🗣")) {
-		throw new Error("Footer read verbosity from stale config without the controller");
 	}
 	footer.dispose?.();
 

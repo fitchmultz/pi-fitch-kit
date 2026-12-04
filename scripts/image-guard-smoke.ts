@@ -498,6 +498,75 @@ assert.equal(
 	undefined,
 );
 
+// Official Pi 1.8.0 catalog entries declare maxPerRequest + ingestion resize (not enforced at
+// request time when images.autoResize is false); the kit guard must stay active on that shape.
+await runHandlers("session_start");
+const officialCatalogMessages = [
+	{ role: "user", content: [{ type: "image", data: WIDE_PNG, mimeType: "image/png" }] },
+];
+const beforeOfficialCatalog = workers;
+const officialCatalogResult = contextResult(
+	await context(
+		{ messages: officialCatalogMessages },
+		{
+			model: {
+				...anthropicModel,
+				inputLimits: {
+					maxRequestBytes: 33_554_432,
+					images: {
+						maxPerRequest: 600,
+						resize: { maxWidth: 2000, maxHeight: 2000, maxBytes: 4_718_592, jpegQuality: 80 },
+					},
+				},
+			},
+		},
+	),
+);
+assert.equal(
+	workers - beforeOfficialCatalog,
+	1,
+	"official catalog inputLimits shape (maxPerRequest + resize only) must still run the kit image guard",
+);
+assert.notEqual(
+	messageContent(requireRecord(officialCatalogResult.at(0), "official catalog user")).at(0)?.data,
+	WIDE_PNG,
+);
+
+// Fitch Pi models declare maxDimension/maxBase64Bytes so native ModelRuntime handles 8000px/10MiB budgeting.
+const nativeBudgetMessages = [
+	{ role: "user", content: [{ type: "image", data: WIDE_PNG, mimeType: "image/png" }] },
+];
+const beforeNativeBudget = workers;
+assert.equal(
+	await context(
+		{ messages: nativeBudgetMessages },
+		{
+			model: {
+				...anthropicModel,
+				inputLimits: {
+					maxRequestBytes: 33_554_432,
+					images: {
+						maxBase64Bytes: 10_485_760,
+						maxDimension: 8000,
+						manyImagesThreshold: 20,
+						manyImagesMaxDimension: 3000,
+						maxPerRequest: 600,
+						resize: { maxWidth: 2000, maxHeight: 2000, maxBytes: 4_718_592, jpegQuality: 80 },
+					},
+				},
+			},
+		},
+	),
+	undefined,
+	"Claude models with native maxDimension/maxBase64Bytes must skip 2000px extension downscaling",
+);
+assert.equal(
+	workers - beforeNativeBudget,
+	0,
+	"native image budget skip spawns zero resize workers",
+);
+assert.equal(nativeBudgetMessages[0]?.content[0]?.data, WIDE_PNG);
+
 await runHandlers("session_compact");
 const afterCompaction = [
 	{ role: "compactionSummary", summary: "Earlier context" },

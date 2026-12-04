@@ -1746,4 +1746,103 @@ for (const action of ["Accept", "Restore original"] as const) {
 	}
 }
 
+// Deferred journal image hydration: getEntries receives { images: "defer" }, pre-compaction and
+// abandoned-branch images are never hydrated via getEntry(), active-window images hydrate on
+// vision models, and text-only writer models hydrate zero entries and strip deferred empty blocks.
+{
+	const { sessionPrefix } = await import("../extensions/write-prompt-config.ts");
+	const hydratedIds: string[] = [];
+	const deferredHistory = [
+		{
+			type: "message",
+			id: "pre-compact-img",
+			parentId: null,
+			timestamp: "2026-01-01T00:00:00.000Z",
+			message: {
+				role: "user",
+				timestamp: 1,
+				content: [
+					{ type: "text", text: "old" },
+					{ type: "image", mimeType: "image/png", data: "" },
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "abandoned-img",
+			parentId: "pre-compact-img",
+			timestamp: "2026-01-01T00:00:01.000Z",
+			message: {
+				role: "user",
+				timestamp: 2,
+				content: [{ type: "image", mimeType: "image/png", data: "" }],
+			},
+		},
+		{
+			type: "compaction",
+			id: "compact-1",
+			parentId: "pre-compact-img",
+			timestamp: "2026-01-01T00:00:02.000Z",
+			summary: "summary",
+			firstKeptEntryId: "active-img",
+			tokensBefore: 100,
+		},
+		{
+			type: "message",
+			id: "active-img",
+			parentId: "compact-1",
+			timestamp: "2026-01-01T00:00:03.000Z",
+			message: {
+				role: "user",
+				timestamp: 3,
+				content: [
+					{ type: "text", text: "current" },
+					{ type: "image", mimeType: "image/png", data: "" },
+				],
+			},
+		},
+	];
+	let getEntriesOptions: unknown;
+	const deferredCtx = ctx({
+		sessionManager: {
+			getEntries: (options?: unknown) => {
+				getEntriesOptions = options;
+				return deferredHistory;
+			},
+			getLeafId: () => "active-img",
+			getEntry: (id: string) => {
+				hydratedIds.push(id);
+				const matchedEntry = deferredHistory.find((entry) => entry.id === id);
+				if (matchedEntry === undefined || matchedEntry.type !== "message") {
+					return matchedEntry;
+				}
+				return {
+					...matchedEntry,
+					message: {
+						...matchedEntry.message,
+						content: [
+							{ type: "text", text: "current" },
+							{ type: "image", mimeType: "image/png", data: "HYDRATED_BASE64" },
+						],
+					},
+				};
+			},
+		},
+	});
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-002: minimal command-context fixture for sessionPrefix.
+	const commandCtx = deferredCtx as unknown as Parameters<typeof sessionPrefix>[0];
+	const textOnlyMessages = sessionPrefix(commandCtx, false);
+	assert.deepEqual(getEntriesOptions, { images: "defer" });
+	assert.deepEqual(hydratedIds, [], "text-only writer model hydrates zero deferred entries");
+	assert.equal(JSON.stringify(textOnlyMessages).includes('"type":"image"'), false);
+
+	const visionMessages = sessionPrefix(commandCtx, true);
+	assert.deepEqual(
+		hydratedIds,
+		["active-img"],
+		"vision writer hydrates only post-compaction active-branch image entries",
+	);
+	assert.ok(JSON.stringify(visionMessages).includes("HYDRATED_BASE64"));
+}
+
 console.log("write-prompt regression ok");

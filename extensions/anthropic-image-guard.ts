@@ -1,4 +1,5 @@
 import { availableParallelism } from "node:os";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	formatDimensionNote,
@@ -137,7 +138,29 @@ function resizePool(): ResizePool {
 	};
 }
 
-type ImageModel = { api?: string; id?: string } | undefined;
+type ImageModel =
+	| ({ api?: string; id?: string } & Partial<Pick<Model<Api>, "inputLimits">>)
+	| undefined;
+
+const isPositiveNumber = (value: unknown): value is number =>
+	typeof value === "number" && Number.isFinite(value) && value > 0;
+
+/**
+ * True when the model carries Fitch Pi's request-wide image budget fields (`maxDimension` /
+ * `maxBase64Bytes`), enforced by `ModelRuntime` (`request-image-budget.ts`). Official Pi 1.8.0
+ * catalog entries declare only `maxPerRequest` + ingestion `resize`, so they return false here
+ * and keep the kit guard active.
+ */
+export function hasNativeImageBudget(model: ImageModel): boolean {
+	const images: unknown = model?.inputLimits?.images;
+	if (typeof images !== "object" || images === null) {
+		return false;
+	}
+	return (
+		("maxDimension" in images && isPositiveNumber(images.maxDimension)) ||
+		("maxBase64Bytes" in images && isPositiveNumber(images.maxBase64Bytes))
+	);
+}
 
 function isClaude(model: ImageModel): boolean {
 	return model?.api === "anthropic-messages" && model.id?.toLowerCase().includes("claude") === true;
@@ -664,7 +687,7 @@ export async function prepareClaudeImages(
 	// speak anthropic-messages for non-Claude models whose limits differ,
 	// so require a Claude model on that API (vercel namespaces ids as
 	// "anthropic/claude-...", hence includes, not startsWith).
-	if (!isClaude(model)) {
+	if (!isClaude(model) || hasNativeImageBudget(model)) {
 		return false;
 	}
 	const admission: Admission = {
@@ -702,6 +725,9 @@ export default function anthropicImageGuard(pi: ExtensionAPI): void {
 	pi.on("session_compact", clearCache);
 
 	pi.on("context", async (event, ctx) => {
+		if (hasNativeImageBudget(ctx.model)) {
+			return;
+		}
 		if (await prepareClaudeImages(ctx.model, event.messages, cache)) {
 			return { messages: event.messages };
 		}

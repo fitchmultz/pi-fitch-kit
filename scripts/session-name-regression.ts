@@ -46,6 +46,7 @@ const { loadExtensions } = loaderModule;
 import { toolContext } from "./test-harness.ts";
 
 const bundlePath = join(process.cwd(), "extensions/session-name.ts");
+delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
 
 /** Stubs the runtime's tool listing from a loaded extension set. */
 const bindTools = (runtime: ExtensionRuntime, loaded: LoadExtensionsResult): void => {
@@ -577,6 +578,78 @@ for (const count of [781, 43_000]) {
 			newBoundaryVisits: 2,
 		}),
 	);
+}
+
+// Headless delegated subagents: unnamed fresh children deactivate name_session and skip null-name
+// prompts; forked children keep name_session active for prompt-cache stability without null-name prompts;
+// named children preserve their assigned identity.
+{
+	process.env.PI_INTERCOM_PARENT_SESSION_ID = "parent-session-id";
+	try {
+		const runDelegatedCase = async (options: {
+			sessionName?: string;
+			forkedDeclaration?: boolean;
+		}) => {
+			let activeTools = ["bash", "name_session"];
+			const childRuntime = createExtensionRuntime();
+			childRuntime.getActiveTools = () => activeTools;
+			childRuntime.setActiveTools = (next: string[]) => {
+				activeTools = [...next];
+			};
+			childRuntime.getSessionName = () => options.sessionName;
+			const childLoaded = await loadExtensions(
+				[bundlePath],
+				process.cwd(),
+				undefined,
+				childRuntime,
+			);
+			assert.deepEqual(childLoaded.errors, []);
+			bindTools(childRuntime, childLoaded);
+			const ext = childLoaded.extensions[0];
+			assert.ok(ext);
+			const childManager = SessionManager.inMemory(process.cwd());
+			if (options.forkedDeclaration === true) {
+				// Record a forked parent system message that declared name_session.
+				const appendMessage = childManager.appendMessage.bind(childManager);
+				Reflect.apply(appendMessage, childManager, [
+					{
+						role: "system",
+						content: "parent system",
+						toolsAdded: [{ name: "name_session", description: "d", parameters: {} }],
+						timestamp: 1,
+					},
+				]);
+			}
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-002: partial child handler-context fixture.
+			const childCtx = {
+				hasUI: false,
+				sessionManager: childManager,
+			} as unknown as ExtensionContext;
+			await ext.handlers.get("session_start")?.[0]?.({}, childCtx);
+			const beforeResult = await ext.handlers.get("before_agent_start")?.[0]?.({}, childCtx);
+			const turnResult = await ext.handlers.get("turn_end")?.[0]?.(
+				{ entries: [], context: { contextMessages: [], pendingMessages: [] } },
+				childCtx,
+			);
+			return { activeTools, beforeResult, turnResult };
+		};
+
+		const freshUnnamed = await runDelegatedCase({});
+		assert.deepEqual(freshUnnamed.activeTools, ["bash"]);
+		assert.equal(freshUnnamed.beforeResult, undefined);
+		assert.equal(freshUnnamed.turnResult, undefined);
+
+		const forkedUnnamed = await runDelegatedCase({ forkedDeclaration: true });
+		assert.deepEqual(forkedUnnamed.activeTools, ["bash", "name_session"]);
+		assert.equal(forkedUnnamed.beforeResult, undefined);
+		assert.equal(forkedUnnamed.turnResult, undefined);
+
+		const freshNamed = await runDelegatedCase({ sessionName: "subagent-1" });
+		assert.deepEqual(freshNamed.activeTools, ["bash", "name_session"]);
+		assert.ok(freshNamed.beforeResult !== undefined);
+	} finally {
+		delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
+	}
 }
 
 console.log(`kit session-name checks passed (${VERSION})`);

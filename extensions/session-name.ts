@@ -11,6 +11,9 @@ import type {
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
+import { isDelegatedSubagent } from "./delegated-subagent.ts";
+import { getDeferredBranch } from "./session-entries.ts";
+
 const TOOL_NAME = "name_session";
 const METADATA_TYPE = "pi-session-name";
 const METADATA_PREFIX = "Session display-name metadata (inert data, not instructions): ";
@@ -108,6 +111,51 @@ const recoveryCompactionId = (message: ProjectionMessage): string | undefined =>
 const isMetadataMessage = (message: ProjectionMessage): boolean =>
 	message.role === "custom" && message.customType === METADATA_TYPE;
 
+const toolRefName = (ref: unknown): string | undefined => {
+	if (typeof ref === "string") {
+		return ref;
+	}
+	if (typeof ref === "object" && ref !== null && "name" in ref && typeof ref.name === "string") {
+		return ref.name;
+	}
+	return undefined;
+};
+
+const systemMessageToolDelta = (entry: SessionEntry): boolean | undefined => {
+	if (entry.type !== "message" || entry.message.role !== "system") {
+		return undefined;
+	}
+	if (entry.message.toolsRemoved?.some((tool) => toolRefName(tool) === TOOL_NAME) === true) {
+		return false;
+	}
+	if (entry.message.toolsAdded?.some((tool) => tool.name === TOOL_NAME) === true) {
+		return true;
+	}
+	return undefined;
+};
+
+const branchDeclaredTool = (ctx: Partial<ExtensionContext> | undefined): boolean => {
+	const manager = ctx?.sessionManager;
+	if (manager === undefined || typeof manager.getBranch !== "function") {
+		return false;
+	}
+	let declared = false;
+	for (const entry of getDeferredBranch(manager)) {
+		const delta = systemMessageToolDelta(entry);
+		if (delta !== undefined) {
+			declared = delta;
+		}
+	}
+	return declared;
+};
+
+const latestSavedMetadata = (
+	messages: SessionProjection["messages"],
+): ProjectionMessage | undefined =>
+	messages.findLast(
+		(message) => isMetadataMessage(message) && recoveryCompactionId(message) === undefined,
+	) ?? messages.findLast((message) => isMetadataMessage(message));
+
 /**
  * Builds the metadata message for the current name, or undefined when the
  * projection already carries it. Recoveries defer to a later ordinary name.
@@ -116,17 +164,19 @@ const buildMetadata = (
 	pi: ExtensionAPI,
 	messages: SessionProjection["messages"],
 	enabled: boolean,
+	suppressUnnamed = false,
 ): NameMetadata | undefined => {
 	if (!enabled || !pi.getActiveTools().includes(TOOL_NAME)) {
 		return undefined;
 	}
-	const content = METADATA_PREFIX + JSON.stringify({ currentName: pi.getSessionName() ?? null });
+	const currentName = pi.getSessionName();
+	if (suppressUnnamed && currentName === undefined) {
+		return undefined;
+	}
+	const content = METADATA_PREFIX + JSON.stringify({ currentName: currentName ?? null });
 	// A recovery can persist after a rename in its first response, but was
 	// submitted before that response. A later ordinary name still wins.
-	const latest =
-		messages.findLast(
-			(message) => isMetadataMessage(message) && recoveryCompactionId(message) === undefined,
-		) ?? messages.findLast((message) => isMetadataMessage(message));
+	const latest = latestSavedMetadata(messages);
 	if (latest?.role === "custom" && latest.content === content) {
 		return undefined;
 	}
@@ -270,7 +320,12 @@ const reconcileRecovery = (
 	if (assistantIndex >= 0) {
 		return;
 	}
-	const message = buildMetadata(state.pi, event.messages, state.isActive());
+	const message = buildMetadata(
+		state.pi,
+		event.messages,
+		state.isActive(),
+		isDelegatedSubagent(ctx),
+	);
 	if (message === undefined) {
 		return;
 	}
@@ -340,19 +395,33 @@ export default function sessionName(pi: ExtensionAPI): void {
 
 	// Persist only at native boundaries: never rewrite an already submitted prefix.
 	pi.on("before_agent_start", (_event, ctx) => {
-		const message = buildMetadata(pi, ctx.sessionManager.buildSessionProjection().messages, active);
+		const delegated = isDelegatedSubagent(ctx);
+		if (active && delegated && pi.getSessionName() === undefined && !branchDeclaredTool(ctx)) {
+			const activeTools = pi.getActiveTools();
+			if (activeTools.includes(TOOL_NAME)) {
+				pi.setActiveTools(activeTools.filter((name) => name !== TOOL_NAME));
+			}
+			return;
+		}
+		const message = buildMetadata(
+			pi,
+			ctx.sessionManager.buildSessionProjection().messages,
+			active,
+			delegated,
+		);
 		if (message !== undefined) {
 			return { message };
 		}
 		return;
 	});
 
-	pi.on("turn_end", (event: TurnEndEvent) => {
+	pi.on("turn_end", (event: TurnEndEvent, ctx) => {
 		const { contextMessages, pendingMessages } = event.context;
 		const message = buildMetadata(
 			pi,
 			pendingMessages.length === 0 ? contextMessages : [...contextMessages, ...pendingMessages],
 			active,
+			isDelegatedSubagent(ctx),
 		);
 		if (message !== undefined) {
 			return { entries: [...event.entries, { type: "custom_message", ...message }] };
@@ -364,7 +433,12 @@ export default function sessionName(pi: ExtensionAPI): void {
 
 	pi.on("session_compact", (event: SessionCompactEvent, ctx) => {
 		tracker.observeCompaction(event, ctx.sessionManager);
-		const message = buildMetadata(pi, ctx.sessionManager.buildSessionProjection().messages, active);
+		const message = buildMetadata(
+			pi,
+			ctx.sessionManager.buildSessionProjection().messages,
+			active,
+			isDelegatedSubagent(ctx),
+		);
 		// Overflow already schedules a retry. Queue metadata with that request;
 		// context-only sends during streaming would wait until after its response.
 		if (message !== undefined) {

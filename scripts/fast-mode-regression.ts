@@ -23,6 +23,7 @@ import {
 const agentDir = mkdtempSync(join(tmpdir(), "pi-kit-fast-mode-"));
 process.on("exit", () => rmSync(agentDir, { recursive: true, force: true }));
 process.env.PI_CODING_AGENT_DIR = agentDir;
+delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
 
 // Keep one pass-through spy for the loaded extension's lifetime: Jiti may
 // capture a builtin import, rather than follow later replacement functions.
@@ -1890,6 +1891,74 @@ await test("fixed-option commands provide accurate argument completions", async 
 	assert.equal(await complete("ultrafast", "on --session "), null);
 	assert.equal(await complete("ultrafast", "on --session extra"), null);
 	assert.equal(await complete("ultrafast", "--session on "), null);
+});
+
+await test("headless delegated children suppress Anthropic fast, xAI priority, and Google tiers while interactive panes keep them", async (t) => {
+	const child = SessionManager.inMemory(agentDir);
+	const owner = defaultSession.getSessionId();
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		PI_INTERCOM_ROOT_SESSION_ID: owner,
+		PI_INTERCOM_PARENT_SESSION_ID: owner,
+	};
+	t.mock.property(process, "env", env);
+	writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled: true }));
+	writeFileSync(join(agentDir, "xai-fast.json"), JSON.stringify({ enabled: true }));
+	writeFileSync(googleStatePath, JSON.stringify({ tier: "priority" }));
+	try {
+		await runHandlers(
+			"session_start",
+			{ reason: "startup" },
+			{
+				...uiCtx(MODELS.anthropicOpus, child),
+				hasUI: false,
+			},
+		);
+		const childAnthropic = await fastRequest("anthropic", "claude-opus-5");
+		assert.equal(childAnthropic.payload?.speed, undefined, "headless child omits Anthropic speed");
+		assert.deepEqual(childAnthropic.beta, ["pi-existing-beta"], "headless child omits fast beta");
+		assert.equal(
+			await requestPayload(MODELS.xai, { model: "grok-4.6" }, child, false),
+			undefined,
+			"headless child omits xAI priority",
+		);
+		assert.equal(
+			await requestPayload(MODELS.gatewayGrok, { model: "grok-4.6" }, child, false),
+			undefined,
+			"headless child omits gateway Grok priority",
+		);
+		assert.equal(
+			await requestPayload(googleCarbon, { config: {} }, child, false),
+			undefined,
+			"headless child omits Google Generative AI serviceTier",
+		);
+		assert.equal(
+			await requestPayload(googleNeon, interactionPayload, child, false),
+			undefined,
+			"headless child omits Google Interactions service_tier",
+		);
+
+		// Interactive child panes (hasUI: true) remain user-visible and inherit shared toggles.
+		await runHandlers("session_start", { reason: "startup" }, uiCtx(MODELS.anthropicOpus, child));
+		const paneAnthropic = await fastRequest("anthropic", "claude-opus-5");
+		assert.equal(paneAnthropic.payload?.speed, "fast");
+		assert.ok(paneAnthropic.beta.includes("fast-mode-2026-02-01"));
+		assert.equal(
+			requireRecord(await requestPayload(MODELS.xai, { model: "grok-4.6" }, child, true), "xai")
+				.service_tier,
+			"priority",
+		);
+		assert.deepEqual(
+			requireRecord(await requestPayload(googleCarbon, { config: {} }, child, true), "google")
+				.config,
+			{ serviceTier: "priority" },
+		);
+	} finally {
+		writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled: false }));
+		writeFileSync(join(agentDir, "xai-fast.json"), JSON.stringify({ enabled: false }));
+		rmSync(googleStatePath, { force: true });
+		await runHandlers("session_start", { reason: "startup" }, uiCtx(MODELS.openai));
+	}
 });
 
 console.log(
