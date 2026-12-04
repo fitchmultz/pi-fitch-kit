@@ -334,20 +334,22 @@ class RepoLabelCache {
 
 /** Inputs shared by the footer render helpers. */
 type FooterFrame = {
-	pi: ExtensionAPI;
 	ctx: ExtensionContext;
 	theme: Theme;
 	footerData: ReadonlyFooterDataProvider;
 	snapshot: FooterSnapshot;
-	repoLabels: RepoLabelCache;
 };
 
 /** Location segment: colored repo name or plain path, plus branch and session name. */
-const renderLocation = (frame: FooterFrame): string => {
+function inspectLocation(pi: ExtensionAPI, frame: FooterFrame, repoLabels: RepoLabelCache): string {
 	const sessionCwd = frame.ctx.sessionManager.getCwd();
-	const resolvedCwd = resolveExecutionCwd(frame.pi, frame.ctx, sessionCwd);
-	const cwd = resolvedCwd.ok ? resolvedCwd.cwd : sessionCwd;
-	const name = frame.repoLabels.label(cwd);
+	const active = resolveExecutionCwd(pi, frame.ctx, sessionCwd);
+	if (!active.ok) {
+		const label = active.cwd === undefined ? "Working directory" : formatCwd(active.cwd);
+		return frame.theme.fg("warning", `${replaceControlCharacters(label)} (unavailable)`);
+	}
+	const { cwd } = active;
+	const name = repoLabels.label(cwd);
 	let location =
 		name !== undefined
 			? styleText(
@@ -357,16 +359,20 @@ const renderLocation = (frame: FooterFrame): string => {
 				)
 			: frame.theme.fg("dim", replaceControlCharacters(formatCwd(cwd)));
 	// getGitBranch crawls into the home dotfiles repo; only show a branch for a real project repo.
-	const branch = frame.repoLabels.branchFor(cwd, sessionCwd, () => frame.footerData.getGitBranch());
+	const branch = repoLabels.branchFor(cwd, sessionCwd, () => frame.footerData.getGitBranch());
 	if (branch !== null && branch !== "" && name !== undefined) {
 		location += frame.theme.fg("dim", ` (${replaceControlCharacters(branch)})`);
 	}
+	return location;
+}
+
+function renderLocation(location: string, frame: FooterFrame): string {
 	const { sessionName } = frame.snapshot;
 	if (sessionName !== undefined) {
-		location += frame.theme.fg("dim", ` • ${replaceControlCharacters(sessionName)}`);
+		return `${location}${frame.theme.fg("dim", ` • ${replaceControlCharacters(sessionName)}`)}`;
 	}
 	return location;
-};
+}
 
 /** Context window from usage or the active model, or 0 when neither is known. */
 const contextWindowOf = (frame: FooterFrame, usage: ContextUsage | undefined): number =>
@@ -452,20 +458,28 @@ const renderStatusLines = (
 
 function installFooter(pi: ExtensionAPI, ctx: ExtensionContext, snapshot: FooterSnapshot): void {
 	ctx.ui.setFooter((tui, theme, footerData) => {
-		const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
-		const frame: FooterFrame = {
-			pi,
-			ctx,
-			theme,
-			footerData,
-			snapshot,
-			repoLabels: new RepoLabelCache(),
+		const frame: FooterFrame = { ctx, theme, footerData, snapshot };
+		const repoLabels = new RepoLabelCache();
+		let location = inspectLocation(pi, frame, repoLabels);
+		const refresh = () => {
+			const next = inspectLocation(pi, frame, repoLabels);
+			if (next !== location) {
+				location = next;
+				tui.requestRender();
+			}
 		};
+		const unsubscribe = footerData.onBranchChange(refresh);
+		// The cwd owner does not broadcast changes, and native branch notifications
+		// refer to the launch directory. Poll both outside the render path.
+		const timer = setInterval(refresh, 1_000).unref();
 
 		return {
-			dispose: unsubscribe,
+			dispose() {
+				clearInterval(timer);
+				unsubscribe();
+			},
 			invalidate() {
-				// Footer data is read fresh on every render; nothing to invalidate.
+				// The branch listener and timer refresh the location.
 			},
 			render(width: number): string[] {
 				const usage = snapshot.read(ctx);
@@ -473,7 +487,12 @@ function installFooter(pi: ExtensionAPI, ctx: ExtensionContext, snapshot: Footer
 					.sort(([a], [b]) => a.localeCompare(b))
 					.map(([, text]) => sanitize(text));
 				return [
-					...renderTopLines(theme, width, renderLocation(frame), renderRightSegment(frame)),
+					...renderTopLines(
+						theme,
+						width,
+						renderLocation(location, frame),
+						renderRightSegment(frame),
+					),
 					...renderStatusLines(
 						theme,
 						width,

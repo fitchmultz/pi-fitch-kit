@@ -13,6 +13,7 @@ const testFiles = [
 	"scripts/session-name-regression.ts",
 	"scripts/session-name-boundary.ts",
 	"scripts/stash-copy-calc-regression.ts",
+	"scripts/folded-extensions-regression.ts",
 	"scripts/watch-video-regression.ts",
 	"scripts/watch-video-boundary.ts",
 	"scripts/write-prompt-regression.ts",
@@ -34,6 +35,10 @@ const gates: readonly Gate[] = [
 ];
 
 const failures: string[] = [];
+// Boundary tests create their own main and delegated sessions. Don't let an
+// agent running the test suite turn every fixture into a child.
+const testEnv = { ...process.env };
+delete testEnv.PI_INTERCOM_PARENT_SESSION_ID;
 for (const gate of gates) {
 	console.log(`\n=== ${gate.name} ===`);
 	const [command, ...args] = gate.command;
@@ -43,6 +48,7 @@ for (const gate of gates) {
 	const result = spawnSync(command, args, {
 		stdio: "inherit",
 		shell: process.platform === "win32",
+		env: gate.name === "tests" ? testEnv : process.env,
 	});
 	if (result.status !== 0) {
 		failures.push(gate.name);

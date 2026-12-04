@@ -7,7 +7,7 @@ const RESOLVE_CWD_EVENT = "pi-change-working-dir:resolve-execution-cwd";
 
 export type ResolvedExecutionCwd =
 	| { readonly ok: true; readonly cwd: string }
-	| { readonly ok: false; readonly error: string };
+	| { readonly ok: false; readonly cwd?: string; readonly error: string };
 
 /** Expands `~` or `~/...` and resolves relative paths against `baseDir`. */
 export const resolveAgainstDir = (baseDir: string, rawPath: string): string => {
@@ -20,20 +20,19 @@ export const resolveAgainstDir = (baseDir: string, rawPath: string): string => {
 	return resolve(baseDir, rawPath);
 };
 
+const absoluteCwd = (value: unknown): string | undefined =>
+	typeof value === "string" && isAbsolute(value) && !value.includes("\0") ? value : undefined;
+
 const parseResolvedCwdResult = (result: unknown): ResolvedExecutionCwd | undefined => {
 	if (typeof result !== "object" || result === null) {
 		return undefined;
 	}
+	const cwd = "cwd" in result ? absoluteCwd(result.cwd) : undefined;
 	if ("error" in result && typeof result.error === "string" && result.error.length > 0) {
-		return { ok: false, error: result.error };
+		return { ok: false, ...(cwd === undefined ? {} : { cwd }), error: result.error };
 	}
-	if (
-		"cwd" in result &&
-		typeof result.cwd === "string" &&
-		isAbsolute(result.cwd) &&
-		!result.cwd.includes("\0")
-	) {
-		return { ok: true, cwd: result.cwd };
+	if (cwd !== undefined) {
+		return { ok: true, cwd };
 	}
 	return undefined;
 };

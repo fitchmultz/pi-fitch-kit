@@ -370,13 +370,17 @@ try {
 	if (!sessionNameStart) {
 		throw new Error("Session-name session_start handler missing");
 	}
-	await sessionNameStart({}, {});
+	await sessionNameStart({}, { hasUI: true });
 	for (const ext of extensions.extensions.filter(({ path }) =>
-		/\/extensions\/(stash|copy-message|calculator)\.ts$/.test(path),
+		/\/extensions\/(stash|copy-message|calculator|ask-question|ctx-info)\.ts$/.test(path),
 	)) {
 		await ext.handlers.get("session_start")?.[0]?.(
 			{},
-			{ hasUI: false, cwd, sessionManager: SessionManager.inMemory(cwd) },
+			{
+				hasUI: ext.path.endsWith("/ask-question.ts"),
+				cwd,
+				sessionManager: SessionManager.inMemory(cwd),
+			},
 		);
 	}
 	const kitTools = extensions.extensions.flatMap(({ tools }) =>
@@ -385,18 +389,31 @@ try {
 	const toolNames = kitTools.map(({ name }) => name).sort();
 	if (
 		JSON.stringify(toolNames) !==
-		JSON.stringify(["calculator", "fitch_setup_models", "name_session", "watch_video"])
+		JSON.stringify([
+			"ask_question",
+			"calculator",
+			"fitch_setup_models",
+			"name_session",
+			"watch_video",
+		])
 	) {
 		throw new Error(`Unexpected kit tools: ${JSON.stringify(toolNames)}`);
 	}
 	if (kitTools.find(({ name }) => name === "watch_video")?.exposure !== "direct") {
 		throw new Error("watch_video must remain directly exposed across model routes");
 	}
+	const askQuestion = kitTools.find(({ name }) => name === "ask_question");
+	assert.ok(askQuestion);
+	assert.equal(askQuestion.exposure, "model-only");
+	assert.deepEqual("callers" in askQuestion ? askQuestion.callers : undefined, ["model"]);
 	const sessionContext = sessionName.handlers.get("before_agent_start")?.[0];
 	if (!sessionContext) {
 		throw new Error("Session-name startup handler missing");
 	}
-	const contextResult = await sessionContext({}, { sessionManager: SessionManager.inMemory(cwd) });
+	const contextResult = await sessionContext(
+		{},
+		{ hasUI: true, sessionManager: SessionManager.inMemory(cwd) },
+	);
 	const contextMessage = isRecord(contextResult) ? contextResult.message : undefined;
 	if (
 		!String(isRecord(contextMessage) ? contextMessage.content : undefined).includes(
@@ -522,9 +539,11 @@ try {
 		"codex-fast",
 		"copy-message",
 		"copy-user",
+		"ctx",
 		"draft",
 		"fast",
 		"google-tier",
+		"grill-me",
 		"side-question",
 		"stash",
 		"stash-list",
@@ -543,8 +562,8 @@ try {
 			(total, extension) => total + (extension.handlers.get(event)?.length ?? 0),
 			0,
 		);
-		if (count !== 3) {
-			throw new Error(`Expected three ${event} handlers, got ${count}`);
+		if (count !== 4) {
+			throw new Error(`Expected four ${event} handlers, got ${count}`);
 		}
 	}
 

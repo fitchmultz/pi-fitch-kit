@@ -75,10 +75,13 @@
   "pi": {
     "extensions": [
       "./extensions/anthropic-image-guard.ts",
+      "./extensions/ask-question.ts",
       "./extensions/backtick-guard.ts",
       "./extensions/calculator.ts",
       "./extensions/clean-footer.ts",
       "./extensions/copy-message.ts",
+      "./extensions/ctx-info.ts",
+      "./extensions/emphasis.ts",
       "./extensions/fast-mode.ts",
       "./extensions/session-name.ts",
       "./extensions/setup-models.ts",

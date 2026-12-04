@@ -615,6 +615,7 @@ for (const count of [781, 43_000]) {
 					{
 						role: "system",
 						content: "parent system",
+						toolsRemoved: [{ name: "name_session", description: "previous", parameters: {} }],
 						toolsAdded: [{ name: "name_session", description: "d", parameters: {} }],
 						timestamp: 1,
 					},
