@@ -35,7 +35,6 @@
     "decimal.js": "10.6.0",
     "expr-eval-fork": "3.0.3",
     "file-type": "22.3.0",
-    "proper-lockfile": "4.1.2",
     "sh-syntax": "0.8.7"
   },
   "devDependencies": {
@@ -43,7 +42,6 @@
     "@earendil-works/pi-coding-agent": "1.8.0",
     "@earendil-works/pi-tui": "1.8.0",
     "@types/node": "24.19.1",
-    "@types/proper-lockfile": "4.1.4",
     "oxfmt": "0.81.0",
     "oxlint": "1.96.0",
     "tsrs": "7.1.0-beta.tsrs8",

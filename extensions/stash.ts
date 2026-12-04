@@ -1,7 +1,8 @@
 import { hash, randomUUID } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rmdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
 	type ExtensionAPI,
@@ -9,7 +10,6 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
-import { lock } from "proper-lockfile";
 import { resolveExecutionCwd } from "./execution-cwd.ts";
 import { onStandaloneAbsent } from "./retired-standalone.ts";
 import { getDeferredBranch } from "./session-entries.ts";
@@ -171,27 +171,34 @@ async function updateDrafts(
 	update: (drafts: string[]) => string[],
 ): Promise<string[]> {
 	const file = stashFile(cwd);
-	await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-	signal.throwIfAborted();
-	const release = await lock(file, {
-		realpath: false,
-		retries: { retries: 50, minTimeout: 20, maxTimeout: 20 },
-		onCompromised: (error): void => {
-			const message = `Stash lock compromised: ${error.message}`;
-			if (ctx.hasUI) {
-				notify(ctx, message, "error");
-			} else {
-				process.stderr.write(`${message}\n`);
+	const lock = `${file}.lock`;
+	await mkdir(dirname(lock), { recursive: true, mode: 0o700 });
+	for (let attempt = 0; ; attempt++) {
+		signal.throwIfAborted();
+		try {
+			await mkdir(lock, { mode: 0o700 });
+			break;
+		} catch (error) {
+			if (errnoCode(error) !== "EEXIST") {
+				throw error;
 			}
-		},
-	});
+			if (attempt === 50) {
+				throw new Error(
+					`Stash is locked. If a crash left the lock behind, close every Pi process using this agent directory, then remove the empty lock directory ${lock}.`,
+					{ cause: error },
+				);
+			}
+			// Only mkdir grants ownership. Never reclaim by age: the owner may just be paused.
+			await delay(20, undefined, { signal });
+		}
+	}
 	let drafts: string[];
 	try {
 		signal.throwIfAborted();
 		drafts = update(loadDrafts(cwd, file));
 		saveDrafts(file, cwd, drafts);
 	} finally {
-		await release();
+		await rmdir(lock);
 	}
 	updateStatus(ctx, drafts);
 	return drafts;

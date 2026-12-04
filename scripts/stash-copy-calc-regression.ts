@@ -215,18 +215,13 @@ await test(
 			assert.equal(message, expected);
 		};
 		await Promise.all(children.map((_, index) => receive(index, "ready")));
-		const lostPerRound: number[] = [];
+		let savedCount = 0;
 		for (let round = 0; round < 12; round++) {
 			const cwd = join(agentDir, `project-${round}`);
 			const drafts = children.map((_, index) => `worker-${index}`);
 			const key = hash("sha256", cwd, "hex").slice(0, 16);
 			const file = join(agentDir, "pi-stash", `${key}.json`);
 			const lock = `${file}.lock`;
-			if (round === 1) {
-				mkdirSync(lock, { recursive: true });
-				const abandoned = new Date(Date.now() - 11_000);
-				utimesSync(lock, abandoned, abandoned);
-			}
 			await Promise.all(
 				children.map(async (child, index) => {
 					const saved = receive(index, "saved");
@@ -244,13 +239,11 @@ await test(
 					(draft: unknown) => typeof draft === "string" && drafts.includes(draft),
 				),
 			);
-			lostPerRound.push(drafts.length - stored.drafts.length);
+			assert.equal(stored.drafts.length, drafts.length, `round ${round}`);
+			savedCount += stored.drafts.length;
 		}
-		t.diagnostic(`8 processes × 12 rounds; lost drafts by round: ${lostPerRound.join(", ")}`);
-		assert.deepEqual(
-			lostPerRound,
-			Array.from({ length: 12 }, () => 0),
-		);
+		t.diagnostic(`${savedCount} of 96 drafts saved across 8 processes × 12 rounds`);
+		assert.equal(savedCount, 96);
 	},
 );
 
@@ -536,18 +529,25 @@ await test("stash atomically saves by virtual cwd, defers branch images, and wir
 			drafts: ["draft in project A"],
 		});
 
-		mkdirSync(standaloneLock);
-		const liveSince = new Date(Date.now() - 1500);
-		utimesSync(standaloneLock, liveSince, liveSince);
-		editorText = "draft blocked by a slow standalone writer";
-		await assert.rejects(stashCmd.handler("", makeCtx()), { code: "ELOCKED" });
-		assert.equal(editorText, "draft blocked by a slow standalone writer");
-		assert.equal(existsSync(standaloneLock), true);
-		assert.deepEqual(JSON.parse(readFileSync(stashFile(cwdA), "utf8")), {
-			cwd: cwdA,
-			drafts: ["draft in project A"],
-		});
-		rmdirSync(standaloneLock);
+		for (const lockAgeMs of [11_000, 1_500]) {
+			mkdirSync(standaloneLock);
+			const liveSince = new Date(Date.now() - lockAgeMs);
+			utimesSync(standaloneLock, liveSince, liveSince);
+			editorText = "draft blocked by a slow standalone writer";
+			await assert.rejects(stashCmd.handler("", makeCtx()), (error) => {
+				assert.ok(error instanceof Error);
+				assert.match(error.message, /close every Pi process/i);
+				assert.ok(error.message.includes(`remove the empty lock directory ${standaloneLock}`));
+				return true;
+			});
+			assert.equal(editorText, "draft blocked by a slow standalone writer");
+			assert.equal(existsSync(standaloneLock), true);
+			assert.deepEqual(JSON.parse(readFileSync(stashFile(cwdA), "utf8")), {
+				cwd: cwdA,
+				drafts: ["draft in project A"],
+			});
+			rmdirSync(standaloneLock);
+		}
 
 		cwdState.virtualCwd = cwdB;
 		await stashCmd.handler("first B draft", makeCtx());

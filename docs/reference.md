@@ -30,7 +30,9 @@ The footer bootstraps file-wide name/cache facts once and reconciles appended fa
 
 [`stash`](../extensions/stash.ts) provides `/stash [text]`, `/stash-list`, `Ctrl+Shift+S`, and `Ctrl+Shift+R` (configurable in `pi-stash.json`). It stores up to ten editor drafts per active working directory in `pi-stash/<hash>.json`.
 
-Writers use `proper-lockfile` to wait asynchronously for the same `<hash>.json.lock` directory as standalone `pi-stash` 0.4.17. While holding the lock, each writer rereads the drafts, applies the change, and atomically replaces the file. The library refreshes active kit locks every five seconds and reclaims lock directories whose modification time is more than ten seconds old. If a writer holds a fresh lock through the retry window (about one second), the command reports the error without taking the lock or clearing the editor. Writers release their lock after the update, including on failure.
+Like standalone `pi-stash` 0.4.17, each writer takes the lock by atomically creating `<hash>.json.lock` with `mkdir`. It rereads the drafts, applies the change, and atomically replaces the stash file. It releases the lock with `rmdir`, even if the update fails.
+
+The kit retries a busy lock 50 times, waiting 20 ms asynchronously between attempts. It never removes a lock because of its age: the owner might be paused. If the lock is still busy after about one second, the command reports the lock path and leaves the editor unchanged. If a crash left the lock behind, close every Pi process using that agent directory, then remove only the affected empty `<hash>.json.lock` directory. Keep the JSON stash file and any temporary draft files.
 
 The picker supports keyboard and mouse wheel and click selection, `Ctrl+D` to delete one draft, and `Ctrl+X` to clear all drafts. Stash imports legacy session-entry drafts without hydrating archived images on Fitch Pi. If the retired standalone `pi-stash` package is still configured and installed, the bundled extension yields at load time.
 
