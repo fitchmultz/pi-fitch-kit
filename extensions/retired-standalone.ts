@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join, resolve } from "node:path";
 import {
 	DefaultPackageManager,
 	getAgentDir,
@@ -9,7 +9,6 @@ import {
 	type ExtensionContext,
 	type SourceInfo,
 } from "@earendil-works/pi-coding-agent";
-import { resolveAgainstDir } from "./execution-cwd.ts";
 
 function readPackageName(packageRoot: string): string | undefined {
 	try {
@@ -62,24 +61,6 @@ export async function hasStandaloneEmphasis(
 	ctx: ExtensionContext,
 ): Promise<boolean> {
 	const { extensions: explicitSources = [], noExtensions } = parseArgs(process.argv.slice(2));
-	if (
-		explicitSources.some((source) => {
-			if (
-				/^npm:(?:@fitchmultz\/)?pi-emphasis(?:@[^/]+)?$/.test(source) ||
-				/^(?:git:|https:\/\/)github\.com\/fitchmultz\/pi-emphasis(?:\.git)?(?:@.+)?$/.test(source)
-			) {
-				return true;
-			}
-			const path = resolveAgainstDir(process.cwd(), source);
-			return isEmphasisPackage(path) || (existsSync(path) && isEmphasisPackage(dirname(path)));
-		})
-	) {
-		return true;
-	}
-	if (noExtensions === true) {
-		return false;
-	}
-
 	const agentDir = getAgentDir();
 	const settingsManager = SettingsManager.inMemory(pi.getSettings(), {
 		projectTrusted: ctx.isProjectTrusted(),
@@ -90,6 +71,26 @@ export async function hasStandaloneEmphasis(
 		settingsManager,
 		commandOutput: "capture",
 	});
+
+	// Resolve only existing filesystem paths so Pi cannot install or refresh remote sources here.
+	const localSources = explicitSources
+		.map((source) => resolve(process.cwd(), source))
+		.filter((source) => existsSync(source));
+	if (localSources.length > 0) {
+		const { extensions } = await manager.resolveExtensionSources(localSources, { temporary: true });
+		if (
+			extensions.some(({ enabled, metadata }) => {
+				const root = metadata.packageRoot ?? metadata.baseDir;
+				return enabled && root !== undefined && isEmphasisPackage(root);
+			})
+		) {
+			return true;
+		}
+	}
+	if (noExtensions === true) {
+		return false;
+	}
+
 	if (
 		!manager
 			.listConfiguredPackages()
