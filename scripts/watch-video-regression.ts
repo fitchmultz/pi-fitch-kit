@@ -44,7 +44,9 @@ const routes = [
 	["google-vertex", vertex, "publishers/google/models/gemini-3.1-pro-preview", "generate-content"],
 	["google-vertex", vertex, "gemini-4-argon", "generate-content"],
 	["google-generative-ai", gateway, "google/gemini-4-carbon", "generate-content"],
+	["google-interactions", gateway, "google/gemini-4-carbon", "interactions"],
 	["google-generative-ai", google, "gemini-4-hydrogen", "generate-content"],
+	["google-interactions", google, "gemini-4-hydrogen", "interactions"],
 	["google-interactions", gateway, "google/gemini-4-neon", "interactions"],
 	["google-interactions", google, "gemini-pro-latest", "interactions"],
 	["google-generative-ai", google, "gemini-robotics-er-2-preview", "generate-content"],
@@ -848,11 +850,19 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 	} satisfies Model<"openai-completions">;
 
 	const carbon = googleDirect("gemini-4-carbon");
+	const carbonInteractions = googleDirect("gemini-4-carbon", "google-interactions");
 	const neonDirect = googleDirect("gemini-4-neon", "google-interactions");
 	const hydrogen = googleDirect("gemini-4-hydrogen");
+	const hydrogenInteractions = googleDirect("gemini-4-hydrogen", "google-interactions");
 
 	// Active Carbon / Neon / Hydrogen stay native and do not delegate.
-	for (const activeNative of [carbon, neonDirect, hydrogen]) {
+	for (const activeNative of [
+		carbon,
+		carbonInteractions,
+		neonDirect,
+		hydrogen,
+		hydrogenInteractions,
+	]) {
 		let delegatedCalls = 0;
 		const session = SessionManager.inMemory(cwd);
 		const ctx = toolContextFrom({
@@ -876,47 +886,58 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 	}
 
 	// Non-video route picks google/gemini-4-hydrogen over Neon/Carbon/OpenRouter and sends reasoning: "high".
-	let selectedId: string | undefined;
-	let selectedProvider: string | undefined;
-	let selectedReasoning: unknown;
-	const delegatedCtx = toolContextFrom({
-		cwd,
-		model: nonVideo,
-		modelRegistry: {
-			getAvailable: () => [carbon, openRouterHydrogen, neonDirect, hydrogen],
-			streamSimple: (
-				chosen: Model<never>,
-				_context: unknown,
-				options: Parameters<ModelRegistry["streamSimple"]>[2],
-			) => ({
-				result: async () => {
-					selectedId = chosen.id;
-					selectedProvider = chosen.provider;
-					selectedReasoning = options?.reasoning;
-					await options?.onPayload?.(
-						{ contents: [{ role: "user", parts: [{ text: "question" }] }] },
-						chosen,
-					);
-					return {
-						...fauxAssistantMessage("Hydrogen analysis"),
-						provider: chosen.provider,
-						model: chosen.id,
-					};
-				},
-			}),
-		},
-	});
-	const delegatedResult = await tool.execute(
-		"call-hydrogen",
-		{ path: mp4Path },
-		undefined,
-		undefined,
-		delegatedCtx,
-	);
-	assert.equal(selectedProvider, "google");
-	assert.equal(selectedId, "gemini-4-hydrogen");
-	assert.equal(selectedReasoning, "high");
-	assert.deepEqual(delegatedResult.content, [{ type: "text", text: "Hydrogen analysis" }]);
+	for (const [hydrogenCandidate, wireDraft] of [
+		[hydrogen, { contents: [{ role: "user", parts: [{ text: "question" }] }] }],
+		[
+			hydrogenInteractions,
+			{ input: [{ type: "user_input", content: [{ type: "text", text: "question" }] }] },
+		],
+	] as const) {
+		let selectedId: string | undefined;
+		let selectedProvider: string | undefined;
+		let selectedReasoning: unknown;
+		const delegatedCtx = toolContextFrom({
+			cwd,
+			model: nonVideo,
+			modelRegistry: {
+				getAvailable: () => [carbon, openRouterHydrogen, neonDirect, hydrogenCandidate],
+				streamSimple: (
+					chosen: Model<never>,
+					_context: unknown,
+					options: Parameters<ModelRegistry["streamSimple"]>[2],
+				) => ({
+					result: async () => {
+						selectedId = chosen.id;
+						selectedProvider = chosen.provider;
+						selectedReasoning = options?.reasoning;
+						const mutated = await options?.onPayload?.(wireDraft, chosen);
+						if (hydrogenCandidate.api === "google-interactions") {
+							assert.equal(
+								typeof mutated === "object" && mutated !== null && Reflect.get(mutated, "store"),
+								false,
+							);
+						}
+						return {
+							...fauxAssistantMessage("Hydrogen analysis"),
+							provider: chosen.provider,
+							model: chosen.id,
+						};
+					},
+				}),
+			},
+		});
+		const delegatedResult = await tool.execute(
+			"call-hydrogen",
+			{ path: mp4Path },
+			undefined,
+			undefined,
+			delegatedCtx,
+		);
+		assert.equal(selectedProvider, "google");
+		assert.equal(selectedId, "gemini-4-hydrogen");
+		assert.equal(selectedReasoning, "high");
+		assert.deepEqual(delegatedResult.content, [{ type: "text", text: "Hydrogen analysis" }]);
+	}
 });
 
 await test("injectToolResultVideos filters Interactions delta payloads before budgeting and base64-encoding while budgeting full replays newest-first", () => {

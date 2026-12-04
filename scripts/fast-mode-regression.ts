@@ -1684,18 +1684,24 @@ await test(
 	async () => {
 		assert.ok(googleInteractions);
 		const { googleProvider } = await import("@earendil-works/pi-ai/providers/google");
-		const model = googleProvider()
-			.getModels()
-			.find(({ id }) => id === googleNeon.id);
-		assert.ok(model);
-		assert.equal(model.api, "google-interactions");
-		for (const tier of ["flex", "priority"]) {
-			await commandFor(commands, "google-tier").handler(tier, uiCtx(model));
-			const payload = await googleWireRequest(model, googleInteractions);
-			assert.equal(payload.model, model.id);
-			assert.equal(payload.service_tier, tier);
-			assert.equal(payload.serviceTier, undefined);
-			assert.equal(payload.config, undefined);
+		const catalogModels = googleProvider().getModels();
+		for (const id of [
+			"gemini-4-neon",
+			"gemini-4-carbon",
+			"gemini-4-hydrogen",
+			"gemini-4-argon",
+		] as const) {
+			const model = catalogModels.find((entry) => entry.id === id);
+			assert.ok(model, `expected ${id} in googleProvider().getModels()`);
+			assert.equal(model.api, "google-interactions");
+			for (const tier of ["flex", "priority"]) {
+				await commandFor(commands, "google-tier").handler(tier, uiCtx(model));
+				const payload = await googleWireRequest(model, googleInteractions);
+				assert.equal(payload.model, model.id);
+				assert.equal(payload.service_tier, tier);
+				assert.equal(payload.serviceTier, undefined);
+				assert.equal(payload.config, undefined);
+			}
 		}
 	},
 );
