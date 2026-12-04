@@ -1,6 +1,7 @@
 import { hash, randomUUID } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 import {
 	type ExtensionAPI,
@@ -8,10 +9,10 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
+import { lock } from "proper-lockfile";
 import { resolveExecutionCwd } from "./execution-cwd.ts";
 import { onStandaloneAbsent } from "./retired-standalone.ts";
 import { getDeferredBranch } from "./session-entries.ts";
-import { acquireStashLock } from "./stash-lock.ts";
 import { showDraftPicker } from "./stash-picker.ts";
 import {
 	countLabel,
@@ -170,14 +171,27 @@ async function updateDrafts(
 	update: (drafts: string[]) => string[],
 ): Promise<string[]> {
 	const file = stashFile(cwd);
-	const release = await acquireStashLock(file, signal);
+	await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+	signal.throwIfAborted();
+	const release = await lock(file, {
+		realpath: false,
+		retries: { retries: 50, minTimeout: 20, maxTimeout: 20 },
+		onCompromised: (error): void => {
+			const message = `Stash lock compromised: ${error.message}`;
+			if (ctx.hasUI) {
+				notify(ctx, message, "error");
+			} else {
+				process.stderr.write(`${message}\n`);
+			}
+		},
+	});
 	let drafts: string[];
 	try {
 		signal.throwIfAborted();
 		drafts = update(loadDrafts(cwd, file));
 		saveDrafts(file, cwd, drafts);
 	} finally {
-		release();
+		await release();
 	}
 	updateStatus(ctx, drafts);
 	return drafts;

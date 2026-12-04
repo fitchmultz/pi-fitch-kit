@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { fork, spawn } from "node:child_process";
+import { fork } from "node:child_process";
 import { hash } from "node:crypto";
 import { on, once } from "node:events";
 import {
@@ -10,6 +10,7 @@ import {
 	mkdtempSync,
 	openSync,
 	readFileSync,
+	rmdirSync,
 	rmSync,
 	utimesSync,
 	writeFileSync,
@@ -214,10 +215,6 @@ await test(
 			assert.equal(message, expected);
 		};
 		await Promise.all(children.map((_, index) => receive(index, "ready")));
-		const exited = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
-		const deadPid = exited.pid;
-		assert.deepEqual(await once(exited, "exit"), [0, null]);
-		assert.notEqual(deadPid, undefined);
 		const lostPerRound: number[] = [];
 		for (let round = 0; round < 12; round++) {
 			const cwd = join(agentDir, `project-${round}`);
@@ -226,16 +223,9 @@ await test(
 			const file = join(agentDir, "pi-stash", `${key}.json`);
 			const lock = `${file}.lock`;
 			if (round === 1) {
-				const owner = join(lock, "active", "exited-writer");
-				mkdirSync(owner, { recursive: true });
-				writeFileSync(
-					join(owner, "owner.json"),
-					JSON.stringify({ pid: deadPid, token: "exited-writer" }),
-				);
-			}
-			if (round === 2) {
 				mkdirSync(lock, { recursive: true });
-				utimesSync(lock, 0, 0);
+				const abandoned = new Date(Date.now() - 11_000);
+				utimesSync(lock, abandoned, abandoned);
 			}
 			await Promise.all(
 				children.map(async (child, index) => {
@@ -409,10 +399,6 @@ await test("stash atomically saves by virtual cwd, defers branch images, and wir
 
 		const stashFile = (dir: string): string =>
 			join(agentDir, "pi-stash", `${hash("sha256", dir, "hex").slice(0, 16)}.json`);
-		const legacyLock = `${stashFile(cwdA)}.lock`;
-		mkdirSync(legacyLock, { recursive: true });
-		writeFileSync(join(legacyLock, "owner.json"), JSON.stringify({ pid: process.pid }));
-		utimesSync(legacyLock, 0, 0);
 		let editorText = "draft in project A";
 		const statuses = new Map<string, string | undefined>();
 		const branchOptions: unknown[] = [];
@@ -532,11 +518,13 @@ await test("stash atomically saves by virtual cwd, defers branch images, and wir
 		const stashCmd = commandFor(drivenCommands(stashExt), "stash");
 		const stashListCmd = commandFor(drivenCommands(stashExt), "stash-list");
 
+		const standaloneLock = `${stashFile(cwdA)}.lock`;
+		mkdirSync(standaloneLock, { recursive: true, mode: 0o700 });
 		const save = stashCmd.handler("", makeCtx());
 		const releaseLiveLock = delay(50).then(() => {
 			assert.equal(editorText, "draft in project A");
 			assert.equal(existsSync(stashFile(cwdA)), false);
-			rmSync(legacyLock, { recursive: true });
+			rmdirSync(standaloneLock);
 			return null;
 		});
 		await Promise.all([save, releaseLiveLock]);
@@ -547,6 +535,19 @@ await test("stash atomically saves by virtual cwd, defers branch images, and wir
 			cwd: cwdA,
 			drafts: ["draft in project A"],
 		});
+
+		mkdirSync(standaloneLock);
+		const liveSince = new Date(Date.now() - 1500);
+		utimesSync(standaloneLock, liveSince, liveSince);
+		editorText = "draft blocked by a slow standalone writer";
+		await assert.rejects(stashCmd.handler("", makeCtx()), { code: "ELOCKED" });
+		assert.equal(editorText, "draft blocked by a slow standalone writer");
+		assert.equal(existsSync(standaloneLock), true);
+		assert.deepEqual(JSON.parse(readFileSync(stashFile(cwdA), "utf8")), {
+			cwd: cwdA,
+			drafts: ["draft in project A"],
+		});
+		rmdirSync(standaloneLock);
 
 		cwdState.virtualCwd = cwdB;
 		await stashCmd.handler("first B draft", makeCtx());
