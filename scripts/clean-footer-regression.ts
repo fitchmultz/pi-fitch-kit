@@ -236,6 +236,7 @@ try {
 	const settingsManager = HostSettingsManager.inMemory({ compaction: { enabled: false } });
 	let observeArmed = false;
 	let virtualExecutionCwd: string | undefined;
+	let virtualCwdUnavailable = false;
 	const resourceOptions: ConstructorParameters<typeof HostLoader>[0] = {
 		cwd,
 		agentDir,
@@ -249,7 +250,14 @@ try {
 						typeof payload === "object" &&
 						payload !== null
 					) {
-						Reflect.set(payload, "result", { cwd: virtualExecutionCwd });
+						Object.assign(payload, {
+							result: {
+								cwd: virtualExecutionCwd,
+								...(virtualCwdUnavailable
+									? { error: "The selected directory no longer exists" }
+									: {}),
+							},
+						});
 					}
 				});
 				pi.on("message_end", (event) => {
@@ -311,6 +319,7 @@ try {
 	) => FooterComponent;
 	const statuses = new Map<string, string>();
 	let providerCount = 1;
+	let branchChanged: (() => void) | undefined;
 	/* oxlint-disable typescript/no-unsafe-type-assertion -- QX-002: the setFooter stub
 	 * drives the real footer factory with partial TUI/footer-data fixtures; the cast
 	 * lives only at this boundary, matching the harness allowance. */
@@ -331,8 +340,11 @@ try {
 						getGitBranch: () => null,
 						getAvailableProviderCount: () => providerCount,
 						getExtensionStatuses: () => statuses,
-						onBranchChange: (_listener: () => void) => () => {
-							return;
+						onBranchChange: (listener: () => void) => {
+							branchChanged = listener;
+							return () => {
+								branchChanged = undefined;
+							};
 						},
 					},
 				);
@@ -579,14 +591,22 @@ try {
 	mkdirSync(join(virtualRepo, ".git"), { recursive: true });
 	writeFileSync(join(virtualRepo, ".git", "HEAD"), "ref: refs/heads/feat/virtual-cwd\n");
 	virtualExecutionCwd = virtualRepo;
+	branchChanged?.();
 	assert.match(render(), /other-repo \(feat\/virtual-cwd\)/);
 	const virtualReads = mock.method(fs, "readFileSync");
+	const virtualStats = mock.method(fs, "statSync");
 	syncBuiltinESMExports();
 	for (let i = 0; i < 100; i++) {
 		render();
 	}
 	assert.equal(virtualReads.mock.callCount(), 0, "Unchanged virtual-cwd redraws cache HEAD branch");
+	assert.equal(
+		virtualStats.mock.callCount(),
+		0,
+		"Unchanged redraws do not stat the active directory or Git HEAD",
+	);
 	virtualReads.mock.restore();
+	virtualStats.mock.restore();
 	syncBuiltinESMExports();
 
 	const worktreeGitDir = join(temp, "git-store", "worktrees", "slug");
@@ -596,8 +616,14 @@ try {
 	mkdirSync(virtualWorktree, { recursive: true });
 	writeFileSync(join(virtualWorktree, ".git"), `gitdir: ${worktreeGitDir}\n`);
 	virtualExecutionCwd = virtualWorktree;
+	branchChanged?.();
 	assert.match(render(), /other-repo\/slug \(fix\/worktree-branch\)/);
+	virtualCwdUnavailable = true;
+	branchChanged?.();
+	assert.match(render(), /other-repo\/slug \(unavailable\)/);
+	assert.doesNotMatch(render(), /fix\/worktree-branch/);
 	virtualExecutionCwd = undefined;
+	virtualCwdUnavailable = false;
 
 	// The instance toggle remains live-only; reload resets to enabled.
 	await session.prompt("/clean-footer");

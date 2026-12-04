@@ -41,7 +41,7 @@ The session tools need no setup and work with any model. Step 3 is enough if you
 
 ## Commands
 
-The package loads twelve extensions, two prompts, and the `calm` theme.
+The package loads fifteen extensions, two prompts, and the `calm` theme.
 
 | Command                                                            | Use                                                                                                                                                                                                            |
 | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -52,6 +52,8 @@ The package loads twelve extensions, two prompts, and the `calm` theme.
 | `/side-question <text>`                                            | Ask a question with session context. The answer stays outside the main conversation.                                                                                                                           |
 | `/stash [text]`, `/stash-list`                                     | Stash and restore editor drafts per working directory (`Ctrl+Shift+S` to stash, `Ctrl+Shift+R` to restore or pick).                                                                                            |
 | `/copy-message [latest\|N] [--with-meta]`, `/copy-user`            | Search, preview, and copy session messages or the most recent user message to the clipboard.                                                                                                                   |
+| `/ctx`                                                             | See how prompts, tools, and conversation use the context window.                                                                                                                                               |
+| `/grill-me [on\|off\|status]`                                      | Turn on one blocking question at a time before work starts.                                                                                                                                                    |
 | `/clean-footer`                                                    | Switch between the compact footer and Pi's built-in footer.                                                                                                                                                    |
 | `/codex-fast status`, `/anthropic-fast status`, `/xai-fast status` | Check the fast-mode setting for each provider.                                                                                                                                                                 |
 | `/google-tier status`                                              | Check the shared Google request tier. See the [fast-mode reference](docs/reference.md#fast-modes).                                                                                                             |
@@ -73,9 +75,6 @@ Complete core is the set of public packages I run on every device. Each one is a
 | [`pi-posthorse`](https://github.com/fitchmultz/pi-posthorse)                       | Context rollover without a model-written summary, task notes, and history search         |
 | [`pi-agent-browser-native`](https://github.com/fitchmultz/pi-agent-browser-native) | Browser automation and web search. Needs the separate `agent-browser` command-line tool. |
 | [`pi-mcp-adapter`](https://github.com/fitchmultz/pi-mcp-adapter)                   | MCP servers as searchable Pi tools that load only when a task needs them                 |
-| [`pi-ask-question`](https://github.com/fitchmultz/pi-ask-question)                 | Structured questions in the Pi UI                                                        |
-| [`pi-change-working-dir`](https://github.com/fitchmultz/pi-change-working-dir)     | Working-directory changes in the middle of a session                                     |
-| [`pi-ctx-info`](https://github.com/fitchmultz/pi-ctx-info)                         | `/ctx`, a breakdown of what uses the context window                                      |
 | [`pi-agent-skills`](https://github.com/fitchmultz/pi-agent-skills)                 | Skills for review, QA, diagrams, handoffs, and Pi development                            |
 | [`pi-pstack`](https://github.com/fitchmultz/pi-pstack)                             | Engineering workflow skills adapted from Cursor's `pstack`                               |
 

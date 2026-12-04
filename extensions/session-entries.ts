@@ -1,3 +1,4 @@
+import type { SystemMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
 export type DeferredImageOptions = { images: "defer" };
@@ -26,4 +27,11 @@ export function getDeferredEntries(manager: DeferredEntriesManager): SessionEntr
  */
 export function getDeferredBranch<Entry>(manager: DeferredBranchManager<Entry>): Entry[] {
 	return manager.getBranch(undefined, { images: "defer" });
+}
+
+/** System prompt and tool deltas on the active branch, without reading image payloads. */
+export function getDeferredSystemMessages(manager: DeferredBranchManager): SystemMessage[] {
+	return getDeferredBranch(manager).flatMap((entry) =>
+		entry.type === "message" && entry.message.role === "system" ? [entry.message] : [],
+	);
 }

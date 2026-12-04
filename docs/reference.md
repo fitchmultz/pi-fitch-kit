@@ -10,7 +10,7 @@ The kit runs on official Pi and [Fitch Pi](https://github.com/fitchmultz/pi) thr
 
 [`clean-footer`](../extensions/clean-footer.ts) replaces Pi's footer with a compact one. It removes cumulative token, cache, and cost counters while retaining the latest prompt cache hit rate, active execution working directory and git branch, session name, context usage, model, thinking level, and extension statuses. Statuses come from Pi's native status API, so the footer shows what any extension reports and reads no other package's configuration. It uses two lines when everything fits and wraps whole status items onto additional lines instead of truncating them. `/clean-footer` toggles the compact and built-in footers for comparison.
 
-The footer bootstraps file-wide name/cache facts once and reconciles appended facts from the persisted journal after the leaf advances or the run settles, including abandoned branches and later `message_end` replacements. Each reconciliation acquires history once and processes only its new suffix; unchanged redraws do no history work. Native usage is a dirty snapshot keyed by session, leaf and model; resizing, themes and status-only redraws do not rescan history. An SDK owner making out-of-band journal edits must emit a lifecycle refresh; there is no public universal mutation signal. Git, provider/model/thinking and extension statuses remain live.
+The footer bootstraps file-wide name/cache facts once and reconciles appended facts from the persisted journal after the leaf advances or the run settles, including abandoned branches and later `message_end` replacements. Each reconciliation acquires history once and processes only its new suffix; unchanged redraws do no history work. Native usage is a dirty snapshot keyed by session, leaf and model; resizing, themes and status-only redraws do not rescan history. An SDK owner making out-of-band journal edits must emit a lifecycle refresh; there is no public universal mutation signal. The footer refreshes the working directory and Git branch outside the render path. It marks a selected directory unavailable if it can no longer be used. Provider, model, thinking level, and extension statuses remain live.
 
 `/clean-footer` sets the footer for the running Pi instance; it is not a saved preference. Reload, new, resume, and fork start with the compact footer, and `/tree` leaves the current choice alone.
 
@@ -24,7 +24,7 @@ The footer bootstraps file-wide name/cache facts once and reconciles appended fa
 
 ### Calculator
 
-[`calculator`](../extensions/calculator.ts) provides the `calculator` tool for deterministic 40-significant-digit decimal arithmetic, scientific functions (`sin`, `cos`, `tan`, `atan2`, `expm1`, `log1p`, `hypot`), factorials (`0–1000`), and sparse exact statistics (`sum`, `mean`, `median`, `stdev`, `stdevs`, `roundTo`, `percent`), returning a single decimal string or a flat array of decimal strings with bounded expression depth, work budgets, and 50 KiB output size. If the retired standalone `pi-calculator` package is still configured and installed, the bundled extension yields at load time.
+[`calculator`](../extensions/calculator.ts) provides the `calculator` tool for deterministic 40-significant-digit decimal arithmetic, scientific functions (`sin`, `cos`, `tan`, `atan2`, `expm1`, `log1p`, `hypot`), factorials (`0–1000`), and sparse exact statistics (`sum`, `mean`, `median`, `stdev`, `stdevs`, `roundTo`, `percent`), returning a single decimal string or a flat array of decimal strings with bounded expression depth, work budgets, and 50 KiB output size. At session start the bundled extension yields if `pi-calculator` registered the tool.
 
 ### Draft stash
 
@@ -34,13 +34,31 @@ Like standalone `pi-stash` 0.4.17, each writer takes the lock by atomically crea
 
 The kit retries a busy lock 50 times, waiting 20 ms asynchronously between attempts. It never removes a lock because of its age: the owner might be paused. If the lock is still busy after about one second, the command reports the lock path and leaves the editor unchanged. If a crash left the lock behind, close every Pi process using that agent directory, then remove only the affected empty `<hash>.json.lock` directory. Keep the JSON stash file and any temporary draft files.
 
-The picker supports keyboard and mouse wheel and click selection, `Ctrl+D` to delete one draft, and `Ctrl+X` to clear all drafts. Stash imports legacy session-entry drafts without hydrating archived images on Fitch Pi. If the retired standalone `pi-stash` package is still configured and installed, the bundled extension yields at load time.
+The picker supports keyboard and mouse wheel and click selection, `Ctrl+D` to delete one draft, and `Ctrl+X` to clear all drafts. Stash imports legacy session-entry drafts without hydrating archived images on Fitch Pi. At session start the bundled extension yields if `pi-stash` registered `/stash`.
 
 ### Message copy
 
 [`copy-message`](../extensions/copy-message.ts) copies text on macOS and Linux and checks that it reached the clipboard. `/copy-message latest` and its aliases `last` and `newest` use Pi's active context, including context edits and compaction. The picker, `/copy-message N`, and `/copy-user` read the stored branch with `{ images: "defer" }` so Fitch Pi does not load archived images. Pass `--with-meta` to include the role and timestamp.
 
-In the picker, search or filter (`Ctrl+U`, `Ctrl+A`, `Ctrl+T`, `Alt+C`), peek (`Tab`), or toggle metadata (`Alt+M`). The visible list stays in place when you click a message. If the retired standalone `pi-copy-message` package is still configured and installed, the bundled extension yields at load time.
+In the picker, search or filter (`Ctrl+U`, `Ctrl+A`, `Ctrl+T`, `Alt+C`), peek (`Tab`), or toggle metadata (`Alt+M`). The visible list stays in place when you click a message. At session start the bundled extension yields if `pi-copy-message` registered `/copy-message`.
+
+### Questions and grill mode
+
+[`ask-question`](../extensions/ask-question.ts) provides the model-facing `ask_question` tool in the TUI and RPC clients. The first option is the recommendation, and the dialog provides a custom answer field. In the TUI, use Page Up, Page Down, or the mouse wheel to scroll the form. Press Ctrl+O to read the conversation. In that view, the configured tool-output shortcut still works, and Esc returns to the question. After 10 minutes without interaction, the tool reports that the user is away. The timeout does not answer a question, change scope, or grant approval. Codemode scripts cannot open the dialog.
+
+Remote answers retain the [standalone protocol limits](https://github.com/fitchmultz/pi-ask-question/blob/d4ffe19e75c9dadaf2210b0ceba50d00daf92313/extensions/lib/types.ts#L49-L57): 16,384 UTF-16 code units per answer and 1,024 accepted requests per prompt. The runtime retains the [latest 1,024 receipts](https://github.com/fitchmultz/pi-ask-question/blob/d4ffe19e75c9dadaf2210b0ceba50d00daf92313/extensions/lib/question-observer.ts#L136-L141) for lookup.
+
+`/grill-me [on|off|status]` asks one blocking question at a time before committing to a plan. The setting follows the session branch.
+
+### Context breakdown
+
+[`ctx-info`](../extensions/ctx-info.ts) shows the system prompt, tool definitions, and conversation in `/ctx` in Pi's terminal interface. Press `e` to expand the rows. Counts are estimates. Before the first request, the command previews the active tool definitions, including built-in Codemode description overhead, and system sections from participating extensions. After a request, it can use the prepared prompt and declarations, including `reply_style` and Posthorse guidance.
+
+### Reply styling
+
+[`emphasis`](../extensions/emphasis.ts) colors bold text, adds icons to known labels, and draws status pills such as `[[Passed]]` in assistant replies. The styling does not change the stored Markdown. Set `PI_EMPHASIS_GUIDANCE=0` to disable the TUI's reply-style guidance, `PI_EMPHASIS_PILL_ICONS=0` to omit icons, or `PI_EMPHASIS_ROUND_CAPS=0` for square pills. `PI_EMPHASIS_COLOR` changes the bold text theme token (default: `mdLink`). A headless fork carries forward the exact reply-style guidance it inherited. A fresh headless session omits it.
+
+Each of these extensions yields to its standalone counterpart during migration. Reply styling checks the session's effective settings and explicit `-e` sources. `-ne` ignores configured packages, so `-ne -e <pi-fitch-kit>` uses the bundled styling. Disable a bundled extension separately with a package filter such as `-extensions/emphasis.ts`.
 
 ### Video analysis
 
@@ -298,7 +316,7 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 | `kitResources`             | The extensions, prompts, and theme the package loads, plus the working-agreement template and settings example                                                                                                 |
 | `corePackages`             | The packages in complete core. Each entry has an `id`, an unpinned `source`, and what it `provides`. `externalPrerequisite` names a command-line tool the package needs and links to its install instructions. |
 | `optionalPackages`         | Packages outside complete core. `platform` limits an entry to one operating system.                                                                                                                            |
-| `retiredPackageSources`    | Archived packages that the kit or a core package replaces                                                                                                                                                      |
+| `retiredPackageSources`    | Standalone packages that setup no longer installs                                                                                                                                                              |
 | `modelContextWindows`      | The model routes this setup uses, and the context window chosen for each                                                                                                                                       |
 | `workingAgreementSections` | The managed blocks in the working-agreement template                                                                                                                                                           |
 

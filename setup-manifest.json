@@ -12,10 +12,13 @@
   "kitResources": {
     "extensions": [
       "extensions/anthropic-image-guard.ts",
+      "extensions/ask-question.ts",
       "extensions/backtick-guard.ts",
       "extensions/calculator.ts",
       "extensions/clean-footer.ts",
       "extensions/copy-message.ts",
+      "extensions/ctx-info.ts",
+      "extensions/emphasis.ts",
       "extensions/fast-mode.ts",
       "extensions/session-name.ts",
       "extensions/setup-models.ts",
@@ -60,21 +63,6 @@
       "provides": "MCP servers as searchable, deferred Pi tools"
     },
     {
-      "id": "ask-question",
-      "source": "git:github.com/fitchmultz/pi-ask-question",
-      "provides": "Structured questions in the Pi UI"
-    },
-    {
-      "id": "change-working-dir",
-      "source": "git:github.com/fitchmultz/pi-change-working-dir",
-      "provides": "Mid-session working-directory changes"
-    },
-    {
-      "id": "ctx-info",
-      "source": "git:github.com/fitchmultz/pi-ctx-info",
-      "provides": "/ctx breakdown of context usage"
-    },
-    {
       "id": "agent-skills",
       "source": "git:github.com/fitchmultz/pi-agent-skills",
       "provides": "Review, QA, diagram, handoff, and Pi development skills"
@@ -103,9 +91,21 @@
     "npm:pi-copy-message",
     "npm:@fitchmultz/pi-copy-message",
     "git:github.com/fitchmultz/pi-stash",
-    "npm:@fitchmultz/pi-stash"
+    "npm:@fitchmultz/pi-stash",
+    "git:github.com/fitchmultz/pi-emphasis",
+    "npm:@fitchmultz/pi-emphasis",
+    "npm:pi-emphasis",
+    "git:github.com/fitchmultz/pi-ask-question",
+    "npm:@fitchmultz/pi-ask-question",
+    "npm:pi-ask-question",
+    "git:github.com/fitchmultz/pi-ctx-info",
+    "npm:@fitchmultz/pi-ctx-info",
+    "npm:pi-ctx-info",
+    "git:github.com/fitchmultz/pi-change-working-dir",
+    "npm:pi-change-working-dir",
+    "npm:@fitchmultz/pi-change-working-dir"
   ],
-  "retiredPackageSourcesNote": "Archived packages whose tools or commands now ship in the kit or in pi-subagents. Loading one beside its replacement registers the same tool or command twice.",
+  "retiredPackageSourcesNote": "Standalone packages no longer installed by setup. Remove these sources when applying setup. Folded kit extensions yield to enabled standalone copies during migration.",
   "modelContextWindows": {
     "anthropic/claude-fable-5-2": 400000,
     "cloudflare-ai-gateway/claude-opus-5-5": 400000,

@@ -44,7 +44,7 @@ Skip this section in `verify` mode. Reuse choices already given and ask only for
 Before any install or write, show one preview that lists:
 
 - every `pi install <source> --no-approve` command;
-- every `pi remove <source>` command for a listed source that matches `retiredPackageSources` in any ref or URL form, to run after its replacement is installed. Removal leaves that package's saved state in place;
+- every `pi remove <source>` command for a listed source that matches `retiredPackageSources` in any ref or URL form. If setup installs a replacement, install it first. Removal leaves the retired package's saved state in place;
 - for a package with an `externalPrerequisite`, the commands its linked instructions give for that command-line tool;
 - every file that changes, and whether it is created or merged;
 - the selected settings keys and context windows, with any values they replace;

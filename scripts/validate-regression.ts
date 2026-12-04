@@ -179,10 +179,17 @@ suite.push(
 				`corePackages subagents must use an unpinned npm or Git source: ${source}`,
 			);
 		}
-		rejects(
-			(input) => withCoreSource(input, "subagents", "git:github.com/fitchmultz/pi-intercom"),
-			"corePackages subagents cannot also be retired",
-		);
+		for (const source of [
+			"git:github.com/fitchmultz/pi-intercom",
+			"git:github.com/fitchmultz/pi-change-working-dir",
+			"npm:pi-change-working-dir",
+			"npm:@fitchmultz/pi-change-working-dir",
+		]) {
+			rejects(
+				(input) => withCoreSource(input, "subagents", source),
+				"corePackages subagents cannot also be retired",
+			);
+		}
 		const mcpSource = jsonString(corePackage(base.manifest, "mcp").source, "mcp source");
 		rejects(
 			(input) => withCoreSource(input, "subagents", mcpSource),

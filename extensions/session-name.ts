@@ -1,3 +1,4 @@
+import { getCurrentTools } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type {
 	ContextWithSystemEvent,
@@ -12,7 +13,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
-import { getDeferredBranch } from "./session-entries.ts";
+import { getDeferredSystemMessages } from "./session-entries.ts";
 
 const TOOL_NAME = "name_session";
 const METADATA_TYPE = "pi-session-name";
@@ -111,42 +112,14 @@ const recoveryCompactionId = (message: ProjectionMessage): string | undefined =>
 const isMetadataMessage = (message: ProjectionMessage): boolean =>
 	message.role === "custom" && message.customType === METADATA_TYPE;
 
-const toolRefName = (ref: unknown): string | undefined => {
-	if (typeof ref === "string") {
-		return ref;
-	}
-	if (typeof ref === "object" && ref !== null && "name" in ref && typeof ref.name === "string") {
-		return ref.name;
-	}
-	return undefined;
-};
-
-const systemMessageToolDelta = (entry: SessionEntry): boolean | undefined => {
-	if (entry.type !== "message" || entry.message.role !== "system") {
-		return undefined;
-	}
-	if (entry.message.toolsRemoved?.some((tool) => toolRefName(tool) === TOOL_NAME) === true) {
-		return false;
-	}
-	if (entry.message.toolsAdded?.some((tool) => tool.name === TOOL_NAME) === true) {
-		return true;
-	}
-	return undefined;
-};
-
 const branchDeclaredTool = (ctx: Partial<ExtensionContext> | undefined): boolean => {
 	const manager = ctx?.sessionManager;
 	if (manager === undefined || typeof manager.getBranch !== "function") {
 		return false;
 	}
-	let declared = false;
-	for (const entry of getDeferredBranch(manager)) {
-		const delta = systemMessageToolDelta(entry);
-		if (delta !== undefined) {
-			declared = delta;
-		}
-	}
-	return declared;
+	return getCurrentTools(getDeferredSystemMessages(manager)).some(
+		(tool) => tool.name === TOOL_NAME,
+	);
 };
 
 const latestSavedMetadata = (

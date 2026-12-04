@@ -1,0 +1,358 @@
+import * as codingAgent from "@earendil-works/pi-coding-agent";
+import {
+	getCurrentSystemMessage,
+	getSystemMessageText,
+	type SystemMessage,
+} from "@earendil-works/pi-ai";
+import { type BreakdownInput, buildBreakdown, sanitizeLabel } from "./ctx-info/breakdown.ts";
+import { activeTools, prepareCodemodePreview, previewTools } from "./ctx-info/loadout.ts";
+import { resolveExecutionCwd } from "./execution-cwd.ts";
+import { onStandaloneAbsent } from "./retired-standalone.ts";
+import { getDeferredBranch } from "./session-entries.ts";
+import { PREVIEW_SECTIONS_EVENT, type PreviewSectionsRequest } from "./system-prompt-preview.ts";
+import {
+	CtxOverlay,
+	type OverlayCustomFactory,
+	type OverlayKeybindings,
+	type OverlayTheme,
+	type OverlayTui,
+	type Snapshot,
+} from "./ctx-info/overlay.ts";
+
+export type { OverlayCustomFactory, OverlayKeybindings, OverlayTheme, OverlayTui };
+
+type ExtensionAPI = codingAgent.ExtensionAPI;
+type ExtensionCommandContext = codingAgent.ExtensionCommandContext;
+type ExtensionContext = codingAgent.ExtensionContext;
+type Skill = codingAgent.Skill;
+type SessionEntry = codingAgent.SessionEntry;
+type SystemPromptOptions = ReturnType<CtxCommandContext["getSystemPromptOptions"]>;
+type SystemPromptSectionsBuilder = (input: SystemPromptOptions) => Record<string, string>;
+
+const { buildSessionProjection, estimateTokens, formatSkillsForPrompt } = codingAgent;
+
+type CtxCommandContext = ExtensionCommandContext;
+type CtxSessionContext = Pick<ExtensionContext, "sessionManager" | "model" | "getSystemPrompt">;
+
+interface PreparedPrompt {
+	key: string;
+	text: string;
+	sections: SystemMessage["sections"];
+	tools: NonNullable<SystemMessage["toolsAdded"]>;
+	leaf: string | null;
+	settledPrompt?: string;
+}
+
+type SystemSectionsInput = Pick<
+	BreakdownInput,
+	"contextFiles" | "skills" | "projectContextSection" | "skillsSection" | "sections"
+>;
+
+const DEFAULT_SELECTED_TOOLS = ["read", "bash", "edit", "write"] as const;
+const SKILL_READERS = ["read", "bash"] as const;
+
+function isSectionsRecord(value: unknown): value is Record<string, string> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return false;
+	}
+	return Object.values(value).every((entry) => typeof entry === "string");
+}
+
+function resolveHostSectionsBuilder(module: unknown): SystemPromptSectionsBuilder | undefined {
+	if (
+		typeof module !== "object" ||
+		module === null ||
+		!("buildSystemPromptSections" in module) ||
+		typeof module.buildSystemPromptSections !== "function"
+	) {
+		return undefined;
+	}
+	const fn = module.buildSystemPromptSections;
+	return (input) => {
+		const built: unknown = Reflect.apply(fn, module, [input]);
+		return isSectionsRecord(built) ? built : {};
+	};
+}
+
+const hostBuildSystemPromptSections = resolveHostSectionsBuilder(codingAgent);
+
+function promptKey(ctx: CtxSessionContext, tools: ReturnType<typeof activeTools>): string {
+	return JSON.stringify([
+		ctx.sessionManager.getSessionId(),
+		ctx.model?.provider,
+		ctx.model?.id,
+		tools,
+	]);
+}
+
+function sameContextBoundary(branch: readonly SessionEntry[], prepared: PreparedPrompt): boolean {
+	for (const entry of branch.toReversed()) {
+		if (entry.id === prepared.leaf) {
+			return true;
+		}
+		if (entry.type === "compaction") {
+			return false;
+		}
+	}
+	return prepared.leaf === null;
+}
+
+/** Whether the last prepared request still describes the current session context. */
+function matchesPreparedPrompt(
+	ctx: CtxSessionContext,
+	prepared: PreparedPrompt,
+	tools: ReturnType<typeof activeTools>,
+	branch: readonly SessionEntry[],
+): boolean {
+	if (prepared.key !== promptKey(ctx, tools)) {
+		return false;
+	}
+	if (prepared.settledPrompt !== undefined && prepared.settledPrompt !== ctx.getSystemPrompt()) {
+		return false;
+	}
+	return sameContextBoundary(branch, prepared);
+}
+
+function invocableSkills(skills: readonly Skill[]): BreakdownInput["skills"] {
+	return skills
+		.filter((skill) => formatSkillsForPrompt([skill]).length > 0)
+		.map((skill) => ({
+			name: skill.name,
+			description: skill.description,
+		}));
+}
+
+function preparedSectionsInput(
+	options: SystemPromptOptions,
+	sections: NonNullable<SystemMessage["sections"]>,
+): SystemSectionsInput {
+	const projectContextSection = sections.project_context ?? "";
+	const skillsSection = sections.skills ?? "";
+	return {
+		contextFiles: projectContextSection.length > 0 ? (options.contextFiles ?? []) : [],
+		skills: skillsSection.length > 0 ? invocableSkills(options.skills ?? []) : [],
+		projectContextSection,
+		skillsSection,
+		sections,
+	};
+}
+
+function resolveSkillFileReadTool(
+	options: SystemPromptOptions,
+): "read" | "bash" | "indirect" | undefined {
+	const selectedTools = new Set(options.selectedTools ?? DEFAULT_SELECTED_TOOLS);
+	const hiddenTools = new Set(options.hiddenTools ?? []);
+	return (
+		SKILL_READERS.find((tool) => selectedTools.has(tool) && !hiddenTools.has(tool)) ??
+		(SKILL_READERS.some((tool) => selectedTools.has(tool)) ? "indirect" : undefined)
+	);
+}
+
+function renderProjectContextBody(
+	contextFiles: NonNullable<SystemPromptOptions["contextFiles"]>,
+): string {
+	if (contextFiles.length === 0) {
+		return "";
+	}
+	return [
+		"Project-specific instructions and guidelines:",
+		...contextFiles.map(
+			({ path, content }) =>
+				`<project_instructions path="${path}">\n${content}\n</project_instructions>`,
+		),
+	].join("\n\n");
+}
+
+function wrapSection(tag: string, body: string): string {
+	return body.length > 0 ? `<${tag}>\n${body}\n</${tag}>` : "";
+}
+
+function fallbackSectionsOnLegacyHost(options: SystemPromptOptions): SystemSectionsInput {
+	const skills = options.skills ?? [];
+	const skillFileReadTool = resolveSkillFileReadTool(options);
+	const builtSkills =
+		skillFileReadTool !== undefined && skills.length > 0
+			? formatSkillsForPrompt(skills, skillFileReadTool).trim()
+			: "";
+	const customSections = options.sections ?? {};
+	const projectContextBody =
+		customSections.project_context !== undefined && customSections.project_context.length > 0
+			? customSections.project_context
+			: renderProjectContextBody(options.contextFiles ?? []);
+	const skillsBody =
+		customSections.skills !== undefined && customSections.skills.length > 0
+			? customSections.skills
+			: builtSkills;
+	return preparedSectionsInput(options, {
+		...Object.fromEntries(
+			Object.entries(customSections).map(([name, body]) => [name, wrapSection(name, body)]),
+		),
+		project_context: wrapSection("project_context", projectContextBody),
+		skills: wrapSection("skills", skillsBody),
+	});
+}
+
+function fallbackSectionsInput(options: SystemPromptOptions): SystemSectionsInput {
+	if (options.forceSystemPrompt !== undefined) {
+		return { contextFiles: [], skills: [], projectContextSection: "", skillsSection: "" };
+	}
+	if (hostBuildSystemPromptSections !== undefined) {
+		return preparedSectionsInput(options, hostBuildSystemPromptSections(options));
+	}
+	return fallbackSectionsOnLegacyHost(options);
+}
+
+function previewPrompt(ctx: CtxCommandContext, pi: ExtensionAPI, base: SystemPromptOptions) {
+	const sections = { ...base.sections };
+	if (base.forceSystemPrompt === undefined) {
+		const request: PreviewSectionsRequest = { ctx, sections };
+		pi.events.emit(PREVIEW_SECTIONS_EVENT, request);
+	}
+	const areas = fallbackSectionsInput({ ...base, sections });
+	const additions = Object.fromEntries(
+		Object.entries(areas.sections ?? {}).filter(
+			([name]) => sections[name] !== undefined && base.sections?.[name] === undefined,
+		),
+	);
+	const systemPrompt = getSystemMessageText({
+		role: "system",
+		content: ctx.getSystemPrompt(),
+		sections: additions,
+		timestamp: 0,
+	});
+	return { ...areas, systemPrompt };
+}
+
+type CodemodePreview = Awaited<ReturnType<typeof prepareCodemodePreview>>;
+
+function takeSnapshot(
+	ctx: CtxCommandContext,
+	pi: ExtensionAPI,
+	codemodePreview: CodemodePreview,
+	prepared: PreparedPrompt | undefined,
+	cwd: string,
+): Snapshot {
+	const base = ctx.getSystemPromptOptions();
+	const branch = getDeferredBranch(ctx.sessionManager);
+	const projection = buildSessionProjection(branch, ctx.sessionManager.getLeafId());
+	const observed =
+		prepared !== undefined && matchesPreparedPrompt(ctx, prepared, activeTools(pi), branch)
+			? prepared
+			: undefined;
+	const input: BreakdownInput = {
+		...(observed === undefined ? previewPrompt(ctx, pi, base) : observedPrompt(base, observed)),
+		tools: snapshotTools(pi, base, codemodePreview, observed, cwd),
+		// The projection counts the active branch and compaction window without hydrating archived images.
+		messages: projection.messages.map((message) =>
+			Object.assign({}, message, { tokens: estimateTokens(message) }),
+		),
+	};
+	const usage = ctx.getContextUsage();
+	return {
+		breakdown: buildBreakdown(input),
+		usage,
+		modelId: sanitizeLabel(ctx.model?.id ?? "unknown model"),
+		contextWindow: usage?.contextWindow ?? ctx.model?.contextWindow,
+		promptSource: observed === undefined ? "current" : "prepared",
+	};
+}
+
+function observedPrompt(base: SystemPromptOptions, prepared: PreparedPrompt) {
+	return { ...preparedSectionsInput(base, prepared.sections ?? {}), systemPrompt: prepared.text };
+}
+
+function snapshotTools(
+	pi: ExtensionAPI,
+	base: SystemPromptOptions,
+	preview: CodemodePreview,
+	observed: PreparedPrompt | undefined,
+	cwd: string,
+) {
+	const hidden = base.hiddenTools ?? [];
+	return observed === undefined
+		? previewTools(pi, hidden, preview, cwd)
+		: observed.tools.filter((tool) => !hidden.includes(tool.name));
+}
+
+export default function register(pi: ExtensionAPI): void {
+	onStandaloneAbsent(pi, "pi-ctx-info", () => registerCtx(pi));
+}
+
+async function registerCtx(pi: ExtensionAPI): Promise<void> {
+	const codemodePreview = await prepareCodemodePreview(pi);
+	let prepared: PreparedPrompt | undefined;
+	let pending: codingAgent.ContextWithSystemEvent["messages"] | undefined;
+	pi.on("context_with_system", (event) => {
+		pending = event.messages;
+	});
+	pi.on("before_provider_request", (_event, ctx) => {
+		// Posthorse updates the same system message after this extension's context hook.
+		// Replay only after all context handlers have finished, then drop the reference.
+		if (pending === undefined) {
+			return;
+		}
+		const system = getCurrentSystemMessage(pending);
+		pending = undefined;
+		if (system !== undefined) {
+			prepared = {
+				key: promptKey(ctx, activeTools(pi)),
+				text: getSystemMessageText(system),
+				sections: system.sections,
+				tools: system.toolsAdded ?? [],
+				leaf: ctx.sessionManager.getLeafId(),
+			};
+		}
+	});
+	pi.on("agent_settled", (_event, ctx) => {
+		pending = undefined;
+		if (prepared && prepared.settledPrompt === undefined) {
+			prepared.settledPrompt = ctx.getSystemPrompt();
+		}
+	});
+	const clearPrompt = () => {
+		pending = undefined;
+		prepared = undefined;
+	};
+	pi.on("session_start", clearPrompt);
+	pi.on("session_tree", clearPrompt);
+	pi.on("session_compact", clearPrompt);
+	pi.on("model_select", clearPrompt);
+
+	pi.registerCommand("ctx", {
+		description: "Visual breakdown of what occupies the session context",
+		handler: async (_args: string, ctx: CtxCommandContext): Promise<void> => {
+			if (!ctx.hasUI) {
+				process.stderr.write("/ctx requires interactive mode\n");
+				return;
+			}
+			if (ctx.mode !== "tui") {
+				ctx.ui.notify("/ctx requires interactive mode", "warning");
+				return;
+			}
+			const readSnapshot = () => {
+				const resolved = resolveExecutionCwd(pi, ctx);
+				if (!resolved.ok) {
+					ctx.ui.notify(resolved.error, "error");
+					return;
+				}
+				return takeSnapshot(ctx, pi, codemodePreview, prepared, resolved.cwd);
+			};
+			const snapshot = readSnapshot();
+			if (!snapshot) {
+				return;
+			}
+			await ctx.ui.custom(
+				(tui: OverlayTui, theme: OverlayTheme, keybindings: OverlayKeybindings, done) =>
+					new CtxOverlay({
+						snapshot,
+						tui,
+						theme,
+						keybindings,
+						onClose: () => done(null),
+						onRefresh: readSnapshot,
+					}),
+				{ overlay: true, overlayOptions: { width: "85%", maxHeight: "85%", anchor: "center" } },
+			);
+		},
+	});
+}

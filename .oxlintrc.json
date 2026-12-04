@@ -299,6 +299,7 @@
         "scripts/backtick-guard-boundary.ts",
         "scripts/clean-footer-regression.ts",
         "scripts/fast-mode-regression.ts",
+        "scripts/folded-extensions-regression.ts",
         "scripts/image-budget-regression.ts",
         "scripts/image-guard-smoke.ts",
         "scripts/package-smoke.ts",

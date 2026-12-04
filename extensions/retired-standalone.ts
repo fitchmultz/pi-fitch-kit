@@ -1,6 +1,15 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext, SourceInfo } from "@earendil-works/pi-coding-agent";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import {
+	DefaultPackageManager,
+	getAgentDir,
+	parseArgs,
+	SettingsManager,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type SourceInfo,
+} from "@earendil-works/pi-coding-agent";
+import { resolveAgainstDir } from "./execution-cwd.ts";
 
 function readPackageName(packageRoot: string): string | undefined {
 	try {
@@ -19,7 +28,10 @@ function readPackageName(packageRoot: string): string | undefined {
 	return undefined;
 }
 
-function ownsRegistration(source: SourceInfo, packageName: string): boolean {
+function ownsRegistration(
+	source: Pick<SourceInfo, "origin" | "source" | "baseDir">,
+	packageName: string,
+): boolean {
 	if (source.origin !== "package") {
 		return false;
 	}
@@ -39,21 +51,95 @@ function ownsRegistration(source: SourceInfo, packageName: string): boolean {
 	return name === packageName || name === scoped;
 }
 
+function isEmphasisPackage(root: string): boolean {
+	const name = readPackageName(root);
+	return name === "pi-emphasis" || name === "@fitchmultz/pi-emphasis";
+}
+
+/** Pi does not expose other extensions' Markdown registrations through the extension API. */
+export async function hasStandaloneEmphasis(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+): Promise<boolean> {
+	const { extensions: explicitSources = [], noExtensions } = parseArgs(process.argv.slice(2));
+	if (
+		explicitSources.some((source) => {
+			if (
+				/^npm:(?:@fitchmultz\/)?pi-emphasis(?:@[^/]+)?$/.test(source) ||
+				/^(?:git:|https:\/\/)github\.com\/fitchmultz\/pi-emphasis(?:\.git)?(?:@.+)?$/.test(source)
+			) {
+				return true;
+			}
+			const path = resolveAgainstDir(process.cwd(), source);
+			return isEmphasisPackage(path) || (existsSync(path) && isEmphasisPackage(dirname(path)));
+		})
+	) {
+		return true;
+	}
+	if (noExtensions === true) {
+		return false;
+	}
+
+	const agentDir = getAgentDir();
+	const settingsManager = SettingsManager.inMemory(pi.getSettings(), {
+		projectTrusted: ctx.isProjectTrusted(),
+	});
+	const manager = new DefaultPackageManager({
+		cwd: ctx.cwd,
+		agentDir,
+		settingsManager,
+		commandOutput: "capture",
+	});
+	if (
+		!manager
+			.listConfiguredPackages()
+			.some(({ installedPath }) => installedPath !== undefined && isEmphasisPackage(installedPath))
+	) {
+		return false;
+	}
+	const { extensions } = await manager.resolve(async () => "skip");
+	return extensions.some(
+		({ enabled, metadata }) =>
+			enabled &&
+			metadata.origin === "package" &&
+			metadata.packageRoot !== undefined &&
+			isEmphasisPackage(metadata.packageRoot),
+	);
+}
+
 /** Run after Pi applies trust, CLI flags and package filters to this load's registrations. */
 export function onStandaloneAbsent(
 	pi: ExtensionAPI,
-	packageName: "pi-copy-message" | "pi-stash" | "pi-calculator",
+	packageName: "pi-copy-message" | "pi-stash" | "pi-calculator" | "pi-ask-question" | "pi-ctx-info",
 	register: (ctx: ExtensionContext) => void | Promise<void>,
 ): void {
 	const unsubscribe = pi.on("session_start", async (_event, ctx) => {
 		unsubscribe();
-		const registrations = packageName === "pi-calculator" ? pi.getAllTools() : pi.getCommands();
-		if (
-			!registrations.some(
-				({ name, sourceInfo }) =>
-					name === packageName.slice(3) && ownsRegistration(sourceInfo, packageName),
-			)
-		) {
+		const matches = (
+			entries: ReturnType<ExtensionAPI["getCommands"]> | ReturnType<ExtensionAPI["getAllTools"]>,
+			expected: string,
+		) =>
+			entries.some(
+				({ name, sourceInfo }) => name === expected && ownsRegistration(sourceInfo, packageName),
+			);
+		let present: boolean;
+		switch (packageName) {
+			case "pi-calculator":
+				present = matches(pi.getAllTools(), "calculator");
+				break;
+			case "pi-ask-question":
+				present =
+					matches(pi.getCommands(), "grill-me") || matches(pi.getAllTools(), "ask_question");
+				break;
+			case "pi-stash":
+			case "pi-copy-message":
+			case "pi-ctx-info":
+				present = matches(
+					pi.getCommands(),
+					packageName === "pi-ctx-info" ? "ctx" : packageName.slice(3),
+				);
+		}
+		if (!present) {
 			await register(ctx);
 		}
 	});

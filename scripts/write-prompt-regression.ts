@@ -3,7 +3,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as piAi from "@earendil-works/pi-ai";
-import type { RegisteredCommand, UsageRecord } from "@earendil-works/pi-coding-agent";
+import {
+	buildSessionProjection,
+	type RegisteredCommand,
+	type SessionEntry,
+	SessionManager,
+	type UsageRecord,
+} from "@earendil-works/pi-coding-agent";
+import { mock } from "node:test";
 import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { gate, type DrivenCommand } from "./test-harness.ts";
 
@@ -325,6 +332,14 @@ const baseUi = {
 	},
 };
 
+function journalFixture(entries: SessionEntry[], leafId: string) {
+	return {
+		getBranch: () => entries,
+		getLeafId: () => leafId,
+		buildSessionProjection: () => buildSessionProjection(entries, leafId),
+	};
+}
+
 function ctx(overrides: Record<string, unknown> = {}) {
 	const context = {
 		hasUI: true,
@@ -335,6 +350,7 @@ function ctx(overrides: Record<string, unknown> = {}) {
 		getSystemPrompt: () => "session system",
 		sessionManager: {
 			getEntries: () => [],
+			buildSessionProjection: () => ({ messages: [] }),
 			getLeafId: () => null,
 			getBranch: (): SavedDraft[] => [],
 		},
@@ -1200,8 +1216,8 @@ sent = undefined;
 await writerCommand("draft").handler(
 	"do the thing",
 	ctx({
-		sessionManager: {
-			getEntries: () => [
+		sessionManager: journalFixture(
+			[
 				{
 					type: "message",
 					id: "u1",
@@ -1214,11 +1230,11 @@ await writerCommand("draft").handler(
 					id: "a1",
 					parentId: "u1",
 					timestamp: "2026-01-01T00:00:01.000Z",
-					message: { role: "assistant", content: [{ type: "text", text: "yo" }], timestamp: 2 },
+					message: { ...assistantBase, content: [{ type: "text", text: "yo" }], timestamp: 2 },
 				},
 			],
-			getLeafId: () => "a1",
-		},
+			"a1",
+		),
 		modelRegistry: {
 			find: () => {
 				return;
@@ -1384,28 +1400,32 @@ await writerCommand("side-question").handler(
 assert.deepEqual(asked, [1, 3]);
 assert.equal(sent, undefined);
 
-for (const role of ["user", "toolResult"]) {
+for (const role of ["user", "toolResult"] as const) {
 	const imageCapture: Array<{ type?: string; mimeType?: string; text?: string }> = [];
-	const history = [
+	const content = [
+		{
+			type: "image" as const,
+			data: "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAATCwAAEwsAAAAAAAAAAAAAAAD/AA==",
+			mimeType: "image/bmp",
+		},
+	];
+	const history: SessionEntry[] = [
 		{
 			type: "message",
 			id: "u1",
 			parentId: null,
 			timestamp: "2026-01-01T00:00:00.000Z",
-			message: {
-				role,
-				...(role === "toolResult"
-					? { toolCallId: "image", toolName: "browser", isError: false }
-					: {}),
-				content: [
-					{
-						type: "image",
-						data: "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAATCwAAEwsAAAAAAAAAAAAAAAD/AA==",
-						mimeType: "image/bmp",
-					},
-				],
-				timestamp: 1,
-			},
+			message:
+				role === "toolResult"
+					? {
+							role,
+							toolCallId: "image",
+							toolName: "browser",
+							isError: false,
+							content,
+							timestamp: 1,
+						}
+					: { role, content, timestamp: 1 },
 		},
 	];
 	const saved = structuredClone(history);
@@ -1414,10 +1434,7 @@ for (const role of ["user", "toolResult"]) {
 		"after image",
 		ctx({
 			model: { id: "claude-opus-5", provider: "anthropic", api: "anthropic-messages" },
-			sessionManager: {
-				getEntries: () => history,
-				getLeafId: () => "u1",
-			},
+			sessionManager: journalFixture(history, "u1"),
 			modelRegistry: {
 				find: () => {
 					return;
@@ -1566,8 +1583,8 @@ for (const command of ["draft", "unreasonable", "ste", "side-question"]) {
 			mode: "tui",
 			model: { id: "claude-test", provider: "anthropic", api: "anthropic-messages" },
 			thinkingLevel: "off",
-			sessionManager: {
-				getEntries: () => [
+			sessionManager: journalFixture(
+				[
 					{
 						type: "message",
 						id: "image",
@@ -1586,8 +1603,8 @@ for (const command of ["draft", "unreasonable", "ste", "side-question"]) {
 						},
 					},
 				],
-				getLeafId: () => "image",
-			},
+				"image",
+			),
 			modelRegistry: {
 				complete: () => {
 					calls += 1;
@@ -1746,103 +1763,48 @@ for (const action of ["Accept", "Restore original"] as const) {
 	}
 }
 
-// Deferred journal image hydration: getEntries receives { images: "defer" }, pre-compaction and
-// abandoned-branch images are never hydrated via getEntry(), active-window images hydrate on
-// vision models, and text-only writer models hydrate zero entries and strip deferred empty blocks.
+// Drive Pi's real projection with the two image-bearing entry shapes that a
+// selective getEntry scan missed. A text-only writer must request deferral and
+// leave an image-only turn for Pi's provider-side placeholder conversion.
 {
 	const { sessionPrefix } = await import("../extensions/write-prompt-config.ts");
-	const hydratedIds: string[] = [];
-	const deferredHistory = [
-		{
-			type: "message",
-			id: "pre-compact-img",
-			parentId: null,
-			timestamp: "2026-01-01T00:00:00.000Z",
-			message: {
-				role: "user",
-				timestamp: 1,
-				content: [
-					{ type: "text", text: "old" },
-					{ type: "image", mimeType: "image/png", data: "" },
-				],
-			},
-		},
-		{
-			type: "message",
-			id: "abandoned-img",
-			parentId: "pre-compact-img",
-			timestamp: "2026-01-01T00:00:01.000Z",
-			message: {
-				role: "user",
-				timestamp: 2,
-				content: [{ type: "image", mimeType: "image/png", data: "" }],
-			},
-		},
-		{
-			type: "compaction",
-			id: "compact-1",
-			parentId: "pre-compact-img",
-			timestamp: "2026-01-01T00:00:02.000Z",
-			summary: "summary",
-			firstKeptEntryId: "active-img",
-			tokensBefore: 100,
-		},
-		{
-			type: "message",
-			id: "active-img",
-			parentId: "compact-1",
-			timestamp: "2026-01-01T00:00:03.000Z",
-			message: {
-				role: "user",
-				timestamp: 3,
-				content: [
-					{ type: "text", text: "current" },
-					{ type: "image", mimeType: "image/png", data: "" },
-				],
-			},
-		},
-	];
-	let getEntriesOptions: unknown;
-	const deferredCtx = ctx({
-		sessionManager: {
-			getEntries: (options?: unknown) => {
-				getEntriesOptions = options;
-				return deferredHistory;
-			},
-			getLeafId: () => "active-img",
-			getEntry: (id: string) => {
-				hydratedIds.push(id);
-				const matchedEntry = deferredHistory.find((entry) => entry.id === id);
-				if (matchedEntry === undefined || matchedEntry.type !== "message") {
-					return matchedEntry;
-				}
-				return {
-					...matchedEntry,
-					message: {
-						...matchedEntry.message,
-						content: [
-							{ type: "text", text: "current" },
-							{ type: "image", mimeType: "image/png", data: "HYDRATED_BASE64" },
-						],
-					},
-				};
-			},
-		},
+	const manager = SessionManager.inMemory(agentDir);
+	const image = (data: string) => ({ type: "image" as const, mimeType: "image/png", data });
+	const user = manager.appendMessage({ role: "user", timestamp: 1, content: [image("original")] });
+	manager.appendContextEdit(user, { content: [image("replacement")] });
+	manager.appendMessage({
+		role: "custom",
+		customType: "browser",
+		display: false,
+		timestamp: 2,
+		content: [image("custom-image")],
 	});
-	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-002: minimal command-context fixture for sessionPrefix.
-	const commandCtx = deferredCtx as unknown as Parameters<typeof sessionPrefix>[0];
-	const textOnlyMessages = sessionPrefix(commandCtx, false);
-	assert.deepEqual(getEntriesOptions, { images: "defer" });
-	assert.deepEqual(hydratedIds, [], "text-only writer model hydrates zero deferred entries");
-	assert.equal(JSON.stringify(textOnlyMessages).includes('"type":"image"'), false);
-
-	const visionMessages = sessionPrefix(commandCtx, true);
+	const getBranch = mock.method(manager, "getBranch");
+	const nativeProjection = mock.method(manager, "buildSessionProjection");
+	const commandCtx = { sessionManager: manager };
+	const vision = sessionPrefix(commandCtx);
+	assert.equal(nativeProjection.mock.callCount(), 1);
 	assert.deepEqual(
-		hydratedIds,
-		["active-img"],
-		"vision writer hydrates only post-compaction active-branch image entries",
+		vision.flatMap((message) =>
+			message.role === "user" && Array.isArray(message.content) ? message.content : [],
+		),
+		[image("replacement"), image("custom-image")],
 	);
-	assert.ok(JSON.stringify(visionMessages).includes("HYDRATED_BASE64"));
+	getBranch.mock.resetCalls();
+	const textOnly = sessionPrefix(commandCtx, false);
+	assert.equal(
+		nativeProjection.mock.callCount(),
+		1,
+		"text-only avoids image hydration through the native vision path",
+	);
+	assert.deepEqual(getBranch.mock.calls[0]?.arguments, [undefined, { images: "defer" }]);
+	assert.equal(textOnly[0]?.role, "user");
+	assert.notDeepEqual(
+		textOnly[0].content,
+		[],
+		"an image-only turn retains its image slot for native conversion",
+	);
+	mock.restoreAll();
 }
 
 console.log("write-prompt regression ok");
