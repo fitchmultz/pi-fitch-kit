@@ -7,7 +7,7 @@ Run the Fitch Pi setup in `${1:-setup}` mode. Lead it as an ordinary session tas
 
 ## Rules
 
-1. Find this prompt's installed `@fitch/pi-kit` package root from Pi's package and resource information. `<package-root>/setup-manifest.json` is the source of truth for packages, model routes, and bundled resources. Read the installed Pi documentation for packages, settings, and models before you change anything.
+1. Find this prompt's installed `@fitchmultz/pi-fitch-kit` package root from Pi's package and resource information. `<package-root>/setup-manifest.json` is the source of truth for packages, model routes, and bundled resources. Read the installed Pi documentation for packages, settings, and models before you change anything.
 2. Install only sources listed in the manifest, exactly as written, with `pi install <source> --no-approve`. Do not add a ref or version, and do not substitute a different package or model.
 3. Do not read or copy authentication files, credential stores, browser profiles, saved sessions, or private endpoints. Provider and service login belongs to the user.
 4. Make no service writes, commits, pushes, deployments, or account changes.

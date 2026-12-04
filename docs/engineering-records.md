@@ -5,7 +5,7 @@ Records for the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.
 ## Adoption record
 
 - **Repository:** `fitchmultz/pi-fitch-kit`; adopted standard version **v5.8** (`https://fitchhub.com/standards/oxlint-oxfmt/v5.8.md`).
-- **Runtimes and package manager:** Node `^24.22.3 || >=26.13.1` (npm `12.2.0`).
+- **Runtimes and package manager:** Node `>=24.22.3 <25 || >=26.13.1` (npm `12.2.0`).
 - **Installed tool versions:** `oxlint 1.96.0`, `tsrs 7.1.0-beta.tsrs8`, `oxfmt 0.81.0`, `typescript 7.0.2`.
 - **Config paths:** `.oxlintrc.json` (Appendix A v5.8 baseline plus test-script profile overrides), `.oxfmtrc.json` (Section 7.1 baseline with `sortPackageJson: true` and the established tab convention for TypeScript; JSON keeps 2-space output so npm-managed files stay stable), `tsconfig.json` (Section 4.2 strict options plus `noCheck: false`, `erasableSyntaxOnly: true`, `verbatimModuleSyntax: true`, and `allowImportingTsExtensions: true`).
 - **Acceptance paths:** `npm run check` (`scripts/run-gates.ts`: `typecheck`, `lint`, `format`, and `node --test` across the 15 test suites), `npm run check:compat` (`npm run check && npm run smoke`), `npm run lint` (`oxlint --deny-warnings .`), `npm run format:check` (`oxfmt --check .`), and `npm run typecheck` (`tsc --noEmit`); hosted CI runs `npm run check:compat` through the fleet `pi-compatibility` workflow.
