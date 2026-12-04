@@ -14,6 +14,7 @@ import {
 	type OpenAIRequestPolicy,
 	type SessionOpenAIMode,
 } from "./fast-mode-policy.ts";
+import { getDeferredBranch } from "./session-entries.ts";
 
 const TERMINAL_RESPONSES = new Set<unknown>([
 	"response.completed",
@@ -84,7 +85,7 @@ function readPauseAction(data: unknown, sessionId: string): PauseAction | undefi
 function restoreRejectedTiers(ctx: ExtensionContext): Set<string> {
 	const rejected = new Set<string>();
 	const sessionId = ctx.sessionManager.getSessionId();
-	for (const entry of ctx.sessionManager.getBranch()) {
+	for (const entry of getDeferredBranch(ctx.sessionManager)) {
 		if (entry.type !== "custom" || entry.customType !== PAUSE_ENTRY) {
 			continue;
 		}

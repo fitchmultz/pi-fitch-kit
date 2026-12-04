@@ -3,7 +3,7 @@ import { constants } from "node:buffer";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, type Model } from "@earendil-works/pi-ai";
 import {
@@ -18,6 +18,7 @@ import {
 	collectContextVideos,
 	injectToolResultVideos,
 	MAX_VIDEO_CACHE_BYTES,
+	rankFallbackCandidate,
 	toolResultVideoEnvelopeBytes,
 	toolResultWirePayload,
 	VideoContextCache,
@@ -604,7 +605,8 @@ await test("native execute rejects upfront on full context, context rewrites mis
 		fallbackUsage.push(record);
 	};
 
-	// A. Native execute rejects upfront when existing session context + clip exceeds route.maxRequestBytes
+	// A. Native execute rejects only when the clip's own turn exceeds route.maxRequestBytes;
+	// large prior session screenshots/context never trigger a false pre-flight rejection.
 	const nativeOpenRouter = {
 		id: "google/gemini-4-neon",
 		provider: "openrouter",
@@ -627,15 +629,43 @@ await test("native execute rejects upfront on full context, context rewrites mis
 	const okNative = await tool.execute("call-ok", { path: mp4Path }, undefined, undefined, smallCtx);
 	assert.match(JSON.stringify(okNative.content), /Attached video/u);
 
-	const fullSession = SessionManager.inMemory(cwd);
-	fullSession.appendMessage({ role: "user", content: "x".repeat(9_999_900), timestamp: 1 });
-	const fullCtx = toolContextFrom({
+	const screenshotSession = SessionManager.inMemory(cwd);
+	screenshotSession.appendMessage({
+		role: "user",
+		content: [
+			{ type: "text", text: "Inspect this screenshot first" },
+			{ type: "image", mimeType: "image/png", data: "A".repeat(10_500_000) },
+		],
+		timestamp: 1,
+	});
+	const screenshotCtx = toolContextFrom({
 		cwd,
 		model: nativeOpenRouter,
-		sessionManager: fullSession,
+		sessionManager: screenshotSession,
+	});
+	const screenshotTurnOk = await tool.execute(
+		"call-with-screenshots",
+		{ path: mp4Path },
+		undefined,
+		undefined,
+		screenshotCtx,
+	);
+	assert.equal(
+		typeof screenshotTurnOk.details === "object" &&
+			screenshotTurnOk.details !== null &&
+			Reflect.get(screenshotTurnOk.details, "mode"),
+		"native",
+		"large prior session screenshots must not block small watch_video calls upfront",
+	);
+
+	// Oversized clip on its own turn still rejects upfront in execute()
+	const tightNativeCtx = toolContextFrom({
+		cwd,
+		model: { ...nativeOpenRouter, inputLimits: { maxRequestBytes: 250 } },
+		sessionManager: smallSession,
 	});
 	await assert.rejects(
-		tool.execute("call-full", { path: mp4Path }, undefined, undefined, fullCtx),
+		tool.execute("call-oversize", { path: mp4Path }, undefined, undefined, tightNativeCtx),
 		/can fit at most 0 file bytes inline/u,
 	);
 
@@ -737,4 +767,261 @@ await test("native execute rejects upfront on full context, context rewrites mis
 		{ type: "text", text: "3GP analyzed via Gemini API fallback" },
 	]);
 	assert.equal(fallbackUsage.length, 1);
+});
+
+await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated completeVideo passes reasoning: high, and native Gemini 4 Carbon/Hydrogen/Neon stay in-context", async (t) => {
+	assert.equal(rankFallbackCandidate({ provider: "google", id: "gemini-4-hydrogen" }), 0);
+	assert.equal(rankFallbackCandidate({ provider: "google", id: "gemini-4-neon" }), 1);
+	assert.equal(rankFallbackCandidate({ provider: "google", id: "gemini-4-carbon" }), 2);
+	assert.equal(rankFallbackCandidate({ provider: "google", id: "gemini-4-argon" }), 2);
+	assert.equal(
+		rankFallbackCandidate({ provider: "openrouter", id: "google/gemini-4-hydrogen" }),
+		3,
+	);
+	assert.equal(
+		rankFallbackCandidate({ provider: "cloudflare-ai-gateway", id: "google/gemini-4-hydrogen" }),
+		3,
+	);
+	assert.equal(rankFallbackCandidate({ provider: "openrouter", id: "google/gemini-4-neon" }), 4);
+	assert.equal(rankFallbackCandidate({ provider: "openrouter", id: "google/gemini-4-carbon" }), 5);
+	assert.equal(
+		rankFallbackCandidate({ provider: "amazon-bedrock", id: "amazon.nova-pro-v1:0" }),
+		6,
+	);
+	assert.equal(rankFallbackCandidate({ provider: "google", id: "gemini-3-flash-preview" }), 6);
+
+	const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-rank-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	const mp4Path = join(cwd, "clip.mp4");
+	await writeFile(mp4Path, Buffer.from("000000186674797069736f6dfbffffff69736f6d6d703431", "hex"));
+	const loaded = await discoverAndLoadExtensions(
+		[fileURLToPath(new URL("../extensions/watch-video.ts", import.meta.url))],
+		cwd,
+		cwd,
+	);
+	assert.deepEqual(loaded.errors, []);
+	loaded.runtime.appendUsage = () => {
+		return;
+	};
+	const tool = soleExtension(loaded).tools.get("watch_video")?.definition;
+	assert.ok(tool);
+
+	const nonVideo = {
+		id: "claude-opus-4-8",
+		provider: "anthropic",
+		api: "anthropic-messages",
+		baseUrl: "https://api.anthropic.com",
+		name: "Claude Opus",
+		input: ["text", "image"],
+		reasoning: true,
+		contextWindow: 200_000,
+		maxTokens: 4096,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	} satisfies Model<"anthropic-messages">;
+	const googleDirect = (
+		id: string,
+		api: "google-generative-ai" | "google-interactions" = "google-generative-ai",
+	) =>
+		({
+			id,
+			provider: "google",
+			api,
+			baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+			name: id,
+			input: ["text", "image"],
+			reasoning: true,
+			contextWindow: 1_000_000,
+			maxTokens: 4096,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		}) satisfies Model<"google-generative-ai" | "google-interactions">;
+	const openRouterHydrogen = {
+		id: "google/gemini-4-hydrogen",
+		provider: "openrouter",
+		api: "openai-completions",
+		baseUrl: openRouter,
+		name: "OpenRouter Hydrogen",
+		input: ["text", "image"],
+		reasoning: true,
+		contextWindow: 1_000_000,
+		maxTokens: 4096,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	} satisfies Model<"openai-completions">;
+
+	const carbon = googleDirect("gemini-4-carbon");
+	const neonDirect = googleDirect("gemini-4-neon", "google-interactions");
+	const hydrogen = googleDirect("gemini-4-hydrogen");
+
+	// Active Carbon / Neon / Hydrogen stay native and do not delegate.
+	for (const activeNative of [carbon, neonDirect, hydrogen]) {
+		let delegatedCalls = 0;
+		const session = SessionManager.inMemory(cwd);
+		const ctx = toolContextFrom({
+			cwd,
+			model: activeNative,
+			sessionManager: session,
+			modelRegistry: {
+				getAvailable: () => [carbon, neonDirect, hydrogen],
+				streamSimple: () => {
+					delegatedCalls += 1;
+					throw new Error("Native video routes must not delegate");
+				},
+			},
+		});
+		const res = await tool.execute("call-native", { path: mp4Path }, undefined, undefined, ctx);
+		assert.equal(delegatedCalls, 0);
+		assert.equal(
+			typeof res.details === "object" && res.details !== null && Reflect.get(res.details, "mode"),
+			"native",
+		);
+	}
+
+	// Non-video route picks google/gemini-4-hydrogen over Neon/Carbon/OpenRouter and sends reasoning: "high".
+	let selectedId: string | undefined;
+	let selectedProvider: string | undefined;
+	let selectedReasoning: unknown;
+	const delegatedCtx = toolContextFrom({
+		cwd,
+		model: nonVideo,
+		modelRegistry: {
+			getAvailable: () => [carbon, openRouterHydrogen, neonDirect, hydrogen],
+			streamSimple: (
+				chosen: Model<never>,
+				_context: unknown,
+				options: Parameters<ModelRegistry["streamSimple"]>[2],
+			) => ({
+				result: async () => {
+					selectedId = chosen.id;
+					selectedProvider = chosen.provider;
+					selectedReasoning = options?.reasoning;
+					await options?.onPayload?.(
+						{ contents: [{ role: "user", parts: [{ text: "question" }] }] },
+						chosen,
+					);
+					return {
+						...fauxAssistantMessage("Hydrogen analysis"),
+						provider: chosen.provider,
+						model: chosen.id,
+					};
+				},
+			}),
+		},
+	});
+	const delegatedResult = await tool.execute(
+		"call-hydrogen",
+		{ path: mp4Path },
+		undefined,
+		undefined,
+		delegatedCtx,
+	);
+	assert.equal(selectedProvider, "google");
+	assert.equal(selectedId, "gemini-4-hydrogen");
+	assert.equal(selectedReasoning, "high");
+	assert.deepEqual(delegatedResult.content, [{ type: "text", text: "Hydrogen analysis" }]);
+});
+
+await test("injectToolResultVideos filters candidates to the serialized payload before budgeting and base64-encoding (Interactions deltas vs full replay)", () => {
+	const route = {
+		wire: "interactions" as const,
+		maxRequestBytes: 32 * 1024 * 1024,
+		formats: ["mp4" as const],
+	};
+	const video1Bytes = Buffer.alloc(18 * 1024 * 1024, 0x11);
+	const video2Bytes = Buffer.alloc(18 * 1024 * 1024, 0x22);
+	const video1 = { bytes: video1Bytes, format: "mp4" as const, mimeType: "video/mp4" };
+	const video2 = { bytes: video2Bytes, format: "mp4" as const, mimeType: "video/mp4" };
+	const cand1 = { toolCallId: "call_1", ordinal: 0, video: video1 };
+	const cand2 = { toolCallId: "call_2", ordinal: 1, video: video2 };
+	const candidates = [cand1, cand2];
+
+	const spy1 = mock.method(video1Bytes, "toString");
+	const spy2 = mock.method(video2Bytes, "toString");
+
+	// Turn 3 Interactions delta: only user_input is in payload.input -> immediate undefined, zero encoding.
+	const turn3Delta = injectToolResultVideos(
+		{
+			model: "gemini-4-neon",
+			previous_interaction_id: "inter-1",
+			input: [{ type: "user_input", content: [{ type: "text", text: "What happened next?" }] }],
+		},
+		route,
+		"google/gemini-4-neon",
+		[cand1],
+	);
+	assert.equal(turn3Delta, undefined);
+	assert.equal(spy1.mock.callCount(), 0, "Turn 3 delta must not base64-encode Turn 2's video");
+
+	// Turn 5 Interactions delta: only call_2 is in payload.input -> call_2 gets the full 32 MiB delta budget
+	// and call_1 is never base64-encoded or budgeted.
+	const turn5Delta = injectToolResultVideos(
+		{
+			model: "gemini-4-neon",
+			previous_interaction_id: "inter-2",
+			input: [
+				{
+					type: "function_result",
+					call_id: "call_2",
+					name: "watch_video",
+					result: "Attached clip 2",
+				},
+			],
+		},
+		route,
+		"google/gemini-4-neon",
+		candidates,
+	);
+	assert.equal(spy1.mock.callCount(), 0, "Turn 5 delta must not touch Turn 2's video");
+	assert.equal(spy2.mock.callCount(), 1, "Turn 5 delta encodes only Turn 5's video");
+	assert.ok(turn5Delta !== undefined);
+	const turn5Json = JSON.stringify(turn5Delta);
+	assert.doesNotMatch(turn5Json, /Video attachment omitted/u);
+	assert.match(turn5Json, /"type":"video"/u);
+
+	spy1.mock.resetCalls();
+	spy2.mock.resetCalls();
+
+	// Full-replay fallback (e.g. rejected previous_interaction_id): both call_1 and call_2 are in payload.input,
+	// so both share the 32 MiB cap newest-first (call_2 attached, call_1 omitted).
+	const fullReplay = injectToolResultVideos(
+		{
+			model: "gemini-4-neon",
+			store: false,
+			input: [
+				{
+					type: "function_result",
+					call_id: "call_1",
+					name: "watch_video",
+					result: "Attached clip 1",
+				},
+				{
+					type: "function_result",
+					call_id: "call_2",
+					name: "watch_video",
+					result: "Attached clip 2",
+				},
+			],
+		},
+		route,
+		"google/gemini-4-neon",
+		candidates,
+	);
+	assert.ok(fullReplay !== undefined);
+	assert.equal(spy2.mock.callCount(), 1);
+	assert.equal(spy1.mock.callCount(), 0, "Omitted older clip in full replay is not base64-encoded");
+	const fullInput = fullReplay.input;
+	assert.ok(Array.isArray(fullInput) && fullInput.length === 2);
+	assert.match(JSON.stringify(fullInput[0]), /Video attachment omitted/u);
+	assert.match(JSON.stringify(fullInput[1]), /"type":"video"/u);
+
+	// Completions/Responses without matching call_id in payload return undefined without encoding.
+	spy2.mock.resetCalls();
+	assert.equal(
+		injectToolResultVideos(
+			{ model: "google/gemini-4-neon", messages: [{ role: "user", content: "hi" }] },
+			{ wire: "completions", maxRequestBytes: 32 * 1024 * 1024, formats: ["mp4"] },
+			"google/gemini-4-neon",
+			candidates,
+		),
+		undefined,
+	);
+	assert.equal(spy2.mock.callCount(), 0);
 });

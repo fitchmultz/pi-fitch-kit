@@ -214,6 +214,17 @@ try {
 			content: [{ type: "text", text: "x".repeat(historyBytes) }],
 		});
 	}
+	saved.appendMessage({
+		role: "user",
+		content: [
+			{
+				type: "image",
+				mimeType: "image/png",
+				data: Buffer.alloc(12_000, 0x41).toString("base64"),
+			},
+		],
+		timestamp: 1,
+	});
 	saved.branch(named);
 	const leaf = saved.appendMessage(assistant(20, 80));
 	const initialPath = join(temp, "initial.jsonl");
@@ -347,7 +358,19 @@ try {
 	syncBuiltinESMExports();
 	assert.match(initial, /Original/);
 	assert.match(initial, /CH80\.0%/);
+	assert.equal(
+		initialBodyBytes,
+		0,
+		"Footer reconciliation does not read deferred journal images from disk",
+	);
 	const initialScans = entries.mock.callCount();
+	assert.equal(
+		entries.mock.calls.filter(
+			(call) => JSON.stringify(call.arguments) === JSON.stringify([{ images: "defer" }]),
+		).length,
+		1,
+		"Footer reconciliation passes { images: 'defer' } to getEntries()",
+	);
 	entries.mock.resetCalls();
 	for (let i = 0; i < 100; i++) {
 		footer.invalidate();
@@ -544,6 +567,17 @@ try {
 	// Fresh SDK startup reads a saved journal, not the previous extension's live toggle.
 	for (const matchingId of [true, false]) {
 		const checkpoint = HostSessionManager.inMemory(cwd);
+		checkpoint.appendMessage({
+			role: "user",
+			content: [
+				{
+					type: "image",
+					mimeType: "image/png",
+					data: Buffer.alloc(12_000, 0x42).toString("base64"),
+				},
+			],
+			timestamp: 1,
+		});
 		checkpoint.appendCustomEntry("clean-footer-checkpoint", {
 			sessionId: matchingId ? checkpoint.getSessionId() : "copied-parent-session",
 			enabled: false,
@@ -556,18 +590,21 @@ try {
 		const coldLoader = new HostLoader(resourceOptions);
 		await coldLoader.reload();
 		assert.deepEqual(coldLoader.getExtensions().errors, []);
+		const coldManager = HostSessionManager.open(savedPath);
+		const coldEntries = mock.method(coldManager, "getEntries");
 		const { session: coldSession } = await createAgentSession({
 			cwd,
 			agentDir,
 			model,
 			modelRuntime,
 			settingsManager,
-			sessionManager: HostSessionManager.open(savedPath),
+			sessionManager: coldManager,
 			resourceLoader: coldLoader,
 			tools: [],
 		});
 		let coldFooter;
 		try {
+			coldEntries.mock.resetCalls();
 			await coldSession.bindExtensions({
 				mode: "tui",
 				uiContext: {
@@ -580,6 +617,13 @@ try {
 					throw new Error(error.error);
 				},
 			});
+			assert.ok(
+				coldEntries.mock.callCount() >= 1 &&
+					coldEntries.mock.calls.every(
+						(call) => JSON.stringify(call.arguments) === JSON.stringify([{ images: "defer" }]),
+					),
+				"Cold startup checkpoint reads pass { images: 'defer' } to getEntries()",
+			);
 			if (matchingId) {
 				assert.equal(
 					coldFooter,

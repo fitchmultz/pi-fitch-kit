@@ -50,7 +50,8 @@ function registerModel({
 	api,
 	baseUrl,
 	id,
-}: Pick<Model<Api>, "provider" | "api" | "baseUrl" | "id">): Model<Api> {
+	reasoning = false,
+}: Pick<Model<Api>, "provider" | "api" | "baseUrl" | "id"> & { reasoning?: boolean }): Model<Api> {
 	registry.registerProvider(provider, {
 		api,
 		baseUrl,
@@ -59,7 +60,7 @@ function registerModel({
 			{
 				id,
 				name: id,
-				reasoning: false,
+				reasoning,
 				input: ["text", "image"],
 				contextWindow: 128_000,
 				maxTokens: 4096,
@@ -96,6 +97,13 @@ const google = registerModel({
 	api: "google-generative-ai",
 	baseUrl: "https://generativelanguage.googleapis.com/v1beta",
 	id: "gemini-4-carbon",
+});
+const hydrogen = registerModel({
+	provider: "google",
+	api: "google-generative-ai",
+	baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+	id: "gemini-4-hydrogen",
+	reasoning: true,
 });
 const vertex = registerModel({
 	provider: "video-vertex-test",
@@ -561,7 +569,7 @@ await test("Bedrock Converse SDK serializes original bytes using its native vide
 	]);
 });
 
-await test("provider failure messages surface only status/error codes and never echo media", async (t) => {
+await test("provider failure messages preserve structured codes and sanitized excerpts while redacting media and credentials", async (t) => {
 	const { session } = await createSession(completions);
 	t.after(() => session.dispose());
 	const { session: googleSession } = await createSession(google);
@@ -570,6 +578,7 @@ await test("provider failure messages surface only status/error codes and never 
 	t.after(() => responsesSession.dispose());
 	const longBase64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".repeat(3);
 	const shortPrefix = data.slice(0, 16);
+	const verboseReason = `Unsupported codec detail: ${"invalid frame rate ".repeat(30)}`;
 	const replies: Array<() => Response> = [
 		() =>
 			new Response(`Line one\n\tLine two data:video/mp4;base64,SHORTDATA and ${longBase64} end`, {
@@ -603,6 +612,22 @@ await test("provider failure messages surface only status/error codes and never 
 			]),
 		() => Response.json({ error: { message: `Quota exceeded: ${data}` } }, { status: 429 }),
 		() => completion({ content: "truncated" }, "length"),
+		() =>
+			Response.json(
+				{
+					error: {
+						status: "UNAUTHENTICATED",
+						message:
+							"Request failed with Authorization: Bearer secret-bearer-1234, ?key=AIzaSySecretKey1234567890abcd, x-goog-api-key: sk-ant-secret1234567890",
+					},
+				},
+				{ status: 401 },
+			),
+		() =>
+			Response.json(
+				{ error: { status: "INVALID_ARGUMENT", message: verboseReason } },
+				{ status: 400 },
+			),
 	];
 	let index = 0;
 	t.mock.method(
@@ -618,7 +643,7 @@ await test("provider failure messages surface only status/error codes and never 
 
 	await assert.rejects(executeDelegatedVideo(session, filename, "Check error"), (error: Error) => {
 		assert.doesNotMatch(error.message, /[\r\n]/u);
-		assert.match(error.message, /Provider error: 422$/u);
+		assert.match(error.message, /Provider error: 422 Line one Line two/u);
 		assert.ok(!error.message.includes("SHORTDATA"));
 		assert.ok(!error.message.includes(longBase64));
 		return true;
@@ -627,9 +652,9 @@ await test("provider failure messages surface only status/error codes and never 
 	await assert.rejects(
 		executeDelegatedVideo(session, filename, "Check Google 16-char prefix"),
 		(error: Error) => {
-			assert.match(error.message, /Provider error: 400 INVALID_ARGUMENT$/u);
+			assert.match(error.message, /Provider error: 400 INVALID_ARGUMENT/u);
+			assert.match(error.message, /Base64 decoding failed/u);
 			assert.ok(!error.message.includes(shortPrefix));
-			assert.ok(!error.message.includes("TYPE_BYTES"));
 			return true;
 		},
 	);
@@ -637,7 +662,8 @@ await test("provider failure messages surface only status/error codes and never 
 	await assert.rejects(
 		executeDelegatedVideo(session, filename, "Check rate limit"),
 		(error: Error) => {
-			assert.match(error.message, /Provider error: 429 rate_limit_error$/u);
+			assert.match(error.message, /Provider error: 429 rate_limit_error/u);
+			assert.match(error.message, /Quota exceeded:/u);
 			assert.ok(!error.message.includes(data));
 			return true;
 		},
@@ -646,7 +672,7 @@ await test("provider failure messages surface only status/error codes and never 
 	await assert.rejects(
 		executeDelegatedVideo(session, filename, "Check content filter"),
 		(error: Error) => {
-			assert.match(error.message, /Provider error: content_filter$/u);
+			assert.match(error.message, /Provider error: content_filter/u);
 			return true;
 		},
 	);
@@ -654,7 +680,7 @@ await test("provider failure messages surface only status/error codes and never 
 	await assert.rejects(
 		executeDelegatedVideo(googleSession, filename, "Check Google safety prompt block"),
 		(error: Error) => {
-			assert.match(error.message, /Provider error: SAFETY HARM_CATEGORY_DANGEROUS_CONTENT$/u);
+			assert.match(error.message, /Provider error: SAFETY HARM_CATEGORY_DANGEROUS_CONTENT/u);
 			return true;
 		},
 	);
@@ -662,7 +688,8 @@ await test("provider failure messages surface only status/error codes and never 
 	await assert.rejects(
 		executeDelegatedVideo(responsesSession, filename, "Check responses 429"),
 		(error: Error) => {
-			assert.match(error.message, /Provider error: 429$/u);
+			assert.match(error.message, /Provider error: 429/u);
+			assert.match(error.message, /Quota exceeded:/u);
 			assert.ok(!error.message.includes(data));
 			return true;
 		},
@@ -676,6 +703,129 @@ await test("provider failure messages surface only status/error codes and never 
 			return true;
 		},
 	);
+
+	await assert.rejects(
+		executeDelegatedVideo(session, filename, "Check credential redaction"),
+		(error: Error) => {
+			assert.match(error.message, /Provider error: 401.*UNAUTHENTICATED/u);
+			assert.ok(!error.message.includes("secret-bearer-1234"));
+			assert.ok(!error.message.includes("AIzaSySecretKey1234567890abcd"));
+			assert.ok(!error.message.includes("sk-ant-secret1234567890"));
+			assert.match(error.message, /\[redacted\]/u);
+			assert.ok(!error.message.includes("[redacted]]"));
+			return true;
+		},
+	);
+
+	await assert.rejects(
+		executeDelegatedVideo(session, filename, "Check length cap"),
+		(error: Error) => {
+			assert.match(error.message, /Provider error: 400 INVALID_ARGUMENT/u);
+			assert.match(error.message, /Unsupported codec detail/u);
+			assert.ok(error.message.endsWith("…"));
+			const detail = error.message.split("Provider error: ")[1] ?? "";
+			assert.ok(detail.length <= 340, `unexpectedly long error detail: ${detail.length}`);
+			return true;
+		},
+	);
+});
+
+await test("delegated fallback selects google/gemini-4-hydrogen with high reasoning over the wire and native Hydrogen stays in-context", async (t) => {
+	const requests: Wire[] = [];
+	t.mock.method(
+		globalThis,
+		"fetch",
+		captureFetch((request) => {
+			requests.push(request);
+			return sse([
+				{
+					candidates: [
+						{
+							content: { role: "model", parts: [{ text: answer }] },
+							finishReason: "STOP",
+						},
+					],
+				},
+			]);
+		}),
+	);
+
+	const { session: nonVideoSession } = await createSession(stillImage);
+	t.after(() => nonVideoSession.dispose());
+	const ctx = nonVideoSession.extensionRunner.createToolContext(
+		"verify-hydrogen",
+		AbortSignal.timeout(5000),
+	);
+	t.mock.method(ctx.modelRegistry, "getAvailable", () => [completions, google, hydrogen]);
+	const delegated = await toolOf(nonVideoSession).execute(
+		"verify-hydrogen",
+		{ path: filename, question: "Check thinking" },
+		AbortSignal.timeout(5000),
+		undefined,
+		ctx,
+	);
+	assert.deepEqual(delegated.content, [{ type: "text", text: answer }]);
+	assert.equal(requests.length, 1);
+	const wireReq = requests[0];
+	assert.ok(wireReq);
+	assert.match(wireReq.url.pathname, /models\/gemini-4-hydrogen:streamGenerateContent$/u);
+	const genConfig = requireRecord(wireReq.body.generationConfig, "generationConfig");
+	const thinkingConfig = requireRecord(genConfig.thinkingConfig, "thinkingConfig");
+	assert.equal(thinkingConfig.includeThoughts, true);
+	assert.ok(
+		thinkingConfig.thinkingLevel === "HIGH" || typeof thinkingConfig.thinkingBudget === "number",
+		`expected high reasoning config, got ${JSON.stringify(thinkingConfig)}`,
+	);
+
+	// Native Hydrogen keeps video in-context via session.prompt without delegating.
+	const { session: hydrogenSession } = await createSession(hydrogen);
+	t.after(() => hydrogenSession.dispose());
+	requests.length = 0;
+	let promptCall = 0;
+	t.mock.method(
+		globalThis,
+		"fetch",
+		captureFetch((request) => {
+			requests.push(request);
+			promptCall += 1;
+			if (promptCall === 1) {
+				return sse([
+					{
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [
+										{
+											functionCall: {
+												id: "call-h2",
+												name: "watch_video",
+												args: { path: filename },
+											},
+										},
+									],
+								},
+								finishReason: "STOP",
+							},
+						],
+					},
+				]);
+			}
+			return sse([
+				{
+					candidates: [
+						{
+							content: { role: "model", parts: [{ text: "Native Hydrogen OK" }] },
+							finishReason: "STOP",
+						},
+					],
+				},
+			]);
+		}),
+	);
+	await hydrogenSession.prompt("Watch on native Hydrogen");
+	assert.equal(requests.length, 2);
+	assert.ok(JSON.stringify(requests[1]?.body).includes(data));
 });
 
 await test("watch_video resolves relative paths against pi-change-working-dir and surfaces cwd errors", async (t) => {
