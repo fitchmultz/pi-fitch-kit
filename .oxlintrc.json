@@ -305,6 +305,7 @@
         "scripts/session-name-boundary.ts",
         "scripts/session-name-regression.ts",
         "scripts/setup-lifecycle-smoke.ts",
+        "scripts/stash-copy-calc-regression.ts",
         "scripts/tmux-guard-boundary.ts",
         "scripts/validate-regression.ts",
         "scripts/watch-video-boundary.ts",

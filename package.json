@@ -32,6 +32,8 @@
     "format:check": "oxfmt --check ."
   },
   "dependencies": {
+    "decimal.js": "10.6.0",
+    "expr-eval-fork": "3.0.3",
     "file-type": "22.3.0",
     "sh-syntax": "0.8.7"
   },
@@ -74,10 +76,13 @@
     "extensions": [
       "./extensions/anthropic-image-guard.ts",
       "./extensions/backtick-guard.ts",
+      "./extensions/calculator.ts",
       "./extensions/clean-footer.ts",
+      "./extensions/copy-message.ts",
       "./extensions/fast-mode.ts",
       "./extensions/session-name.ts",
       "./extensions/setup-models.ts",
+      "./extensions/stash.ts",
       "./extensions/tmux-guard.ts",
       "./extensions/watch-video.ts",
       "./extensions/write-prompt.ts"

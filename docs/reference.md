@@ -22,6 +22,26 @@ The footer bootstraps file-wide name/cache facts once and reconciles appended fa
 
 [`setup-models`](../extensions/setup-models.ts) provides `fitch_setup_models` for `/fitch-setup` to check requested model routes in the running session's registry. It reads the current snapshot without opening credential files, making network calls, or starting another Pi process; a trusted project's models may be present, so the results describe this session rather than proving user-global availability.
 
+### Calculator
+
+[`calculator`](../extensions/calculator.ts) provides the `calculator` tool for deterministic 40-significant-digit decimal arithmetic, scientific functions (`sin`, `cos`, `tan`, `atan2`, `expm1`, `log1p`, `hypot`), factorials (`0–1000`), and sparse exact statistics (`sum`, `mean`, `median`, `stdev`, `stdevs`, `roundTo`, `percent`), returning a single decimal string or a flat array of decimal strings with bounded expression depth, work budgets, and 50 KiB output size. If the retired standalone `pi-calculator` package is still configured and installed, the bundled extension yields at load time.
+
+### Draft stash
+
+[`stash`](../extensions/stash.ts) provides `/stash [text]`, `/stash-list`, `Ctrl+Shift+S`, and `Ctrl+Shift+R` (configurable in `pi-stash.json`). It stores up to ten editor drafts per active working directory in `pi-stash/<hash>.json`.
+
+Like standalone `pi-stash` 0.4.17, each writer takes the lock by atomically creating `<hash>.json.lock` with `mkdir`. It rereads the drafts, applies the change, and atomically replaces the stash file. It releases the lock with `rmdir`, even if the update fails.
+
+The kit retries a busy lock 50 times, waiting 20 ms asynchronously between attempts. It never removes a lock because of its age: the owner might be paused. If the lock is still busy after about one second, the command reports the lock path and leaves the editor unchanged. If a crash left the lock behind, close every Pi process using that agent directory, then remove only the affected empty `<hash>.json.lock` directory. Keep the JSON stash file and any temporary draft files.
+
+The picker supports keyboard and mouse wheel and click selection, `Ctrl+D` to delete one draft, and `Ctrl+X` to clear all drafts. Stash imports legacy session-entry drafts without hydrating archived images on Fitch Pi. If the retired standalone `pi-stash` package is still configured and installed, the bundled extension yields at load time.
+
+### Message copy
+
+[`copy-message`](../extensions/copy-message.ts) copies text on macOS and Linux and checks that it reached the clipboard. `/copy-message latest` and its aliases `last` and `newest` use Pi's active context, including context edits and compaction. The picker, `/copy-message N`, and `/copy-user` read the stored branch with `{ images: "defer" }` so Fitch Pi does not load archived images. Pass `--with-meta` to include the role and timestamp.
+
+In the picker, search or filter (`Ctrl+U`, `Ctrl+A`, `Ctrl+T`, `Alt+C`), peek (`Tab`), or toggle metadata (`Alt+M`). The visible list stays in place when you click a message. If the retired standalone `pi-copy-message` package is still configured and installed, the bundled extension yields at load time.
+
 ### Video analysis
 
 [`watch_video`](../extensions/watch-video.ts) stays directly available across all models, including in Codemode. Pass a path relative to Pi's working directory, an absolute path, or a `~/` path, plus an optional focus question.

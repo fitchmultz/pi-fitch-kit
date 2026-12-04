@@ -1,11 +1,13 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
+export type DeferredImageOptions = { images: "defer" };
+
 type DeferredEntriesManager = {
-	getEntries: (options?: { images: "defer" }) => SessionEntry[];
+	getEntries: (options?: DeferredImageOptions) => SessionEntry[];
 };
 
-type DeferredBranchManager = {
-	getBranch: (fromId?: string, options?: { images: "defer" }) => SessionEntry[];
+export type DeferredBranchManager<Entry = SessionEntry> = {
+	getBranch: (fromId?: string, options?: DeferredImageOptions) => Entry[];
 };
 
 /**
@@ -22,6 +24,6 @@ export function getDeferredEntries(manager: DeferredEntriesManager): SessionEntr
  * `{ images: "defer" }` option to avoid hydrating disk-backed image strings.
  * Official Pi ignores the extra argument and behaves identically.
  */
-export function getDeferredBranch(manager: DeferredBranchManager): SessionEntry[] {
+export function getDeferredBranch<Entry>(manager: DeferredBranchManager<Entry>): Entry[] {
 	return manager.getBranch(undefined, { images: "defer" });
 }

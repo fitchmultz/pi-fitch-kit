@@ -41,7 +41,7 @@ The session tools need no setup and work with any model. Step 3 is enough if you
 
 ## Commands
 
-The package loads nine extensions, two prompts, and the `calm` theme.
+The package loads twelve extensions, two prompts, and the `calm` theme.
 
 | Command                                                            | Use                                                                                                                                                                                                            |
 | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -50,13 +50,15 @@ The package loads nine extensions, two prompts, and the `calm` theme.
 | `/unreasonable <text>`                                             | Rewrite a tentative request as a forceful mandate with stronger methods and proof. It adds no scope or permissions.                                                                                            |
 | `/ste <text>`                                                      | Rewrite a request into ASD-STE100 Issue 9 Simplified Technical English. Keeps code, paths, flags, and constraints intact.                                                                                      |
 | `/side-question <text>`                                            | Ask a question with session context. The answer stays outside the main conversation.                                                                                                                           |
+| `/stash [text]`, `/stash-list`                                     | Stash and restore editor drafts per working directory (`Ctrl+Shift+S` to stash, `Ctrl+Shift+R` to restore or pick).                                                                                            |
+| `/copy-message [latest\|N] [--with-meta]`, `/copy-user`            | Search, preview, and copy session messages or the most recent user message to the clipboard.                                                                                                                   |
 | `/clean-footer`                                                    | Switch between the compact footer and Pi's built-in footer.                                                                                                                                                    |
 | `/codex-fast status`, `/anthropic-fast status`, `/xai-fast status` | Check the fast-mode setting for each provider.                                                                                                                                                                 |
 | `/google-tier status`                                              | Check the shared Google request tier. See the [fast-mode reference](docs/reference.md#fast-modes).                                                                                                             |
 | `/ultrafast status`                                                | Check OpenAI Ultrafast. The example Codex and gateway routes do not support it; see [how to choose an eligible model and check costs](docs/reference.md#fast-modes).                                           |
 | `/github-open-issues-prs [owner]`                                  | Audit open issues and PRs in public non-fork repos owned by the account. For an explicitly named user, also find all their authored issues and PRs across accessible repos, including private repos and forks. |
 
-The kit also names sessions so you can find them later, and resizes images sent to Claude to fit Anthropic's limits. It refuses shell commands that contain backtick command substitutions or unisolated `tmux kill-server` calls. `/draft`, `/ambitious`, `/unreasonable`, `/ste`, and `/side-question` make model calls with your current provider, model, and thinking level.
+The kit also names sessions so you can find them later, provides `calculator` for 40-digit decimal arithmetic and statistics, and resizes images sent to Claude to fit Anthropic's limits. It refuses shell commands that contain backtick command substitutions or unisolated `tmux kill-server` calls. `/draft`, `/ambitious`, `/unreasonable`, `/ste`, and `/side-question` make model calls with your current provider, model, and thinking level.
 
 See the [reference](docs/reference.md#bundled-extensions) for each extension's behavior and settings.
 
@@ -73,10 +75,7 @@ Complete core is the set of public packages I run on every device. Each one is a
 | [`pi-mcp-adapter`](https://github.com/fitchmultz/pi-mcp-adapter)                   | MCP servers as searchable Pi tools that load only when a task needs them                 |
 | [`pi-ask-question`](https://github.com/fitchmultz/pi-ask-question)                 | Structured questions in the Pi UI                                                        |
 | [`pi-change-working-dir`](https://github.com/fitchmultz/pi-change-working-dir)     | Working-directory changes in the middle of a session                                     |
-| [`pi-calculator`](https://github.com/fitchmultz/pi-calculator)                     | Deterministic high-precision arithmetic                                                  |
 | [`pi-ctx-info`](https://github.com/fitchmultz/pi-ctx-info)                         | `/ctx`, a breakdown of what uses the context window                                      |
-| [`pi-stash`](https://github.com/fitchmultz/pi-stash)                               | Stash and restore a draft message                                                        |
-| [`pi-copy-message`](https://github.com/fitchmultz/pi-copy-message)                 | Search and copy raw session messages                                                     |
 | [`pi-agent-skills`](https://github.com/fitchmultz/pi-agent-skills)                 | Skills for review, QA, diagrams, handoffs, and Pi development                            |
 | [`pi-pstack`](https://github.com/fitchmultz/pi-pstack)                             | Engineering workflow skills adapted from Cursor's `pstack`                               |
 

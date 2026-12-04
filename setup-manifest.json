@@ -13,10 +13,13 @@
     "extensions": [
       "extensions/anthropic-image-guard.ts",
       "extensions/backtick-guard.ts",
+      "extensions/calculator.ts",
       "extensions/clean-footer.ts",
+      "extensions/copy-message.ts",
       "extensions/fast-mode.ts",
       "extensions/session-name.ts",
       "extensions/setup-models.ts",
+      "extensions/stash.ts",
       "extensions/tmux-guard.ts",
       "extensions/watch-video.ts",
       "extensions/write-prompt.ts"
@@ -67,24 +70,9 @@
       "provides": "Mid-session working-directory changes"
     },
     {
-      "id": "calculator",
-      "source": "git:github.com/fitchmultz/pi-calculator",
-      "provides": "Deterministic high-precision arithmetic"
-    },
-    {
       "id": "ctx-info",
       "source": "git:github.com/fitchmultz/pi-ctx-info",
       "provides": "/ctx breakdown of context usage"
-    },
-    {
-      "id": "stash",
-      "source": "git:github.com/fitchmultz/pi-stash",
-      "provides": "Stash and restore a draft message"
-    },
-    {
-      "id": "copy-message",
-      "source": "git:github.com/fitchmultz/pi-copy-message",
-      "provides": "Search and copy raw session messages"
     },
     {
       "id": "agent-skills",
@@ -108,7 +96,14 @@
   "retiredPackageSources": [
     "git:github.com/fitchmultz/pi-codex-context",
     "git:github.com/fitchmultz/pi-session-name",
-    "git:github.com/fitchmultz/pi-intercom"
+    "git:github.com/fitchmultz/pi-intercom",
+    "git:github.com/fitchmultz/pi-calculator",
+    "npm:@fitchmultz/pi-calculator",
+    "git:github.com/fitchmultz/pi-copy-message",
+    "npm:pi-copy-message",
+    "npm:@fitchmultz/pi-copy-message",
+    "git:github.com/fitchmultz/pi-stash",
+    "npm:@fitchmultz/pi-stash"
   ],
   "retiredPackageSourcesNote": "Archived packages whose tools or commands now ship in the kit or in pi-subagents. Loading one beside its replacement registers the same tool or command twice.",
   "modelContextWindows": {
