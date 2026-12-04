@@ -235,6 +235,7 @@ try {
 	const manager = HostSessionManager.open(initialPath);
 	const settingsManager = HostSettingsManager.inMemory({ compaction: { enabled: false } });
 	let observeArmed = false;
+	let virtualExecutionCwd: string | undefined;
 	const resourceOptions: ConstructorParameters<typeof HostLoader>[0] = {
 		cwd,
 		agentDir,
@@ -242,6 +243,15 @@ try {
 		additionalExtensionPaths: [join(root, "extensions/clean-footer.ts")],
 		extensionFactories: [
 			(pi: ExtensionAPI): void => {
+				pi.events.on("pi-change-working-dir:resolve-execution-cwd", (payload) => {
+					if (
+						virtualExecutionCwd !== undefined &&
+						typeof payload === "object" &&
+						payload !== null
+					) {
+						Reflect.set(payload, "result", { cwd: virtualExecutionCwd });
+					}
+				});
 				pi.on("message_end", (event) => {
 					if (!observeArmed || event.message.role !== "assistant") {
 						return;
@@ -564,86 +574,32 @@ try {
 		"Settled redraws remain bounded after native append events",
 	);
 
-	// Fresh SDK startup reads a saved journal, not the previous extension's live toggle.
-	for (const matchingId of [true, false]) {
-		const checkpoint = HostSessionManager.inMemory(cwd);
-		checkpoint.appendMessage({
-			role: "user",
-			content: [
-				{
-					type: "image",
-					mimeType: "image/png",
-					data: Buffer.alloc(12_000, 0x42).toString("base64"),
-				},
-			],
-			timestamp: 1,
-		});
-		checkpoint.appendCustomEntry("clean-footer-checkpoint", {
-			sessionId: matchingId ? checkpoint.getSessionId() : "copied-parent-session",
-			enabled: false,
-		});
-		const savedPath = join(temp, `cold-${matchingId}.jsonl`);
-		writeFileSync(
-			savedPath,
-			`${[checkpoint.getHeader(), ...checkpoint.getEntries()].map((entry) => JSON.stringify(entry)).join("\n")}\n`,
-		);
-		const coldLoader = new HostLoader(resourceOptions);
-		await coldLoader.reload();
-		assert.deepEqual(coldLoader.getExtensions().errors, []);
-		const coldManager = HostSessionManager.open(savedPath);
-		const coldEntries = mock.method(coldManager, "getEntries");
-		const { session: coldSession } = await createAgentSession({
-			cwd,
-			agentDir,
-			model,
-			modelRuntime,
-			settingsManager,
-			sessionManager: coldManager,
-			resourceLoader: coldLoader,
-			tools: [],
-		});
-		let coldFooter;
-		try {
-			coldEntries.mock.resetCalls();
-			await coldSession.bindExtensions({
-				mode: "tui",
-				uiContext: {
-					...coldSession.extensionRunner.createContext().ui,
-					setFooter(factory) {
-						coldFooter = factory;
-					},
-				},
-				onError(error) {
-					throw new Error(error.error);
-				},
-			});
-			assert.ok(
-				coldEntries.mock.callCount() >= 1 &&
-					coldEntries.mock.calls.every(
-						(call) => JSON.stringify(call.arguments) === JSON.stringify([{ images: "defer" }]),
-					),
-				"Cold startup checkpoint reads pass { images: 'defer' } to getEntries()",
-			);
-			if (matchingId) {
-				assert.equal(
-					coldFooter,
-					undefined,
-					"Cold startup restores the matching session's disabled footer",
-				);
-			} else {
-				assert.equal(
-					typeof coldFooter,
-					"function",
-					"Cold startup ignores a copied checkpoint from another session",
-				);
-			}
-		} finally {
-			await coldSession.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-			coldSession.dispose();
-		}
+	// Virtual execution cwd updates the rendered repo/worktree label and git branch without redraw reads.
+	const virtualRepo = join(temp, "other-repo");
+	mkdirSync(join(virtualRepo, ".git"), { recursive: true });
+	writeFileSync(join(virtualRepo, ".git", "HEAD"), "ref: refs/heads/feat/virtual-cwd\n");
+	virtualExecutionCwd = virtualRepo;
+	assert.match(render(), /other-repo \(feat\/virtual-cwd\)/);
+	const virtualReads = mock.method(fs, "readFileSync");
+	syncBuiltinESMExports();
+	for (let i = 0; i < 100; i++) {
+		render();
 	}
+	assert.equal(virtualReads.mock.callCount(), 0, "Unchanged virtual-cwd redraws cache HEAD branch");
+	virtualReads.mock.restore();
+	syncBuiltinESMExports();
 
-	// The instance toggle remains live-only; old checkpoint entries above are recovery data.
+	const worktreeGitDir = join(temp, "git-store", "worktrees", "slug");
+	mkdirSync(worktreeGitDir, { recursive: true });
+	writeFileSync(join(worktreeGitDir, "HEAD"), "ref: refs/heads/fix/worktree-branch\n");
+	const virtualWorktree = join(temp, "worktrees", "other-repo", "slug");
+	mkdirSync(virtualWorktree, { recursive: true });
+	writeFileSync(join(virtualWorktree, ".git"), `gitdir: ${worktreeGitDir}\n`);
+	virtualExecutionCwd = virtualWorktree;
+	assert.match(render(), /other-repo\/slug \(fix\/worktree-branch\)/);
+	virtualExecutionCwd = undefined;
+
+	// The instance toggle remains live-only; reload resets to enabled.
 	await session.prompt("/clean-footer");
 	assert.equal(footer, undefined);
 

@@ -498,6 +498,31 @@ assert.equal(
 	undefined,
 );
 
+// Fitch Pi models declare inputLimits.images so native ModelRuntime handles 8000px/10MiB budgeting.
+const nativeBudgetMessages = [
+	{ role: "user", content: [{ type: "image", data: WIDE_PNG, mimeType: "image/png" }] },
+];
+const beforeNativeBudget = workers;
+assert.equal(
+	await context(
+		{ messages: nativeBudgetMessages },
+		{
+			model: {
+				...anthropicModel,
+				inputLimits: { maxRequestBytes: 32_000_000, images: { maxDimension: 8000 } },
+			},
+		},
+	),
+	undefined,
+	"Claude models with native inputLimits.images must skip 2000px extension downscaling",
+);
+assert.equal(
+	workers - beforeNativeBudget,
+	0,
+	"native image budget skip spawns zero resize workers",
+);
+assert.equal(nativeBudgetMessages[0]?.content[0]?.data, WIDE_PNG);
+
 await runHandlers("session_compact");
 const afterCompaction = [
 	{ role: "compactionSummary", summary: "Earlier context" },

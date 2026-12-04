@@ -8,8 +8,9 @@ import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 	getAgentDir,
+	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { getDeferredBranch } from "./session-entries.ts";
+import { getDeferredBranch, getDeferredEntries } from "./session-entries.ts";
 
 export const WRITE_PROMPT_FILE = "write-prompt.json";
 
@@ -214,10 +215,101 @@ export function savedDraft(
 	return undefined;
 }
 
-export function sessionPrefix(ctx: ExtensionCommandContext): Message[] {
-	return convertToLlm(
-		buildSessionContext(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId()).messages,
+const isDeferredImagePart = (part: unknown): boolean =>
+	typeof part === "object" &&
+	part !== null &&
+	"type" in part &&
+	part.type === "image" &&
+	"data" in part &&
+	part.data === "";
+
+const entryHasDeferredImage = (entry: SessionEntry): boolean => {
+	if (entry.type === "custom_message") {
+		return Array.isArray(entry.content) && entry.content.some(isDeferredImagePart);
+	}
+	if (entry.type !== "message") {
+		return false;
+	}
+	const { message } = entry;
+	if (message.role !== "user" && message.role !== "toolResult") {
+		return false;
+	}
+	return Array.isArray(message.content) && message.content.some(isDeferredImagePart);
+};
+
+function branchFromLeaf(entries: readonly SessionEntry[], leafId: string | null): SessionEntry[] {
+	const byId = new Map(entries.map((entry) => [entry.id, entry]));
+	const branch: SessionEntry[] = [];
+	for (let id = leafId; id !== null;) {
+		const entry = byId.get(id);
+		if (entry === undefined) {
+			break;
+		}
+		branch.push(entry);
+		id = entry.parentId;
+	}
+	return branch.reverse();
+}
+
+function activeWindowImageIds(
+	entries: readonly SessionEntry[],
+	leafId: string | null,
+): Set<string> {
+	const branch = branchFromLeaf(entries, leafId);
+	const compactionIndex = branch.findLastIndex((entry) => entry.type === "compaction");
+	const compaction = branch[compactionIndex];
+	let start = 0;
+	if (compaction?.type === "compaction") {
+		const kept = branch.findIndex((entry) => entry.id === compaction.firstKeptEntryId);
+		start = kept >= 0 ? kept : compactionIndex + 1;
+	}
+	return new Set(
+		branch
+			.slice(start)
+			.filter(entryHasDeferredImage)
+			.map((entry) => entry.id),
 	);
+}
+
+function stripDeferredImages(messages: Message[]): Message[] {
+	return messages.map((message) => {
+		if (
+			message.role === "user" &&
+			Array.isArray(message.content) &&
+			message.content.some(isDeferredImagePart)
+		) {
+			return {
+				...message,
+				content: message.content.filter((part) => !isDeferredImagePart(part)),
+			};
+		}
+		if (message.role === "toolResult" && message.content.some(isDeferredImagePart)) {
+			return {
+				...message,
+				content: message.content.filter((part) => !isDeferredImagePart(part)),
+			};
+		}
+		return message;
+	});
+}
+
+export function sessionPrefix(ctx: ExtensionCommandContext, includeImages = true): Message[] {
+	const deferred = getDeferredEntries(ctx.sessionManager);
+	const leafId = ctx.sessionManager.getLeafId();
+	if (!includeImages) {
+		return stripDeferredImages(convertToLlm(buildSessionContext(deferred, leafId).messages));
+	}
+	const activeIds =
+		typeof ctx.sessionManager.getEntry === "function"
+			? activeWindowImageIds(deferred, leafId)
+			: new Set<string>();
+	const entries =
+		activeIds.size === 0
+			? deferred
+			: deferred.map((entry) =>
+					activeIds.has(entry.id) ? (ctx.sessionManager.getEntry(entry.id) ?? entry) : entry,
+				);
+	return convertToLlm(buildSessionContext(entries, leafId).messages);
 }
 
 // One provider session per Pi session keeps prompt-cache affinity and accounting

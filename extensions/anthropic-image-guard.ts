@@ -1,4 +1,5 @@
 import { availableParallelism } from "node:os";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	formatDimensionNote,
@@ -137,7 +138,13 @@ function resizePool(): ResizePool {
 	};
 }
 
-type ImageModel = { api?: string; id?: string } | undefined;
+type ImageModel =
+	| ({ api?: string; id?: string } & Partial<Pick<Model<Api>, "inputLimits">>)
+	| undefined;
+
+export function hasNativeImageBudget(model: ImageModel): boolean {
+	return model?.inputLimits?.images !== undefined;
+}
 
 function isClaude(model: ImageModel): boolean {
 	return model?.api === "anthropic-messages" && model.id?.toLowerCase().includes("claude") === true;
@@ -664,7 +671,7 @@ export async function prepareClaudeImages(
 	// speak anthropic-messages for non-Claude models whose limits differ,
 	// so require a Claude model on that API (vercel namespaces ids as
 	// "anthropic/claude-...", hence includes, not startsWith).
-	if (!isClaude(model)) {
+	if (!isClaude(model) || hasNativeImageBudget(model)) {
 		return false;
 	}
 	const admission: Admission = {
@@ -702,6 +709,9 @@ export default function anthropicImageGuard(pi: ExtensionAPI): void {
 	pi.on("session_compact", clearCache);
 
 	pi.on("context", async (event, ctx) => {
+		if (hasNativeImageBudget(ctx.model)) {
+			return;
+		}
 		if (await prepareClaudeImages(ctx.model, event.messages, cache)) {
 			return { messages: event.messages };
 		}

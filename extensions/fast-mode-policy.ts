@@ -10,6 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { type AutocompleteItem, fuzzyFilter } from "@earendil-works/pi-tui";
 import { fitClaudeRequest, sharedImageCache } from "./anthropic-image-guard.ts";
+import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredEntries } from "./session-entries.ts";
 
 // Anthropic's fast-mode research preview bills double and rejects the `speed`
@@ -382,19 +383,27 @@ const isFullStream = (options: SimpleStreamOptions | undefined): boolean =>
 	FULL_STREAM_KEYS.some((key) => options !== undefined && key in options) ||
 	(options !== undefined && "toolChoice" in options && options.reasoning === undefined);
 
+const anthropicFastEnabled = (
+	model: Model<Api>,
+	options: SimpleStreamOptions | undefined,
+	delegated: boolean,
+): boolean =>
+	!delegated &&
+	anthropicEligible(model) &&
+	!(options !== undefined && "client" in options) &&
+	enabled(ANTHROPIC_TOGGLE.statePath);
+
 export function fastStream(
 	model: Model<Api>,
 	context: Parameters<typeof messagesApi.streamSimple>[1],
 	options?: SimpleStreamOptions,
+	delegated = isDelegatedSubagent(undefined),
 ): ReturnType<typeof messagesApi.stream> {
 	const resolved = resolveCloudflareModel(model, options?.env);
 	// One snapshot per request: a mid-request toggle must not split body and header.
 	// A caller-supplied client bypasses options.fetch in pi-ai, so the mandatory beta header
 	// cannot be attached; never send speed without it.
-	const fast =
-		anthropicEligible(resolved) &&
-		!(options !== undefined && "client" in options) &&
-		enabled(ANTHROPIC_TOGGLE.statePath);
+	const fast = anthropicFastEnabled(resolved, options, delegated);
 	const target = fast ? fastModel(resolved) : resolved;
 	const baseOptions = fast ? fastOptions(options) : options;
 	const streamOptions: SimpleStreamOptions = {
@@ -454,7 +463,7 @@ const openAIFooterLabel = (
 
 /** Simple shared-file toggle label: fast when eligible and enabled. */
 const fastFooterLabel = (ctx: ExtensionContext, toggle: Toggle): FooterLabel => {
-	if (!toggle.eligible(ctx.model) || !enabled(toggle.statePath)) {
+	if (isDelegatedSubagent(ctx) || !toggle.eligible(ctx.model) || !enabled(toggle.statePath)) {
 		return undefined;
 	}
 	return { text: "fast", color: "accent" };

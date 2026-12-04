@@ -26,7 +26,7 @@ Success criteria:
 
 Preferred tools:
 
-- Use `gh` CLI if available.
+- Use the account-scoped GitHub CLI wrappers when available (`gh-personal` for `fitchmultz` and upstream repositories, `gh-work` for WorkOS repositories), falling back to `gh` CLI in environments without those wrappers. Do not use GitHub MCP tools.
 - Otherwise use the GitHub API.
 
 For the additional search, query GitHub's issue search API separately with `is:open is:issue author:USERNAME` and `is:open is:pr author:USERNAME`. Paginate both queries without excluding results based on repository visibility, fork status, or owner. Owner or repository qualifiers may partition the search, but must not narrow the combined requested scope. Private results are limited to the authenticated account's access; state this boundary without claiming coverage of inaccessible repos. If using the REST issues endpoint for owned repos, exclude entries with `pull_request` from issue results and query the pulls endpoint separately.

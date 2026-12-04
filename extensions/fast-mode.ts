@@ -25,6 +25,7 @@ import {
 	type OpenAIMode,
 	type Toggle,
 } from "./fast-mode-policy.ts";
+import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { FastModeSession } from "./fast-mode-session.ts";
 import { GOOGLE_TIER_STATE_PATH, registerGoogleTier } from "./google-tier.ts";
 
@@ -130,6 +131,9 @@ const applyPriorityTier = (
 	}
 	if (toggle === OPENAI_TOGGLE) {
 		return session.applyTier(payload, ctx);
+	}
+	if (isDelegatedSubagent(ctx)) {
+		return undefined;
 	}
 	return enabled(toggle.statePath) ? { ...payload, service_tier: "priority" } : undefined;
 };
@@ -448,7 +452,11 @@ export default function fastMode(pi: ExtensionAPI): void {
 	// resolution its wrapper would have done, so off-state behavior is
 	// base-equivalent.
 	for (const provider of ANTHROPIC_FAST_PROVIDERS) {
-		pi.registerProvider(provider, { api: "anthropic-messages", streamSimple: fastStream });
+		pi.registerProvider(provider, {
+			api: "anthropic-messages",
+			streamSimple: (model, context, options) =>
+				fastStream(model, context, options, session.isDelegated()),
+		});
 	}
 
 	// service_tier is OpenAI/xAI priority; gate by provider so other

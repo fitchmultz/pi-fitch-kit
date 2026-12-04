@@ -101,10 +101,11 @@ function prepare(
 	if (writer === undefined) {
 		return undefined;
 	}
+	const includeImages = !Array.isArray(writer.model.input) || writer.model.input.includes("image");
 	return {
 		model: writer.model,
 		thinkingLevel: writer.thinkingLevel,
-		messages: sessionPrefix(ctx),
+		messages: sessionPrefix(ctx, includeImages),
 		systemPrompt: ctx.getSystemPrompt(),
 		sessionId: writerSessionId(ctx),
 		recordUsage(response) {

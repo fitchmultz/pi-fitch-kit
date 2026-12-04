@@ -7,6 +7,7 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
+import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { completeCommandOptions, type FastModel, notify } from "./fast-mode-policy.ts";
 
 type GoogleTier = "standard" | "flex" | "priority";
@@ -51,7 +52,7 @@ const requestTier = (
 	event: BeforeProviderRequestEvent,
 	ctx: ExtensionContext,
 ): Record<string, unknown> | undefined => {
-	if (!eligible(ctx.model)) {
+	if (isDelegatedSubagent(ctx) || !eligible(ctx.model)) {
 		return undefined;
 	}
 	const tier = selectedTier();

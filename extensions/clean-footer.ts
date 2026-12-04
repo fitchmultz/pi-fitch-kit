@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type {
@@ -15,9 +15,8 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { resolveExecutionCwd } from "./execution-cwd.ts";
 import { getDeferredEntries } from "./session-entries.ts";
-
-const CHECKPOINT_ENTRY = "clean-footer-checkpoint";
 
 type SessionManager = ExtensionContext["sessionManager"];
 
@@ -237,21 +236,105 @@ class FooterSnapshot {
 	}
 }
 
-/** Cached repo label so the location segment stays stable across renders. */
-class RepoLabelCache {
-	private entry: { cwd: string; name: { text: string; key: string } | undefined } | undefined;
+function resolveGitHeadPath(root: string): string | undefined {
+	const gitEntry = join(root, ".git");
+	const stat = statSync(gitEntry, { throwIfNoEntry: false });
+	if (stat?.isDirectory() === true) {
+		return join(gitEntry, "HEAD");
+	}
+	if (stat?.isFile() !== true) {
+		return undefined;
+	}
+	try {
+		const raw = readFileSync(gitEntry, "utf8").trim();
+		if (!raw.startsWith("gitdir:")) {
+			return undefined;
+		}
+		return join(resolve(root, raw.slice("gitdir:".length).trim()), "HEAD");
+	} catch {
+		return undefined;
+	}
+}
 
-	label(cwd: string): { text: string; key: string } | undefined {
+function parseGitHead(content: string): string | null {
+	const trimmed = content.trim();
+	if (trimmed === "") {
+		return null;
+	}
+	if (trimmed.startsWith("ref: refs/heads/")) {
+		const branch = trimmed.slice("ref: refs/heads/".length);
+		return branch === "" ? null : branch;
+	}
+	if (trimmed.startsWith("ref:")) {
+		const target = trimmed.slice("ref:".length).trim();
+		return target === "" ? null : target;
+	}
+	return "detached";
+}
+
+type RepoEntry = {
+	cwd: string;
+	root: string | undefined;
+	name: { text: string; key: string } | undefined;
+	headPath: string | undefined;
+	headMtimeMs: number | undefined;
+	branch: string | null;
+};
+
+/** Cached repo label and virtual-cwd git branch so redraws avoid repeated disk work. */
+class RepoLabelCache {
+	private entry: RepoEntry | undefined;
+
+	private inspect(cwd: string): RepoEntry {
 		if (this.entry?.cwd !== cwd) {
 			const root = findRepoRoot(cwd);
-			this.entry = { cwd, name: root === undefined ? undefined : repoName(root) };
+			this.entry = {
+				cwd,
+				root,
+				name: root === undefined ? undefined : repoName(root),
+				headPath: root === undefined ? undefined : resolveGitHeadPath(root),
+				headMtimeMs: undefined,
+				branch: null,
+			};
 		}
-		return this.entry.name;
+		return this.entry;
+	}
+
+	label(cwd: string): { text: string; key: string } | undefined {
+		return this.inspect(cwd).name;
+	}
+
+	branchFor(cwd: string, sessionCwd: string, nativeBranch: () => string | null): string | null {
+		const repo = this.inspect(cwd);
+		if (repo.name === undefined) {
+			return null;
+		}
+		if (resolve(cwd) === resolve(sessionCwd)) {
+			return nativeBranch();
+		}
+		if (repo.headPath === undefined) {
+			return null;
+		}
+		const mtimeMs = statSync(repo.headPath, { throwIfNoEntry: false })?.mtimeMs;
+		if (mtimeMs === undefined) {
+			return null;
+		}
+		if (mtimeMs === repo.headMtimeMs) {
+			return repo.branch;
+		}
+		try {
+			repo.branch = parseGitHead(readFileSync(repo.headPath, "utf8"));
+			repo.headMtimeMs = mtimeMs;
+			return repo.branch;
+		} catch {
+			return null;
+		}
 	}
 }
 
 /** Inputs shared by the footer render helpers. */
 type FooterFrame = {
+	pi: ExtensionAPI;
 	ctx: ExtensionContext;
 	theme: Theme;
 	footerData: ReadonlyFooterDataProvider;
@@ -261,7 +344,9 @@ type FooterFrame = {
 
 /** Location segment: colored repo name or plain path, plus branch and session name. */
 const renderLocation = (frame: FooterFrame): string => {
-	const cwd = frame.ctx.sessionManager.getCwd();
+	const sessionCwd = frame.ctx.sessionManager.getCwd();
+	const resolvedCwd = resolveExecutionCwd(frame.pi, frame.ctx, sessionCwd);
+	const cwd = resolvedCwd.ok ? resolvedCwd.cwd : sessionCwd;
 	const name = frame.repoLabels.label(cwd);
 	let location =
 		name !== undefined
@@ -272,7 +357,7 @@ const renderLocation = (frame: FooterFrame): string => {
 				)
 			: frame.theme.fg("dim", replaceControlCharacters(formatCwd(cwd)));
 	// getGitBranch crawls into the home dotfiles repo; only show a branch for a real project repo.
-	const branch = frame.footerData.getGitBranch();
+	const branch = frame.repoLabels.branchFor(cwd, sessionCwd, () => frame.footerData.getGitBranch());
 	if (branch !== null && branch !== "" && name !== undefined) {
 		location += frame.theme.fg("dim", ` (${replaceControlCharacters(branch)})`);
 	}
@@ -304,7 +389,7 @@ const contextSegment = (frame: FooterFrame, usage: ContextUsage | undefined): st
 	return frame.theme.fg("dim", text);
 };
 
-/** Right-aligned segment: model, thinking level, provider, and verbosity. */
+/** Right-aligned segment: model, thinking level, and provider. */
 const renderRightSegment = (frame: FooterFrame): string => {
 	const model = replaceControlCharacters(frame.ctx.model?.id.split("/").pop() ?? "no-model");
 	const thinking =
@@ -315,9 +400,7 @@ const renderRightSegment = (frame: FooterFrame): string => {
 		frame.footerData.getAvailableProviderCount() > 1 && frame.ctx.model !== undefined
 			? `(${replaceControlCharacters(frame.ctx.model.provider)}) `
 			: "";
-	const verbosity = frame.footerData.getExtensionStatuses().get("verbosity");
-	const suffix = verbosity !== undefined && verbosity !== "" ? ` • ${sanitize(verbosity)}` : "";
-	return `${provider}${model}${thinking}${suffix}`;
+	return `${provider}${model}${thinking}`;
 };
 
 /** Top line(s): location and right segment on one line, or wrapped separately. */
@@ -367,10 +450,11 @@ const renderStatusLines = (
 	return lines;
 };
 
-function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
+function installFooter(pi: ExtensionAPI, ctx: ExtensionContext, snapshot: FooterSnapshot): void {
 	ctx.ui.setFooter((tui, theme, footerData) => {
 		const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
 		const frame: FooterFrame = {
+			pi,
 			ctx,
 			theme,
 			footerData,
@@ -386,7 +470,6 @@ function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
 			render(width: number): string[] {
 				const usage = snapshot.read(ctx);
 				const statuses = [...footerData.getExtensionStatuses().entries()]
-					.filter(([key]) => key !== "verbosity")
 					.sort(([a], [b]) => a.localeCompare(b))
 					.map(([, text]) => sanitize(text));
 				return [
@@ -402,26 +485,6 @@ function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
 		};
 	});
 }
-
-/** Reads the persisted clean-footer checkpoint, when this session wrote one. */
-const readCheckpoint = (
-	manager: SessionManager,
-): { sessionId: unknown; enabled: boolean } | undefined => {
-	const entry = getDeferredEntries(manager).findLast(
-		(candidate) => candidate.type === "custom" && candidate.customType === CHECKPOINT_ENTRY,
-	);
-	if (entry?.type !== "custom") {
-		return undefined;
-	}
-	const data: unknown = entry.data;
-	if (data === null || typeof data !== "object" || !("sessionId" in data) || !("enabled" in data)) {
-		return undefined;
-	}
-	if (typeof data.enabled !== "boolean") {
-		return undefined;
-	}
-	return { sessionId: data.sessionId, enabled: data.enabled };
-};
 
 export default function cleanFooter(pi: ExtensionAPI): void {
 	let enabled = true;
@@ -444,20 +507,12 @@ export default function cleanFooter(pi: ExtensionAPI): void {
 	pi.on("model_select", dirtyUsage);
 	pi.on("agent_settled", () => snapshot.settle());
 
-	pi.on("session_start", (event, ctx) => {
+	pi.on("session_start", (_event, ctx) => {
 		snapshot = new FooterSnapshot();
-		// This is an instance toggle, not a global or branch preference. Warm reload/new/
-		// resume/fork still start enabled; tree navigation leaves the live choice alone.
-		// Only cold startup restores the file-wide choice saved by a checkpoint, and
-		// copied entries in a fork must not carry the parent instance's choice with them.
-		if (event.reason === "startup") {
-			const saved = readCheckpoint(ctx.sessionManager);
-			if (saved !== undefined && saved.sessionId === ctx.sessionManager.getSessionId()) {
-				enabled = saved.enabled;
-			}
-		}
+		// This is an instance toggle, not a global or branch preference. Reload/new/resume/fork
+		// start enabled, and tree navigation leaves the live choice alone.
 		if (enabled && ctx.mode === "tui") {
-			installFooter(ctx, snapshot);
+			installFooter(pi, ctx, snapshot);
 		}
 	});
 
@@ -469,7 +524,7 @@ export default function cleanFooter(pi: ExtensionAPI): void {
 			}
 			enabled = !enabled;
 			if (enabled) {
-				installFooter(ctx, snapshot);
+				installFooter(pi, ctx, snapshot);
 			} else {
 				ctx.ui.setFooter(undefined);
 			}

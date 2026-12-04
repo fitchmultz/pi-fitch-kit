@@ -20,28 +20,33 @@ export const resolveAgainstDir = (baseDir: string, rawPath: string): string => {
 	return resolve(baseDir, rawPath);
 };
 
+const parseResolvedCwdResult = (result: unknown): ResolvedExecutionCwd | undefined => {
+	if (typeof result !== "object" || result === null) {
+		return undefined;
+	}
+	if ("error" in result && typeof result.error === "string" && result.error.length > 0) {
+		return { ok: false, error: result.error };
+	}
+	if (
+		"cwd" in result &&
+		typeof result.cwd === "string" &&
+		isAbsolute(result.cwd) &&
+		!result.cwd.includes("\0")
+	) {
+		return { ok: true, cwd: result.cwd };
+	}
+	return undefined;
+};
+
 /** Resolves the active execution directory from `pi-change-working-dir`, preserving explicit errors. */
 export const resolveExecutionCwd = (
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
+	fallbackCwd = ctx.cwd,
 ): ResolvedExecutionCwd => {
 	const request: { sessionManager: unknown; result?: unknown } = {
 		sessionManager: ctx.sessionManager,
 	};
 	pi.events.emit(RESOLVE_CWD_EVENT, request);
-	const { result } = request;
-	if (typeof result === "object" && result !== null) {
-		if ("error" in result && typeof result.error === "string" && result.error.length > 0) {
-			return { ok: false, error: result.error };
-		}
-		if (
-			"cwd" in result &&
-			typeof result.cwd === "string" &&
-			isAbsolute(result.cwd) &&
-			!result.cwd.includes("\0")
-		) {
-			return { ok: true, cwd: result.cwd };
-		}
-	}
-	return { ok: true, cwd: ctx.cwd };
+	return parseResolvedCwdResult(request.result) ?? { ok: true, cwd: fallbackCwd };
 };
