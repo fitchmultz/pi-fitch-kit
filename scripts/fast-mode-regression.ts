@@ -1556,6 +1556,16 @@ for (const count of [781, 43_000]) {
 	await runHandlers("session_start", { reason: "resume" }, uiCtx(astra, manager));
 	assert.equal(entries.mock.callCount(), 1, "Session policy bootstraps once");
 	assert.equal(branch.mock.callCount(), 1, "Pauses are restored once from the active branch");
+	assert.deepEqual(
+		entries.mock.calls[0]?.arguments,
+		[{ images: "defer" }],
+		"Session policy scan passes { images: 'defer' } to getEntries()",
+	);
+	assert.deepEqual(
+		branch.mock.calls[0]?.arguments,
+		[undefined, { images: "defer" }],
+		"Pause restoration passes (undefined, { images: 'defer' }) to getBranch()",
+	);
 	entries.mock.resetCalls();
 	branch.mock.resetCalls();
 	for (let i = 0; i < 100; i++) {

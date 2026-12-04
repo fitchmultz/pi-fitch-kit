@@ -919,7 +919,7 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 	assert.deepEqual(delegatedResult.content, [{ type: "text", text: "Hydrogen analysis" }]);
 });
 
-await test("injectToolResultVideos filters candidates to the serialized payload before budgeting and base64-encoding (Interactions deltas vs full replay)", () => {
+await test("injectToolResultVideos filters Interactions delta payloads before budgeting and base64-encoding while budgeting full replays newest-first", () => {
 	const route = {
 		wire: "interactions" as const,
 		maxRequestBytes: 32 * 1024 * 1024,
@@ -1012,8 +1012,7 @@ await test("injectToolResultVideos filters candidates to the serialized payload 
 	assert.match(JSON.stringify(fullInput[0]), /Video attachment omitted/u);
 	assert.match(JSON.stringify(fullInput[1]), /"type":"video"/u);
 
-	// Completions/Responses without matching call_id in payload return undefined without encoding.
-	spy2.mock.resetCalls();
+	// Full-history wires without a matching tool message in the payload return undefined.
 	assert.equal(
 		injectToolResultVideos(
 			{ model: "google/gemini-4-neon", messages: [{ role: "user", content: "hi" }] },
@@ -1023,5 +1022,4 @@ await test("injectToolResultVideos filters candidates to the serialized payload 
 		),
 		undefined,
 	);
-	assert.equal(spy2.mock.callCount(), 0);
 });

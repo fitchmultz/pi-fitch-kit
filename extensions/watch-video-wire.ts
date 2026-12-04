@@ -615,25 +615,16 @@ export const nativeVideoTurnEnvelopeBytes = (
 	Buffer.byteLength(JSON.stringify(toolResultWirePayload(wire, modelId, toolCallId, notice))) +
 	toolResultVideoEnvelopeBytes(wire, modelId, video);
 
-const collectCallIdMatches = (
-	ids: readonly unknown[],
+const filterInteractionsCandidates = (
+	payload: Record<string, unknown>,
 	candidates: readonly PreparedToolVideo[],
-	matched: Set<PreparedToolVideo>,
-): void => {
-	for (const id of ids) {
-		const found = candidates.find((c) => matchesCallId(id, c.toolCallId));
-		if (found !== undefined) {
-			matched.add(found);
-		}
+): PreparedToolVideo[] => {
+	const input = payload.input;
+	if (!isUnknownArray(input)) {
+		return [];
 	}
-};
-
-const collectInteractionsMatches = (
-	input: readonly unknown[],
-	candidates: readonly PreparedToolVideo[],
-	byOrdinal: ReadonlyMap<number, PreparedToolVideo>,
-	matched: Set<PreparedToolVideo>,
-): void => {
+	const byOrdinal = new Map<number, PreparedToolVideo>(candidates.map((c) => [c.ordinal, c]));
+	const matched = new Set<PreparedToolVideo>();
 	let seenWatchResults = 0;
 	for (const step of input) {
 		if (!isRecord(step) || step.type !== "function_result" || step.name !== "watch_video") {
@@ -644,121 +635,6 @@ const collectInteractionsMatches = (
 		if (found !== undefined) {
 			matched.add(found);
 		}
-	}
-};
-
-const collectGenerateContentMatches = (
-	contents: readonly unknown[],
-	candidates: readonly PreparedToolVideo[],
-	byOrdinal: ReadonlyMap<number, PreparedToolVideo>,
-	matched: Set<PreparedToolVideo>,
-): void => {
-	let seenWatchResults = 0;
-	for (const turn of contents) {
-		if (!isRecord(turn) || !isUnknownArray(turn.parts)) {
-			continue;
-		}
-		for (const part of turn.parts) {
-			const fnResp = extractWatchFunctionResponse(part);
-			if (fnResp === undefined) {
-				continue;
-			}
-			const found = matchByCallOrOrdinal(fnResp.id, seenWatchResults, candidates, byOrdinal);
-			seenWatchResults += 1;
-			if (found !== undefined) {
-				matched.add(found);
-			}
-		}
-	}
-};
-
-const extractConverseToolIds = (messages: readonly unknown[]): unknown[] => {
-	const ids: unknown[] = [];
-	for (const msg of messages) {
-		if (!isRecord(msg) || !isUnknownArray(msg.content)) {
-			continue;
-		}
-		for (const block of msg.content) {
-			if (
-				isRecord(block) &&
-				isRecord(block.toolResult) &&
-				isUnknownArray(block.toolResult.content)
-			) {
-				ids.push(block.toolResult.toolUseId);
-			}
-		}
-	}
-	return ids;
-};
-
-const extractMinimaxToolIds = (messages: readonly unknown[]): unknown[] => {
-	const ids: unknown[] = [];
-	for (const msg of messages) {
-		if (!isRecord(msg) || msg.role !== "user" || !isUnknownArray(msg.content)) {
-			continue;
-		}
-		for (const block of msg.content) {
-			if (isRecord(block) && block.type === "tool_result") {
-				ids.push(block.tool_use_id);
-			}
-		}
-	}
-	return ids;
-};
-
-const filterCandidatesInPayload = (
-	payload: Record<string, unknown>,
-	wire: VideoRoute["wire"],
-	candidates: readonly PreparedToolVideo[],
-): PreparedToolVideo[] => {
-	const byOrdinal = new Map<number, PreparedToolVideo>(candidates.map((c) => [c.ordinal, c]));
-	const matched = new Set<PreparedToolVideo>();
-	switch (wire) {
-		case "interactions":
-			if (isUnknownArray(payload.input)) {
-				collectInteractionsMatches(payload.input, candidates, byOrdinal, matched);
-			}
-			break;
-		case "generate-content":
-			if (isUnknownArray(payload.contents)) {
-				collectGenerateContentMatches(payload.contents, candidates, byOrdinal, matched);
-			}
-			break;
-		case "converse":
-			if (isUnknownArray(payload.messages)) {
-				collectCallIdMatches(extractConverseToolIds(payload.messages), candidates, matched);
-			}
-			break;
-		case "completions":
-			if (isUnknownArray(payload.messages)) {
-				collectCallIdMatches(
-					payload.messages.flatMap((msg) =>
-						isRecord(msg) && msg.role === "tool" ? [msg.tool_call_id] : [],
-					),
-					candidates,
-					matched,
-				);
-			}
-			break;
-		case "responses":
-			if (isUnknownArray(payload.input)) {
-				collectCallIdMatches(
-					payload.input.flatMap((item) =>
-						isRecord(item) &&
-						(item.type === "function_call_output" || item.type === "custom_tool_call_output")
-							? [item.call_id]
-							: [],
-					),
-					candidates,
-					matched,
-				);
-			}
-			break;
-		case "minimax":
-			if (isUnknownArray(payload.messages)) {
-				collectCallIdMatches(extractMinimaxToolIds(payload.messages), candidates, matched);
-			}
-			break;
 	}
 	return candidates.filter((candidate) => matched.has(candidate));
 };
@@ -798,7 +674,8 @@ export function injectToolResultVideos(
 	if (!isRecord(payload) || "compaction_trigger" in payload || candidates.length === 0) {
 		return undefined;
 	}
-	const activeCandidates = filterCandidatesInPayload(payload, route.wire, candidates);
+	const activeCandidates =
+		route.wire === "interactions" ? filterInteractionsCandidates(payload, candidates) : candidates;
 	if (activeCandidates.length === 0) {
 		return undefined;
 	}

@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 import { InMemoryCredentialStore, type Api, type Model } from "@earendil-works/pi-ai";
+import { getApiProvider } from "@earendil-works/pi-ai/compat";
 import {
 	createAgentSession,
 	createCodemodeExtension,
@@ -111,9 +112,8 @@ const vertex = registerModel({
 	baseUrl: "https://aiplatform.googleapis.com",
 	id: "gemini-2.5-flash",
 });
-const installedNeon = registry.find("google", "gemini-4-neon");
 const neon =
-	installedNeon?.api === "google-interactions"
+	getApiProvider("google-interactions") !== undefined
 		? registerModel({
 				provider: "video-interactions-test",
 				api: "google-interactions",
@@ -513,6 +513,126 @@ for (const fixture of wireFixtures) {
 		},
 	);
 }
+
+await test(
+	"google-interactions multi-turn delta chaining attaches video on Turn 2, skips Turn 3 delta, and re-attaches on 404 full replay",
+	{ skip: neon === undefined },
+	async (t) => {
+		assert.ok(neon);
+		const { session, journal } = await createSession(neon);
+		t.after(() => session.dispose());
+
+		const interactionsToolCall = (id: string, callId: string): Response =>
+			sse([
+				{
+					event_type: "step.start",
+					index: 0,
+					step: {
+						type: "function_call",
+						name: "watch_video",
+						id: callId,
+						arguments: { path: filename },
+					},
+				},
+				{ event_type: "step.stop", index: 0 },
+				{ event_type: "interaction.completed", interaction: { id, status: "requires_action" } },
+			]);
+		const interactionsText = (id: string, text: string): Response =>
+			sse([
+				{ event_type: "step.start", index: 0, step: { type: "model_output" } },
+				{ event_type: "step.delta", index: 0, delta: { type: "text", text } },
+				{ event_type: "step.stop", index: 0 },
+				{ event_type: "interaction.completed", interaction: { id, status: "completed" } },
+			]);
+
+		const replies: Response[] = [
+			interactionsToolCall("i1", "call-video-1"),
+			interactionsText("i2", "I see the clip."),
+			interactionsText("i3", "Follow-up answered without resending video."),
+			Response.json(
+				{ error: { code: 404, message: "Requested entity was not found." } },
+				{ status: 404 },
+			),
+			interactionsText("i4", "Recovered with full video after 404."),
+		];
+		const requests: Wire[] = [];
+		t.mock.method(
+			globalThis,
+			"fetch",
+			captureFetch((request) => {
+				requests.push(request);
+				const reply = replies.shift();
+				assert.ok(reply, `unexpected request #${requests.length}`);
+				return reply;
+			}),
+		);
+
+		// Turn 1 -> Turn 2: model calls watch_video, then receives the video on the chained function_result delta.
+		await session.prompt("Watch the clip.");
+		assert.equal(requests.length, 2);
+		const turn1Body = requests[0]?.body;
+		const turn2Body = requests[1]?.body;
+		assert.ok(turn1Body && turn2Body);
+		assert.equal(turn1Body.previous_interaction_id, undefined);
+		assert.equal(turn2Body.previous_interaction_id, "i1");
+		const turn2Input = jsonList(turn2Body.input, "turn 2 input");
+		assert.equal(turn2Input.length, 1);
+		const turn2Result = requireRecord(turn2Input[0], "turn 2 function_result");
+		assert.equal(turn2Result.type, "function_result");
+		assert.equal(turn2Result.call_id, "call-video-1");
+		assert.equal(turn2Result.name, "watch_video");
+		const turn2Parts = jsonList(turn2Result.result, "turn 2 result");
+		assert.deepEqual(turn2Parts.at(-1), nativeVideo);
+
+		// Turn 3: follow-up user text delta keeps previous_interaction_id: "i2" and never base64-encodes or re-attaches Turn 2's clip.
+		const isToStringTarget = (value: unknown): value is { toString: Buffer["toString"] } =>
+			typeof value === "object" &&
+			value !== null &&
+			"toString" in value &&
+			typeof value.toString === "function";
+		const bufferProto: unknown = Reflect.getPrototypeOf(clip);
+		assert.ok(isToStringTarget(bufferProto));
+		const toStringSpy = t.mock.method(bufferProto, "toString");
+		const clipBase64Encodes = (): number =>
+			toStringSpy.mock.calls.filter(
+				(call) => call.arguments[0] === "base64" && call.result === data,
+			).length;
+		await session.prompt("What happened next?");
+		assert.equal(requests.length, 3);
+		assert.equal(clipBase64Encodes(), 0, "Turn 3 delta must not base64-encode Turn 2's video");
+		const turn3Body = requests[2]?.body;
+		assert.ok(turn3Body);
+		assert.equal(turn3Body.previous_interaction_id, "i2");
+		const turn3Input = jsonList(turn3Body.input, "turn 3 input");
+		assert.equal(turn3Input.length, 1);
+		assert.equal(requireRecord(turn3Input[0], "turn 3 step").type, "user_input");
+		assert.ok(!JSON.stringify(turn3Body).includes(data));
+
+		// Turn 4: server rejects previous_interaction_id: "i3" with 404 -> full-replay fallback re-attaches Turn 2's video.
+		await session.prompt("Describe the first frame again.");
+		assert.equal(requests.length, 5);
+		const turn4Rejected = requests[3]?.body;
+		const turn4Fallback = requests[4]?.body;
+		assert.ok(turn4Rejected && turn4Fallback);
+		assert.equal(turn4Rejected.previous_interaction_id, "i3");
+		assert.ok(!JSON.stringify(turn4Rejected).includes(data));
+		assert.equal(turn4Fallback.previous_interaction_id, undefined);
+		const turn4Input = jsonList(turn4Fallback.input, "turn 4 fallback input");
+		const fallbackWatchResult = turn4Input
+			.map((step) => requireRecord(step, "fallback step"))
+			.find((step) => step.type === "function_result" && step.name === "watch_video");
+		assert.ok(
+			fallbackWatchResult,
+			"full-replay fallback must include Turn 2's watch_video function_result",
+		);
+		assert.deepEqual(jsonList(fallbackWatchResult.result, "fallback result").at(-1), nativeVideo);
+		assert.ok(clipBase64Encodes() >= 1, "full-replay fallback must re-encode Turn 2's video");
+		assert.ok(
+			!JSON.stringify(journal.getEntries()).includes(data),
+			"journal must never store raw video bytes",
+		);
+	},
+);
 
 await test("Bedrock Converse SDK serializes original bytes using its native video block", async (t) => {
 	const model = registry.find("amazon-bedrock", "amazon.nova-lite-v1:0");
