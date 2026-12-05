@@ -100,12 +100,14 @@
     "npm:pi-ask-question",
     "git:github.com/fitchmultz/pi-ctx-info",
     "npm:@fitchmultz/pi-ctx-info",
-    "npm:pi-ctx-info",
+    "npm:pi-ctx-info"
+  ],
+  "retiredPackageSourcesWithBuiltinChangeWorkingDir": [
     "git:github.com/fitchmultz/pi-change-working-dir",
     "npm:pi-change-working-dir",
     "npm:@fitchmultz/pi-change-working-dir"
   ],
-  "retiredPackageSourcesNote": "Standalone packages no longer installed by setup. Remove these sources when applying setup. Folded kit extensions yield to enabled standalone copies during migration.",
+  "retiredPackageSourcesNote": "Remove unconditional retirements when applying setup. Remove the standalone working-directory package only where the host provides the enabled built-in replacement. Folded kit extensions yield to enabled standalone copies during migration.",
   "modelContextWindows": {
     "anthropic/claude-fable-5-2": 400000,
     "cloudflare-ai-gateway/claude-opus-5-5": 400000,

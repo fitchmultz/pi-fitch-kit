@@ -94,9 +94,16 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		reserveWidgetRows(deps.ui, this.widgetKey, () => this.reservedRows);
 
 		this.unsubscribeInput = tui.addInputListener((data) => {
+			if (
+				matchesKey(data, Key.ctrl("o")) &&
+				(this.context.reading || this.overlayHandle?.isFocused() === true)
+			) {
+				this.markInteraction();
+				this.toggleContext();
+				return { consume: true };
+			}
 			if (this.context.reading) {
-				// The overlay has restored editor focus. Let the editor's native
-				// tool-output action through without letting typing steer the session.
+				// Honor a separately bound tool-output action without letting typing steer.
 				if (this.keys.matches(data, "app.tools.expand")) {
 					this.markInteraction();
 					return;
@@ -105,10 +112,6 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 					this.markInteraction();
 					this.toggleContext();
 				}
-				return { consume: true };
-			} else if (matchesKey(data, Key.ctrl("o")) && this.overlayHandle?.isFocused() === true) {
-				this.markInteraction();
-				this.toggleContext();
 				return { consume: true };
 			}
 			return;

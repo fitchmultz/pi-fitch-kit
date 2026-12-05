@@ -505,6 +505,25 @@ function installFooter(pi: ExtensionAPI, ctx: ExtensionContext, snapshot: Footer
 	});
 }
 
+function legacyFooterEnabled(manager: SessionManager): boolean | undefined {
+	const entry = getDeferredEntries(manager).findLast(
+		(candidate) =>
+			candidate.type === "custom" && candidate.customType === "clean-footer-checkpoint",
+	);
+	const data: unknown = entry?.type === "custom" ? entry.data : undefined;
+	if (
+		typeof data === "object" &&
+		data !== null &&
+		"sessionId" in data &&
+		data.sessionId === manager.getSessionId() &&
+		"enabled" in data &&
+		typeof data.enabled === "boolean"
+	) {
+		return data.enabled;
+	}
+	return undefined;
+}
+
 export default function cleanFooter(pi: ExtensionAPI): void {
 	let enabled = true;
 	let snapshot = new FooterSnapshot();
@@ -526,10 +545,12 @@ export default function cleanFooter(pi: ExtensionAPI): void {
 	pi.on("model_select", dirtyUsage);
 	pi.on("agent_settled", () => snapshot.settle());
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", (event, ctx) => {
 		snapshot = new FooterSnapshot();
-		// This is an instance toggle, not a global or branch preference. Reload/new/resume/fork
-		// start enabled, and tree navigation leaves the live choice alone.
+		// Honor old journal state on cold same-ID resume. New toggles remain instance-local.
+		if (event.reason === "startup") {
+			enabled = legacyFooterEnabled(ctx.sessionManager) ?? true;
+		}
 		if (enabled && ctx.mode === "tui") {
 			installFooter(pi, ctx, snapshot);
 		}

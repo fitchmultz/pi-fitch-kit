@@ -12,7 +12,7 @@ The kit runs on official Pi and [Fitch Pi](https://github.com/fitchmultz/pi) thr
 
 The footer bootstraps file-wide name/cache facts once and reconciles appended facts from the persisted journal after the leaf advances or the run settles, including abandoned branches and later `message_end` replacements. Each reconciliation acquires history once and processes only its new suffix; unchanged redraws do no history work. Native usage is a dirty snapshot keyed by session, leaf and model; resizing, themes and status-only redraws do not rescan history. An SDK owner making out-of-band journal edits must emit a lifecycle refresh; there is no public universal mutation signal. The footer refreshes the working directory and Git branch outside the render path. It marks a selected directory unavailable if it can no longer be used. Provider, model, thinking level, and extension statuses remain live.
 
-`/clean-footer` sets the footer for the running Pi instance; it is not a saved preference. Reload, new, resume, and fork start with the compact footer, and `/tree` leaves the current choice alone.
+`/clean-footer` sets the footer for the running Pi instance; new toggles are not saved. A legacy same-session `clean-footer-checkpoint` entry from an earlier kit version can still disable the compact footer on cold resume (`startup`). Reload, new, fork, and in-process resume start with the compact footer, and `/tree` leaves the current choice alone.
 
 ### Session naming
 
@@ -20,7 +20,7 @@ The footer bootstraps file-wide name/cache facts once and reconciles appended fa
 
 ### Setup model check
 
-[`setup-models`](../extensions/setup-models.ts) provides `fitch_setup_models` for `/fitch-setup` to check requested model routes in the running session's registry. It reads the current snapshot without opening credential files, making network calls, or starting another Pi process; a trusted project's models may be present, so the results describe this session rather than proving user-global availability.
+[`setup-models`](../extensions/setup-models.ts) provides `fitch_setup_models` for `/fitch-setup` to check requested model routes in the running session's registry and whether the host ships built-in working-directory support. It reads the current snapshot without opening credential files, making network calls, or starting another Pi process; a trusted project's models may be present, so the model results describe this session rather than proving user-global availability.
 
 ### Calculator
 
@@ -44,7 +44,7 @@ In the picker, search or filter (`Ctrl+U`, `Ctrl+A`, `Ctrl+T`, `Alt+C`), peek (`
 
 ### Questions and grill mode
 
-[`ask-question`](../extensions/ask-question.ts) provides the model-facing `ask_question` tool in the TUI and RPC clients. The first option is the recommendation, and the dialog provides a custom answer field. In the TUI, use Page Up, Page Down, or the mouse wheel to scroll the form. Press Ctrl+O to read the conversation. In that view, the configured tool-output shortcut still works, and Esc returns to the question. After 10 minutes without interaction, the tool reports that the user is away. The timeout does not answer a question, change scope, or grant approval. Codemode scripts cannot open the dialog.
+[`ask-question`](../extensions/ask-question.ts) provides the `ask_question` tool in the TUI and RPC clients. The first option is the recommendation, and the dialog provides a custom answer field. In the TUI, use Page Up, Page Down, or the mouse wheel to scroll the form. Press Ctrl+O to read the conversation. In that view, Ctrl+O or Esc returns to the question, while a separately bound tool-output shortcut still passes through. After 10 minutes without interaction, the tool reports that the user is away. The timeout does not answer a question, change scope, or grant approval. Codemode scripts and other nested callers can invoke `ask_question` (falling back to the headless error path when no interactive UI is available).
 
 Remote answers retain the [standalone protocol limits](https://github.com/fitchmultz/pi-ask-question/blob/d4ffe19e75c9dadaf2210b0ceba50d00daf92313/extensions/lib/types.ts#L49-L57): 16,384 UTF-16 code units per answer and 1,024 accepted requests per prompt. The runtime retains the [latest 1,024 receipts](https://github.com/fitchmultz/pi-ask-question/blob/d4ffe19e75c9dadaf2210b0ceba50d00daf92313/extensions/lib/question-observer.ts#L136-L141) for lookup.
 
@@ -309,16 +309,17 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 
 [`setup-manifest.json`](../setup-manifest.json) is the source of truth for setup.
 
-| Field                      | Meaning                                                                                                                                                                                                        |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `runtime`                  | Supported Pi and Node.js semver ranges for the kit itself                                                                                                                                                      |
-| `kit`                      | The kit's package name and install source                                                                                                                                                                      |
-| `kitResources`             | The extensions, prompts, and theme the package loads, plus the working-agreement template and settings example                                                                                                 |
-| `corePackages`             | The packages in complete core. Each entry has an `id`, an unpinned `source`, and what it `provides`. `externalPrerequisite` names a command-line tool the package needs and links to its install instructions. |
-| `optionalPackages`         | Packages outside complete core. `platform` limits an entry to one operating system.                                                                                                                            |
-| `retiredPackageSources`    | Standalone packages that setup no longer installs                                                                                                                                                              |
-| `modelContextWindows`      | The model routes this setup uses, and the context window chosen for each                                                                                                                                       |
-| `workingAgreementSections` | The managed blocks in the working-agreement template                                                                                                                                                           |
+| Field                                              | Meaning                                                                                                                                                                                                        |
+| -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `runtime`                                          | Supported Pi and Node.js semver ranges for the kit itself                                                                                                                                                      |
+| `kit`                                              | The kit's package name and install source                                                                                                                                                                      |
+| `kitResources`                                     | The extensions, prompts, and theme the package loads, plus the working-agreement template and settings example                                                                                                 |
+| `corePackages`                                     | The packages in complete core. Each entry has an `id`, an unpinned `source`, and what it `provides`. `externalPrerequisite` names a command-line tool the package needs and links to its install instructions. |
+| `optionalPackages`                                 | Packages outside complete core. `platform` limits an entry to one operating system.                                                                                                                            |
+| `retiredPackageSources`                            | Standalone packages that setup no longer installs                                                                                                                                                              |
+| `retiredPackageSourcesWithBuiltinChangeWorkingDir` | Standalone working-directory sources that setup removes only when Pi provides the enabled built-in replacement. Official Pi 1.8.0 still needs the standalone for `/cwd` and `change_dir`.                      |
+| `modelContextWindows`                              | The model routes this setup uses, and the context window chosen for each                                                                                                                                       |
+| `workingAgreementSections`                         | The managed blocks in the working-agreement template                                                                                                                                                           |
 
 ### Settings example
 

@@ -1,6 +1,6 @@
 /** Tool parameter schemas for ask_question. */
 
-import { Type, type Static } from "typebox";
+import { Type, type Static, type TObject } from "typebox";
 import { Check, Convert } from "typebox/value";
 import { isRecord } from "./validate.ts";
 
@@ -74,6 +74,20 @@ function withListField(
 
 const isText = (item: unknown): boolean => typeof item === "string";
 
+/** Match Pi's coercion of null optional object properties before TypeBox converts their values. */
+function omitNullOptionals(input: unknown, schema: TObject): unknown {
+	if (!isRecord(input)) {
+		return input;
+	}
+	const required = new Set(schema.required);
+	return Object.fromEntries(
+		Object.entries(input).filter(
+			([name, value]) =>
+				value !== null || !Object.hasOwn(schema.properties, name) || required.has(name),
+		),
+	);
+}
+
 /**
  * Read a list that the model sent as one JSON string as that list.
  *
@@ -83,14 +97,14 @@ const isText = (item: unknown): boolean => typeof item === "string";
  * right items changes: text for `options`, objects for `questions`. Pi validates the result.
  */
 export function prepareAskQuestionArguments(args: unknown): Static<typeof AskQuestionParams> {
-	const input = withListField(args, "questions", isRecord);
+	const input = withListField(omitNullOptionals(args, AskQuestionParams), "questions", isRecord);
 	let prepared: unknown;
 	if (isRecord(input) && Array.isArray(input.questions) && input.questions.length > 0) {
 		const { question: _question, options: _options, multiSelect: _multiSelect, ...rest } = input;
 		prepared = {
 			...rest,
 			questions: input.questions.map((question: unknown) =>
-				withListField(question, "options", isText),
+				withListField(omitNullOptionals(question, QuestionSchema), "options", isText),
 			),
 		};
 	} else {

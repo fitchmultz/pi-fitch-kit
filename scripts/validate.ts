@@ -121,9 +121,19 @@ for (const resource of resourceFiles) {
 
 // Package sources: unpinned, unique, and never also retired.
 const unpinnedSource = /^(?:npm:(?:@[\w.-]+\/)?[\w.-]+|git:github\.com\/[\w.-]+\/[\w.-]+)$/;
-const retiredPackageSources = jsonStrings(manifest.retiredPackageSources, "retiredPackageSources");
-for (const source of retiredPackageSources) {
-	assert(unpinnedSource.test(source), `retiredPackageSources must list bare sources: ${source}`);
+const retiredPackageSources = new Set<string>();
+for (const key of [
+	"retiredPackageSources",
+	"retiredPackageSourcesWithBuiltinChangeWorkingDir",
+] as const) {
+	for (const source of jsonStrings(manifest[key], key)) {
+		assert(unpinnedSource.test(source), `${key} must list bare sources: ${source}`);
+		assert(
+			!retiredPackageSources.has(source),
+			`retired package source ${source} must be listed once`,
+		);
+		retiredPackageSources.add(source);
+	}
 }
 const seenIds = new Set<string>();
 const seenSources = new Set<string>();
@@ -136,7 +146,7 @@ for (const group of ["corePackages", "optionalPackages"]) {
 			unpinnedSource.test(source),
 			`${group} ${id} must use an unpinned npm or Git source: ${source}`,
 		);
-		assert(!retiredPackageSources.includes(source), `${group} ${id} cannot also be retired`);
+		assert(!retiredPackageSources.has(source), `${group} ${id} cannot also be retired`);
 		assert(!seenIds.has(id), `package id ${id} must be unique`);
 		assert(!seenSources.has(source), `package source ${source} must be listed once`);
 		seenIds.add(id);
