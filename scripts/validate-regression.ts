@@ -6,7 +6,14 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { jsonField, jsonList, jsonNumber, jsonString, requireRecord } from "./test-harness.ts";
+import {
+	jsonField,
+	jsonList,
+	jsonNumber,
+	jsonString,
+	jsonStrings,
+	requireRecord,
+} from "./test-harness.ts";
 
 /** The validator inputs a regression case varies. */
 type ValidatorInput = {
@@ -194,6 +201,25 @@ suite.push(
 		rejects(
 			(input) => withCoreSource(input, "subagents", mcpSource),
 			`package source ${mcpSource} must be listed once`,
+		);
+	}),
+);
+
+suite.push(
+	test("setup only retires working-directory packages on hosts with the built-in replacement", () => {
+		const standaloneCwdSources = [
+			"git:github.com/fitchmultz/pi-change-working-dir",
+			"npm:pi-change-working-dir",
+			"npm:@fitchmultz/pi-change-working-dir",
+		];
+		const unconditional = jsonStrings(
+			base.manifest.retiredPackageSources,
+			"unconditional retirements",
+		);
+		assert.ok(standaloneCwdSources.every((source) => !unconditional.includes(source)));
+		assert.deepEqual(
+			base.manifest.retiredPackageSourcesWithBuiltinChangeWorkingDir,
+			standaloneCwdSources,
 		);
 	}),
 );

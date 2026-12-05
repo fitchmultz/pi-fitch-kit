@@ -19,7 +19,7 @@ Resolve `<Pi agent dir>` once as `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}`.
 
 - Run `node --version`, `pi --version`, and `pi list --no-approve`. Check that the running Node and Pi versions satisfy the manifest's `runtime` semver ranges, including every upper bound and `||` alternative. A version you cannot establish is unverified, not passing.
 - Each package states its own Node and Pi requirements in its README or package metadata; some are stricter than the kit's. Check them for the packages in scope. If a host version falls outside a supported range, report the required upgrade and stop before any write. Setup does not upgrade Node or Pi.
-- Call `fitch_setup_models` with every key of the manifest's `modelContextWindows`. The result describes the running session, which can include routes from a trusted project. If the tool is unavailable, report model availability as unverified. Do not start another Pi process to list models: its startup migrations can change files.
+- Call `fitch_setup_models` with every key of the manifest's `modelContextWindows`. The result describes the running session, which can include routes from a trusted project. It also reports `supportsBuiltinChangeWorkingDir` for the running Pi. If the tool is unavailable, report both as unverified. Do not start another Pi process to list models: its startup migrations can change files.
 - Leave the kit's own package entry as it is, whatever its source, ref, or resource filters. A local path is a development checkout, and filters are the user's choice. Report an entry that is listed twice or pinned to a ref; do not change it.
 - A package already installed from npm or from Git counts as installed. Pi treats the two channels as different packages, so keep the existing channel and never install a second copy.
 
@@ -44,7 +44,7 @@ Skip this section in `verify` mode. Reuse choices already given and ask only for
 Before any install or write, show one preview that lists:
 
 - every `pi install <source> --no-approve` command;
-- every `pi remove <source>` command for a listed source that matches `retiredPackageSources` in any ref or URL form. If setup installs a replacement, install it first. Removal leaves the retired package's saved state in place;
+- every `pi remove <source>` command for a listed source that matches `retiredPackageSources` in any ref or URL form. Include `retiredPackageSourcesWithBuiltinChangeWorkingDir` only if `supportsBuiltinChangeWorkingDir` is `true` and resource filters do not disable `builtin:change-working-dir`. Otherwise leave the standalone installed so `/cwd` and `change_dir` keep working. If setup installs a replacement, install it first. Removal leaves the retired package's saved state in place;
 - for a package with an `externalPrerequisite`, the commands its linked instructions give for that command-line tool;
 - every file that changes, and whether it is created or merged;
 - the selected settings keys and context windows, with any values they replace;
@@ -69,7 +69,7 @@ In `verify` mode, make no changes, installs, downloads, or logins. Check the pac
 In either mode, verification is read-only and happens after the required new process or reload. Report:
 
 - each package in scope: installed or missing, and from which channel;
-- any installed source listed in `retiredPackageSources`;
+- any installed source that qualifies for removal under the preview rules;
 - whether the kit's bundled extensions, prompts, and theme loaded, and any resource filter that hides one;
 - for each installed package, whether the tools or commands its README documents are registered;
 - model route availability, and the context-window overrides compared with the manifest;

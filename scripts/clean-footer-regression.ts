@@ -227,6 +227,10 @@ try {
 	});
 	saved.branch(named);
 	const leaf = saved.appendMessage(assistant(20, 80));
+	saved.appendCustomEntry("clean-footer-checkpoint", {
+		sessionId: saved.getSessionId(),
+		enabled: false,
+	});
 	const initialPath = join(temp, "initial.jsonl");
 	writeFileSync(
 		initialPath,
@@ -361,7 +365,9 @@ try {
 		}
 		return footer;
 	};
-	assert.ok(footer !== undefined, "Native session_start installs the footer");
+	assert.throws(currentFooter, /footer not installed/, "Cold resume honors the legacy checkpoint");
+	await session.prompt("/clean-footer");
+	assert.ok(footer !== undefined, "/clean-footer can enable the footer after a cold resume");
 	const render = (width = 120): string =>
 		currentFooter().render(width).map(stripTerminalSequences).join("\n");
 	session.getContextUsage();

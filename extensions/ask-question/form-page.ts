@@ -177,7 +177,7 @@ export function buildFormPage(view: FormView, width: number): PageBuilder {
 
 /** The single-line hint shown while the user reads the conversation. */
 export function contextHint(theme: Theme, width: number): { line: string; width: number } {
-	const hint = truncateToWidth("esc return to question • scroll conversation", width, "…");
+	const hint = truncateToWidth("ctrl+o / esc return to question • scroll conversation", width, "…");
 	return { line: theme.fg("dim", hint), width: visibleWidth(hint) };
 }
 

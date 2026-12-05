@@ -8,7 +8,6 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, Text, type Component } from "@earendil-works/pi-tui";
-import { resolveExecutionCwd } from "../execution-cwd.ts";
 import { askWithDialogs } from "./ask-dialogs.ts";
 import { askWithKeyboard } from "./ask-keyboard.ts";
 import { formatAnswer, normalize, summarize } from "./normalize.ts";
@@ -147,10 +146,6 @@ function renderAskResult(result: AgentToolResult<unknown>, theme: Theme): Compon
 	return hasMultiSelect ? exactText(text) : new Text(text, 0, 0);
 }
 
-// Official Pi uses model-only exposure; Fitch Pi also enforces caller policy
-// when the delegated runtime reconciles exposure back to direct on a fork.
-const MODEL_ONLY = { exposure: "model-only", callers: ["model"] } as const;
-
 /** Build the registered ask_question tool bound to one observer. */
 export function createAskQuestionTool(
 	pi: ExtensionAPI,
@@ -159,7 +154,6 @@ export function createAskQuestionTool(
 	return defineTool<typeof AskQuestionParams, AskQuestionDetails>({
 		name: "ask_question",
 		label: "Ask Question",
-		...MODEL_ONLY,
 		description: `Ask the user one or more clarifying questions through pi's UI. After ${QUESTION_TIMEOUT_MINUTES} minutes without interaction, returns an AFK reply so you can continue already-authorized work and routine choices without treating silence as an answer to a material question or as approval.`,
 		promptSnippet: "Ask the user clarifying questions through pi's UI",
 		promptGuidelines: [
@@ -189,10 +183,6 @@ export function createAskQuestionTool(
 				};
 			}
 
-			const directory = resolveExecutionCwd(pi, ctx);
-			if (!directory.ok) {
-				throw new Error(directory.error);
-			}
 			observer.identify(ctx);
 			const { timeout, signal: timeoutSignal, dispose } = createQuestionTimeout();
 			const questionSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;

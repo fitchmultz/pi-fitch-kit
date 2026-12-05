@@ -20,7 +20,7 @@ The footer bootstraps file-wide name/cache facts once and reconciles appended fa
 
 ### Setup model check
 
-[`setup-models`](../extensions/setup-models.ts) provides `fitch_setup_models` for `/fitch-setup` to check requested model routes in the running session's registry. It reads the current snapshot without opening credential files, making network calls, or starting another Pi process; a trusted project's models may be present, so the results describe this session rather than proving user-global availability.
+[`setup-models`](../extensions/setup-models.ts) provides `fitch_setup_models` for `/fitch-setup` to check requested model routes in the running session's registry and whether the host ships built-in working-directory support. It reads the current snapshot without opening credential files, making network calls, or starting another Pi process; a trusted project's models may be present, so the model results describe this session rather than proving user-global availability.
 
 ### Calculator
 
@@ -309,16 +309,17 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 
 [`setup-manifest.json`](../setup-manifest.json) is the source of truth for setup.
 
-| Field                      | Meaning                                                                                                                                                                                                        |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `runtime`                  | Supported Pi and Node.js semver ranges for the kit itself                                                                                                                                                      |
-| `kit`                      | The kit's package name and install source                                                                                                                                                                      |
-| `kitResources`             | The extensions, prompts, and theme the package loads, plus the working-agreement template and settings example                                                                                                 |
-| `corePackages`             | The packages in complete core. Each entry has an `id`, an unpinned `source`, and what it `provides`. `externalPrerequisite` names a command-line tool the package needs and links to its install instructions. |
-| `optionalPackages`         | Packages outside complete core. `platform` limits an entry to one operating system.                                                                                                                            |
-| `retiredPackageSources`    | Standalone packages that setup no longer installs                                                                                                                                                              |
-| `modelContextWindows`      | The model routes this setup uses, and the context window chosen for each                                                                                                                                       |
-| `workingAgreementSections` | The managed blocks in the working-agreement template                                                                                                                                                           |
+| Field                                              | Meaning                                                                                                                                                                                                        |
+| -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `runtime`                                          | Supported Pi and Node.js semver ranges for the kit itself                                                                                                                                                      |
+| `kit`                                              | The kit's package name and install source                                                                                                                                                                      |
+| `kitResources`                                     | The extensions, prompts, and theme the package loads, plus the working-agreement template and settings example                                                                                                 |
+| `corePackages`                                     | The packages in complete core. Each entry has an `id`, an unpinned `source`, and what it `provides`. `externalPrerequisite` names a command-line tool the package needs and links to its install instructions. |
+| `optionalPackages`                                 | Packages outside complete core. `platform` limits an entry to one operating system.                                                                                                                            |
+| `retiredPackageSources`                            | Standalone packages that setup no longer installs                                                                                                                                                              |
+| `retiredPackageSourcesWithBuiltinChangeWorkingDir` | Standalone working-directory sources that setup removes only when Pi provides the enabled built-in replacement. Official Pi 1.8.0 still needs the standalone for `/cwd` and `change_dir`.                      |
+| `modelContextWindows`                              | The model routes this setup uses, and the context window chosen for each                                                                                                                                       |
+| `workingAgreementSections`                         | The managed blocks in the working-agreement template                                                                                                                                                           |
 
 ### Settings example
 

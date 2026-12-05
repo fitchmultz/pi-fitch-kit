@@ -331,16 +331,15 @@ async function registerCtx(pi: ExtensionAPI): Promise<void> {
 			}
 			const readSnapshot = () => {
 				const resolved = resolveExecutionCwd(pi, ctx);
-				if (!resolved.ok) {
-					ctx.ui.notify(resolved.error, "error");
-					return;
-				}
-				return takeSnapshot(ctx, pi, codemodePreview, prepared, resolved.cwd);
+				return takeSnapshot(
+					ctx,
+					pi,
+					codemodePreview,
+					prepared,
+					resolved.ok ? resolved.cwd : ctx.cwd,
+				);
 			};
 			const snapshot = readSnapshot();
-			if (!snapshot) {
-				return;
-			}
 			await ctx.ui.custom(
 				(tui: OverlayTui, theme: OverlayTheme, keybindings: OverlayKeybindings, done) =>
 					new CtxOverlay({

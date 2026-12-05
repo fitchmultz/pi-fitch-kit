@@ -335,7 +335,7 @@ await test("copy-message latest aliases copy the active projection rather than t
 	);
 });
 
-await test("stash atomically saves by virtual cwd, defers branch images, and wires TUI mouse", async () => {
+await test("stash atomically saves by virtual cwd, updates its footer, defers branch images, and wires TUI mouse", async (t) => {
 	const temp = mkdtempSync(join(tmpdir(), "pi-kit-stash-"));
 	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const agentDir = join(temp, "agent");
@@ -394,6 +394,7 @@ await test("stash atomically saves by virtual cwd, defers branch images, and wir
 			join(agentDir, "pi-stash", `${hash("sha256", dir, "hex").slice(0, 16)}.json`);
 		let editorText = "draft in project A";
 		const statuses = new Map<string, string | undefined>();
+		const notifications: string[] = [];
 		const branchOptions: unknown[] = [];
 		const baseManager = SessionManager.inMemory(cwdA);
 		const origGetBranch = baseManager.getBranch.bind(baseManager);
@@ -406,6 +407,7 @@ await test("stash atomically saves by virtual cwd, defers branch images, and wir
 		};
 
 		let capturedPicker: Record<string, unknown> | undefined;
+		let disposeWidget: (() => void) | undefined;
 		const makeCtx = () => ({
 			cwd: cwdA,
 			hasUI: true,
@@ -426,8 +428,12 @@ await test("stash atomically saves by virtual cwd, defers branch images, and wir
 				setStatus: (key: string, text: string | undefined) => {
 					statuses.set(key, text);
 				},
-				notify: () => {
-					return;
+				setWidget: (_key: string, factory: (() => { dispose: () => void }) | undefined) => {
+					disposeWidget?.();
+					disposeWidget = factory?.().dispose;
+				},
+				notify: (message: string) => {
+					notifications.push(message);
 				},
 				confirm: async () => true,
 				custom: async (
@@ -506,6 +512,11 @@ await test("stash atomically saves by virtual cwd, defers branch images, and wir
 		]) {
 			await handler({}, makeCtx());
 		}
+		t.after(async () => {
+			for (const handler of drivenHandlers(stashExt).session_shutdown ?? []) {
+				await handler({}, makeCtx());
+			}
+		});
 		assert.deepEqual(branchOptions, [{ images: "defer" }]);
 
 		const stashCmd = commandFor(drivenCommands(stashExt), "stash");
@@ -550,6 +561,13 @@ await test("stash atomically saves by virtual cwd, defers branch images, and wir
 		}
 
 		cwdState.virtualCwd = cwdB;
+		await stashListCmd.handler("", makeCtx());
+		assert.equal(notifications.at(-1), "No stashed drafts");
+		assert.equal(statuses.get("pi-stash"), undefined);
+		cwdState.virtualCwd = cwdA;
+		await delay(1_100);
+		assert.match(statuses.get("pi-stash") ?? "", /1 draft/);
+		cwdState.virtualCwd = cwdB;
 		await stashCmd.handler("first B draft", makeCtx());
 		const previousDrafts = openSync(stashFile(cwdB), "r");
 		try {
@@ -589,6 +607,7 @@ await test("stash atomically saves by virtual cwd, defers branch images, and wir
 			cwd: cwdA,
 			drafts: ["draft in project A"],
 		});
+		assert.match(statuses.get("pi-stash") ?? "", /1 draft/);
 		cwdState.error = "directory owner unavailable";
 		await assert.rejects(stashCmd.handler("do not save", makeCtx()), /directory owner unavailable/);
 		assert.deepEqual(JSON.parse(readFileSync(stashFile(cwdA), "utf8")), {

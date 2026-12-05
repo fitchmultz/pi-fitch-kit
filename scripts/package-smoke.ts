@@ -280,8 +280,14 @@ try {
 			isProjectTrusted: () => true,
 		}),
 	);
+	const supportsBuiltinChangeWorkingDir = requireRecord(
+		modelStatus.details,
+		"fitch_setup_models details",
+	).supportsBuiltinChangeWorkingDir;
+	assert.equal(typeof supportsBuiltinChangeWorkingDir, "boolean");
 	const expectedStatus = {
 		projectTrusted: true,
+		supportsBuiltinChangeWorkingDir,
 		routes: [
 			{ route: "openai/gpt-6-astra", known: true, available: true },
 			{ route: "fireworks/accounts/fireworks/routers/kimi-k3-fast", known: true, available: false },
@@ -404,8 +410,8 @@ try {
 	}
 	const askQuestion = kitTools.find(({ name }) => name === "ask_question");
 	assert.ok(askQuestion);
-	assert.equal(askQuestion.exposure, "model-only");
-	assert.deepEqual("callers" in askQuestion ? askQuestion.callers : undefined, ["model"]);
+	assert.equal(askQuestion.exposure ?? "direct", "direct");
+	assert.equal("callers" in askQuestion ? askQuestion.callers : undefined, undefined);
 	const sessionContext = sessionName.handlers.get("before_agent_start")?.[0];
 	if (!sessionContext) {
 		throw new Error("Session-name startup handler missing");

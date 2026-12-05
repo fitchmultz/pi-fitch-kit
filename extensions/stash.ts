@@ -148,13 +148,13 @@ function saveDrafts(file: string, cwd: string, drafts: readonly string[]): void 
 	}
 }
 
-function updateStatus(ctx: ExtensionContext, drafts: readonly string[]): void {
+function updateStatus(ctx: ExtensionContext, count: number): void {
 	if (!ctx.hasUI) {
 		return;
 	}
 	ctx.ui.setStatus(
 		"pi-stash",
-		drafts.length === 0 ? undefined : ctx.ui.theme.fg("accent", `📦 ${countLabel(drafts.length)}`),
+		count === 0 ? undefined : ctx.ui.theme.fg("accent", `📦 ${countLabel(count)}`),
 	);
 }
 
@@ -166,7 +166,6 @@ function notify(ctx: ExtensionContext, message: string, type: "info" | "warning"
 
 async function updateDrafts(
 	cwd: string,
-	ctx: ExtensionContext,
 	signal: AbortSignal,
 	update: (drafts: string[]) => string[],
 ): Promise<string[]> {
@@ -200,7 +199,6 @@ async function updateDrafts(
 	} finally {
 		await rmdir(lock);
 	}
-	updateStatus(ctx, drafts);
 	return drafts;
 }
 
@@ -211,7 +209,7 @@ async function stashDraft(
 	signal: AbortSignal,
 ): Promise<void> {
 	const outcome = { dropped: false };
-	const drafts = await updateDrafts(cwd, ctx, signal, (current) => {
+	const drafts = await updateDrafts(cwd, signal, (current) => {
 		outcome.dropped = current.length >= MAX_STASHED_DRAFTS;
 		return pushDraft(current, draft);
 	});
@@ -266,7 +264,7 @@ async function restoreDraft(
 			return;
 		}
 	}
-	await updateDrafts(cwd, ctx, interaction.signal, (current) => {
+	await updateDrafts(cwd, interaction.signal, (current) => {
 		if (ctx.mode === "rpc" || isBlankDraft(ctx.ui.getEditorText())) {
 			ctx.ui.setEditorText(draft);
 		} else {
@@ -315,7 +313,7 @@ async function clearStashes(env: StashSessionEnv): Promise<"cleared" | "kept" | 
 	if (!confirmed) {
 		return "kept";
 	}
-	await updateDrafts(cwd, ctx, interaction.signal, () => []);
+	await updateDrafts(cwd, interaction.signal, () => []);
 	notify(ctx, "Cleared stashed drafts", "info");
 	return "cleared";
 }
@@ -353,7 +351,7 @@ async function browseDrafts(
 			await restoreDraft(env, draft, result.index);
 			return;
 		}
-		drafts = await updateDrafts(cwd, ctx, interaction.signal, (current) =>
+		drafts = await updateDrafts(cwd, interaction.signal, (current) =>
 			withoutDraft(current, draft, result.index),
 		);
 		notify(ctx, `Deleted stashed draft: ${previewDraft(draft)}`, "info");
@@ -407,12 +405,11 @@ async function importSessionDrafts(
 	// Releases before 0.3.0 kept the stash in session entries.
 	const legacy = hydrateState(getDeferredBranch(ctx.sessionManager));
 	if (legacy.length === 0) {
-		updateStatus(ctx, loadDrafts(cwd));
 		return;
 	}
 
 	const outcome = { imported: 0, dropped: 0 };
-	await updateDrafts(cwd, ctx, signal, (current) => {
+	await updateDrafts(cwd, signal, (current) => {
 		const added = legacy.filter((draft) => !current.includes(draft));
 		outcome.imported = added.length;
 		outcome.dropped = Math.max(0, current.length + added.length - MAX_STASHED_DRAFTS);
@@ -457,18 +454,37 @@ async function runStashCommand(
 	}
 }
 
-type Enqueue = (operation: (signal: AbortSignal) => Promise<void>) => Promise<void>;
-type EnqueueInteraction = (
-	operation: (interaction: AbortController) => Promise<void>,
-) => Promise<void>;
-
 async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext): Promise<void> {
+	const cwdWatcher = "pi-stash:cwd";
 	let generation = 0;
 	let sessionController = new AbortController();
 	let pendingInteraction: AbortController | undefined;
 	let pendingOperation: Promise<null> = Promise.resolve(null);
+	let statusCwd: string | undefined;
 
-	const enqueue: Enqueue = (operation) => {
+	const refreshStatus = (ctx: ExtensionContext, force = false): void => {
+		if (!ctx.hasUI) {
+			return;
+		}
+		const resolved = resolveExecutionCwd(pi, ctx);
+		const cwd = resolved.ok ? resolved.cwd : undefined;
+		if (!force && cwd === statusCwd) {
+			return;
+		}
+		statusCwd = cwd;
+		let count = 0;
+		try {
+			count = cwd === undefined ? 0 : loadDrafts(cwd).length;
+		} catch {
+			// Commands still report storage errors; status must not display a previous count.
+		}
+		updateStatus(ctx, count);
+	};
+
+	const enqueue = (
+		ctx: ExtensionContext,
+		operation: (signal: AbortSignal) => Promise<void>,
+	): Promise<void> => {
 		const requestedGeneration = generation;
 		const { signal } = sessionController;
 		const run = async (): Promise<void> => {
@@ -481,6 +497,10 @@ async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext)
 				if (!signal.aborted) {
 					throw error;
 				}
+			} finally {
+				if (!signal.aborted) {
+					refreshStatus(ctx, true);
+				}
 			}
 		};
 		const result = pendingOperation.then(run, run);
@@ -490,8 +510,11 @@ async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext)
 		return result;
 	};
 
-	const enqueueInteraction: EnqueueInteraction = (operation) =>
-		enqueue(async () => {
+	const enqueueInteraction = (
+		ctx: ExtensionContext,
+		operation: (interaction: AbortController) => Promise<void>,
+	): Promise<void> =>
+		enqueue(ctx, async () => {
 			const interaction = new AbortController();
 			pendingInteraction = interaction;
 			try {
@@ -517,14 +540,15 @@ async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext)
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		reset();
-		if (ctx.hasUI) {
-			ctx.ui.setStatus("pi-stash", undefined);
+		if (ctx.mode === "tui" && ctx.hasUI) {
+			ctx.ui.setWidget(cwdWatcher, undefined);
 		}
+		updateStatus(ctx, 0);
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
 		reset();
-		updateStatus(ctx, loadDrafts(activeStashCwd(pi, ctx)));
+		refreshStatus(ctx, true);
 	});
 
 	const shortcuts = resolveShortcuts();
@@ -534,7 +558,7 @@ async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext)
 			description: "Stash the current draft and clear the editor",
 			handler: async (ctx) => {
 				const cwd = activeStashCwd(pi, ctx);
-				await enqueue((signal) => stashEditor(cwd, ctx, signal));
+				await enqueue(ctx, (signal) => stashEditor(cwd, ctx, signal));
 			},
 		});
 	}
@@ -544,7 +568,9 @@ async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext)
 			description: "Restore the latest stashed draft, or pick from multiple drafts",
 			handler: async (ctx) => {
 				const cwd = activeStashCwd(pi, ctx);
-				await enqueueInteraction((interaction) => restoreLatestOrPick({ cwd, ctx, interaction }));
+				await enqueueInteraction(ctx, (interaction) =>
+					restoreLatestOrPick({ cwd, ctx, interaction }),
+				);
 			},
 		});
 	}
@@ -553,21 +579,39 @@ async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext)
 		description: "Stash the current editor draft, or stash the provided text",
 		handler: async (args, ctx) => {
 			const cwd = activeStashCwd(pi, ctx);
-			await enqueue((signal) => runStashCommand(cwd, args, ctx, signal));
+			await enqueue(ctx, (signal) => runStashCommand(cwd, args, ctx, signal));
 		},
 	});
 
 	pi.registerCommand("stash-list", {
 		description: "Browse stashed drafts, restore one, delete one, or clear all",
 		handler: async (_args, ctx) => {
+			refreshStatus(ctx, true);
 			const cwd = activeStashCwd(pi, ctx);
-			await enqueueInteraction((interaction) => manageDrafts({ cwd, ctx, interaction }, "list"));
+			await enqueueInteraction(ctx, (interaction) =>
+				manageDrafts({ cwd, ctx, interaction }, "list"),
+			);
 		},
 	});
 
 	const start = async (ctx: ExtensionContext): Promise<void> => {
 		reset();
-		await enqueue((signal) => importSessionDrafts(pi, ctx, signal));
+		if (ctx.mode === "tui" && ctx.hasUI) {
+			// Neither cwd implementation broadcasts changes. Let the TUI own the watcher's lifetime.
+			ctx.ui.setWidget(
+				cwdWatcher,
+				() => {
+					const timer = setInterval(() => refreshStatus(ctx), 1_000).unref();
+					return {
+						render: () => [],
+						invalidate: () => undefined,
+						dispose: () => clearInterval(timer),
+					};
+				},
+				{ placement: "belowEditor" },
+			);
+		}
+		await enqueue(ctx, (signal) => importSessionDrafts(pi, ctx, signal));
 	};
 	pi.on("session_start", (_event, ctx) => start(ctx));
 	await start(initialContext);

@@ -66,7 +66,11 @@ function posthorseFixture(pi: ExtensionAPI): void {
 	});
 }
 
-async function makeSession(journal: SessionManager, extensions: string[]) {
+async function makeSession(
+	journal: SessionManager,
+	extensions: string[],
+	fixtures: ((pi: ExtensionAPI) => void)[] = [],
+) {
 	const settingsManager = SettingsManager.inMemory({
 		defaultTools: ["read", "codemode", "ask_question"],
 	});
@@ -86,6 +90,7 @@ async function makeSession(journal: SessionManager, extensions: string[]) {
 		extensionFactories: [
 			{ name: "codemode", builtin: true, factory: createCodemodeExtension() },
 			posthorseFixture,
+			...fixtures,
 		],
 	});
 	await loader.reload();
@@ -156,6 +161,44 @@ function runPrint(agentDir: string, args: string[], command: string) {
 		},
 	);
 }
+
+await test("setup reports working-directory support only when the host ships it", async () => {
+	const agentDir = join(cwd, "setup-cwd-probe");
+	mkdirSync(agentDir);
+	const probe = join(agentDir, "probe.ts");
+	writeFileSync(
+		probe,
+		`export default function (pi) {
+			pi.registerCommand("probe-cwd", { handler: async () => {
+				const builtin = pi.getAllTools().some(({ name, sourceInfo }) =>
+					name === "change_dir" && sourceInfo.path === "builtin:change-working-dir");
+				process.stderr.write(String(builtin));
+			} });
+		}\n`,
+	);
+	const { status, stderr } = runPrint(agentDir, ["-e", probe], "/probe-cwd");
+	assert.equal(status, 0, stderr);
+	assert.match(stderr.trim(), /^(true|false)$/);
+	const { session } = await makeSession(SessionManager.inMemory(cwd), ["setup-models"]);
+	try {
+		const runner = session.extensionRunner;
+		const tool = runner.getToolDefinition("fitch_setup_models");
+		assert.ok(tool);
+		const result = await tool.execute(
+			"setup-cwd-support",
+			{ routes: [] },
+			undefined,
+			undefined,
+			toolContextFrom({ ...runner.createCommandContext() }),
+		);
+		assert.equal(
+			requireRecord(result.details, "setup result").supportsBuiltinChangeWorkingDir,
+			stderr.trim() === "true",
+		);
+	} finally {
+		session.dispose();
+	}
+});
 
 await test("emphasis honors explicit CLI loads rather than suppressed disk packages", async (t) => {
 	const agentDir = join(cwd, "emphasis-cli");
@@ -323,6 +366,84 @@ await test("ask_question prepares the question list without validating ignored s
 	}
 });
 
+function removedCwd(pi: ExtensionAPI): void {
+	pi.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
+		Reflect.set(requireRecord(request, "cwd request"), "result", {
+			error: "Working directory unavailable",
+		});
+	});
+}
+
+await test("ask_question treats null optional arguments as omitted", async () => {
+	const { session } = await makeSession(SessionManager.inMemory(cwd), ["ask-question"]);
+	try {
+		await session.bindExtensions({ onError: ({ error }) => assert.fail(error) });
+		const tool = session.extensionRunner.getToolDefinition("ask_question");
+		assert.ok(tool?.prepareArguments);
+		assert.deepEqual(await tool.prepareArguments({ question: "Which venue?", options: null }), {
+			question: "Which venue?",
+		});
+		assert.deepEqual(
+			await tool.prepareArguments({
+				question: "Which venue?",
+				questions: null,
+				options: ["A", "B"],
+			}),
+			{ question: "Which venue?", options: ["A", "B"] },
+		);
+		assert.deepEqual(
+			await tool.prepareArguments({
+				question: null,
+				questions: [{ question: "Which venue?", id: null, multiSelect: null, options: null }],
+			}),
+			{ questions: [{ question: "Which venue?" }] },
+		);
+	} finally {
+		session.dispose();
+	}
+});
+
+await test("ask_question opens without the selected cwd and generates an ID when given null", async () => {
+	const { session } = await makeSession(
+		SessionManager.inMemory(cwd),
+		["ask-question"],
+		[removedCwd],
+	);
+	try {
+		await session.bindExtensions({ onError: ({ error }) => assert.fail(error) });
+		const runner = session.extensionRunner;
+		const tool = runner.getToolDefinition("ask_question");
+		assert.ok(tool?.prepareArguments);
+		const context = runner.createCommandContext();
+		const result = await tool.execute(
+			"optional-arguments",
+			await tool.prepareArguments({
+				questions: [{ question: "Which venue?", id: null, options: null }],
+			}),
+			undefined,
+			undefined,
+			toolContextFrom({
+				...context,
+				hasUI: true,
+				mode: "rpc",
+				ui: {
+					...context.ui,
+					select: async (_title: string, menu: string[]) => {
+						assert.equal(menu.length, 1, "Only the free-text choice is shown");
+						return menu[0];
+					},
+					input: async () => "Cinema",
+				},
+			}),
+		);
+		assert.deepEqual(requireRecord(result.details, "ask_question result").answers, [
+			{ id: "question_1", question: "Which venue?", answer: "Cinema", wasCustom: true },
+		]);
+	} finally {
+		session.dispose();
+	}
+});
+
 async function readOverlay(loader: DefaultResourceLoader, session: AgentSession): Promise<string> {
 	const extension = loader.getExtensions().extensions.find(({ commands }) => commands.has("ctx"));
 	assert.ok(extension);
@@ -415,9 +536,26 @@ await test("/ctx counts cold Codemode loadout descriptions and captures later pr
 	}
 });
 
-async function headless(
-	fork: boolean,
-): Promise<{ style: string | undefined; available: boolean; error: boolean }> {
+await test("/ctx opens when the selected execution directory was removed", async () => {
+	const { session, loader } = await makeSession(
+		SessionManager.inMemory(cwd),
+		["ctx-info"],
+		[removedCwd],
+	);
+	try {
+		await session.bindExtensions({ onError: ({ error }) => assert.fail(error) });
+		assert.match(await readOverlay(loader, session), /\bread\s+\d+/);
+	} finally {
+		session.dispose();
+	}
+});
+
+async function headless(fork: boolean): Promise<{
+	style: string | undefined;
+	available: boolean;
+	nestedAvailable: boolean;
+	error: boolean;
+}> {
 	const journal = SessionManager.inMemory(cwd);
 	const inherited = "The parent had this exact reply style.\nDo not rewrite it.";
 	if (fork) {
@@ -457,6 +595,7 @@ async function headless(
 		return {
 			style,
 			available: session.getActiveToolNames().includes("ask_question"),
+			nestedAvailable: session.getCallableToolNames().includes("ask_question"),
 			error: result.isError === true,
 		};
 	} finally {
@@ -468,9 +607,15 @@ await test("forked headless children retain parent reply style and a callable er
 	const previous = process.env.PI_INTERCOM_PARENT_SESSION_ID;
 	process.env.PI_INTERCOM_PARENT_SESSION_ID = "parent";
 	try {
-		assert.deepEqual(await headless(false), { style: undefined, available: true, error: true });
+		assert.deepEqual(await headless(false), {
+			style: undefined,
+			available: true,
+			nestedAvailable: true,
+			error: true,
+		});
 		const fork = await headless(true);
 		assert.equal(fork.available, true);
+		assert.equal(fork.nestedAvailable, true);
 		assert.equal(fork.error, true);
 	} finally {
 		if (previous === undefined) {
@@ -547,7 +692,7 @@ async function stopInteractive(mode: { stop: () => void | Promise<void> }): Prom
 }
 
 await test(
-	"question form handles fullscreen paging and wheel, and keeps reading while Ctrl+O expands tools",
+	"question form handles fullscreen paging and wheel and leaves conversation reading with Ctrl+O or Esc",
 	{ timeout: 8_000 },
 	async () => {
 		const settingsManager = SettingsManager.inMemory({
@@ -613,16 +758,20 @@ await test(
 			assert.match(device.output(), /Decision line \d+/);
 			device.send("\x0f");
 			await delay(35);
-			assert.match(device.output(), /esc return to question/);
-			assert.match(device.output(), /10 more lines/);
+			assert.match(device.output(), /return to question/);
+			device.send("\x1b[5~");
+			device.send("\x1b[5~");
+			await delay(35);
+			assert.match(device.output(), /Command output line \d+\b/);
 			device.clear();
 			device.send("\x0f");
 			await delay(35);
-			assert.doesNotMatch(device.output(), /ctrl\+o read context/);
-			device.send("\x1b[5~");
-			device.send("\x1b[5~");
+			assert.match(device.output(), /ctrl\+o read context/);
+			device.clear();
+			device.send("\x0f");
 			await delay(35);
-			assert.match(device.output(), /Command output line 1\b/);
+			assert.match(device.output(), /return to question/);
+			device.clear();
 			device.send("\x1b");
 			await delay(35);
 			assert.match(device.output(), /ctrl\+o read context/);
