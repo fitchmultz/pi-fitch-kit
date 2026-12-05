@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
 	DefaultPackageManager,
 	getAgentDir,
@@ -9,7 +9,6 @@ import {
 	type ExtensionContext,
 	type SourceInfo,
 } from "@earendil-works/pi-coding-agent";
-import { resolveAgainstDir } from "./execution-cwd.ts";
 
 function readPackageName(packageRoot: string): string | undefined {
 	try {
@@ -62,28 +61,45 @@ export async function hasStandaloneEmphasis(
 	ctx: ExtensionContext,
 ): Promise<boolean> {
 	const { extensions: explicitSources = [], noExtensions } = parseArgs(process.argv.slice(2));
-	if (
-		explicitSources.some((source) => {
+	const agentDir = getAgentDir();
+	const settingsManager = SettingsManager.inMemory(pi.getSettings(), {
+		projectTrusted: ctx.isProjectTrusted(),
+	});
+
+	if (explicitSources.length > 0) {
+		const explicitManager = new DefaultPackageManager({
+			cwd: process.cwd(),
+			agentDir,
+			settingsManager,
+			commandOutput: "capture",
+		});
+		// Pi already loaded explicit sources. Inspect its cache without installing or refreshing.
+		const previousOffline = process.env.PI_OFFLINE;
+		process.env.PI_OFFLINE = "1";
+		try {
+			const { extensions } = await explicitManager.resolveExtensionSources(explicitSources, {
+				temporary: true,
+			});
 			if (
-				/^npm:(?:@fitchmultz\/)?pi-emphasis(?:@[^/]+)?$/.test(source) ||
-				/^(?:git:|https:\/\/)github\.com\/fitchmultz\/pi-emphasis(?:\.git)?(?:@.+)?$/.test(source)
+				extensions.some(({ enabled, metadata }) => {
+					const root = metadata.packageRoot ?? metadata.baseDir;
+					return enabled && root !== undefined && isEmphasisPackage(root);
+				})
 			) {
 				return true;
 			}
-			const path = resolveAgainstDir(process.cwd(), source);
-			return isEmphasisPackage(path) || (existsSync(path) && isEmphasisPackage(dirname(path)));
-		})
-	) {
-		return true;
+		} finally {
+			if (previousOffline === undefined) {
+				delete process.env.PI_OFFLINE;
+			} else {
+				process.env.PI_OFFLINE = previousOffline;
+			}
+		}
 	}
 	if (noExtensions === true) {
 		return false;
 	}
 
-	const agentDir = getAgentDir();
-	const settingsManager = SettingsManager.inMemory(pi.getSettings(), {
-		projectTrusted: ctx.isProjectTrusted(),
-	});
 	const manager = new DefaultPackageManager({
 		cwd: ctx.cwd,
 		agentDir,
