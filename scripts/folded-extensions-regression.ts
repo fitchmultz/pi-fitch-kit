@@ -906,17 +906,20 @@ await test(
 
 			// Reloading keeps emphasis styling on the rebuilt transcript.
 			device.clear();
-			await runtime.session.reload({
-				beforeSessionStart: () => {
-					mode.renderInitialMessages();
-				},
-			});
+			await runtime.session.extensionRunner.createCommandContext().reload();
 			await delay(50);
 			const reloaded = device.output();
+			assert.match(reloaded, /Reloaded keybindings/);
+			assert.match(reloaded, /All checks passed\./);
 			assert.doesNotMatch(
 				reloaded,
 				/\[\[Done\]\]/,
 				"reloaded assistant message should render [[Done]] as a styled pill",
+			);
+			assert.match(
+				reloaded,
+				/\uf00c\s+Done/,
+				"reloaded assistant message should include the Done pill icon",
 			);
 		} finally {
 			await stopInteractive(mode);
