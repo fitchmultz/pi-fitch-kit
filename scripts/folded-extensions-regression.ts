@@ -664,16 +664,22 @@ await test("forked headless children retain parent reply style and a callable er
 // Native Pi owns dispatch, focus, and mouse hit testing; only terminal I/O is in memory.
 function memoryTerminal() {
 	let input: ((data: string) => void) | undefined;
+	let resize: (() => void) | undefined;
+	let columns = 80;
 	let output = "";
 	const terminal: Terminal = {
-		columns: 80,
+		get columns() {
+			return columns;
+		},
 		rows: 24,
 		kittyProtocolActive: false,
-		start(onInput) {
+		start(onInput, onResize) {
 			input = onInput;
+			resize = onResize;
 		},
 		stop() {
 			input = undefined;
+			resize = undefined;
 		},
 		async drainInput() {
 			return;
@@ -714,6 +720,11 @@ function memoryTerminal() {
 		send(data: string) {
 			assert.ok(input, "Pi started terminal input");
 			input(data);
+		},
+		resize(nextColumns: number) {
+			assert.ok(resize, "Pi started terminal resize");
+			columns = nextColumns;
+			resize();
 		},
 		output: () => stripTerminalSequences(output),
 		clear() {
@@ -908,8 +919,13 @@ await test(
 			device.clear();
 			await runtime.session.extensionRunner.createCommandContext().reload();
 			await delay(50);
+			assert.match(device.output(), /Reloaded keybindings/);
+			// Clear pre-reload frames captured while handleReloadCommand showed its reload box,
+			// then force a clean post-reload full-frame repaint via terminal resize.
+			device.clear();
+			device.resize(81);
+			await delay(50);
 			const reloaded = device.output();
-			assert.match(reloaded, /Reloaded keybindings/);
 			assert.match(reloaded, /All checks passed\./);
 			assert.doesNotMatch(
 				reloaded,
