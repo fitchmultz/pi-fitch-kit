@@ -17,6 +17,12 @@ import { decorate } from "./emphasis/markdown.ts";
 import { renderDecorator, type RenderDecorator } from "./emphasis/render.ts";
 import { createPalette, replyGuidance, type ThemeLike } from "./emphasis/style.ts";
 
+const NOOP_DECORATOR: RenderDecorator = {
+	headingPrefix: () => undefined,
+	strongPrefix: () => undefined,
+	text: () => undefined,
+};
+
 function inheritedReplyStyle(ctx: ExtensionContext): string | undefined {
 	if (ctx.sessionManager.getHeader()?.parentSession === undefined) {
 		return undefined;
@@ -42,12 +48,14 @@ function replyStyle(ctx: ExtensionContext, current: string | undefined): string 
 export default function emphasis(pi: ExtensionAPI): void {
 	let currentTheme: (() => ThemeLike) | undefined;
 	let legacy = false;
+	registerRenderer(
+		pi,
+		() => currentTheme?.(),
+		() => legacy,
+	);
 	const start = pi.on("session_start", async (_event, ctx) => {
 		start();
 		legacy = await hasStandaloneEmphasis(pi, ctx);
-		if (!legacy) {
-			registerRenderer(pi, () => currentTheme?.());
-		}
 	});
 	pi.on("session_start", (_event, ctx) => {
 		currentTheme = ctx.mode === "tui" ? () => ctx.ui.theme : undefined;
@@ -78,7 +86,11 @@ export default function emphasis(pi: ExtensionAPI): void {
 	});
 }
 
-function registerRenderer(pi: ExtensionAPI, getTheme: () => ThemeLike | undefined): void {
+function registerRenderer(
+	pi: ExtensionAPI,
+	getTheme: () => ThemeLike | undefined,
+	isLegacy: () => boolean,
+): void {
 	const portablePi: ExtensionAPI & {
 		registerMarkdownRenderDecorator?: (create: (theme: Theme) => RenderDecorator) => void;
 	} = pi;
@@ -87,13 +99,13 @@ function registerRenderer(pi: ExtensionAPI, getTheme: () => ThemeLike | undefine
 		configuredColor === undefined || configuredColor.length === 0 ? "mdLink" : configuredColor;
 	if (typeof portablePi.registerMarkdownRenderDecorator === "function") {
 		portablePi.registerMarkdownRenderDecorator((theme) =>
-			renderDecorator(createPalette(theme, boldColor)),
+			isLegacy() ? NOOP_DECORATOR : renderDecorator(createPalette(theme, boldColor)),
 		);
 	} else {
 		pi.registerMarkdownTransformer(
 			(markdown, context) => {
 				const currentTheme = getTheme();
-				if (currentTheme === undefined || context.messageType !== "assistant") {
+				if (isLegacy() || currentTheme === undefined || context.messageType !== "assistant") {
 					return markdown;
 				}
 				// Official Pi's theme is a stable proxy. The current color values can change without a new object.

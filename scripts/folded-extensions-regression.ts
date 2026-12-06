@@ -17,6 +17,7 @@ import {
 	DefaultResourceLoader,
 	type AgentSession,
 	type ExtensionAPI,
+	initTheme,
 	InteractiveMode,
 	SessionManager,
 	SettingsManager,
@@ -279,12 +280,46 @@ await test("emphasis yields to an in-memory standalone package in either load or
 						({ path }) => path === join(kit, "extensions/emphasis.ts"),
 					);
 					assert.ok(bundled);
-					const hasBundledRenderer =
-						bundled.markdownTransformer !== undefined || "markdownRenderDecorator" in bundled;
-					assert.equal(hasBundledRenderer, packages.length === 1);
 					const runner = session.extensionRunner;
+					initTheme("dark", false);
 					runner.setUIContext(runner.createContext().ui, "tui");
 					await runner.emit({ type: "session_start", reason: "startup" });
+					const sample = "All **checks** passed.\n\n[[Done]]";
+					if (bundled.markdownTransformer !== undefined) {
+						const rendered = bundled.markdownTransformer.transformer(sample, {
+							messageType: "assistant",
+							isStreaming: false,
+							availableWidth: 80,
+						});
+						assert.equal(rendered !== sample, packages.length === 1);
+					} else if ("markdownRenderDecorator" in bundled) {
+						const createDecorator: unknown = Reflect.get(bundled, "markdownRenderDecorator");
+						if (typeof createDecorator !== "function") {
+							assert.fail("markdownRenderDecorator is not a function");
+						}
+						const decorator: unknown = Reflect.apply(createDecorator, undefined, [
+							runner.createContext().ui.theme,
+						]);
+						const textHook = requireRecord(decorator, "render decorator").text;
+						if (typeof textHook !== "function") {
+							assert.fail("render decorator missing text hook");
+						}
+						const decorated: unknown = Reflect.apply(textHook, decorator, [
+							{
+								kind: "text",
+								text: "[[Done]]",
+								linked: false,
+								linePrefix: "",
+								headingLevel: 0,
+								inStrong: false,
+								inItalic: false,
+								inQuote: false,
+							},
+						]);
+						assert.equal(decorated !== undefined, packages.length === 1);
+					} else {
+						assert.fail("emphasis extension did not register a Markdown renderer");
+					}
 					const { systemPromptOptions } = await runner.emitBeforeAgentStart(
 						{ ...prompt, images: [] },
 						runner.createCommandContext().getSystemPromptOptions(),
@@ -779,6 +814,110 @@ await test(
 			const result = await answer;
 			assert.equal(result.isError, undefined);
 			assert.match(JSON.stringify(result.content), /Accept/);
+		} finally {
+			await stopInteractive(mode);
+			await runtime.dispose();
+		}
+	},
+);
+
+await test(
+	"emphasis styles restored assistant messages across /resume (switchSession) and /reload",
+	{ timeout: 8_000 },
+	async () => {
+		const settingsManager = SettingsManager.inMemory({
+			tuiMode: "regular",
+			theme: "dark",
+			quietStartup: true,
+		});
+		const saved = SessionManager.create(cwd, cwd);
+		saved.appendMessage({
+			role: "user",
+			content: "Status?",
+			timestamp: 1,
+		});
+		saved.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "All **checks** passed.\n\n[[Done]]" }],
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-6-astra",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 2,
+		});
+		const savedPath = saved.getSessionFile();
+		assert.ok(savedPath !== undefined && savedPath.length > 0);
+
+		const runtime = await createAgentSessionRuntime(
+			async ({ cwd: sessionCwd, sessionManager }) => {
+				const services = await createAgentSessionServices({
+					cwd: sessionCwd,
+					agentDir: cwd,
+					settingsManager,
+					resourceLoaderOptions: {
+						noExtensions: true,
+						noSkills: true,
+						noContextFiles: true,
+						additionalExtensionPaths: [join(process.cwd(), "extensions/emphasis.ts")],
+					},
+				});
+				return {
+					...(await createAgentSessionFromServices({
+						services,
+						sessionManager,
+					})),
+					services,
+					diagnostics: services.diagnostics,
+				};
+			},
+			{ cwd, agentDir: cwd, sessionManager: SessionManager.inMemory(cwd) },
+		);
+		const device = memoryTerminal();
+		const mode = new InteractiveMode(runtime, {
+			terminal: device.terminal,
+			initialThemeSetting: "dark",
+		});
+		try {
+			await mode.init();
+			device.clear();
+			const switched = await runtime.switchSession(savedPath);
+			assert.equal(switched.cancelled, false);
+			await delay(50);
+			const resumed = device.output();
+			assert.match(resumed, /All checks passed\./);
+			assert.doesNotMatch(
+				resumed,
+				/\[\[Done\]\]/,
+				"resumed assistant message should render [[Done]] as a styled pill",
+			);
+			assert.match(
+				resumed,
+				/\uf00c\s+Done/,
+				"resumed assistant message should include the Done pill icon",
+			);
+
+			// Reloading keeps emphasis styling on the rebuilt transcript.
+			device.clear();
+			await runtime.session.reload({
+				beforeSessionStart: () => {
+					mode.renderInitialMessages();
+				},
+			});
+			await delay(50);
+			const reloaded = device.output();
+			assert.doesNotMatch(
+				reloaded,
+				/\[\[Done\]\]/,
+				"reloaded assistant message should render [[Done]] as a styled pill",
+			);
 		} finally {
 			await stopInteractive(mode);
 			await runtime.dispose();
