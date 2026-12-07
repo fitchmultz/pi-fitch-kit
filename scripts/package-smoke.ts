@@ -197,7 +197,14 @@ try {
 		}
 	}
 	const promptNames = prompts.prompts.map(({ name }) => name).sort();
-	const expectedPrompts = ["fitch-setup", "github-open-issues-prs"];
+	const expectedPrompts = [
+		"agent-readiness",
+		"agent-text-ablation",
+		"bug-history-property-tests",
+		"fitch-setup",
+		"github-open-issues-prs",
+		"implicit-invariants",
+	];
 	if (JSON.stringify(promptNames) !== JSON.stringify(expectedPrompts)) {
 		throw new Error(
 			`Expected ${JSON.stringify(expectedPrompts)}, got ${JSON.stringify(promptNames)}`,

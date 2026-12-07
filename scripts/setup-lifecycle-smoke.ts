@@ -164,7 +164,14 @@ try {
 			.getPrompts()
 			.prompts.map(({ name }) => name)
 			.sort(),
-		["fitch-setup", "github-open-issues-prs"],
+		[
+			"agent-readiness",
+			"agent-text-ablation",
+			"bug-history-property-tests",
+			"fitch-setup",
+			"github-open-issues-prs",
+			"implicit-invariants",
+		],
 	);
 	const extensions = loader.getExtensions();
 	assert.deepEqual(extensions.errors, []);
