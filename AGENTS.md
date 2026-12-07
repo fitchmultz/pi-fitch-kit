@@ -21,6 +21,6 @@
 
 ## Verification
 
-- Default local gate: `npm run check:compat` (runs `npm run check` — `typecheck`, `declarations`, `oxlint`, `oxfmt`, and all regression/boundary/validator tests — plus `npm run smoke`). `scripts/validate.ts` checks structural data agreement, never prose wording.
+- Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (local adoption and active `QX-*` exception records: [`docs/engineering-records.md`](docs/engineering-records.md)). Default local gate: `npm run check:compat` (runs `npm run check` — `typecheck`, `declarations`, `oxlint`, `oxfmt`, and all regression/boundary/validator tests — plus `npm run smoke`). `scripts/validate.ts` checks structural data agreement, never prose wording.
 - Start a fresh Pi process before live runtime verification after changing extension code or dependencies (`/reload` only refreshes settings and non-code resources).
 - Offline HTTP fixtures own writer transport/isolation; `npm run check:ambitious:live` (see [`docs/development.md`](docs/development.md)) is opt-in real-model quality verification.
