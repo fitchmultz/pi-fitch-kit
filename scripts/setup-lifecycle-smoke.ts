@@ -7,7 +7,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { jsonField, jsonList, jsonString, jsonStrings, requireRecord } from "./test-harness.ts";
+import {
+	discoveredPromptNames,
+	jsonField,
+	jsonList,
+	jsonString,
+	jsonStrings,
+	requireRecord,
+} from "./test-harness.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const manifest: Record<string, unknown> = requireRecord(
@@ -164,14 +171,7 @@ try {
 			.getPrompts()
 			.prompts.map(({ name }) => name)
 			.sort(),
-		[
-			"agent-readiness",
-			"agent-text-ablation",
-			"bug-history-property-tests",
-			"fitch-setup",
-			"github-open-issues-prs",
-			"implicit-invariants",
-		],
+		discoveredPromptNames(root),
 	);
 	const extensions = loader.getExtensions();
 	assert.deepEqual(extensions.errors, []);

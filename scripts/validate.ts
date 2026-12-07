@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Structural checks: the manifest, package metadata, lockfile, settings example, and
 // working-agreement template must agree with each other. Prose is reviewed, not asserted.
-import { lstatSync, readFileSync } from "node:fs";
+import { globSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -126,13 +126,36 @@ const resourceFiles: string[] = [
 	jsonString(kitResources.workingAgreementTemplate, "kitResources.workingAgreementTemplate"),
 	jsonString(kitResources.settingsExample, "kitResources.settingsExample"),
 ];
-for (const kind of ["extensions", "prompts", "themes"]) {
+const hasGlobMeta = (entry: string): boolean => /[*?[\]{}]/.test(entry);
+const expandPromptEntries = (entries: string[]): string[] => {
+	const expanded = new Set<string>();
+	for (const entry of entries) {
+		if (!hasGlobMeta(entry)) {
+			expanded.add(entry);
+			continue;
+		}
+		const matches = globSync(entry, { cwd: root }).sort();
+		assert(matches.length > 0, `manifest prompt glob matched no files: ${entry}`);
+		for (const match of matches) {
+			expanded.add(match);
+		}
+	}
+	return [...expanded].sort();
+};
+
+let promptFiles: string[] = [];
+for (const kind of ["extensions", "prompts", "themes"] as const) {
 	const paths = jsonStrings(kitResources[kind], `kitResources.${kind}`);
 	assert(
 		JSON.stringify(piField[kind]) === JSON.stringify(paths.map((path) => `./${path}`)),
 		`package.json pi.${kind} must match manifest kitResources.${kind}`,
 	);
-	resourceFiles.push(...paths);
+	if (kind === "prompts") {
+		promptFiles = expandPromptEntries(paths);
+		resourceFiles.push(...promptFiles);
+	} else {
+		resourceFiles.push(...paths);
+	}
 }
 for (const resource of resourceFiles) {
 	assert(
@@ -140,7 +163,8 @@ for (const resource of resourceFiles) {
 		`manifest resource missing: ${resource}`,
 	);
 }
-for (const promptPath of jsonStrings(kitResources.prompts, "kitResources.prompts")) {
+assert(promptFiles.length > 0, "manifest must resolve at least one prompt file");
+for (const promptPath of promptFiles) {
 	checkPromptFrontmatter(promptPath);
 }
 

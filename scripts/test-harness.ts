@@ -1,3 +1,5 @@
+import { globSync } from "node:fs";
+import { basename } from "node:path";
 import type {
 	Extension,
 	ExtensionToolContext,
@@ -115,6 +117,21 @@ export const handlerFor = (
 		throw new Error(`missing handler registration: ${name}`);
 	}
 	return handler;
+};
+
+/** Sorted prompt template names discovered under prompts/. */
+export const discoveredPromptNames = (root: string): string[] => {
+	const names = globSync("prompts/**/*.md", { cwd: root })
+		.filter((relPath) => relPath.split("/").every((segment) => !segment.startsWith(".")))
+		.map((relPath) => basename(relPath, ".md"))
+		.sort();
+	if (names.length === 0) {
+		throw new Error("expected at least one prompt markdown file under prompts/");
+	}
+	if (new Set(names).size !== names.length) {
+		throw new Error(`duplicate prompt template names under prompts/: ${names.join(", ")}`);
+	}
+	return names;
 };
 
 /** The command registered under one name, failing loudly when absent. */
