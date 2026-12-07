@@ -267,6 +267,39 @@ suite.push(
 );
 
 suite.push(
+	test("prompt globs that match no files are rejected", () => {
+		const packageFile = join(fixture, "package.json");
+		const originalPackage = readFileSync(packageFile, "utf8");
+		try {
+			const pkg = requireRecord(JSON.parse(originalPackage), "package.json");
+			const pi = jsonField(pkg, "pi", "package.json pi");
+			writeFileSync(
+				packageFile,
+				JSON.stringify({
+					...pkg,
+					pi: { ...pi, prompts: ["./prompts/*.md", "./prompts/missing/*.md"] },
+				}),
+			);
+			rejects(
+				(input) => ({
+					...input,
+					manifest: {
+						...input.manifest,
+						kitResources: {
+							...jsonField(input.manifest, "kitResources", "manifest kitResources"),
+							prompts: ["prompts/*.md", "prompts/missing/*.md"],
+						},
+					},
+				}),
+				"manifest prompt glob matched no files: prompts/missing/*.md",
+			);
+		} finally {
+			writeFileSync(packageFile, originalPackage);
+		}
+	}),
+);
+
+suite.push(
 	test("manifest runtime.pi floor must match the locked Pi development baseline", () => {
 		rejects(
 			(input) => ({
