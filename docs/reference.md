@@ -10,7 +10,7 @@ The kit runs on official Pi and [Fitch Pi](https://github.com/fitchmultz/pi) thr
 
 [`clean-footer`](../extensions/clean-footer.ts) replaces Pi's footer with a compact one. It removes cumulative token, cache, and cost counters while retaining the latest prompt cache hit rate, active execution working directory and git branch, session name, context usage, model, thinking level, and extension statuses. Statuses come from Pi's native status API, so the footer shows what any extension reports and reads no other package's configuration. It uses two lines when everything fits and wraps whole status items onto additional lines instead of truncating them. `/clean-footer` toggles the compact and built-in footers for comparison.
 
-The footer bootstraps file-wide name/cache facts once and reconciles appended facts from the persisted journal after the leaf advances or the run settles, including abandoned branches and later `message_end` replacements. Each reconciliation acquires history once and processes only its new suffix; unchanged redraws do no history work. Native usage is a dirty snapshot keyed by session, leaf and model; resizing, themes and status-only redraws do not rescan history. An SDK owner making out-of-band journal edits must emit a lifecycle refresh; there is no public universal mutation signal. The footer refreshes the working directory and Git branch outside the render path. It marks a selected directory unavailable if it can no longer be used. Provider, model, thinking level, and extension statuses remain live.
+The footer caches journal-derived name and cache-hit facts incrementally outside the render path so resizing, theme switches, and status-only redraws never rescan session history. It marks a selected working directory unavailable if it disappears; provider, model, thinking level, and extension statuses update live.
 
 `/clean-footer` sets the footer for the running Pi instance; new toggles are not saved. A legacy same-session `clean-footer-checkpoint` entry from an earlier kit version can still disable the compact footer on cold resume (`startup`). Reload, new, fork, and in-process resume start with the compact footer, and `/tree` leaves the current choice alone.
 
@@ -151,8 +151,6 @@ Run `/ultrafast status` to see what OpenAI reported in the last reply observed f
 
 Priority continues to use `service_tier: "priority"` on `openai`, `openai-codex`, and the native OpenAI clone `chatgpt-rotate` supplied by `pi-chatgpt-sub-rotate`, plus gateway models whose IDs start with `gpt-` or are `o3`/`o4-mini` (including their exact `2025-04-16` snapshots). Gateway o-series eligibility follows OpenAI's [Fast pricing](https://developers.openai.com/api/docs/pricing?latest-pricing=fast) and [o3](https://developers.openai.com/api/docs/models/o3) / [o4-mini](https://developers.openai.com/api/docs/models/o4-mini) documentation. Other gateway o-series and namespaced Workers AI models remain excluded. Local regression checks cover serialized requests and footer state; no live gateway o-series measurement is claimed. The priority footer reads `priority enabled`; notifications say `priority requests ON/OFF`. These describe request policy, not confirmed response handling.
 
-Prior **priority**, not Ultrafast, measurements remain useful baselines: gateway `gpt-5.6-sol` echoed `service_tier: "priority"`; on `openai-codex/gpt-5.6-sol`, three interleaved pairs in one session on one account ran roughly 1.5× faster in throughput and 1.4× in completion time ([0.9.14 changelog](../CHANGELOG.md)). Fixed-length output matters: time-to-first-token did not improve (1641ms standard versus 1772ms priority). The Codex response returned `service_tier: "default"`, which does not confirm priority processing or explain backend semantics. Record requested and returned tiers separately, leaving missing returned values unknown. Adding the Codex CLI's `x-codex-routing-hint` measured inside noise at that sample size, so the kit sends no such header.
-
 #### Google Standard, Flex, and Priority
 
 `/google-tier standard`, `/google-tier flex`, and `/google-tier priority` select the shared tier for `google/*` models using `google-generative-ai` or `google-interactions`. This includes the native GenerateContent route through Cloudflare AI Gateway. Google Vertex AI and other providers are unchanged. Google enforces each model's tier availability.
@@ -174,7 +172,7 @@ There is no Google provider override, custom transport, or gateway reconfigurati
 
 Google recommends a client timeout of at least ten minutes for queued Flex requests. Both verified Pi hosts default `httpIdleTimeoutMs` to `300000` (five minutes), so Flex can time out while waiting for capacity. Pi's existing setting accepts `600000` for ten minutes. The kit leaves timeouts unchanged.
 
-The kit does not calculate Google tier prices. Monetary estimates depend on the host's native accounting of the **returned** tier. Official Pi 1.8.0 keeps catalog-rate estimates; provider billing remains authoritative. Tiny live streaming requests through the configured gateway confirmed all three returned tiers on Gemini 4 Carbon over both GenerateContent and Interactions. They establish route support, not a speed or billing benchmark.
+The kit does not calculate Google tier prices; monetary estimates depend on the host's native accounting of the **returned** tier (official Pi 1.8.0 keeps catalog-rate estimates, and provider billing remains authoritative).
 
 #### xAI priority
 
@@ -201,7 +199,7 @@ Pi's `images.autoResize` defaults to `true`, which shrinks every image to at mos
 }
 ```
 
-Anthropic has stricter image limits. On [Fitch Pi](https://github.com/fitchmultz/pi), direct `anthropic` and `cloudflare-ai-gateway` Claude entries declare request-wide `inputLimits.images.maxDimension` / `maxBase64Bytes` (`8000` px single-image cap, `10` MiB base64, and `3000` px above 20 images), and `ModelRuntime` enforces that budget natively—so the kit skips its 2000×2000 context pass on those routes to avoid double-downscaling screenshots while retaining its 32 MB `fitClaudeRequest` payload ceiling. On Fitch Pi's other Claude proxy routes (`github-copilot`, `openrouter`, `opencode`, `vercel-ai-gateway`) and on official Pi (where catalog entries declare only `maxPerRequest` and ingestion `resize`, which `images.autoResize: false` disables), the kit guard stays active and handles the Claude boundary directly instead of giving up source quality everywhere. When active, it runs only on Claude models over the `anthropic-messages` API regardless of which provider routes them, reuses Pi's native image resizer, caches successful results within an estimated 128 MiB budget for source keys, result strings and entry overhead, clears that cache on session start and compaction, and retries later after resize failures. Cold misses decode in up to four native workers at once, and writer calls reuse the same cache. A bounded request-start snapshot preserves cache hits during newest-first traversal, even when the request exceeds the cache budget; cache eviction never omits an image. The snapshot can temporarily retain another cache budget's worth of strings during preparation. Before native decoding, it omits sources above 32 MiB of base64 and admits the newest images within a 64 MiB source budget, preserving conversation order and saved originals. On the bundled direct Anthropic and Cloudflare routes, and in writer calls, it also budgets the complete serialized request against Anthropic's 32 MB limit, including text and tool definitions. It resizes images further when needed, omitting oldest images first only when resizing cannot fit them; text/tool-only overflow retains native handling. The guard remembers those request-size results for the latest over-limit request's captures: a capture keeps its earlier result while it still fits, so repeated over-limit turns skip native work and resend the same image bytes.
+Anthropic has stricter image limits. On [Fitch Pi](https://github.com/fitchmultz/pi), direct `anthropic` and `cloudflare-ai-gateway` Claude entries declare request-wide `inputLimits.images.maxDimension` / `maxBase64Bytes` (`8000` px single-image cap, `10` MiB base64, and `3000` px above 20 images), and `ModelRuntime` enforces that budget natively—so the kit skips its 2000×2000 context pass on those routes to avoid double-downscaling screenshots while retaining its 32 MB `fitClaudeRequest` payload ceiling. On Fitch Pi's other Claude proxy routes (`github-copilot`, `openrouter`, `opencode`, `vercel-ai-gateway`) and on official Pi (where catalog entries declare only `maxPerRequest` and ingestion `resize`, which `images.autoResize: false` disables), the kit guard stays active and handles the Claude boundary directly instead of giving up source quality everywhere. When active, it runs only on Claude models over `anthropic-messages` across providers, reuses Pi's native image resizer with a bounded 128 MiB in-memory cache, and skips sources above 32 MiB of base64 (admitting newest images within a 64 MiB source budget while preserving saved originals). On the bundled direct Anthropic and Cloudflare routes and in writer calls, it also budgets complete serialized requests (including text and tool definitions) against Anthropic's 32 MB limit by resizing images further before omitting oldest images as a last resort; other proxy routes do not run that serialized-payload pass, and text/tool-only overflow retains native handling.
 
 ### Backtick guard
 
@@ -370,18 +368,5 @@ The kit uses these Pi features but does not own them.
 - Package sources in the manifest are unpinned: an install follows the package's current release or default branch. Review a package before you install it.
 - The settings example leaves out the trust setting. Choose `defaultProjectTrust` for your environment.
 - Setup consent covers the previewed installs and file changes only. It is not authority for service writes, deployments, or account changes.
-
-## Repository map
-
-```text
-extensions/             footer, session naming, fast modes, image guard, backtick guard, tmux guard, prompt-writing commands, setup model check, video analysis
-prompts/                /fitch-setup and /github-open-issues-prs
-themes/                 calm theme
-setup-manifest.json     packages, model routes, and bundled resources
-examples/settings.json  public subset of my Pi settings
-templates/              working-agreement blocks
-docs/                   this reference, the usage guide, and development notes
-scripts/                validation, package smoke, and regressions
-```
 
 For repository checks, see [Development](development.md).

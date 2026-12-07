@@ -244,6 +244,29 @@ suite.push(
 );
 
 suite.push(
+	test("prompt frontmatter rejects non-portable model or thinking overrides", () => {
+		const promptFile = join(fixture, "prompts/fitch-setup.md");
+		const originalPrompt = readFileSync(promptFile, "utf8");
+		try {
+			writeFileSync(
+				promptFile,
+				originalPrompt.replace("description:", "model: openai/gpt-6-astra\ndescription:"),
+			);
+			const result = validate();
+			assert.equal(result.status, 1);
+			assert.ok(
+				result.stderr.includes(
+					"Error: prompt prompts/fitch-setup.md uses non-portable frontmatter key: model",
+				),
+				result.stderr,
+			);
+		} finally {
+			writeFileSync(promptFile, originalPrompt);
+		}
+	}),
+);
+
+suite.push(
 	test("manifest runtime.pi floor must match the locked Pi development baseline", () => {
 		rejects(
 			(input) => ({

@@ -29,7 +29,29 @@ const assert: (condition: boolean, message: string) => asserts condition = (cond
 	}
 };
 
+const checkPromptFrontmatter = (promptPath: string): void => {
+	const raw = readFileSync(join(root, promptPath), "utf-8");
+	const match = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(raw);
+	assert(match !== null, `prompt ${promptPath} must start with YAML frontmatter`);
+	const keys = (match[1] ?? "")
+		.split("\n")
+		.filter((line) => line.trim().length > 0)
+		.map((line) => {
+			const colon = line.indexOf(":");
+			assert(colon > 0, `prompt ${promptPath} frontmatter line must be key: value`);
+			return line.slice(0, colon).trim();
+		});
+	assert(keys.includes("description"), `prompt ${promptPath} must declare description`);
+	for (const key of keys) {
+		assert(
+			key === "description" || key === "argument-hint",
+			`prompt ${promptPath} uses non-portable frontmatter key: ${key}`,
+		);
+	}
+};
+
 assert(manifest.schemaVersion === 9, "setup manifest schema must be version 9");
+assert(packageJson.private === true, "package.json must stay private");
 
 // Runtime floors and package metadata.
 const runtime = jsonField(manifest, "runtime", "manifest runtime");
@@ -117,6 +139,9 @@ for (const resource of resourceFiles) {
 		lstatSync(join(root, resource), { throwIfNoEntry: false })?.isFile() === true,
 		`manifest resource missing: ${resource}`,
 	);
+}
+for (const promptPath of jsonStrings(kitResources.prompts, "kitResources.prompts")) {
+	checkPromptFrontmatter(promptPath);
 }
 
 // Package sources: unpinned, unique, and never also retired.
