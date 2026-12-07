@@ -95,7 +95,11 @@
     ],
     "prompts": [
       "./prompts/fitch-setup.md",
-      "./prompts/audit/github-open-issues-prs.md"
+      "./prompts/audit/agent-readiness.md",
+      "./prompts/audit/agent-text-ablation.md",
+      "./prompts/audit/bug-history-property-tests.md",
+      "./prompts/audit/github-open-issues-prs.md",
+      "./prompts/audit/implicit-invariants.md"
     ],
     "themes": [
       "./themes/calm.json"

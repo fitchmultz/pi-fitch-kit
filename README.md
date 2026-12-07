@@ -41,7 +41,7 @@ The session tools need no setup and work with any model. Step 3 is enough if you
 
 ## Commands
 
-The package loads fifteen extensions, two prompts, and the `calm` theme.
+The package loads fifteen extensions, six prompts, and the `calm` theme.
 
 | Command                                                            | Use                                                                                                                                                                                                            |
 | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -58,7 +58,11 @@ The package loads fifteen extensions, two prompts, and the `calm` theme.
 | `/codex-fast status`, `/anthropic-fast status`, `/xai-fast status` | Check the fast-mode setting for each provider.                                                                                                                                                                 |
 | `/google-tier status`                                              | Check the shared Google request tier. See the [fast-mode reference](docs/reference.md#fast-modes).                                                                                                             |
 | `/ultrafast status`                                                | Check OpenAI Ultrafast. The example Codex and gateway routes do not support it; see [how to choose an eligible model and check costs](docs/reference.md#fast-modes).                                           |
+| `/agent-readiness [scope path]`                                    | Mine past commits, review feedback, and session steering history to propose a prototype-backed, inverse-pyramid refactor plan for agent-friendly architecture.                                                 |
+| `/agent-text-ablation [scope path]`                                | Audit unstructured agent-facing docs/rules/skills, replace enforceable claims with code/lints/tests, and run a blinded A/B/C ablation to prune prose that fails to earn its context window.                    |
+| `/bug-history-property-tests [scope path or git range]`            | Mine past bug fixes and reverts by root-cause class and write generalized property or invariant tests proven to fail pre-fix and pass on `HEAD`.                                                               |
 | `/github-open-issues-prs [owner]`                                  | Audit open issues and PRs in public non-fork repos owned by the account. For an explicitly named user, also find all their authored issues and PRs across accessible repos, including private repos and forks. |
+| `/implicit-invariants [scope path or subsystem]`                   | Discover implicit invariants and hidden state machines, formally prove them or produce failing counterexamples, and visualize critical flows.                                                                  |
 
 The kit also names sessions so you can find them later, provides `calculator` for 40-digit decimal arithmetic and statistics, and resizes images sent to Claude to fit Anthropic's limits. It refuses shell commands that contain backtick command substitutions or unisolated `tmux kill-server` calls. `/draft`, `/ambitious`, `/unreasonable`, `/ste`, and `/side-question` make model calls with your current provider, model, and thinking level.
 
