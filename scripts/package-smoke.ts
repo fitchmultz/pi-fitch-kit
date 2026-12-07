@@ -204,6 +204,7 @@ try {
 			`Expected ${JSON.stringify(expectedPrompts)}, got ${JSON.stringify(promptNames)}`,
 		);
 	}
+	assert.ok(promptNames.includes("fitch-setup"), "Expected Pi to register /fitch-setup");
 	const errors = prompts.diagnostics.filter(({ type }) => type === "error");
 	if (errors.length > 0) {
 		throw new Error(`Prompt load errors: ${JSON.stringify(errors)}`);
