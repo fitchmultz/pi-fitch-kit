@@ -1,0 +1,422 @@
+import { hash } from "node:crypto";
+import { appendFile, mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+type GoogleApi = "google-interactions" | "google-generative-ai";
+
+const isGoogleApi = (api: unknown): api is GoogleApi =>
+	api === "google-interactions" || api === "google-generative-ai";
+
+const isGemini4 = (model: unknown): model is string =>
+	typeof model === "string" && /(?:^|\/)gemini(?:-live)?-4(?:$|[.-])/i.test(model);
+
+// Fitch Pi exposes this via pi-ai's cache-warming module; official Pi 1.8.0 does not.
+const GOOGLE_IMPLICIT_CACHE_UNCACHED_TAIL_TOKENS = 2_050;
+const MAX_PENDING_WRITES = 32;
+const SHUTDOWN_FLUSH_MS = 500;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+
+const record = (value: unknown): Record<string, unknown> | undefined =>
+	isRecord(value) ? value : undefined;
+
+const numeric = (value: unknown): number | null =>
+	typeof value === "number" && Number.isFinite(value) ? value : null;
+
+function fingerprint(value: unknown): { length: number; hash: string | null } {
+	try {
+		const json: unknown = JSON.stringify(value);
+		if (typeof json === "string") {
+			return { length: json.length, hash: hash("sha256", json).slice(0, 12) };
+		}
+	} catch {
+		// Earlier hooks can supply a value that isn't JSON-serializable.
+	}
+	return { length: 0, hash: null };
+}
+
+function inspectInput(api: GoogleApi, payload: Record<string, unknown>) {
+	const interactions = api === "google-interactions";
+	const { previous_interaction_id: previousId, input, contents } = payload;
+	const id = typeof previousId === "string" ? previousId : null;
+	const hasPreviousInteractionId = id !== null && id !== "";
+	const items = interactions ? input : contents;
+	const inputItemCount = Array.isArray(items) ? items.length : Number(typeof items === "string");
+	return {
+		hasPreviousInteractionId,
+		prevInteractionPrefix: id === null ? null : id.slice(0, 16),
+		inputShape: inputShape(interactions && hasPreviousInteractionId, items),
+		inputItemCount,
+	};
+}
+
+function inputShape(chained: boolean, items: unknown): "delta" | "full" | "other" {
+	if (chained) {
+		return "delta";
+	}
+	return Array.isArray(items) || typeof items === "string" ? "full" : "other";
+}
+
+function inspectPrefix(payload: Record<string, unknown>) {
+	// GenerateContent's hook sees SDK parameters, before the SDK moves generation
+	// settings onto the wire. Exclude separate prefix fields and transport options.
+	const {
+		systemInstruction,
+		tools: sdkTools,
+		abortSignal: _abortSignal,
+		httpOptions: _httpOptions,
+		...sdkGenerationConfig
+	} = record(payload.config) ?? {};
+	const system = fingerprint(
+		payload.system_instruction ?? payload.systemInstruction ?? systemInstruction,
+	);
+	const tools = payload.tools ?? sdkTools;
+	const generationConfig =
+		payload.generation_config ??
+		payload.generationConfig ??
+		(Object.keys(sdkGenerationConfig).length === 0 ? undefined : sdkGenerationConfig);
+	return {
+		systemLen: system.length,
+		systemHash: system.hash,
+		toolsHash: fingerprint(tools).hash,
+		tools,
+		generationConfig,
+	};
+}
+
+function toolCount(api: GoogleApi, tools: unknown): number {
+	if (!Array.isArray(tools)) {
+		return 0;
+	}
+	if (api === "google-interactions") {
+		return tools.length;
+	}
+	return tools.reduce((count: number, tool: unknown) => {
+		const declarations = record(tool)?.functionDeclarations;
+		return count + (Array.isArray(declarations) ? declarations.length : 1);
+	}, 0);
+}
+
+function inspectRequest(api: GoogleApi, value: unknown, fallbackThinking: string | undefined) {
+	const payload = record(value) ?? {};
+	const { generationConfig, tools, ...prefix } = inspectPrefix(payload);
+	const config = record(generationConfig);
+	const level = config?.thinking_level ?? record(config?.thinkingConfig)?.thinkingLevel;
+	return {
+		...inspectInput(api, payload),
+		...prefix,
+		toolCount: toolCount(api, tools),
+		genConfigHash: fingerprint(generationConfig).hash,
+		thinkingLevel: typeof level === "string" ? level : (fallbackThinking ?? null),
+	};
+}
+
+const interactionsUsage = (data: Record<string, unknown> | undefined) =>
+	record(record(data?.interaction)?.usage) ??
+	record(data?.usage) ??
+	record(record(data?.metadata)?.total_usage);
+
+/** Latest usage-bearing event; events without usage leave the sample alone. */
+function inspectUsage(api: GoogleApi, value: unknown) {
+	const data = record(value);
+	const interactions = api === "google-interactions";
+	const usage = interactions ? interactionsUsage(data) : record(data?.usageMetadata);
+	if (usage === undefined) {
+		return;
+	}
+	const rawTotalCachedTokens = numeric(
+		interactions ? usage.total_cached_tokens : usage.cachedContentTokenCount,
+	);
+	return {
+		rawCachedKeyPresent: rawTotalCachedTokens !== null,
+		rawTotalInputTokens: numeric(interactions ? usage.total_input_tokens : usage.promptTokenCount),
+		rawTotalCachedTokens,
+	};
+}
+
+type RequestSample = ReturnType<typeof inspectRequest>;
+type InFlight = {
+	api: GoogleApi;
+	model: string;
+	attemptCount: number;
+	httpStatuses: number[];
+	request: RequestSample;
+};
+type StreamSample = {
+	api: GoogleApi;
+	provider: string;
+	model: string;
+	usage: NonNullable<ReturnType<typeof inspectUsage>>;
+};
+type PreviousTurn = {
+	provider: string;
+	api: GoogleApi;
+	model: string;
+	ts: number;
+	promptTokens: number;
+	request: RequestSample;
+};
+
+const missingUsage = {
+	rawCachedKeyPresent: false,
+	rawTotalInputTokens: null,
+	rawTotalCachedTokens: null,
+};
+
+function missedTokens(previous: number, prompt: number, cached: number): number {
+	if (previous <= 0) {
+		return 0;
+	}
+	const overlapMiss = Math.max(0, Math.min(previous, prompt) - cached);
+	if (cached > 0 && prompt - previous < GOOGLE_IMPLICIT_CACHE_UNCACHED_TAIL_TOKENS) {
+		return Math.max(0, overlapMiss - GOOGLE_IMPLICIT_CACHE_UNCACHED_TAIL_TOKENS);
+	}
+	return overlapMiss;
+}
+
+function usageComparison(usage: AssistantMessage["usage"], ts: number, previous?: PreviousTurn) {
+	const { input, output, cacheRead, cacheWrite, reasoning = null } = usage;
+	const promptTokens = input + cacheRead + cacheWrite;
+	const prevPromptTokens = previous?.promptTokens ?? 0;
+	return {
+		input,
+		cacheRead,
+		cacheWrite,
+		output,
+		reasoning,
+		promptTokens,
+		prevPromptTokens,
+		estMissedTokens: missedTokens(prevPromptTokens, promptTokens, cacheRead),
+		gapMs: previous === undefined ? null : ts - previous.ts,
+	};
+}
+
+function hashChanges(request: RequestSample, previous?: PreviousTurn) {
+	const prior = previous?.request;
+	return {
+		systemHashChanged: prior !== undefined && prior.systemHash !== request.systemHash,
+		toolsHashChanged: prior !== undefined && prior.toolsHash !== request.toolsHash,
+		genConfigHashChanged: prior !== undefined && prior.genConfigHash !== request.genConfigHash,
+	};
+}
+
+function requestRoute(value: unknown, current: { id: string; api: unknown } | undefined) {
+	const payload = record(value);
+	const target = payload?.model;
+	if (isGemini4(target)) {
+		// The selected model can be virtual. Identify the physical route from its payload.
+		if (Array.isArray(payload?.contents)) {
+			return { api: "google-generative-ai" as const, model: target };
+		}
+		if (payload !== undefined && "input" in payload) {
+			return { api: "google-interactions" as const, model: target };
+		}
+	}
+	if (current !== undefined && isGoogleApi(current.api) && isGemini4(current.id)) {
+		return { api: current.api, model: current.id };
+	}
+	return;
+}
+
+function matchRequest(sample: InFlight | undefined, api: GoogleApi, model: string) {
+	return sample?.api === api && sample.model.split("/").at(-1) === model.split("/").at(-1)
+		? sample
+		: undefined;
+}
+
+function matchPrevious(
+	previous: PreviousTurn | undefined,
+	provider: string,
+	api: GoogleApi,
+	model: string,
+) {
+	return previous?.provider === provider && previous.api === api && previous.model === model
+		? previous
+		: undefined;
+}
+
+function requestObservations(
+	sample: InFlight | undefined,
+	api: GoogleApi,
+	thinkingLevel: string | undefined,
+) {
+	return {
+		attemptCount: sample?.attemptCount ?? 0,
+		httpStatuses: sample?.httpStatuses ?? [],
+		...(sample?.request ?? inspectRequest(api, undefined, thinkingLevel)),
+	};
+}
+
+function streamUsage(sample: StreamSample | undefined, message: AssistantMessage) {
+	return sample?.api === message.api &&
+		sample.provider === message.provider &&
+		sample.model === message.model
+		? sample.usage
+		: missingUsage;
+}
+
+async function appendTelemetry(path: string, line: string): Promise<void> {
+	try {
+		await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+		await appendFile(path, line, { mode: 0o600 });
+	} catch {
+		// Observations never interfere with the session, including on a bad path.
+	}
+}
+
+function telemetryPath(): string {
+	const override = process.env.PI_GEMINI_CACHE_TELEMETRY_PATH;
+	return override === undefined || override === ""
+		? join(getAgentDir(), "telemetry", "gemini-cache-telemetry.jsonl")
+		: override;
+}
+
+class TelemetryWrites {
+	private pending = 0;
+	private tail = Promise.resolve();
+
+	enqueue(row: object): void {
+		if (this.pending >= MAX_PENDING_WRITES) {
+			return;
+		}
+		const path = telemetryPath();
+		const line = `${JSON.stringify(row)}\n`;
+		this.pending++;
+		this.tail = this.tail
+			.then(() => appendTelemetry(path, line))
+			.finally(() => {
+				this.pending--;
+			});
+	}
+
+	private async drain(): Promise<void> {
+		let current: Promise<void>;
+		do {
+			current = this.tail;
+			await current;
+		} while (current !== this.tail);
+	}
+
+	async flush(): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<null>();
+		const deadline = setTimeout(() => resolve(null), SHUTDOWN_FLUSH_MS).unref();
+		try {
+			await Promise.race([this.drain(), promise]);
+		} finally {
+			clearTimeout(deadline);
+		}
+	}
+}
+
+export default function geminiCacheTelemetry(pi: ExtensionAPI): void {
+	let sessionId: string | undefined;
+	let inFlight: InFlight | undefined;
+	let stream: StreamSample | undefined;
+	let previous: PreviousTurn | undefined;
+	const writes = new TelemetryWrites();
+
+	const resetTurn = (): void => {
+		inFlight = undefined;
+		stream = undefined;
+	};
+	const resetPrefix = (): void => {
+		resetTurn();
+		previous = undefined;
+	};
+
+	const selectSession = (id: string): void => {
+		if (sessionId !== id) {
+			sessionId = id;
+			resetPrefix();
+		}
+	};
+
+	pi.on("before_provider_request", (event, ctx) => {
+		const route = requestRoute(event.payload, ctx.model);
+		if (route === undefined) {
+			return;
+		}
+		selectSession(ctx.sessionManager.getSessionId());
+		stream = undefined;
+		inFlight = {
+			...route,
+			attemptCount: (inFlight?.attemptCount ?? 0) + 1,
+			httpStatuses: inFlight?.httpStatuses ?? [],
+			request: inspectRequest(route.api, event.payload, ctx.thinkingLevel),
+		};
+	});
+
+	pi.on("after_provider_response", (event, ctx) => {
+		if (sessionId === ctx.sessionManager.getSessionId()) {
+			inFlight?.httpStatuses.push(event.status);
+		}
+	});
+
+	pi.on("provider_stream_event", (event, ctx) => {
+		const { api, model, provider } = event;
+		if (!isGoogleApi(api) || !isGemini4(model)) {
+			return;
+		}
+		selectSession(ctx.sessionManager.getSessionId());
+		const usage = inspectUsage(api, event.data);
+		if (usage !== undefined) {
+			stream = { api, model, provider, usage };
+		}
+	});
+
+	pi.on("message_end", (event, ctx) => {
+		const { message } = event;
+		if (message.role !== "assistant") {
+			return;
+		}
+		const id = ctx.sessionManager.getSessionId();
+		selectSession(id);
+		const sample = inFlight;
+		const rawUsage = streamUsage(stream, message);
+		resetTurn();
+		const { provider, api, model, stopReason, usage } = message;
+		if (!isGoogleApi(api) || !isGemini4(model)) {
+			return;
+		}
+		const observations = requestObservations(
+			matchRequest(sample, api, model),
+			api,
+			ctx.thinkingLevel,
+		);
+		const ts = Date.now();
+		const prior = matchPrevious(previous, provider, api, model);
+		const comparison = usageComparison(usage, ts, prior);
+		const row = {
+			ts,
+			sessionId: id,
+			provider,
+			api,
+			model,
+			stopReason,
+			...observations,
+			...rawUsage,
+			...comparison,
+			...hashChanges(observations, prior),
+		};
+		if (comparison.promptTokens > 0 && stopReason !== "error" && stopReason !== "aborted") {
+			previous = {
+				provider,
+				api,
+				model,
+				ts,
+				promptTokens: comparison.promptTokens,
+				request: observations,
+			};
+		}
+		writes.enqueue(row);
+	});
+
+	pi.on("turn_end", resetTurn);
+	pi.on("session_compact", resetPrefix);
+	pi.on("session_tree", resetPrefix);
+	// Keep accepting terminal messages while the old instance flushes and Pi tears it down.
+	pi.on("session_shutdown", () => writes.flush());
+}

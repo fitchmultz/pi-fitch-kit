@@ -570,8 +570,8 @@ try {
 			(total, extension) => total + (extension.handlers.get(event)?.length ?? 0),
 			0,
 		);
-		if (count !== 4) {
-			throw new Error(`Expected four ${event} handlers, got ${count}`);
+		if (count !== 5) {
+			throw new Error(`Expected five ${event} handlers, got ${count}`);
 		}
 	}
 
