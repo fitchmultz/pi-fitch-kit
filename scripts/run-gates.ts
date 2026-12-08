@@ -10,6 +10,7 @@ const testFiles = [
 	"scripts/tmux-guard-boundary.ts",
 	"scripts/clean-footer-regression.ts",
 	"scripts/fast-mode-regression.ts",
+	"scripts/gemini-cache-telemetry-regression.ts",
 	"scripts/session-name-regression.ts",
 	"scripts/session-name-boundary.ts",
 	"scripts/stash-copy-calc-regression.ts",
