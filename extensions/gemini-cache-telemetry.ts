@@ -227,6 +227,17 @@ function matchRequest(sample: InFlight | undefined, api: GoogleApi, model: strin
 		: undefined;
 }
 
+function matchPrevious(
+	previous: PreviousTurn | undefined,
+	provider: string,
+	api: GoogleApi,
+	model: string,
+) {
+	return previous?.provider === provider && previous.api === api && previous.model === model
+		? previous
+		: undefined;
+}
+
 function requestObservations(
 	sample: InFlight | undefined,
 	api: GoogleApi,
@@ -376,10 +387,7 @@ export default function geminiCacheTelemetry(pi: ExtensionAPI): void {
 			ctx.thinkingLevel,
 		);
 		const ts = Date.now();
-		const prior =
-			previous?.provider === provider && previous.api === api && previous.model === model
-				? previous
-				: undefined;
+		const prior = matchPrevious(previous, provider, api, model);
 		const comparison = usageComparison(usage, ts, prior);
 		const row = {
 			ts,

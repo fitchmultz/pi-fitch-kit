@@ -442,10 +442,12 @@ await test("native hooks observe namespaced physical routes behind a virtual sel
 		rows.map((row) => row.estMissedTokens),
 		[0, 0, 0],
 	);
-	assert.equal(rows[2]?.gapMs, null);
-	assert.equal(rows[2]?.systemHashChanged, false);
-	assert.equal(rows[2]?.toolsHashChanged, false);
-	assert.equal(rows[2]?.genConfigHashChanged, false);
+	const [, , switched] = rows;
+	assert.ok(switched !== undefined);
+	assert.equal(switched.gapMs, null);
+	assert.equal(switched.systemHashChanged, false);
+	assert.equal(switched.toolsHashChanged, false);
+	assert.equal(switched.genConfigHashChanged, false);
 });
 
 await test("failed, aborted, and zero-usage turns preserve the baseline; compaction and tree navigation clear it", async (t) => {
