@@ -152,6 +152,9 @@ type StreamSample = {
 	usage: NonNullable<ReturnType<typeof inspectUsage>>;
 };
 type PreviousTurn = {
+	provider: string;
+	api: GoogleApi;
+	model: string;
 	ts: number;
 	promptTokens: number;
 	request: RequestSample;
@@ -373,7 +376,11 @@ export default function geminiCacheTelemetry(pi: ExtensionAPI): void {
 			ctx.thinkingLevel,
 		);
 		const ts = Date.now();
-		const comparison = usageComparison(usage, ts, previous);
+		const prior =
+			previous?.provider === provider && previous.api === api && previous.model === model
+				? previous
+				: undefined;
+		const comparison = usageComparison(usage, ts, prior);
 		const row = {
 			ts,
 			sessionId: id,
@@ -384,10 +391,17 @@ export default function geminiCacheTelemetry(pi: ExtensionAPI): void {
 			...observations,
 			...rawUsage,
 			...comparison,
-			...hashChanges(observations, previous),
+			...hashChanges(observations, prior),
 		};
 		if (comparison.promptTokens > 0 && stopReason !== "error" && stopReason !== "aborted") {
-			previous = { ts, promptTokens: comparison.promptTokens, request: observations };
+			previous = {
+				provider,
+				api,
+				model,
+				ts,
+				promptTokens: comparison.promptTokens,
+				request: observations,
+			};
 		}
 		writes.enqueue(row);
 	});

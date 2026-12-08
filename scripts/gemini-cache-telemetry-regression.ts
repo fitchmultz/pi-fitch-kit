@@ -401,9 +401,12 @@ await test("native hooks observe namespaced physical routes behind a virtual sel
 	});
 	await runner.emitMessageEnd({ type: "message_end", message });
 
-	const interactions = { ...message, api: "google-interactions" } satisfies AssistantMessage;
+	const interactions = {
+		...assistant(5_100, 0),
+		api: "google-interactions",
+	} satisfies AssistantMessage;
 	await runner.emitBeforeProviderRequest({
-		model: message.model,
+		model: interactions.model,
 		previous_interaction_id: interactionId(1),
 		input: [secretPrompt],
 	});
@@ -431,6 +434,18 @@ await test("native hooks observe namespaced physical routes behind a virtual sel
 		rows.map((row) => row.rawTotalCachedTokens),
 		[null, 100, null],
 	);
+	assert.deepEqual(
+		rows.map((row) => row.prevPromptTokens),
+		[0, 150, 0],
+	);
+	assert.deepEqual(
+		rows.map((row) => row.estMissedTokens),
+		[0, 0, 0],
+	);
+	assert.equal(rows[2]?.gapMs, null);
+	assert.equal(rows[2]?.systemHashChanged, false);
+	assert.equal(rows[2]?.toolsHashChanged, false);
+	assert.equal(rows[2]?.genConfigHashChanged, false);
 });
 
 await test("failed, aborted, and zero-usage turns preserve the baseline; compaction and tree navigation clear it", async (t) => {
