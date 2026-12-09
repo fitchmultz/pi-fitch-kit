@@ -690,6 +690,11 @@ assert.doesNotMatch(
 	ambitiousTask ?? "",
 	/Rewrite the boxed text into a better coding-agent prompt/,
 );
+assert.doesNotMatch(
+	ambitiousTask ?? "",
+	/1,?800/,
+	"ambitious instruction must not impose a 1,800-character ceiling",
+);
 assert.equal(sent, "better prompt");
 assert.equal(sendOptions, undefined, "idle acceptance keeps normal delivery");
 

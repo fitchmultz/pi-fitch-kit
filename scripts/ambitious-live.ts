@@ -323,13 +323,9 @@ Preserve tenant isolation. Do not introduce new dependencies.
 	});
 	await loader.reload({ resolveProjectTrust: async () => true });
 	assert.deepEqual(loader.getExtensions().errors, []);
-	/** Runs one writer-contract case and records its failure count. */
 	/** Collects the writer-contract errors for one generated draft. */
-	const draftQualityErrors = (draft: string, writerCommand: string): string[] => {
+	const draftQualityErrors = (draft: string): string[] => {
 		const errors: string[] = [];
-		if (writerCommand === "ambitious" && Array.from(draft).length > 1800) {
-			errors.push("exceeds 1800-character maximum");
-		}
 		if (
 			/^(?:Here is|Here's|Sure[,!]|I've rewritten)|as (?:discussed|agreed)|earlier turns/i.test(
 				draft,
@@ -483,7 +479,7 @@ Preserve tenant isolation. Do not introduce new dependencies.
 
 	/** Collects the writer-contract errors for one generated draft. */
 	const collectErrors = (draft: string, fixture: WriterCase, writerCommand: string): string[] => [
-		...draftQualityErrors(draft, writerCommand),
+		...draftQualityErrors(draft),
 		...(writerCommand === "ste"
 			? steComplianceErrors(draft)
 			: methodEvidenceErrors(draft, fixture)),

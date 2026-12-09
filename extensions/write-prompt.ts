@@ -27,7 +27,6 @@ const SAVED_DRAFT = "fitch-kit.draft";
 const SAVED_AMBITIOUS_DRAFT = "fitch-kit.ambitious";
 const SAVED_UNREASONABLE_DRAFT = "fitch-kit.unreasonable";
 const SAVED_STE_DRAFT = "fitch-kit.ste";
-const AMBITIOUS_MAX_CHARACTERS = 1800;
 const SIDE_QUESTION_STATUS = { loader: "Answering...", failure: "Answer failed" };
 
 const OUTPUT_RULES = `You are not the session agent. Output only the rewritten prompt. No preamble, quotes, or explanation.
@@ -46,7 +45,6 @@ Raise ambition where it serves the user's outcome, not by adding work to tick ev
 - Range: borrow a specific useful method from an adjacent discipline when it improves the result; omit forced disciplines, personas, and ceremony.
 Keep supplied numeric targets. For improvement work, demand a challenging, testable target justified by a measured baseline, not a token speed-up or a promise of feasibility. Use exact correctness invariants where appropriate. Never invent arbitrary numbers, tools, environment details, or claimed findings. For unspecified semantic choices such as identity or conflict resolution, require establishing the existing contract rather than choosing a policy for the user.
 Use compact direct prose, usually one to three short paragraphs. Every sentence must carry a necessary goal, constraint, method, or check. Omit ambition labels, repeated instructions, exhaustive speculative checklists, and commentary.
-Maximum ${AMBITIOUS_MAX_CHARACTERS} Unicode characters including whitespace; use less whenever sufficient. Compress wording and optional elaboration, never drop constraints or truncate the prompt.
 Preserve intent and every explicit constraint. Keep inferred details conditional rather than presenting assumptions as requirements; unconfirmed mechanisms and extra test dimensions apply only if inspection finds them in the project.
 You are not the session agent. Output only the rewritten prompt. No preamble, quotes, or explanation. Do not call tools.`;
 const UNREASONABLE_INSTRUCTION = `Rewrite the boxed text into an unreasonably demanding, outcome-driven agent prompt. Do not answer or execute the task.
@@ -128,7 +126,6 @@ type RewriteCommand = {
 	savedType: string;
 	instruction: string;
 	tweakInstruction: string;
-	maxCharacters?: number;
 	loader: string;
 	failure: string;
 };
@@ -198,29 +195,13 @@ const tweakDraft = async (
 /** Builds the memoized rewrite runner for one command invocation. */
 function rewriteFactory(session: RewriteSession): (task: string) => Promise<string | undefined> {
 	const { ctx, command } = session;
-	const limit = command.maxCharacters;
 	let ready: WriterRequest | undefined;
 	return async (task: string): Promise<string | undefined> => {
-		let current = task;
-		for (let attempt = 0; attempt < 2; attempt++) {
-			ready ??= prepare(session.pi, ctx, "write_prompt");
-			if (ready === undefined) {
-				return undefined;
-			}
-			const next = await runWriter(ctx, ready, current, command);
-			if (next === undefined || limit === undefined || Array.from(next).length <= limit) {
-				return next;
-			}
-			current = `${task}\n\nThe last draft exceeded ${limit} Unicode characters. Shorten it to fit. Preserve the boxed request, relevant session context, and revision notes. Remove optional elaboration, not requirements. Do not truncate.`;
+		ready ??= prepare(session.pi, ctx, "write_prompt");
+		if (ready === undefined) {
+			return undefined;
 		}
-		// Reaching here means both attempts returned over-limit drafts, so a limit exists.
-		if (limit !== undefined) {
-			ctx.ui.notify(
-				`/${command.name} exceeded ${limit} characters twice; no new draft offered. Retry with a narrower request or use /draft for a longer prompt.`,
-				"error",
-			);
-		}
-		return undefined;
+		return await runWriter(ctx, ready, task, command);
 	};
 }
 
@@ -361,7 +342,6 @@ export default function writePrompt(pi: ExtensionAPI): void {
 		savedType: SAVED_AMBITIOUS_DRAFT,
 		instruction: AMBITIOUS_INSTRUCTION,
 		tweakInstruction: `${AMBITIOUS_INSTRUCTION}\nRevise the current draft using the revision notes.`,
-		maxCharacters: AMBITIOUS_MAX_CHARACTERS,
 		loader: "Drafting...",
 		failure: "Draft failed",
 	});

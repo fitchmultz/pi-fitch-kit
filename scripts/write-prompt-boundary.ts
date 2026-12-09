@@ -503,11 +503,7 @@ try {
 					notices.push({ text, level });
 				},
 				select: async (text, options) => {
-					assert.equal(
-						text,
-						expectedDraft,
-						"only a complete, within-limit prompt may reach the action dialog",
-					);
+					assert.equal(text, expectedDraft, "the complete writer reply reaches the action dialog");
 					const action = actions.shift();
 					assert.deepEqual(
 						options,
@@ -807,80 +803,32 @@ try {
 		"a new session gets its own writer provider session",
 	);
 	assert.doesNotMatch(JSON.stringify(requests.at(-1)), /CONVERSATION_SENTINEL/);
-	// Visible characters, not provider tokens or UTF-16 units. Never slice off
-	// a constraint at the end of a long completion; retry once, then fail closed.
-	const beforeLimits = structuredClone(fresh.getEntries());
-	const overflow = "x".repeat(1800) + " Do not deploy.";
-	expectedDraft = "🧪".repeat(1800);
-	replies.push(expectedDraft);
-	actions.push("Deny");
-	await freshActive.prompt("/ambitious BOUNDARY_SOURCE");
+	// /ambitious has no kit-specific character cap on initial rewrites or Tweak.
+	const beforeLongAmbitious = structuredClone(fresh.getEntries());
+	const longAmbitiousDraft = "x".repeat(2500) + " Do not deploy.";
+	const startLongAmbitious = requests.length;
+	expectedDraft = longAmbitiousDraft;
+	replies.push(longAmbitiousDraft, longAmbitiousDraft);
+	actions.push("Tweak", "Deny");
+	await freshActive.prompt("/ambitious LONG_AMBITIOUS_SOURCE");
 	expectedDraft = "WRITER_REPLY";
-	for (const tweak of [false, true]) {
-		const start = requests.length;
-		if (tweak) {
-			actions.push("Tweak");
-		}
-		replies.push(...(tweak ? ["WRITER_REPLY"] : []), overflow, "WRITER_REPLY");
-		actions.push("Deny");
-		await freshActive.prompt("/ambitious RETRY_SOURCE");
-		assert.equal(
-			requests.length - start,
-			tweak ? 3 : 2,
-			"one bounded shortening retry also applies to Tweak",
-		);
-		const retryRequest = requireRecord(requests.at(-1), "retry request");
-		const retry = jsonList(
-			responses ? retryRequest.input : retryRequest.messages,
-			"retry messages",
-		).at(-1);
-		assert.equal(requireRecord(retry, "retry message").role, "user");
-		assert.match(
-			JSON.stringify(retry),
-			/RETRY_SOURCE.*1800 Unicode characters.*Shorten/s,
-			"retry must ask for shortening, not simply replay the same task",
-		);
-		if (tweak) {
-			assert.match(
-				JSON.stringify(retry),
-				/<<<\\nOriginal request:.*Revision notes:\\nFOLLOWUP_SENTINEL\\n>>>/s,
-				"shortening must retain the revision notes inside the current task",
-			);
-		}
-	}
-	for (const tweak of [false, true]) {
-		const start = requests.length;
-		if (tweak) {
-			actions.push("Tweak", "Deny");
-		}
-		replies.push(...(tweak ? ["WRITER_REPLY"] : []), overflow, overflow);
-		// Initial failure must not offer an invalid draft. Failed Tweak keeps
-		// the last valid draft instead of replacing it with a truncated one.
-		await freshActive.prompt("/ambitious REJECT_SOURCE");
-		assert.equal(requests.length - start, tweak ? 3 : 2);
-		const errorNotice = notices.findLast((notice) => notice.level === "error");
-		if (errorNotice === undefined) {
-			throw new Error("expected overflow rejection notice missing");
-		}
-		assert.match(errorNotice.text, /1800.*(?:characters|limit)/);
-		assert.equal(actions.length, 0);
-	}
-	const limitEntries = fresh.getEntries();
-	assert.deepEqual(limitEntries.slice(0, beforeLimits.length), beforeLimits);
-	const limitUsage = limitEntries.slice(beforeLimits.length);
 	assert.equal(
-		limitUsage.length,
-		11,
-		"also count completions rejected for exceeding the draft limit",
+		requests.length - startLongAmbitious,
+		2,
+		"long /ambitious drafts and Tweak revisions must not retry or reject",
 	);
-	assert.ok(limitUsage.every((entry) => entry.type === "usage" && entry.kind === "write_prompt"));
+	const longAmbitiousEntries = fresh.getEntries();
+	assert.deepEqual(longAmbitiousEntries.slice(0, beforeLongAmbitious.length), beforeLongAmbitious);
+	const longAmbitiousUsage = longAmbitiousEntries.slice(beforeLongAmbitious.length);
+	assert.equal(longAmbitiousUsage.length, 2, "one usage entry per /ambitious completion");
+	assert.ok(
+		longAmbitiousUsage.every((entry) => entry.type === "usage" && entry.kind === "write_prompt"),
+	);
 	assert.equal(replies.length, 0);
-	// These expected guard errors must not mask unrelated fixture errors.
-	assert.equal(notices.filter((notice) => notice.level === "error").length, 2);
+	assert.equal(actions.length, 0);
+	assert.equal(notices.filter((notice) => notice.level === "error").length, 0);
 	notices.length = 0;
-	console.log(
-		`PASS ${api}: ambitious 1800-character boundary, bounded retry, overflow rejection and Tweak recovery`,
-	);
+	console.log(`PASS ${api}: ambitious accepts long drafts and Tweak revisions without retry`);
 	const configCases: Array<
 		[Record<string, unknown> | undefined, string, string, string | undefined]
 	> = [

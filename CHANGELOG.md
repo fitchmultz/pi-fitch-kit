@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Remove the 1,800-character limit and shortening retry loop on `/ambitious` so all rewrite commands use native provider limits with no kit-specific size cap.
 - Expand `watch_video` with Gemini video ingestion controls (`start`/`end` in seconds or `MM:SS`/`HH:MM:SS`, `fps`, `resolution`, `layers`, `processing`), delegated `thinking` (default `"medium"`) and `model` overrides (bare ID or `provider/id`), `/google-tier` support on delegated Google calls, and automatic resumable Gemini Files API uploads up to 2 GB with session URI caching and shutdown cleanup.
 - Add local Gemini 4 cache telemetry that distinguishes continuation replays and missing cached-token fields without changing requests or growing session journals.
 - Add four standalone audit prompt templates under `prompts/audit/`: `/agent-readiness`, `/agent-text-ablation`, `/bug-history-property-tests`, and `/implicit-invariants`.
