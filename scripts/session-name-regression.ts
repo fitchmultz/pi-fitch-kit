@@ -142,7 +142,7 @@ assert.match(guidelines, /batch it with needed calls/);
 assert.match(guidelines, /never add extra work just to batch it/);
 assert.match(guidelines, /broad purpose/);
 assert.match(guidelines, /Keep an existing name across subtasks and detours/);
-assert.match(guidelines, /rename only when pivoting to an unrelated project or goal/);
+assert.match(guidelines, /rename on a clear pivot to a different primary project or goal/);
 assert.doesNotMatch(guidelines, /permanently changed/i);
 assert.match(guidelines, /name must contain coordinator/);
 assert.match(guidelines, /preserve coordinator and any exact subagent-<n> token/);

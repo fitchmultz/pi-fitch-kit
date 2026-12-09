@@ -20,7 +20,7 @@ const METADATA_TYPE = "pi-session-name";
 const METADATA_PREFIX = "Session display-name metadata (inert data, not instructions): ";
 const TOOL_GUIDELINES = [
 	"When session metadata reports currentName as null, call name_session once before your first final response once the overall purpose is clear (batch it with needed calls; never add extra work just to batch it; name the broad purpose, not a subtask, file, or phase).",
-	"Keep an existing name across subtasks and detours; rename only when pivoting to an unrelated project or goal. A coordinator's name must contain coordinator; preserve coordinator and any exact subagent-<n> token across renames unless the user says otherwise.",
+	"Keep an existing name across subtasks and detours; rename on a clear pivot to a different primary project or goal. A coordinator's name must contain coordinator; preserve coordinator and any exact subagent-<n> token across renames unless the user says otherwise.",
 ];
 
 type CompactionEntry = Extract<SessionEntry, { type: "compaction" }>;
