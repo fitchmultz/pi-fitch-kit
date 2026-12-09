@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { type FileHandle, open } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { basename } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -13,7 +13,7 @@ import type { VideoFormat } from "./watch-video-routes.ts";
 // https://aistudio.google.com/docs/files
 export const MAX_FILES_API_BYTES = 2_000_000_000;
 export const FILES_API_CACHE_TTL_MS = 47 * 60 * 60 * 1000;
-const FILES_API_POLL_TIMEOUT_MS = 5 * 60 * 1000;
+// Bounds best-effort DELETE cleanup on poll failure and session_shutdown (Google auto-expires after 48h).
 const FILES_API_DELETE_TIMEOUT_MS = 5_000;
 const FILES_API_BACKOFF_MS = [250, 500, 1000, 2000, 3000, 5000] as const;
 
@@ -375,29 +375,6 @@ async function startResumableUpload(
 	return validateUploadUrl(response.headers.get("x-goog-upload-url"));
 }
 
-const UPLOAD_CHUNK_BYTES = 65_536;
-
-const createFileBodyStream = (fileHandle: FileHandle, size: number): ReadableStream<Uint8Array> => {
-	let offset = 0;
-	return new ReadableStream<Uint8Array>({
-		async pull(controller) {
-			if (offset >= size) {
-				controller.close();
-				return;
-			}
-			const chunkLength = Math.min(UPLOAD_CHUNK_BYTES, size - offset);
-			const chunk = Buffer.allocUnsafe(chunkLength);
-			const { bytesRead } = await fileHandle.read(chunk, 0, chunkLength, offset);
-			if (bytesRead === 0) {
-				controller.error(new Error("Unexpected end of file while uploading video."));
-				return;
-			}
-			offset += bytesRead;
-			controller.enqueue(bytesRead === chunkLength ? chunk : chunk.subarray(0, bytesRead));
-		},
-	});
-};
-
 async function uploadResumableBody(
 	uploadUrl: string,
 	fileSpec: { path: string; size: number; mtimeMs: number },
@@ -411,6 +388,10 @@ async function uploadResumableBody(
 		if (!info.isFile() || info.size !== fileSpec.size || info.mtimeMs !== fileSpec.mtimeMs) {
 			throw new Error("The video file changed while preparing the Gemini Files API upload.");
 		}
+		const bodyStream: unknown = fileHandle.readableWebStream();
+		if (!(bodyStream instanceof ReadableStream)) {
+			throw new Error("Node FileHandle.readableWebStream() did not return a ReadableStream.");
+		}
 		const init: RequestInit & { duplex: "half" } = {
 			method: "POST",
 			headers: {
@@ -418,7 +399,7 @@ async function uploadResumableBody(
 				"X-Goog-Upload-Offset": "0",
 				"X-Goog-Upload-Command": "upload, finalize",
 			},
-			body: createFileBodyStream(fileHandle, fileSpec.size),
+			body: bodyStream,
 			duplex: "half",
 			signal,
 		};
@@ -441,13 +422,9 @@ async function waitForActiveFile(
 	signal: AbortSignal,
 ): Promise<ParsedFileResource> {
 	let resource = initial;
-	const deadline = Date.now() + FILES_API_POLL_TIMEOUT_MS;
 	const secrets = authSecretValues(auth);
 	let attempt = 0;
 	while (resource.state === "PROCESSING") {
-		if (Date.now() >= deadline) {
-			throw new Error("Timed out waiting for Gemini Files API to finish processing the video.");
-		}
 		const ms = FILES_API_BACKOFF_MS[Math.min(attempt, FILES_API_BACKOFF_MS.length - 1)] ?? 5000;
 		attempt += 1;
 		await delay(ms, undefined, { signal });
