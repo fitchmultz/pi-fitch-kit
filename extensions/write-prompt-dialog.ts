@@ -2,6 +2,8 @@ import { stripVTControlCharacters } from "node:util";
 import {
 	type ExtensionCommandContext,
 	DynamicBorder,
+	keyHint,
+	keyText,
 	rawKeyHint,
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
@@ -52,7 +54,6 @@ class DraftDialog implements Component {
 	private readonly theme: Theme;
 	private readonly scrollKeysHint: string;
 	private readonly keybindings: KeybindingsManager;
-	private readonly options: DialogOptions;
 	private scrollTop = 0;
 	private viewportLines = 1;
 	private maxScroll = 0;
@@ -70,7 +71,6 @@ class DraftDialog implements Component {
 		this.tui = tui;
 		this.theme = theme;
 		this.keybindings = keybindings;
-		this.options = options;
 		this.topBorder = new DynamicBorder((s) => theme.fg("border", s));
 		this.bottomBorder = new DynamicBorder((s) => theme.fg("border", s));
 		this.draftText = new Text(
@@ -93,19 +93,24 @@ class DraftDialog implements Component {
 		);
 		this.list.onSelect = (item) => options.done(item.value);
 		this.list.onCancel = () => options.done(cancelled());
-		const hint = (
+		const pairedHint = (
 			description: string,
-			...bindings: Parameters<KeybindingsManager["getKeys"]>[0][]
+			first: Parameters<typeof keyText>[0],
+			second: Parameters<typeof keyText>[0],
 		) => {
-			const keys = bindings.flatMap((binding) => keybindings.getKeys(binding));
-			return keys.length === 0 ? "" : rawKeyHint(keys.join("/"), description);
+			const keys = [keyText(first), keyText(second)].filter(Boolean).join("/");
+			return keys.length > 0 ? rawKeyHint(keys, description) : "";
 		};
-		this.scrollKeysHint = hint("scroll", "tui.select.pageUp", "tui.select.pageDown");
+		this.scrollKeysHint = pairedHint("scroll", "tui.select.pageUp", "tui.select.pageDown");
 		this.hints = new Text(
 			[
-				hint("navigate", "tui.select.up", "tui.select.down"),
-				hint("select", "tui.select.confirm"),
-				hint("cancel", "tui.select.cancel"),
+				pairedHint("navigate", "tui.select.up", "tui.select.down"),
+				keybindings.getKeys("tui.select.confirm").length > 0
+					? keyHint("tui.select.confirm", "select")
+					: "",
+				keybindings.getKeys("tui.select.cancel").length > 0
+					? keyHint("tui.select.cancel", "cancel")
+					: "",
 			]
 				.filter(Boolean)
 				.join("  "),
@@ -184,28 +189,7 @@ class DraftDialog implements Component {
 			this.scrollPage(1);
 			return;
 		}
-		if (kb.matches(data, "tui.select.up")) {
-			this.moveSelection(-1);
-		} else if (kb.matches(data, "tui.select.down")) {
-			this.moveSelection(1);
-		} else if (kb.matches(data, "tui.select.confirm")) {
-			const selected = this.list.getSelectedItem();
-			if (selected !== null) {
-				this.options.done(selected.value);
-			}
-		} else if (kb.matches(data, "tui.select.cancel")) {
-			this.options.done(cancelled());
-		}
-	}
-
-	private moveSelection(direction: -1 | 1): void {
-		const selected = this.list.getSelectedItem();
-		if (selected === null) {
-			return;
-		}
-		const { actions } = this.options;
-		const index = actions.indexOf(selected.value);
-		this.list.setSelectedIndex((index + direction + actions.length) % actions.length);
+		this.list.handleInput(data);
 		this.tui.requestRender();
 	}
 
