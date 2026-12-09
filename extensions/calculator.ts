@@ -4,7 +4,6 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { DECIMAL_PRECISION } from "./calculator-decimal.ts";
 import { evaluateExpression, MAX_EXPRESSION_LENGTH } from "./calculator-eval.ts";
-import { onStandaloneAbsent } from "./retired-standalone.ts";
 
 const calculatorTool = defineTool({
 	name: "calculator",
@@ -60,7 +59,5 @@ const calculatorTool = defineTool({
 });
 
 export default function calculatorExtension(pi: ExtensionAPI): void {
-	onStandaloneAbsent(pi, "pi-calculator", () => {
-		pi.registerTool(calculatorTool);
-	});
+	pi.registerTool(calculatorTool);
 }

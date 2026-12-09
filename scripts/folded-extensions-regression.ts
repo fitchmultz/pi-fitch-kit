@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -73,7 +72,7 @@ async function makeSession(
 	fixtures: ((pi: ExtensionAPI) => void)[] = [],
 ) {
 	const settingsManager = SettingsManager.inMemory({
-		defaultTools: ["read", "codemode", "ask_question"],
+		defaultTools: ["read", "codemode", "ask_question", "calculator"],
 	});
 	const loader = new DefaultResourceLoader({
 		cwd,
@@ -109,23 +108,6 @@ async function makeSession(
 const prompt = { messageType: "user", prompt: "Check the prepared prompt", images: [] } as const;
 
 const kit = fileURLToPath(new URL("..", import.meta.url));
-const emphasisFixture = join(cwd, "standalone");
-const emphasisPackage = "@fitchmultz/pi-emphasis";
-mkdirSync(emphasisFixture);
-writeFileSync(
-	join(emphasisFixture, "package.json"),
-	JSON.stringify({ name: emphasisPackage, version: "1.0.0", pi: { extensions: ["./index.ts"] } }),
-);
-writeFileSync(
-	join(emphasisFixture, "index.ts"),
-	`export default function (pi) {
-		pi.registerMarkdownTransformer((markdown) => markdown, { messageTypes: ["assistant"] });
-		pi.on("before_agent_start", (event, ctx) => {
-			if (ctx.mode === "tui") event.systemPromptOptions.sections.reply_style = "Standalone guidance";
-			else delete event.systemPromptOptions.sections.reply_style;
-		});
-	}\n`,
-);
 
 function runPrint(agentDir: string, args: string[], command: string) {
 	const host = fileURLToPath(new URL("..", import.meta.resolve("@earendil-works/pi-coding-agent")));
@@ -201,139 +183,57 @@ await test("setup reports working-directory support only when the host ships it"
 	}
 });
 
-await test("emphasis honors explicit CLI loads rather than suppressed disk packages", async (t) => {
-	const agentDir = join(cwd, "emphasis-cli");
-	mkdirSync(agentDir);
-	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [emphasisFixture] }));
-	// Seed Pi's temporary npm cache without a registry request.
-	const npmCacheKey = createHash("sha256").update("npm-").digest("hex").slice(0, 8);
-	cpSync(
-		emphasisFixture,
-		join(agentDir, "tmp", "extensions", "npm", npmCacheKey, "node_modules", emphasisPackage),
-		{ recursive: true },
-	);
-	const probe = join(cwd, "emphasis-probe.ts");
-	writeFileSync(
-		probe,
-		`export default function (pi) {
-			pi.registerCommand("emphasis-probe", {
-				handler: async (_args, ctx) => {
-					const sections = { reply_style: "Inherited guidance" };
-					pi.events.emit(${JSON.stringify(PREVIEW_SECTIONS_EVENT)}, { ctx, sections });
-					process.stderr.write((sections.reply_style ?? "No inherited guidance") + "\\n");
-				},
-			});
-		}\n`,
-	);
-	for (const [sources, expected] of [
-		[[kit], "Inherited guidance"],
-		[[kit, emphasisFixture], "No inherited guidance"],
-		[[emphasisFixture, kit], "No inherited guidance"],
-	] as const) {
-		const { status, stderr } = runPrint(
-			agentDir,
-			["-ne", ...sources.flatMap((source) => ["-e", source]), "-e", probe],
-			"/emphasis-probe",
-		);
-		assert.equal(status, 0, stderr);
-		assert.equal(stderr.trim(), expected, JSON.stringify(sources));
-	}
-	for (const source of ["~/standalone", `npm:${emphasisPackage}`]) {
-		await t.test(`yields to standalone loaded with -e ${source}`, () => {
-			const { status, stderr } = runPrint(
-				agentDir,
-				["-ne", "-e", kit, "-e", source, "-e", probe],
-				"/emphasis-probe",
+await test("bundled emphasis styles assistant replies and adds TUI guidance", async () => {
+	const { session, loader } = await makeSession(SessionManager.inMemory(cwd), ["emphasis"]);
+	try {
+		await session.bindExtensions({ onError: ({ error }) => assert.fail(error) });
+		const bundled = loader
+			.getExtensions()
+			.extensions.find(({ path }) => path === join(kit, "extensions/emphasis.ts"));
+		assert.ok(bundled);
+		const runner = session.extensionRunner;
+		initTheme("dark", false);
+		runner.setUIContext(runner.createContext().ui, "tui");
+		await runner.emit({ type: "session_start", reason: "startup" });
+		if (bundled.markdownTransformer !== undefined) {
+			const sample = "All **checks** passed.\n\n[[Done]]";
+			assert.notEqual(
+				bundled.markdownTransformer.transformer(sample, {
+					messageType: "assistant",
+					isStreaming: false,
+					availableWidth: 80,
+				}),
+				sample,
 			);
-			assert.equal(status, 0, stderr);
-			assert.equal(stderr.trim(), "No inherited guidance");
-		});
-	}
-});
-
-await test("emphasis yields to an in-memory standalone package in either load order", async (t) => {
-	for (const packages of [[kit], [kit, emphasisFixture], [emphasisFixture, kit]]) {
-		await t.test(
-			packages.map((entry) => (entry === kit ? "kit" : "standalone")).join(" then "),
-			async () => {
-				const settingsManager = SettingsManager.inMemory({ packages });
-				const loader = new DefaultResourceLoader({
-					cwd,
-					agentDir: cwd,
-					settingsManager,
-					noSkills: true,
-					noContextFiles: true,
-				});
-				await loader.reload();
-				const loaded = loader.getExtensions();
-				assert.deepEqual(loaded.errors, []);
-				const { session } = await createAgentSession({
-					cwd,
-					agentDir: cwd,
-					resourceLoader: loader,
-					settingsManager,
-					sessionManager: SessionManager.inMemory(cwd),
-				});
-				try {
-					await session.bindExtensions({ onError: ({ error }) => assert.fail(error) });
-					const bundled = loaded.extensions.find(
-						({ path }) => path === join(kit, "extensions/emphasis.ts"),
-					);
-					assert.ok(bundled);
-					const runner = session.extensionRunner;
-					initTheme("dark", false);
-					runner.setUIContext(runner.createContext().ui, "tui");
-					await runner.emit({ type: "session_start", reason: "startup" });
-					const sample = "All **checks** passed.\n\n[[Done]]";
-					if (bundled.markdownTransformer !== undefined) {
-						const rendered = bundled.markdownTransformer.transformer(sample, {
-							messageType: "assistant",
-							isStreaming: false,
-							availableWidth: 80,
-						});
-						assert.equal(rendered !== sample, packages.length === 1);
-					} else if ("markdownRenderDecorator" in bundled) {
-						const createDecorator: unknown = Reflect.get(bundled, "markdownRenderDecorator");
-						if (typeof createDecorator !== "function") {
-							assert.fail("markdownRenderDecorator is not a function");
-						}
-						const decorator: unknown = Reflect.apply(createDecorator, undefined, [
-							runner.createContext().ui.theme,
-						]);
-						const textHook = requireRecord(decorator, "render decorator").text;
-						if (typeof textHook !== "function") {
-							assert.fail("render decorator missing text hook");
-						}
-						const decorated: unknown = Reflect.apply(textHook, decorator, [
-							{
-								kind: "text",
-								text: "[[Done]]",
-								linked: false,
-								linePrefix: "",
-								headingLevel: 0,
-								inStrong: false,
-								inItalic: false,
-								inQuote: false,
-							},
-						]);
-						assert.equal(decorated !== undefined, packages.length === 1);
-					} else {
-						assert.fail("emphasis extension did not register a Markdown renderer");
-					}
-					const { systemPromptOptions } = await runner.emitBeforeAgentStart(
-						{ ...prompt, images: [] },
-						runner.createCommandContext().getSystemPromptOptions(),
-					);
-					if (packages.length === 1) {
-						assert.match(systemPromptOptions.sections.reply_style ?? "", /Status pills/);
-					} else {
-						assert.equal(systemPromptOptions.sections.reply_style, "Standalone guidance");
-					}
-				} finally {
-					session.dispose();
-				}
-			},
+		} else {
+			const createDecorator: unknown = Reflect.get(bundled, "markdownRenderDecorator");
+			assert.ok(typeof createDecorator === "function");
+			const decorator: unknown = Reflect.apply(createDecorator, undefined, [
+				runner.createContext().ui.theme,
+			]);
+			const textHook = requireRecord(decorator, "render decorator").text;
+			assert.ok(typeof textHook === "function");
+			const decorated: unknown = Reflect.apply(textHook, decorator, [
+				{
+					kind: "text",
+					text: "[[Done]]",
+					linked: false,
+					linePrefix: "",
+					headingLevel: 0,
+					inStrong: false,
+					inItalic: false,
+					inQuote: false,
+				},
+			]);
+			assert.notEqual(decorated, undefined);
+		}
+		const { systemPromptOptions } = await runner.emitBeforeAgentStart(
+			{ ...prompt, images: [] },
+			runner.createCommandContext().getSystemPromptOptions(),
 		);
+		assert.match(systemPromptOptions.sections.reply_style ?? "", /Status pills/);
+	} finally {
+		session.dispose();
 	}
 });
 
@@ -520,13 +420,30 @@ async function readOverlay(loader: DefaultResourceLoader, session: AgentSession)
 await test("/ctx counts cold Codemode loadout descriptions and captures later prompt transforms", async () => {
 	const journal = SessionManager.inMemory(cwd);
 	journal.appendCustomEntry("ask-question.grill-me", { enabled: true });
-	const { session, loader } = await makeSession(journal, ["ctx-info", "emphasis", "ask-question"]);
+	const { session, loader } = await makeSession(journal, [
+		"ctx-info",
+		"emphasis",
+		"ask-question",
+		"calculator",
+	]);
 	try {
 		await session.bindExtensions({ onError: ({ error }) => assert.fail(error) });
 		const cold = await readOverlay(loader, session);
 		assert.match(cold, /reply_style\s+\d+/);
 		assert.match(cold, /posthorse\s+12/);
 		assert.match(cold, /grill_me\s+\d+/);
+		const ctxExtension = loader
+			.getExtensions()
+			.extensions.find(({ commands }) => commands.has("ctx"));
+		assert.ok(ctxExtension);
+		assert.equal(ctxExtension.handlers.has("before_agent_start"), false);
+		const calculator = session.state.tools.find((tool) => tool.name === "calculator");
+		assert.ok(calculator);
+		assert.match(calculator.description, /Codemode:/);
+		const calculatorCount = Math.ceil(
+			(calculator.name + calculator.description + JSON.stringify(calculator.parameters)).length / 4,
+		);
+		assert.match(cold, new RegExp(`\\bcalculator\\s+${calculatorCount}\\b`));
 		const read = session.state.tools.find((tool) => tool.name === "read");
 		assert.ok(read);
 		assert.match(read.description, /Codemode:/);

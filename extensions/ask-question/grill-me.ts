@@ -77,7 +77,7 @@ function restoreGrillMeState(entries: Iterable<SessionEntry>): boolean {
 }
 
 /** Register the /grill-me command and its session-aware guidance hooks. */
-export function registerGrillMe(pi: ExtensionAPI, initial: ExtensionContext): void {
+export function registerGrillMe(pi: ExtensionAPI): void {
 	let grillMeMode = false;
 
 	function persistGrillMeMode(): void {
@@ -122,8 +122,6 @@ export function registerGrillMe(pi: ExtensionAPI, initial: ExtensionContext): vo
 		},
 	});
 
-	restoreGrillMeMode(initial);
-	updateGrillMeStatus(initial);
 	pi.events.on(PREVIEW_SECTIONS_EVENT, (request) => {
 		if (grillMeMode && isPreviewSectionsRequest(request)) {
 			const { sections } = request;

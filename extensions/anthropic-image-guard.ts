@@ -147,7 +147,7 @@ const isPositiveNumber = (value: unknown): value is number =>
 
 /**
  * True when the model carries Fitch Pi's request-wide image budget fields (`maxDimension` /
- * `maxBase64Bytes`), enforced by `ModelRuntime` (`request-image-budget.ts`). Official Pi 1.8.0
+ * `maxBase64Bytes`), enforced by `ModelRuntime` (`request-image-budget.ts`). Official Pi
  * catalog entries declare only `maxPerRequest` + ingestion `resize`, so they return false here
  * and keep the kit guard active.
  */

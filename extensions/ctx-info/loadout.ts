@@ -1,6 +1,5 @@
 import {
 	createCodemodeExtension,
-	createCodingTools,
 	type ExtensionAPI,
 	type ToolDefinition,
 	type ToolInfo,
@@ -26,6 +25,8 @@ export async function prepareCodemodePreview(
 	let prepare: ToolDefinition["prepareLoadout"];
 	await createCodemodeExtension()({
 		...pi,
+		// Capture the declaration without installing a second Codemode lifecycle hook.
+		on: () => () => undefined,
 		registerTool: (tool) => {
 			prepare = tool.prepareLoadout;
 		},
@@ -48,7 +49,6 @@ export function previewTools(
 	pi: ExtensionAPI,
 	hidden: readonly string[],
 	prepareCodemode: ToolDefinition["prepareLoadout"],
-	cwd: string,
 ): Schema[] {
 	const tools = activeTools(pi);
 	const visible = tools.filter((tool) => !hidden.includes(tool.name));
@@ -61,19 +61,12 @@ export function previewTools(
 	const all = pi.getAllTools();
 	const byName = new Map(all.map((tool) => [tool.name, tool]));
 	const activeNames = new Set(tools.map((tool) => tool.name));
-	// The registry lists input schemas only. Read the built-in output schemas
-	// from the host factories.
-	const core = new Map(createCodingTools(cwd).map((tool) => [tool.name, tool]));
 	// The builtin prepareLoadout reads declaration metadata and never executes tools.
-	const declare = (tool: ToolInfo): Declaration => {
-		const builtin = tool.sourceInfo.source === "builtin" ? core.get(tool.name) : undefined;
-		return {
-			...builtin,
-			...schema(tool),
-			label: tool.name,
-			execute: () => Promise.reject(new Error("A context preview cannot run tools")),
-		};
-	};
+	const declare = (tool: ToolInfo): Declaration => ({
+		...tool,
+		label: tool.name,
+		execute: () => Promise.reject(new Error("A context preview cannot run tools")),
+	});
 	const changes = prepareCodemode({
 		declared: tools.map(declare),
 		registered: all.map(declare),

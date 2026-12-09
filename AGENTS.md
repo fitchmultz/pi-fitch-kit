@@ -9,8 +9,9 @@
 
 ## Host and extension invariants
 
-- Qualify latest stable official Pi and current Fitch Pi separately using public APIs on both hosts; a matching version string does not identify the fork build, and no shims or dropped APIs are restored for older hosts. Do not reintroduce a kit `/restart` command.
-- Keep bundled extensions listed individually in `package.json#pi.extensions` and `setup-manifest.json#kitResources.extensions` so `-extensions/...` package filters stay individually toggleable, and preserve `retired-standalone.ts` coexistence guards until retired standalones are gone.
+- Target Apple Silicon macOS, Linux, and Android/Termux only. Windows is unsupported.
+- Use the [supported Pi floor](docs/reference.md#requirements). Qualify latest stable official Pi and current Fitch Pi separately using public APIs on both hosts; a matching version string does not identify the fork build, and no shims or dropped APIs are restored for older hosts. Do not reintroduce a kit `/restart` command.
+- Keep bundled extensions listed individually in `package.json#pi.extensions` and `setup-manifest.json#kitResources.extensions` so `-extensions/...` package filters stay individually toggleable. `/fitch-setup` removes retired standalones; bundled extensions do not probe for them at runtime.
 - **Guards (`backtick-guard.ts`, `tmux-guard.ts`):** Parse commands with `sh-syntax` (never naïve string scans that reject quoted heredocs), inspect script/subprocess wrappers in `tmux-guard`, require explicit non-default `-L <name>` or `-S <path>` sockets (never `TMUX_TMPDIR` alone) for server/all-session kills, and put remediation guidance in refusal messages rather than system prompts.
 - **Image guard (`anthropic-image-guard.ts`):** Scope strictly to Claude models on `anthropic-messages`; defer 2000×2000 context resizing only when `model.inputLimits.images` declares request-wide `maxDimension` or `maxBase64Bytes` while keeping the 32 MB request ceiling.
 - **Footer (`clean-footer.ts`):** Keep cumulative token, cache, and cost counters out; wrap whole status items without truncation and keep unchanged redraws free of history rescans.

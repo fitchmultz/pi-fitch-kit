@@ -11,6 +11,23 @@
     "type": "git",
     "url": "git+https://github.com/fitchmultz/pi-fitch-kit.git"
   },
+  "files": [
+    "extensions/",
+    "prompts/",
+    "templates/",
+    "themes/",
+    "examples/settings.json",
+    "docs/",
+    "setup-manifest.json",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "os": [
+    "darwin",
+    "linux",
+    "android"
+  ],
   "type": "module",
   "scripts": {
     "check": "node scripts/run-gates.ts",
@@ -38,9 +55,9 @@
     "sh-syntax": "0.8.7"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-coding-agent": "1.8.0",
-    "@earendil-works/pi-tui": "1.8.0",
+    "@earendil-works/pi-ai": "1.9.0",
+    "@earendil-works/pi-coding-agent": "1.9.0",
+    "@earendil-works/pi-tui": "1.9.0",
     "@types/node": "24.19.1",
     "oxfmt": "0.81.0",
     "oxlint": "1.96.0",

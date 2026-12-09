@@ -233,6 +233,17 @@ await test("only documented native video model and endpoint pairs qualify", () =
 	}
 });
 
+await test("Google AI Ultra is not treated as an API-key Interactions video route", () => {
+	const model = {
+		provider: "google-ai-ultra",
+		api: "google-interactions",
+		baseUrl: google,
+		id: "gemini-4-neon",
+	};
+	assert.equal(resolveVideoRoute(model), undefined);
+	assert.equal(resolveVideoRoute({ ...model, provider: "google" })?.wire, "interactions");
+});
+
 await test("Vertex uses its inline part budget and keeps the Cloudflare gateway ceiling", () => {
 	const model = { api: "google-vertex", baseUrl: vertex, id: "gemini-3.1-pro-preview" };
 	assert.equal(resolveVideoRoute(model)?.maxRequestBytes, 256_000_000);

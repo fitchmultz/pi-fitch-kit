@@ -12,7 +12,7 @@ const isGoogleApi = (api: unknown): api is GoogleApi =>
 const isGemini4 = (model: unknown): model is string =>
 	typeof model === "string" && /(?:^|\/)gemini(?:-live)?-4(?:$|[.-])/i.test(model);
 
-// Fitch Pi exposes this via pi-ai's cache-warming module; official Pi 1.8.0 does not.
+// Fitch Pi exposes this via pi-ai's cache-warming module; official Pi does not.
 const GOOGLE_IMPLICIT_CACHE_UNCACHED_TAIL_TOKENS = 2_050;
 const MAX_PENDING_WRITES = 32;
 const SHUTDOWN_FLUSH_MS = 500;

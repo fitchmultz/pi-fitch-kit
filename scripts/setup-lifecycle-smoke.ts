@@ -147,6 +147,28 @@ try {
 		[],
 		"one identity-aware remove must clear filtered canonical and pinned duplicates",
 	);
+	const retired = jsonStrings(manifest.retiredPackageSources, "retiredPackageSources");
+	const retained = jsonStrings(
+		manifest.retiredPackageSourcesWithBuiltinChangeWorkingDir,
+		"retiredPackageSourcesWithBuiltinChangeWorkingDir",
+	);
+	const configured = [
+		...retained,
+		...retired.map((source) =>
+			source.startsWith("git:") ? source.replace("git:", "https://") + "#old-release" : source,
+		),
+	];
+	writeFileSync(settingsPath, JSON.stringify({ ...filtered, packages: configured }));
+	for (const source of configured.slice(retained.length)) {
+		pi("remove", source);
+	}
+	assert.deepEqual(
+		requireRecord(JSON.parse(readFileSync(settingsPath, "utf8")), "settings.json").packages,
+		retained,
+		"setup removals must clear archived packages and preserve the standalone cwd aliases",
+	);
+	// The fixture aliases are not installed; leave only the kit for the resource check.
+	writeFileSync(settingsPath, JSON.stringify({ ...filtered, packages: [] }));
 	pi("install", root);
 	await settingsManager.reload();
 	await loader.reload();

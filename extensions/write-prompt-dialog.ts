@@ -2,13 +2,11 @@ import { stripVTControlCharacters } from "node:util";
 import {
 	type ExtensionCommandContext,
 	DynamicBorder,
-	keyHint,
 	rawKeyHint,
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
-	getKeybindings,
 	type KeybindingsManager,
 	SelectList,
 	Spacer,
@@ -21,8 +19,14 @@ import {
 } from "@earendil-works/pi-tui";
 
 /** One-line scroll position indicator, truncated so it can never wrap. */
-const positionIndicator = (above: number, below: number): string =>
-	`${above > 0 ? `↑ ${above} line${above === 1 ? "" : "s"} above · ` : ""}${below > 0 ? `↓ ${below} line${below === 1 ? "" : "s"} below · ` : ""}${rawKeyHint("PgUp/PgDn", "scroll")}`;
+const positionIndicator = (above: number, below: number, scrollHint: string): string =>
+	[
+		above > 0 ? `↑ ${above} line${above === 1 ? "" : "s"} above` : "",
+		below > 0 ? `↓ ${below} line${below === 1 ? "" : "s"} below` : "",
+		scrollHint,
+	]
+		.filter(Boolean)
+		.join(" · ");
 
 /** A cancelled dialog result. */
 const cancelled = (): string | undefined => undefined;
@@ -46,6 +50,9 @@ class DraftDialog implements Component {
 	private readonly children: Component[];
 	private readonly tui: TUI;
 	private readonly theme: Theme;
+	private readonly scrollKeysHint: string;
+	private readonly keybindings: KeybindingsManager;
+	private readonly options: DialogOptions;
 	private scrollTop = 0;
 	private viewportLines = 1;
 	private maxScroll = 0;
@@ -59,9 +66,11 @@ class DraftDialog implements Component {
 	// ever exceeds the reserve, the bottom border is the first line lost.
 	private static readonly DOCK_RESERVE = 5;
 
-	constructor(tui: TUI, theme: Theme, options: DialogOptions) {
+	constructor(tui: TUI, theme: Theme, keybindings: KeybindingsManager, options: DialogOptions) {
 		this.tui = tui;
 		this.theme = theme;
+		this.keybindings = keybindings;
+		this.options = options;
 		this.topBorder = new DynamicBorder((s) => theme.fg("border", s));
 		this.bottomBorder = new DynamicBorder((s) => theme.fg("border", s));
 		this.draftText = new Text(
@@ -84,14 +93,22 @@ class DraftDialog implements Component {
 		);
 		this.list.onSelect = (item) => options.done(item.value);
 		this.list.onCancel = () => options.done(cancelled());
+		const hint = (
+			description: string,
+			...bindings: Parameters<KeybindingsManager["getKeys"]>[0][]
+		) => {
+			const keys = bindings.flatMap((binding) => keybindings.getKeys(binding));
+			return keys.length === 0 ? "" : rawKeyHint(keys.join("/"), description);
+		};
+		this.scrollKeysHint = hint("scroll", "tui.select.pageUp", "tui.select.pageDown");
 		this.hints = new Text(
-			rawKeyHint("↑↓", "navigate") +
-				"  " +
-				keyHint("tui.select.confirm", "select") +
-				"  " +
-				keyHint("tui.select.cancel", "cancel") +
-				"  " +
-				keyHint("tui.select.pageUp", "scroll long drafts"),
+			[
+				hint("navigate", "tui.select.up", "tui.select.down"),
+				hint("select", "tui.select.confirm"),
+				hint("cancel", "tui.select.cancel"),
+			]
+				.filter(Boolean)
+				.join("  "),
 			1,
 			0,
 		);
@@ -139,7 +156,7 @@ class DraftDialog implements Component {
 			this.theme.fg(
 				"muted",
 				truncateToWidth(
-					positionIndicator(this.scrollTop, this.maxScroll - this.scrollTop),
+					positionIndicator(this.scrollTop, this.maxScroll - this.scrollTop, this.scrollKeysHint),
 					Math.max(1, width - 2),
 					"",
 				),
@@ -158,7 +175,7 @@ class DraftDialog implements Component {
 	}
 
 	handleInput(data: string): void {
-		const kb = getKeybindings();
+		const kb = this.keybindings;
 		if (kb.matches(data, "tui.select.pageUp")) {
 			this.scrollPage(-1);
 			return;
@@ -167,7 +184,28 @@ class DraftDialog implements Component {
 			this.scrollPage(1);
 			return;
 		}
-		this.list.handleInput(data);
+		if (kb.matches(data, "tui.select.up")) {
+			this.moveSelection(-1);
+		} else if (kb.matches(data, "tui.select.down")) {
+			this.moveSelection(1);
+		} else if (kb.matches(data, "tui.select.confirm")) {
+			const selected = this.list.getSelectedItem();
+			if (selected !== null) {
+				this.options.done(selected.value);
+			}
+		} else if (kb.matches(data, "tui.select.cancel")) {
+			this.options.done(cancelled());
+		}
+	}
+
+	private moveSelection(direction: -1 | 1): void {
+		const selected = this.list.getSelectedItem();
+		if (selected === null) {
+			return;
+		}
+		const { actions } = this.options;
+		const index = actions.indexOf(selected.value);
+		this.list.setSelectedIndex((index + direction + actions.length) % actions.length);
 		this.tui.requestRender();
 	}
 
@@ -208,7 +246,11 @@ export function pickAction(
 	// The dialog must stay fully readable in small terminals: the draft is
 	// clipped to the viewport and scrolls independently of the action list.
 	return ctx.ui.custom<string | undefined>(
-		(tui: TUI, theme: Theme, _kb: KeybindingsManager, done: (result: string | undefined) => void) =>
-			new DraftDialog(tui, theme, { draft, actions, done }),
+		(
+			tui: TUI,
+			theme: Theme,
+			keybindings: KeybindingsManager,
+			done: (result: string | undefined) => void,
+		) => new DraftDialog(tui, theme, keybindings, { draft, actions, done }),
 	);
 }

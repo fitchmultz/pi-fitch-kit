@@ -11,7 +11,13 @@ import {
 	type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { mock } from "node:test";
-import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+import {
+	KeybindingsManager,
+	stripTerminalSequences,
+	TUI_KEYBINDINGS,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
 import { gate, type DrivenCommand } from "./test-harness.ts";
 
 const agentDir = mkdtempSync(join(tmpdir(), "pi-kit-write-prompt-"));
@@ -1004,7 +1010,10 @@ const smallTui = {
 	},
 	terminal: { rows: 20 },
 };
-const scrolledView = dialogFactory(smallTui, fakeTheme, {}, (value) => chosen.push(value));
+const defaultBindings = new KeybindingsManager(TUI_KEYBINDINGS);
+const scrolledView = dialogFactory(smallTui, fakeTheme, defaultBindings, (value) =>
+	chosen.push(value),
+);
 const firstPage = scrolledView.render(80);
 assert.ok(
 	firstPage.length <= 15,
@@ -1054,7 +1063,7 @@ const narrowView = dialogFactory(
 		terminal: { rows: 20 },
 	},
 	fakeTheme,
-	{},
+	defaultBindings,
 	(value) => chosen.push(value),
 );
 narrowView.handleInput("\x1b[6~");
@@ -1081,7 +1090,7 @@ const tallView = dialogFactory(
 		terminal: { rows: 200 },
 	},
 	fakeTheme,
-	{},
+	defaultBindings,
 	(value) => chosen.push(value),
 );
 const full = tallView.render(80);
@@ -1503,13 +1512,21 @@ type WidgetHandle = {
 type WidgetFactory = (
 	terminal: { requestRender: () => void; terminal?: { rows: number } },
 	theme: { fg: (color: string, text: string) => string },
-	props: Record<string, unknown>,
+	props: KeybindingsManager,
 	onDone: (value: unknown) => void,
 ) => WidgetHandle;
 
 // Cancelling a TUI loader aborts its pending API call, and the late result is harmless.
 const { initTheme } = await import("@earendil-works/pi-coding-agent");
 initTheme("dark");
+const bindings = new KeybindingsManager(TUI_KEYBINDINGS, {
+	"tui.select.up": "k",
+	"tui.select.down": "j",
+	"tui.select.confirm": "x",
+	"tui.select.cancel": "q",
+	"tui.select.pageUp": "u",
+	"tui.select.pageDown": "d",
+});
 let releaseCompletion: (value: unknown) => void = () => {
 	throw new Error("completion release before the provider call started");
 };
@@ -1548,7 +1565,7 @@ const cancelledWriter = writerCommand("draft").handler(
 							},
 						},
 						{ fg: (_color: string, value: string) => value },
-						{},
+						bindings,
 						(value: unknown) => {
 							widget.dispose();
 							resolve(value);
@@ -1630,7 +1647,7 @@ for (const command of ["draft", "unreasonable", "ste", "side-question"]) {
 								},
 							},
 							{ fg: (_color: string, value: string) => value },
-							{},
+							bindings,
 							(value: unknown) => {
 								widget.dispose();
 								resolve(value);
@@ -1690,7 +1707,10 @@ await writerCommand("draft").handler(
 			...baseUi,
 			custom: async (factory: WidgetFactory) => {
 				if (++escapeCalls === 1) {
-					return "\x1b[31mbetter\x1b[39m prompt\x1b]0;title\x07";
+					return [
+						"\x1b[31mbetter\x1b[39m prompt\x1b]0;title\x07",
+						...Array.from({ length: 60 }, (_entry, i) => `Draft line ${i}`),
+					].join("\n");
 				}
 				const dialog = factory(
 					{
@@ -1700,7 +1720,7 @@ await writerCommand("draft").handler(
 						terminal: { rows: 40 },
 					},
 					{ fg: (_color: string, text: string) => text },
-					{},
+					bindings,
 					() => {
 						return;
 					},
@@ -1708,6 +1728,13 @@ await writerCommand("draft").handler(
 				const screen = dialog.render(80).join("\n");
 				assert.match(screen, /better prompt/);
 				assert.ok(!screen.includes("\x1b[31m") && !screen.includes("\x1b]0;"));
+				const plain = stripTerminalSequences(screen);
+				assert.match(plain, /u\/d scroll/);
+				assert.match(plain, /k\/j navigate.*x select.*q cancel/);
+				dialog.handleInput("d");
+				assert.doesNotMatch(dialog.render(80).join("\n"), /better prompt/);
+				dialog.handleInput("u");
+				assert.match(dialog.render(80).join("\n"), /better prompt/);
 				return "Deny";
 			},
 		},
@@ -1743,17 +1770,17 @@ for (const action of ["Accept", "Restore original"] as const) {
 								terminal: { rows: 40 },
 							},
 							{ fg: (_color: string, text: string) => text },
-							{},
+							bindings,
 							resolve,
 						);
 						const screen = menu.render(80).join("\n");
 						assert.match(screen, /better prompt/);
 						assert.match(screen, /Restore original/);
 						for (let i = 0; i < (action === "Accept" ? 0 : 3); i++) {
-							menu.handleInput("\x1b[B");
+							menu.handleInput("j");
 						}
 						menuIdle = false;
-						menu.handleInput("\r");
+						menu.handleInput("x");
 					});
 				},
 			},

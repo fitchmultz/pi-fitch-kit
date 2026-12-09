@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -48,68 +46,6 @@ import { toolContext } from "./test-harness.ts";
 const bundlePath = join(process.cwd(), "extensions/session-name.ts");
 delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
 
-/** Stubs the runtime's tool listing from a loaded extension set. */
-const bindTools = (runtime: ExtensionRuntime, loaded: LoadExtensionsResult): void => {
-	Object.assign(runtime, {
-		getAllTools: () =>
-			loaded.extensions.flatMap((extension) =>
-				[...extension.tools.values()].map((tool) =>
-					Object.assign({}, tool.definition, {
-						exposure: "direct" as const,
-						sourceInfo: tool.sourceInfo,
-					}),
-				),
-			),
-	});
-};
-
-const fixtureDir = mkdtempSync(join(tmpdir(), "pi-session-name-transition-"));
-const legacyFixture = join(fixtureDir, "legacy-session-name.ts");
-writeFileSync(
-	legacyFixture,
-	`export default function (pi) {
-		pi.registerTool({
-			name: "name_session",
-			label: "Name Session",
-			description: "legacy owner",
-			parameters: { type: "object", properties: {} },
-			execute: async () => ({ content: [{ type: "text", text: "legacy" }] }),
-		});
-	}\n`,
-);
-for (const paths of [
-	[legacyFixture, bundlePath],
-	[bundlePath, legacyFixture],
-]) {
-	const transitionRuntime = createExtensionRuntime();
-	transitionRuntime.getActiveTools = () => ["name_session"];
-	const transition = await loadExtensions(paths, process.cwd(), undefined, transitionRuntime);
-	assert.deepEqual(transition.errors, []);
-	bindTools(transitionRuntime, transition);
-	const bundled = transition.extensions[paths.indexOf(bundlePath)];
-	assert.ok(bundled);
-	const start = bundled.handlers.get("session_start")?.[0];
-	assert.ok(start);
-	await start({}, {});
-	assert.deepEqual(
-		transition.extensions.flatMap(({ tools }) =>
-			[...tools.values()].map(({ definition }) => definition.name),
-		),
-		["name_session"],
-		"the effective standalone tool must remain the sole owner",
-	);
-	const bundledStart = bundled.handlers.get("before_agent_start")?.[0];
-	assert.ok(bundledStart);
-	assert.equal(
-		await bundledStart(
-			{},
-			{ sessionManager: { buildSessionProjection: () => ({ messages: [] }) } },
-		),
-		undefined,
-	);
-}
-rmSync(fixtureDir, { recursive: true, force: true });
-
 const runtime = createExtensionRuntime();
 let currentName: string | undefined;
 const names: string[] = [];
@@ -123,11 +59,10 @@ runtime.setSessionName = (name: string) => {
 const loaded = await loadExtensions([bundlePath], process.cwd(), undefined, runtime);
 assert.deepEqual(loaded.errors, []);
 assert.equal(loaded.extensions.length, 1);
-bindTools(runtime, loaded);
 
 const extension = loaded.extensions[0];
 assert.ok(extension);
-assert.equal(extension.tools.size, 0);
+assert.equal(extension.tools.size, 1);
 const start = extension.handlers.get("session_start")?.[0];
 assert.ok(start);
 await start({}, {});
@@ -598,7 +533,6 @@ for (const count of [781, 43_000]) {
 				childRuntime,
 			);
 			assert.deepEqual(childLoaded.errors, []);
-			bindTools(childRuntime, childLoaded);
 			const ext = childLoaded.extensions[0];
 			assert.ok(ext);
 			const childManager = SessionManager.inMemory(process.cwd());

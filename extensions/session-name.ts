@@ -136,10 +136,9 @@ const latestSavedMetadata = (
 const buildMetadata = (
 	pi: ExtensionAPI,
 	messages: SessionProjection["messages"],
-	enabled: boolean,
 	suppressUnnamed = false,
 ): NameMetadata | undefined => {
-	if (!enabled || !pi.getActiveTools().includes(TOOL_NAME)) {
+	if (!pi.getActiveTools().includes(TOOL_NAME)) {
 		return undefined;
 	}
 	const currentName = pi.getSessionName();
@@ -236,7 +235,6 @@ const applyNaming = async (
 type SessionNameState = {
 	pi: ExtensionAPI;
 	tracker: BranchTracker;
-	isActive: () => boolean;
 };
 
 /** Serializes naming calls so queued protected-name confirmations cannot interleave. */
@@ -293,12 +291,7 @@ const reconcileRecovery = (
 	if (assistantIndex >= 0) {
 		return;
 	}
-	const message = buildMetadata(
-		state.pi,
-		event.messages,
-		state.isActive(),
-		isDelegatedSubagent(ctx),
-	);
+	const message = buildMetadata(state.pi, event.messages, isDelegatedSubagent(ctx));
 	if (message === undefined) {
 		return;
 	}
@@ -315,39 +308,36 @@ const reconcileRecovery = (
 };
 
 export default function sessionName(pi: ExtensionAPI): void {
-	let active = false;
 	const tracker = new BranchTracker();
 	const queue = new NamingQueue();
-	const state: SessionNameState = { pi, tracker, isActive: () => active };
+	const state: SessionNameState = { pi, tracker };
 
-	const registerTool = (): void => {
-		pi.registerTool({
-			name: TOOL_NAME,
-			label: "Name Session",
-			description:
-				"Set or update the current Pi session's display name to a broad, durable description of its overall purpose.",
-			promptSnippet: "Set or update the current Pi session's searchable display name",
-			promptGuidelines: TOOL_GUIDELINES,
-			parameters: Type.Object(
-				{
-					name: Type.String({
-						minLength: 1,
-						maxLength: 80,
-						description: "Broad, durable 2-4 term name using words joined by hyphens; avoid spaces",
-					}),
-				},
-				{ additionalProperties: false },
-			),
-			async execute(_toolCallId, { name }, signal, _onUpdate, ctx) {
-				// Naming calls queue here because a sequential tool serializes every sibling call in its batch.
-				const outcome = await queue.run(() => applyNaming(pi, name, signal, ctx));
-				return {
-					content: [{ type: "text", text: outcome.text }],
-					details: { name: outcome.name, previousName: outcome.previousName },
-				};
+	pi.registerTool({
+		name: TOOL_NAME,
+		label: "Name Session",
+		description:
+			"Set or update the current Pi session's display name to a broad, durable description of its overall purpose.",
+		promptSnippet: "Set or update the current Pi session's searchable display name",
+		promptGuidelines: TOOL_GUIDELINES,
+		parameters: Type.Object(
+			{
+				name: Type.String({
+					minLength: 1,
+					maxLength: 80,
+					description: "Broad, durable 2-4 term name using words joined by hyphens; avoid spaces",
+				}),
 			},
-		});
-	};
+			{ additionalProperties: false },
+		),
+		async execute(_toolCallId, { name }, signal, _onUpdate, ctx) {
+			// Naming calls queue here because a sequential tool serializes every sibling call in its batch.
+			const outcome = await queue.run(() => applyNaming(pi, name, signal, ctx));
+			return {
+				content: [{ type: "text", text: outcome.text }],
+				details: { name: outcome.name, previousName: outcome.previousName },
+			};
+		},
+	});
 
 	pi.on("session_tree", () => {
 		tracker.reset();
@@ -355,21 +345,12 @@ export default function sessionName(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event: SessionStartEvent) => {
 		tracker.reset();
-		if (active) {
-			return;
-		}
-		// Resolve ownership from Pi's effective tools, including package filters and scope overrides.
-		if (pi.getAllTools().some((tool) => tool.name === TOOL_NAME)) {
-			return;
-		}
-		active = true;
-		registerTool();
 	});
 
 	// Persist only at native boundaries: never rewrite an already submitted prefix.
 	pi.on("before_agent_start", (_event, ctx) => {
 		const delegated = isDelegatedSubagent(ctx);
-		if (active && delegated && pi.getSessionName() === undefined && !branchDeclaredTool(ctx)) {
+		if (delegated && pi.getSessionName() === undefined && !branchDeclaredTool(ctx)) {
 			const activeTools = pi.getActiveTools();
 			if (activeTools.includes(TOOL_NAME)) {
 				pi.setActiveTools(activeTools.filter((name) => name !== TOOL_NAME));
@@ -379,7 +360,6 @@ export default function sessionName(pi: ExtensionAPI): void {
 		const message = buildMetadata(
 			pi,
 			ctx.sessionManager.buildSessionProjection().messages,
-			active,
 			delegated,
 		);
 		if (message !== undefined) {
@@ -393,7 +373,6 @@ export default function sessionName(pi: ExtensionAPI): void {
 		const message = buildMetadata(
 			pi,
 			pendingMessages.length === 0 ? contextMessages : [...contextMessages, ...pendingMessages],
-			active,
 			isDelegatedSubagent(ctx),
 		);
 		if (message !== undefined) {
@@ -409,7 +388,6 @@ export default function sessionName(pi: ExtensionAPI): void {
 		const message = buildMetadata(
 			pi,
 			ctx.sessionManager.buildSessionProjection().messages,
-			active,
 			isDelegatedSubagent(ctx),
 		);
 		// Overflow already schedules a retry. Queue metadata with that request;

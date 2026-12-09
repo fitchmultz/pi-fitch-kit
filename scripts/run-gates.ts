@@ -48,7 +48,6 @@ for (const gate of gates) {
 	}
 	const result = spawnSync(command, args, {
 		stdio: "inherit",
-		shell: process.platform === "win32",
 		env: gate.name === "tests" ? testEnv : process.env,
 	});
 	if (result.status !== 0) {
