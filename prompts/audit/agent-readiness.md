@@ -5,7 +5,7 @@ argument-hint: "[scope path]"
 
 Scope: ${1:-entire repository}
 
-Audit this repository for recurring pitfalls that trip up agents and propose a data-backed plan to rearchitect it so the easy path is the right path.
+Audit this repository for recurring pitfalls that trip up agents and design a data-backed rearchitecture so the easy path is the right path.
 
 Rank every fix on the inverse trust pyramid — spend effort as high up the pyramid as possible:
 
@@ -16,7 +16,6 @@ Rank every fix on the inverse trust pyramid — spend effort as high up the pyra
 
 Workflow:
 
-1. **Confirm intent first:** restate the scope, goals, and available evidence sources in your own words and confirm before executing.
-2. **Gather evidence:** mine past commits/reverts/hotfixes, PR review and chat feedback (where accessible), past session steering transcripts, and existing workaround comments or lint/type suppressions to identify recurring pitfall classes.
-3. **Prototype open questions:** resolve architectural tradeoffs with small throwaway prototypes and real measurements rather than deferring open questions back to me.
-4. **Propose the plan:** return a prioritized, data-backed rearchitecture plan broken into small independently verifiable PRs mapped to the pyramid tiers, and wait for approval on what to execute.
+1. **Gather evidence directly (no restate-and-confirm preamble):** mine past commits/reverts/hotfixes, PR review and chat feedback (where accessible), session steering transcripts, and workaround comments or lint/type suppressions to identify recurring pitfall classes.
+2. **Prototype open questions:** resolve architectural tradeoffs with small throwaway prototypes and real measurements rather than deferring open questions back to the user.
+3. **Deliver:** write the full prioritized multi-PR plan and evidence map to a durable task note or repo doc, and return 3–6 terse ranked bullets in chat leading with the highest-leverage pyramid-tier-1/2 win. If implementation was also requested, begin executing the top reversible item immediately; otherwise stop cleanly after the ranked recommendation.
