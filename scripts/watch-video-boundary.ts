@@ -1503,7 +1503,7 @@ await test("native direct Google session attaches oversized clips via Files API,
 	assert.match(openRouterJson, /does not support video options/u);
 });
 
-await test("stalled Files API context reupload times out cleanly, deletes the remote file, and omits the attachment", async (t) => {
+await test("context Files API reupload lets slow transfers finish while timing out stalled PROCESSING polls cleanly", async (t) => {
 	const paddedBox = Buffer.alloc(12_000);
 	paddedBox.writeUInt32BE(12_000, 0);
 	paddedBox.write("free", 4, "ascii");
@@ -1513,6 +1513,28 @@ await test("stalled Files API context reupload times out cleanly, deletes the re
 
 	const tightHydrogen: Model<Api> = {
 		...hydrogen,
+		inputLimits: { maxRequestBytes: 14_000 },
+	};
+	registry.registerProvider("google-project-slow-upload", {
+		api: "google-generative-ai",
+		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+		apiKey: "project-slow-upload-key",
+		models: [
+			{
+				id: "gemini-4-hydrogen",
+				name: "gemini-4-hydrogen",
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: 128_000,
+				maxTokens: 4096,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			},
+		],
+	});
+	const slowUploadModel = registry.find("google-project-slow-upload", "gemini-4-hydrogen");
+	assert.ok(slowUploadModel);
+	const tightSlowUpload: Model<Api> = {
+		...slowUploadModel,
 		inputLimits: { maxRequestBytes: 14_000 },
 	};
 	registry.registerProvider("google-project-stalled", {
@@ -1542,7 +1564,7 @@ await test("stalled Files API context reupload times out cleanly, deletes the re
 	t.after(() => session.dispose());
 
 	const realTimeout = AbortSignal.timeout.bind(AbortSignal);
-	t.mock.method(AbortSignal, "timeout", (ms: number) => realTimeout(ms > 5_000 ? 150 : ms));
+	t.mock.method(AbortSignal, "timeout", (ms: number) => realTimeout(ms > 5_000 ? 120 : ms));
 
 	const deleted: string[] = [];
 	const generateBodies: Record<string, unknown>[] = [];
@@ -1556,14 +1578,20 @@ await test("stalled Files API context reupload times out cleanly, deletes the re
 			return new Response(null, {
 				status: 200,
 				headers: {
-					"x-goog-upload-url": `https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=stall${String(uploadCount)}`,
+					"x-goog-upload-url": `https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=replay${String(uploadCount)}`,
 				},
 			});
 		}
 		if (url.pathname === "/upload/v1beta/files" && url.searchParams.has("upload_id")) {
 			await request.arrayBuffer();
-			const id = url.searchParams.get("upload_id") ?? "stall1";
-			const state = id === "stall1" ? "ACTIVE" : "PROCESSING";
+			const id = url.searchParams.get("upload_id") ?? "replay1";
+			if (id === "replay2") {
+				// Simulate a progressing large upload that takes longer than the 120 ms mocked poll timeout.
+				await new Promise<void>((resolveDelay) => {
+					setTimeout(resolveDelay, 200);
+				});
+			}
+			const state = id === "replay3" ? "PROCESSING" : "ACTIVE";
 			return Response.json({
 				file: {
 					name: `files/${id}`,
@@ -1629,14 +1657,23 @@ await test("stalled Files API context reupload times out cleanly, deletes the re
 	await session.prompt("Watch oversized clip first");
 	assert.equal(generateBodies.length, 2);
 
-	// Switch to another direct Google project so context replay triggers a reupload that stalls in PROCESSING.
+	// 1. Slow progressing transfer (> pollTimeoutMs) finishes cleanly and attaches the new URI.
+	await session.setModel(tightSlowUpload);
+	await session.prompt("Follow up with slow upload");
+	assert.equal(generateBodies.length, 3);
+	assert.match(
+		JSON.stringify(generateBodies[2]),
+		/"fileUri":"https:\/\/generativelanguage\.googleapis\.com\/v1beta\/files\/replay2"/u,
+	);
+
+	// 2. Stalled PROCESSING poll after transfer completes times out cleanly, deletes remote file, and omits.
 	await session.setModel(tightStalledModel);
 	await session.prompt("Follow up while Gemini stalls in PROCESSING");
-	assert.equal(generateBodies.length, 3);
-	assert.ok(deleted.includes("files/stall2"), "stalled context reupload must delete remote file");
-	const followUpJson = JSON.stringify(generateBodies[2]);
-	assert.ok(!followUpJson.includes("files/stall2"));
-	assert.match(followUpJson, /timed out re-uploading the clip to Gemini Files API/u);
+	assert.equal(generateBodies.length, 4);
+	assert.ok(deleted.includes("files/replay3"), "stalled context reupload must delete remote file");
+	const followUpJson = JSON.stringify(generateBodies[3]);
+	assert.ok(!followUpJson.includes("files/replay3"));
+	assert.match(followUpJson, /timed out waiting for Gemini Files API to process the clip/u);
 });
 
 await test("watch_video resolves relative paths against pi-change-working-dir and surfaces cwd errors", async (t) => {

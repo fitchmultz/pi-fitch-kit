@@ -634,8 +634,9 @@ const reloadInlineOrOmit = async (
 };
 
 // ContextEvent carries no caller AbortSignal, so background Files API reuploads on history replay
-// use a bounded timeout to avoid hanging a turn if Gemini stalls in PROCESSING.
-const CONTEXT_REUPLOAD_TIMEOUT_MS = 60_000;
+// bound post-upload PROCESSING polling (matching Google's 10-minute gemini-skills reference) without
+// cutting off progressing large uploads.
+const CONTEXT_REUPLOAD_POLL_TIMEOUT_MS = 10 * 60 * 1000;
 
 const loadFilesApiContextVideo = async (
 	details: NativeVideoDetails,
@@ -647,7 +648,6 @@ const loadFilesApiContextVideo = async (
 	if (route.supportsFilesApi !== true) {
 		return await reloadInlineOrOmit(details, route, caches.inline, true);
 	}
-	let reuploadSignal: AbortSignal | undefined;
 	try {
 		const auth = await resolveGoogleFilesAuth(registry, activeModel);
 		const cachedUpload =
@@ -663,7 +663,6 @@ const loadFilesApiContextVideo = async (
 				bytes: details.bytes,
 			};
 		}
-		reuploadSignal = AbortSignal.timeout(CONTEXT_REUPLOAD_TIMEOUT_MS);
 		const prepared = await prepareVideoMedia({
 			path: details.path,
 			cwd: "/",
@@ -672,7 +671,8 @@ const loadFilesApiContextVideo = async (
 			registry,
 			uploadedCache: caches.uploaded,
 			overheadBytes: 0,
-			signal: reuploadSignal,
+			signal: undefined,
+			pollTimeoutMs: CONTEXT_REUPLOAD_POLL_TIMEOUT_MS,
 		});
 		if (prepared.source.kind === "inline") {
 			caches.inline.set(details.path, prepared.source.video);
@@ -682,8 +682,8 @@ const loadFilesApiContextVideo = async (
 		if (error instanceof RouteCapabilityError) {
 			return { omitReason: error.message };
 		}
-		if (reuploadSignal?.aborted === true) {
-			return { omitReason: "timed out re-uploading the clip to Gemini Files API" };
+		if (error instanceof Error && error.name === "TimeoutError") {
+			return { omitReason: "timed out waiting for Gemini Files API to process the clip" };
 		}
 		return undefined;
 	}

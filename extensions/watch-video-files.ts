@@ -46,6 +46,7 @@ export type UploadVideoRequest = {
 	cache: UploadedVideoCache;
 	signal: AbortSignal | undefined;
 	bypassCache?: boolean;
+	pollTimeoutMs?: number;
 };
 
 export type GoogleFilesAuth = {
@@ -416,32 +417,31 @@ async function uploadResumableBody(
 	}
 }
 
-async function waitForActiveFile(
+async function pollFileStatusOnce(
 	auth: GoogleFilesAuth,
-	initial: ParsedFileResource,
+	resourceName: string,
+	secrets: readonly string[],
 	signal: AbortSignal,
 ): Promise<ParsedFileResource> {
-	let resource = initial;
-	const secrets = authSecretValues(auth);
-	let attempt = 0;
-	while (resource.state === "PROCESSING") {
-		const ms = FILES_API_BACKOFF_MS[Math.min(attempt, FILES_API_BACKOFF_MS.length - 1)] ?? 5000;
-		attempt += 1;
-		await delay(ms, undefined, { signal });
-		const cleanName = resource.name.replace(/^\/+/u, "");
-		const response = await fetch(`${auth.origin}/v1beta/${cleanName}`, {
-			method: "GET",
-			headers: auth.headers,
-			signal,
-		});
-		if (!response.ok) {
-			const excerpt = await readSanitizedErrorExcerpt(response, secrets);
-			throw new Error(
-				`Gemini Files API status poll failed (HTTP ${String(response.status)})${excerpt.length > 0 ? `: ${excerpt}` : "."}`,
-			);
-		}
-		resource = parseFileResource(await response.json());
+	const cleanName = resourceName.replace(/^\/+/u, "");
+	const response = await fetch(`${auth.origin}/v1beta/${cleanName}`, {
+		method: "GET",
+		headers: auth.headers,
+		signal,
+	});
+	if (!response.ok) {
+		const excerpt = await readSanitizedErrorExcerpt(response, secrets);
+		throw new Error(
+			`Gemini Files API status poll failed (HTTP ${String(response.status)})${excerpt.length > 0 ? `: ${excerpt}` : "."}`,
+		);
 	}
+	return parseFileResource(await response.json());
+}
+
+const assertActiveFileResource = (
+	resource: ParsedFileResource,
+	secrets: readonly string[],
+): ParsedFileResource => {
 	if (resource.state === "FAILED") {
 		const sanitized = sanitizeErrorText(resource.errorMessage, secrets);
 		const detail = sanitized !== undefined ? `: ${sanitized}` : ".";
@@ -451,6 +451,40 @@ async function waitForActiveFile(
 		throw new Error(`Gemini Files API returned unexpected file state "${resource.state}".`);
 	}
 	return resource;
+};
+
+async function waitForActiveFile(
+	auth: GoogleFilesAuth,
+	initial: ParsedFileResource,
+	signal: AbortSignal,
+	pollTimeoutMs?: number,
+): Promise<ParsedFileResource> {
+	let resource = initial;
+	const secrets = authSecretValues(auth);
+	const timeoutSignal =
+		resource.state === "PROCESSING" && pollTimeoutMs !== undefined
+			? AbortSignal.timeout(pollTimeoutMs)
+			: undefined;
+	const pollSignal =
+		timeoutSignal === undefined ? signal : AbortSignal.any([signal, timeoutSignal]);
+	let attempt = 0;
+	try {
+		while (resource.state === "PROCESSING") {
+			const ms = FILES_API_BACKOFF_MS[Math.min(attempt, FILES_API_BACKOFF_MS.length - 1)] ?? 5000;
+			attempt += 1;
+			await delay(ms, undefined, { signal: pollSignal });
+			resource = await pollFileStatusOnce(auth, resource.name, secrets, pollSignal);
+		}
+	} catch (error) {
+		if (timeoutSignal?.aborted === true) {
+			throw new DOMException(
+				"Timed out waiting for Gemini Files API to finish processing the video.",
+				"TimeoutError",
+			);
+		}
+		throw error;
+	}
+	return assertActiveFileResource(resource, secrets);
 }
 
 async function performUpload(
@@ -473,7 +507,7 @@ async function performUpload(
 	request.cache.trackCleanup(initial.name, auth.origin, auth.headers);
 	let active: ParsedFileResource;
 	try {
-		active = await waitForActiveFile(auth, initial, signal);
+		active = await waitForActiveFile(auth, initial, signal, request.pollTimeoutMs);
 	} catch (error) {
 		await deleteAndUntrack(request.cache, auth, initial.name);
 		throw error;
