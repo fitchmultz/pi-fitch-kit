@@ -1598,7 +1598,12 @@ for (const count of [781, 43_000]) {
 // Use the host's real SDK serializers, including Interactions when the host exposes it.
 const { getApiProvider, googleGenerativeAIApi } = await import("@earendil-works/pi-ai/compat");
 const googleApi = googleGenerativeAIApi();
-const googleInteractions = getApiProvider("google-interactions");
+const { googleProvider } = await import("@earendil-works/pi-ai/providers/google");
+const googleInteractions = googleProvider()
+	.getModels()
+	.some((entry: { api: string }) => entry.api === "google-interactions")
+	? getApiProvider("google-interactions")
+	: undefined;
 const googleCarbon: Model<"google-generative-ai"> = {
 	id: "gemini-4-carbon",
 	name: "Gemini 4 Carbon",
@@ -1681,10 +1686,13 @@ for (const tier of ["priority", "flex", "standard"]) {
 }
 await test(
 	"Google Interactions SDK serializes Flex and Priority at top-level service_tier",
-	{ skip: googleInteractions === undefined && "Pi host has no google-interactions API" },
+	{
+		skip:
+			googleInteractions === undefined &&
+			"Pi host has no ordinary Gemini Developer API google-interactions route",
+	},
 	async () => {
 		assert.ok(googleInteractions);
-		const { googleProvider } = await import("@earendil-works/pi-ai/providers/google");
 		const catalogModels = googleProvider().getModels();
 		for (const id of [
 			"gemini-4-neon",

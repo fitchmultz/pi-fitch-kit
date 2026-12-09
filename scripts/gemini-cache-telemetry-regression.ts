@@ -234,9 +234,18 @@ function interaction(n: number, cached?: number): Response {
 	]);
 }
 
+const { googleProvider: cacheTelemetryGoogleProvider } =
+	await import("@earendil-works/pi-ai/providers/google");
 await test(
 	"Interactions distinguishes chained hits, omitted and zero counts, and native 400 replay",
-	{ skip: getApiProvider("google-interactions") === undefined && "host has no Interactions route" },
+	{
+		skip:
+			(getApiProvider("google-interactions") === undefined ||
+				!cacheTelemetryGoogleProvider()
+					.getModels()
+					.some((entry: { api: string }) => entry.api === "google-interactions")) &&
+			"host has no stateful Gemini Developer API Interactions route",
+	},
 	async (t) => {
 		const { cwd, session, close } = await openSession(t, "google-interactions", "gemini-4-neon");
 		const path = join(cwd, "telemetry.jsonl");
