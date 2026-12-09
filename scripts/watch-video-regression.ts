@@ -571,14 +571,17 @@ await test("injectToolResultVideos attaches videos across all six provider wire 
 	);
 
 	// 6b. When even the newest clip exceeds remaining request budget, injectToolResultVideos
-	// returns an updated payload with an explicit omission notice instead of returning undefined.
+	// returns an updated payload with an explicit omission notice instead of returning undefined,
+	// without enlarging an already-over-cap payload.
+	const noneFitBase = {
+		messages: [
+			{ role: "tool", tool_call_id: "call_1", content: "Attached video clip.mp4" },
+			{ role: "user", content: "x".repeat(900) },
+		],
+	};
+	const noneFitBaseBytes = Buffer.byteLength(JSON.stringify(noneFitBase));
 	const noneFitOut = injectToolResultVideos(
-		{
-			messages: [
-				{ role: "tool", tool_call_id: "call_1", content: "Attached video clip.mp4" },
-				{ role: "user", content: "x".repeat(900) },
-			],
-		},
+		noneFitBase,
 		{ wire: "completions", maxRequestBytes: 950, formats: ["mp4"] },
 		"google/gemini-4-neon",
 		prepared,
@@ -587,7 +590,11 @@ await test("injectToolResultVideos attaches videos across all six provider wire 
 		noneFitOut !== undefined,
 		"must not silently return undefined when newest clip is omitted",
 	);
-	assert.match(JSON.stringify(noneFitOut), /Video attachment omitted/u);
+	assert.match(JSON.stringify(noneFitOut), /Video (?:attachment )?omitted/u);
+	assert.ok(
+		Buffer.byteLength(JSON.stringify(noneFitOut)) <= noneFitBaseBytes,
+		"omitting on an already-over-cap payload must not enlarge it",
+	);
 
 	// 7. LRU cache validates byte length and clears cleanly
 	assert.equal(MAX_VIDEO_CACHE_BYTES, 256_000_000);
@@ -1543,6 +1550,53 @@ await test("injectVideo and injectToolResultVideos enforce maxRequestBytes for f
 			),
 		RouteCapabilityError,
 	);
+
+	// Already-over-cap payload where existing tool text is too tiny to replace without enlarging:
+	// must fail locally rather than enlarging an already-oversized request.
+	const overCapTinyPayload = {
+		messages: [
+			{ role: "tool", tool_call_id: "call_over", content: "x" },
+			{ role: "user", content: "y".repeat(900) },
+		],
+	};
+	assert.throws(
+		() =>
+			injectToolResultVideos(
+				overCapTinyPayload,
+				{ wire: "completions", maxRequestBytes: 500, formats: ["mp4"] },
+				"google/gemini-4-neon",
+				[{ toolCallId: "call_over", ordinal: 0, video: clip500 }],
+			),
+		RouteCapabilityError,
+	);
+
+	// Converse budget measurement must never invoke Buffer.toJSON() on admitted binary clips.
+	const guardedBuffer = Buffer.alloc(1024, 0x44);
+	Object.defineProperty(guardedBuffer, "toJSON", {
+		value: () => {
+			throw new Error("Converse budget check must not serialize Buffer via toJSON()");
+		},
+	});
+	const converseInjected = injectToolResultVideos(
+		{
+			messages: [
+				{
+					role: "user",
+					content: [{ toolResult: { toolUseId: "call_conv", content: [{ text: "Attached" }] } }],
+				},
+			],
+		},
+		{ wire: "converse", maxRequestBytes: 1_000_000, formats: ["mp4"] },
+		"amazon.nova-pro-v1:0",
+		[
+			{
+				toolCallId: "call_conv",
+				ordinal: 0,
+				video: { bytes: guardedBuffer, format: "mp4", mimeType: "video/mp4" },
+			},
+		],
+	);
+	assert.ok(converseInjected !== undefined);
 });
 
 await test("uploadVideoToFilesApi does not start a remote upload if the caller aborts while awaiting auth", async (t) => {

@@ -199,28 +199,45 @@ const filterInteractionsCandidates = (
 	return candidates.filter((candidate) => matched.has(candidate));
 };
 
-const measureWirePayloadBytes = (
-	payload: Record<string, unknown>,
+const encodePlaceholderVideo = (
 	wire: VideoRoute["wire"],
-	encoded: readonly EncodedToolVideo[],
+	entry: { item: PreparedToolVideo; source: VideoMediaSource },
+): EncodedToolVideo => ({
+	toolCallId: entry.item.toolCallId,
+	ordinal: entry.item.ordinal,
+	media:
+		entry.source.kind === "file_uri"
+			? {
+					kind: "file_uri",
+					mime: videoWireMime(entry.source, wire),
+					format: entry.source.format,
+					uri: entry.source.uri,
+				}
+			: {
+					kind: "inline",
+					mime: videoWireMime(entry.source.video, wire),
+					format: entry.source.video.format,
+					data: "",
+					rawBytes: "",
+				},
+	...(entry.item.options === undefined ? {} : { options: entry.item.options }),
+});
+
+const encodedMediaPayloadBytes = (
+	wire: VideoRoute["wire"],
+	admitted: ReadonlyArray<{ item: PreparedToolVideo; source: VideoMediaSource }>,
 ): number => {
-	if (wire !== "converse" || encoded.length === 0) {
-		return Buffer.byteLength(JSON.stringify(payload));
-	}
-	let rawBytes = 0;
-	for (const item of encoded) {
-		if (item.media.kind === "inline" && Buffer.isBuffer(item.media.rawBytes)) {
-			rawBytes += item.media.rawBytes.length;
+	let total = 0;
+	for (const entry of admitted) {
+		if (entry.source.kind === "file_uri") {
+			continue;
 		}
+		total +=
+			wire === "converse"
+				? entry.source.video.bytes.length
+				: Math.ceil(entry.source.video.bytes.length / 3) * 4;
 	}
-	return (
-		rawBytes +
-		Buffer.byteLength(
-			JSON.stringify(payload, (_key, value: unknown) =>
-				isRecord(value) && value.type === "Buffer" && Array.isArray(value.data) ? "" : value,
-			),
-		)
-	);
+	return total;
 };
 
 const clipEncodedCost = (
@@ -309,28 +326,61 @@ const encodeAdmittedVideo = (
 	return encoded;
 };
 
+type AdmittedToolVideo = { item: PreparedToolVideo; source: VideoMediaSource };
+
 type WireFitTarget = {
 	payload: Record<string, unknown>;
 	route: VideoRoute;
 	modelId: string;
 };
 
-const tryReplaceNotices = (
+const measurePlannedWireBytes = (
 	target: WireFitTarget,
-	encoded: readonly EncodedToolVideo[],
+	admitted: readonly AdmittedToolVideo[],
 	omitted: readonly OmittedToolVideo[],
-	notices: readonly string[],
-): Record<string, unknown> | undefined => {
+): number | undefined => {
+	const placeholderEncoded = admitted.map((entry) =>
+		encodePlaceholderVideo(target.route.wire, entry),
+	);
+	const placeholderPayload = applyWireVideoPlan(target.payload, target.route, target.modelId, {
+		encoded: placeholderEncoded,
+		omitted,
+	});
+	if (placeholderPayload === undefined) {
+		return undefined;
+	}
+	return (
+		Buffer.byteLength(JSON.stringify(placeholderPayload)) +
+		encodedMediaPayloadBytes(target.route.wire, admitted)
+	);
+};
+
+const materializeWirePlan = (
+	target: WireFitTarget,
+	admitted: readonly AdmittedToolVideo[],
+	omitted: readonly OmittedToolVideo[],
+): Record<string, unknown> | undefined =>
+	applyWireVideoPlan(target.payload, target.route, target.modelId, {
+		encoded: admitted.map((entry) => encodeAdmittedVideo(target.route.wire, entry)),
+		omitted,
+	});
+
+const selectReplaceOmissionPlan = (
+	target: WireFitTarget,
+	admitted: readonly AdmittedToolVideo[],
+	omitted: readonly OmittedToolVideo[],
+	capBytes: number,
+): OmittedToolVideo[] | undefined => {
+	const notices = [
+		formatBudgetOmissionNotice(target.route.maxRequestBytes),
+		COMPACT_OMISSION_NOTICE,
+		MINIMAL_OMISSION_NOTICE,
+	];
 	for (const notice of notices) {
-		const replaced = applyWireVideoPlan(target.payload, target.route, target.modelId, {
-			encoded,
-			omitted: omitted.map((item) => ({ ...item, notice, replace: true })),
-		});
-		if (
-			replaced !== undefined &&
-			measureWirePayloadBytes(replaced, target.route.wire, encoded) <= target.route.maxRequestBytes
-		) {
-			return replaced;
+		const replacedOmitted = omitted.map((item) => ({ ...item, notice, replace: true }));
+		const bytes = measurePlannedWireBytes(target, admitted, replacedOmitted);
+		if (bytes !== undefined && bytes <= capBytes) {
+			return replacedOmitted;
 		}
 	}
 	return undefined;
@@ -339,37 +389,31 @@ const tryReplaceNotices = (
 const fitWireVideoPlan = (
 	target: WireFitTarget,
 	baseOverhead: number,
-	admitted: Array<{ item: PreparedToolVideo; source: VideoMediaSource }>,
+	admitted: AdmittedToolVideo[],
 	omitted: OmittedToolVideo[],
 ): Record<string, unknown> | undefined => {
 	const fullNotice = formatBudgetOmissionNotice(target.route.maxRequestBytes);
-	if (baseOverhead > target.route.maxRequestBytes) {
-		return applyWireVideoPlan(target.payload, target.route, target.modelId, {
-			encoded: [],
-			omitted: omitted.map((item) => ({ ...item, notice: fullNotice, replace: true })),
-		});
-	}
-	const notices = [fullNotice, COMPACT_OMISSION_NOTICE, MINIMAL_OMISSION_NOTICE];
-	const remainingAdmitted = [...admitted];
+	const omissionCap = Math.max(target.route.maxRequestBytes, baseOverhead);
+	const remainingAdmitted = baseOverhead > target.route.maxRequestBytes ? [] : [...admitted];
 	const currentOmitted = [...omitted];
 	for (;;) {
-		const encoded = remainingAdmitted.map((entry) => encodeAdmittedVideo(target.route.wire, entry));
-		const appended = applyWireVideoPlan(target.payload, target.route, target.modelId, {
-			encoded,
-			omitted: currentOmitted,
-		});
-		if (appended === undefined) {
+		const activeCap = remainingAdmitted.length > 0 ? target.route.maxRequestBytes : omissionCap;
+		const appendedBytes = measurePlannedWireBytes(target, remainingAdmitted, currentOmitted);
+		if (appendedBytes === undefined) {
 			return undefined;
 		}
-		if (
-			measureWirePayloadBytes(appended, target.route.wire, encoded) <= target.route.maxRequestBytes
-		) {
-			return appended;
+		if (appendedBytes <= activeCap) {
+			return materializeWirePlan(target, remainingAdmitted, currentOmitted);
 		}
 		if (currentOmitted.length > 0) {
-			const compact = tryReplaceNotices(target, encoded, currentOmitted, notices);
-			if (compact !== undefined) {
-				return compact;
+			const compactOmitted = selectReplaceOmissionPlan(
+				target,
+				remainingAdmitted,
+				currentOmitted,
+				activeCap,
+			);
+			if (compactOmitted !== undefined) {
+				return materializeWirePlan(target, remainingAdmitted, compactOmitted);
 			}
 		}
 		const demoted = remainingAdmitted.shift();
