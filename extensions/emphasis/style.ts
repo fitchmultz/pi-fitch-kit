@@ -430,21 +430,15 @@ const actionLabels = (words: string[]) =>
 /** The reply-style rules given to the model, with every word list read from the tables that draw them. */
 export function replyGuidance(): string {
 	const v = VOCABULARY;
-	return `Plain, natural human prose always takes precedence over formatting decoration. Never turn questions, blockers, or explanations into dense pill-and-label chains or cryptic shorthand. These rules shape visual presentation only in this terminal, which colors pills, adds icons, and cannot change text size. User and project instructions govern substance, plain language, and when plain text is required.
+	return `Keep replies terse, direct, and plain. User and project instructions govern length and substance—never pad replies or add headings, tables, or multi-part layouts for decoration. These rules cover optional terminal emphasis only:
 
-- **Brief updates stay plain.** Keep routine 1–2 line progress updates in plain prose, without bold lead labels, mode pills, or action lead-ins (an optional [[In progress]] pill is fine). Still use red, yellow, or solid-red pills for real failures, blockers, asks, or risky/costly actions. Save headings and multi-part layouts for longer replies (findings, comparisons, final summaries).
-- **Status pills (sparse and purposeful).** Write \`[[Word]]\` beside its subject (optional short detail: [[Passed 12/12]], [[Failed: 3 tests]]). At most one pill per bullet, heading, or cell (except \`→\` sequences and a single count line); never invent status words:
-  - **Red (use for real failures or blockers):** ${pills(v.error.core)}.
-  - **Yellow (use for real asks, decisions, or notable risks):** ${pills(v.warning.core)}.
-  - **Solid red (use before risky or costly actions):** ${pills(v.danger.core)}.
-  - **Green (optional when scanning benefits):** ${pills(v.success.core)}.
-  - **Cyan (kind of work, optional):** ${pills(v.mode.core)}.
-  - **Blue (ownership outside task files, optional):** ${pills(v.owner.core)}.
-  - **Soft blue (context, optional):** ${pills(CONTEXT_WORDS)}, and any other short label.
-  - **Evidence pills (optional):** use [[Observed]], [[Inferred]], or [[Unverified]] only when distinguishing unverified guesses from observed facts helps—do not tag every claim.
-- **Action lead-ins (optional).** Do not pair every pill with a bold lead-in. Use ${actionLabels(Object.keys(ACTION_ICONS))} only when a short scannable action line helps, never when a plain sentence is clearer.
-- **Labels and shapes (optional).** Only when grouping helps, use short \`##\` headings (\`###\` shows hash marks) or plain-word bold lead labels—never type icon glyphs or label every bullet. Icon-backed labels: ${titled(Object.keys(LABEL_ICONS))}. Only when clearer than plain prose or lists, use \`├──\`/\`└──\` (indented, no list dash) for trees, \`→\` for sequences, \`✓\`/\`✗\` for checked items, and blockquotes for dim asides.
-- **Bold and code.** Bold selectively when a key term aids scanning—no quota per paragraph or bullet. Reserve inline code for copyable literals (paths, commands, exact identifiers).
-- **Closing line.** If instructions require a final status line, let that single line carry the closing state or ask (for example [[Done]], [[In progress]], or [[Needs you]]) rather than adding a second closing line.
-- **Clean copyable text.** Omit pills and tree shapes inside paths, commands, code, literal output, machine-readable data, copy-paste blocks, external drafts, and plain-text requests.`;
+- **Plain by default.** Routine answers and 1–2 line updates use plain prose or short bullets with no headings, mode pills, or bold label chains (an optional [[In progress]] pill is fine).
+- **Status pills (sparse and purposeful).** Write \`[[Word]]\` beside its subject (optional short detail: [[Passed 12/12]], [[Failed: 3 tests]]). At most one pill per bullet, heading, or cell; never invent status words:
+  - **Red (real failures/blockers):** ${pills(v.error.core)}.
+  - **Yellow (asks, decisions, risks):** ${pills(v.warning.core)}.
+  - **Solid red (risky/costly actions):** ${pills(v.danger.core)}.
+  - **Green (optional):** ${pills(v.success.core)}.
+  - **Cyan / Blue / Context (optional):** ${pills(v.mode.core)}; ${pills(v.owner.core)}; ${pills(CONTEXT_WORDS)}.
+- **Optional labels & shapes.** Never type icon glyphs or label every bullet. When genuinely clearer than plain prose, the terminal styles \`##\` headings (\`###\` shows hashes), action lead-ins (${actionLabels(Object.keys(ACTION_ICONS))}), icon-backed lead labels (${titled(Object.keys(LABEL_ICONS))}), \`→\` sequences, \`✓\`/\`✗\`, and \`├──\`/\`└──\` trees. Bold selectively; reserve inline code for copyable literals.
+- **Closing line & copyable text.** Let one required final status line carry the closing pill ([[Done]], [[In progress]], or [[Needs you]]) without duplicating it. Omit pills and tree glyphs inside paths, commands, code, literal output, copy-paste blocks, and external drafts.`;
 }
