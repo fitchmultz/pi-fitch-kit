@@ -21,6 +21,6 @@ npm run check:ambitious:live -- /absolute/path/to/pi-coding-agent provider/model
 
 This opt-in harness makes real authenticated provider calls outside `npm run check`. It loads the real `write-prompt` extension into an offline-isolated session, invokes `/ambitious` (default), `/unreasonable`, or `/ste` via `session.prompt()`, captures the generated rewrite in the dialog, and selects Deny so no main-agent tools or saved sessions run.
 
-Fixture regex checks catch dropped constraints, review-only requests turning into execution, `/ambitious` exceeding 1,800 Unicode characters, and STE rule violations, but passing regexes alone do not prove rewrite quality: inspect the printed JSON lines and prompts directly when changing writer instructions.
+Fixture regex checks catch dropped constraints, review-only requests turning into execution, and STE rule violations, but passing regexes alone do not prove rewrite quality: inspect the printed JSON lines and prompts directly when changing writer instructions.
 
 For the user setup workflow and design rationale, see [How I use Pi](pi-setup.md).
