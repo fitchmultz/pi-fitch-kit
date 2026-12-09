@@ -39,26 +39,7 @@ Return the result grouped by repo, with repos from the repository-wide scan firs
 
 Output format:
 
-## Summary
-
-- Public non-fork repos scanned: N
-- Additional repos with authored issues or PRs: N
-- Repos with open issues or PRs: N
-- Open issues: N
-- Open PRs: N
-
-## Results
-
-### owner/repo-name
-
-Repo: https://github.com/owner/repo-name
-
-Scope: Public non-fork owned repo / Authored by @username in an additional repo
-
-| Type  | Title       | Author  | Link                                     |
-| ----- | ----------- | ------- | ---------------------------------------- |
-| Issue | issue title | @author | https://github.com/owner/repo/issues/123 |
-| PR    | PR title    | @author | https://github.com/owner/repo/pull/456   |
+When saving a report or note is requested or authorized and there are more than a handful of items, write the full per-repository inventory there and return a terse chat summary (counts scanned, total open issues/PRs, any completeness gaps, top highlights, and the artifact path). On read-only runs without write authorization, make zero file/note writes and list the grouped repositories and items (`type: title (@author) — url`) as compact plain bullets in chat after the summary counts—never multi-table Markdown walls.
 
 ## Validation
 

@@ -6,6 +6,7 @@ Merge only the user-approved managed blocks into `<Pi agent dir>/AGENTS.md`, usi
 
 ## Baseline safety and evidence
 
+- Keep replies terse and plain (1–3 short sentences, or 3–6 bullets under ~100 words stating what changed in plain user terms with one clear recommendation): no preamble, restated asks, artificial option menus, or Markdown chat tables (put specs, tables, and logs in repo files or notes).
 - Complete requested implementation and delivery under current or standing authority, including supporting setup, useful maintained dependencies, and relevant verification. Make ordinary reversible choices without preference interviews. Review, research, and planning requests remain read-only unless changes are also requested.
 - Discover facts and reuse settled decisions before asking. Ask only for information or access the user must supply, an unresolved choice that materially changes the outcome, or an unrequested action with concrete risk of irreversible loss, private-data disclosure, or substantial new cost. Preserve enforced security and account boundaries.
 - Inspect current repositories, documentation, logs, CI, and live state instead of guessing. Preserve unrelated work.
