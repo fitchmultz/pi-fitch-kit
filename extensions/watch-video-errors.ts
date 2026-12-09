@@ -1,0 +1,156 @@
+const maxErrorExcerptChars = 300;
+const minClipPrefixChars = 8;
+const minClipSubstringChars = 12;
+
+function collectRawErrorTokens(
+	raw: string,
+	pushUnique: (token: string | undefined) => void,
+): string | undefined {
+	const httpMatch =
+		/(?:^|\bHTTP\/[\d.]+\s+|\bAPI error\s*\(|\b(?:status(?:\s+code)?|code)["':=\s]+)([45]\d{2})\b/iu.exec(
+			raw,
+		);
+	pushUnique(httpMatch?.[1]);
+	const stopMatch =
+		/\b(?:Provider (?:stopped with|finish_reason)|prompt blocked):\s*([A-Za-z][A-Za-z0-9_.-]{0,63})\b/iu.exec(
+			raw,
+		);
+	pushUnique(stopMatch?.[1]);
+	const apiCodeMatch =
+		/\b((?!TYPE_)[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+|[a-z][a-z0-9]*(?:_[a-z0-9]+)*_error)\b/u.exec(raw);
+	pushUnique(apiCodeMatch?.[1]);
+	return /\bstatus:\s*([a-z][a-z0-9_-]*)\b/iu.exec(raw)?.[1];
+}
+
+function extractProviderErrorCode(
+	raw: string | undefined,
+	rawStopReason?: string,
+): string | undefined {
+	const parts: string[] = [];
+	const pushUnique = (token: string | undefined): void => {
+		if (token !== undefined && token !== "" && !parts.includes(token)) {
+			parts.push(token);
+		}
+	};
+	if (rawStopReason !== undefined && /^[A-Za-z0-9_.-]{1,64}$/u.test(rawStopReason)) {
+		pushUnique(rawStopReason);
+	}
+	if (raw !== undefined) {
+		const streamStatus = collectRawErrorTokens(raw, pushUnique);
+		if (parts.length === 0 && streamStatus !== undefined) {
+			parts.push(`status: ${streamStatus}`);
+		}
+	}
+	return parts.length > 0 ? parts.join(" ") : undefined;
+}
+
+export function redactCredentials(text: string, extraSecrets?: readonly string[]): string {
+	let redacted = text
+		.replace(/\bBearer\s+(?:[A-Za-z0-9._~+/=-]{4,}|\[redacted\])/giu, "Bearer [redacted]")
+		.replace(
+			/([?&](?:api_?key|key|token|access_token|x-goog-api-key|upload_id)=)[^&\s"',;}\]]+/giu,
+			"$1[redacted]",
+		)
+		.replace(
+			/(\b(?:authorization|x-goog-api-key|x-api-key|cf-aig-authorization|api[_-]?key|upload_id)\b\s*[:=]\s*["']?)(?:Bearer\s+)?(?:\[redacted\]|[^\s"',;}\]]+)/giu,
+			"$1[redacted]",
+		)
+		.replace(
+			/\b(?:sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,}|xai-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,})\b/gu,
+			"[redacted]",
+		);
+	if (extraSecrets !== undefined) {
+		for (const secret of extraSecrets) {
+			if (secret.length >= 4) {
+				redacted = redacted.replaceAll(secret, "[redacted]");
+			}
+		}
+	}
+	return redacted;
+}
+
+export function sanitizeErrorText(
+	raw: string | undefined,
+	extraSecrets?: readonly string[],
+	maxChars = 240,
+): string | undefined {
+	if (raw === undefined) {
+		return undefined;
+	}
+	const cleaned = redactCredentials(raw, extraSecrets)
+		.replace(/[\s\u0000-\u001f\u007f]+/gu, " ")
+		.replace(/\[redacted\](?: \[redacted\])+/gu, "[redacted]")
+		.trim();
+	if (cleaned.length === 0) {
+		return undefined;
+	}
+	if (cleaned.length <= maxChars) {
+		return cleaned;
+	}
+	return `${cleaned
+		.slice(0, maxChars - 1)
+		.trimEnd()
+		.toWellFormed()}…`;
+}
+
+function matchesClipSample(token: string, clipBase64: string): boolean {
+	if (clipBase64.length === 0 || token === "redacted") {
+		return false;
+	}
+	const normalized = token.replace(/\\\//gu, "/");
+	if (normalized.length >= minClipPrefixChars && clipBase64.startsWith(normalized)) {
+		return true;
+	}
+	return normalized.length >= minClipSubstringChars && clipBase64.includes(normalized);
+}
+
+function redactMediaTokens(text: string, videoBytes: Buffer | undefined): string {
+	const clipBase64 = videoBytes === undefined ? "" : videoBytes.toString("base64");
+	return text
+		.replace(/\bdata:[^;,\s"']+;base64,(?:[A-Za-z0-9+/=]|\\\/)*/giu, "[redacted]")
+		.replace(/(?:[A-Za-z0-9+/=]|\\\/){8,}/gu, (token) =>
+			token.length >= 128 || matchesClipSample(token, clipBase64) ? "[redacted]" : token,
+		);
+}
+
+function sanitizeProviderErrorMessage(
+	raw: string | undefined,
+	videoBytes: Buffer | undefined,
+): string | undefined {
+	if (raw === undefined) {
+		return undefined;
+	}
+	const cleaned = redactMediaTokens(redactCredentials(raw), videoBytes)
+		.replace(/[\s\u0000-\u001f\u007f]+/gu, " ")
+		.replace(/\[redacted\](?: \[redacted\])+/gu, "[redacted]")
+		.trim();
+	if (cleaned.length === 0) {
+		return undefined;
+	}
+	if (cleaned.length <= maxErrorExcerptChars) {
+		return cleaned;
+	}
+	return `${cleaned
+		.slice(0, maxErrorExcerptChars - 1)
+		.trimEnd()
+		.toWellFormed()}…`;
+}
+
+export function formatProviderErrorDetail(
+	raw: string | undefined,
+	rawStopReason: string | undefined,
+	videoBytes: Buffer | undefined,
+): string | undefined {
+	const code = extractProviderErrorCode(raw, rawStopReason);
+	const excerpt = sanitizeProviderErrorMessage(raw, videoBytes);
+	if (code === undefined) {
+		return excerpt;
+	}
+	if (excerpt === undefined || excerpt === code) {
+		return code;
+	}
+	if (excerpt.startsWith(`${code} `) || excerpt.startsWith(`${code}:`)) {
+		return excerpt;
+	}
+	return `${code}: ${excerpt}`;
+}
