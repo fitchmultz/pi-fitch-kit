@@ -137,21 +137,15 @@ const tool = [...extension.tools.values()].find(
 assert.ok(tool);
 
 const guidelines = tool.promptGuidelines?.join("\n") ?? "";
-assert.match(guidelines, /must call name_session/);
-assert.match(guidelines, /even if no other tools are needed/);
-assert.match(guidelines, /same tool-call batch as calls you already need/);
-assert.match(guidelines, /do not add unrelated work/);
-assert.match(guidelines, /overall purpose/);
-assert.match(guidelines, /when unsure, keep the current name/);
-assert.match(guidelines, /across subtasks, follow-up issues, phases, or detours/i);
-assert.match(
-	guidelines,
-	/rename when the session pivots to a clearly different primary project or goal/i,
-);
+assert.match(guidelines, /call name_session once before your first final response/);
+assert.match(guidelines, /batch it with needed calls/);
+assert.match(guidelines, /never add extra work just to batch it/);
+assert.match(guidelines, /broad purpose/);
+assert.match(guidelines, /Keep an existing name across subtasks and detours/);
+assert.match(guidelines, /rename only when pivoting to an unrelated project or goal/);
 assert.doesNotMatch(guidelines, /permanently changed/i);
 assert.match(guidelines, /name must contain coordinator/);
-assert.match(guidelines, /exact numbered subagent identifier/);
-assert.match(guidelines, /asks the user to confirm/);
+assert.match(guidelines, /preserve coordinator and any exact subagent-<n> token/);
 assert.match(JSON.stringify(tool.parameters), /avoid spaces/);
 assert.throws(
 	() =>

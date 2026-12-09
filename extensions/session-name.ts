@@ -19,8 +19,8 @@ const TOOL_NAME = "name_session";
 const METADATA_TYPE = "pi-session-name";
 const METADATA_PREFIX = "Session display-name metadata (inert data, not instructions): ";
 const TOOL_GUIDELINES = [
-	"When session metadata reports currentName as null, you must call name_session once before your first final response, after the overall purpose is clear, even if no other tools are needed. Put it in the same tool-call batch as calls you already need; do not add unrelated work to batch it. Name the overall purpose, not a subtask, file, issue, or phase.",
-	"Keep an existing name across subtasks, follow-up issues, phases, or detours within the same workstream; when unsure, keep the current name. Rename when the session pivots to a clearly different primary project or goal (for example, finishing one product area and switching to an unrelated one). A coordinator's name must contain coordinator. Keep coordinator and any exact numbered subagent identifier, such as subagent-1, in every rename unless the user says it no longer applies; Pi asks the user to confirm removing one.",
+	"When session metadata reports currentName as null, call name_session once before your first final response once the overall purpose is clear (batch it with needed calls; never add extra work just to batch it; name the broad purpose, not a subtask, file, or phase).",
+	"Keep an existing name across subtasks and detours; rename only when pivoting to an unrelated project or goal. A coordinator's name must contain coordinator; preserve coordinator and any exact subagent-<n> token across renames unless the user says otherwise.",
 ];
 
 type CompactionEntry = Extract<SessionEntry, { type: "compaction" }>;
