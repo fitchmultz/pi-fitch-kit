@@ -37,6 +37,7 @@ import {
 	normalizeVideoIngestionOptions,
 	parseTimestampSeconds,
 } from "../extensions/watch-video-options.ts";
+import { UploadedVideoCache, uploadVideoToFilesApi } from "../extensions/watch-video-files.ts";
 
 const google = "https://generativelanguage.googleapis.com/v1beta";
 const vertex = "https://{location}-aiplatform.googleapis.com";
@@ -1496,4 +1497,101 @@ await test("injectVideo and injectToolResultVideos enforce maxRequestBytes for f
 		Buffer.byteLength(JSON.stringify(budgeted)) <= tightRoute.maxRequestBytes,
 		`expected payload <= 1000 bytes, got ${String(Buffer.byteLength(JSON.stringify(budgeted)))}`,
 	);
+
+	// Baseline within 1 byte of maxRequestBytes with normal attachment text:
+	// replace-mode omission must keep the emitted payload strictly <= maxRequestBytes.
+	const oneByteHeadroomPayload = {
+		model: "gemini-4-hydrogen",
+		input: [
+			{
+				type: "function_result",
+				call_id: "call_1b",
+				name: "watch_video",
+				result:
+					"Attached video clip.mp4 (video/mp4, 1,000 bytes; 0:00-0:10, 1 fps) for native video inspection.",
+			},
+		],
+	};
+	const oneByteCap = Buffer.byteLength(JSON.stringify(oneByteHeadroomPayload)) + 1;
+	const oneByteOut = injectToolResultVideos(
+		oneByteHeadroomPayload,
+		{ wire: "interactions", maxRequestBytes: oneByteCap, formats: ["mp4"] },
+		"gemini-4-hydrogen",
+		[{ toolCallId: "call_1b", ordinal: 0, video: clip500 }],
+	);
+	assert.ok(oneByteOut !== undefined);
+	assert.ok(
+		Buffer.byteLength(JSON.stringify(oneByteOut)) <= oneByteCap,
+		`expected payload <= ${String(oneByteCap)} bytes, got ${String(Buffer.byteLength(JSON.stringify(oneByteOut)))}`,
+	);
+	assert.match(JSON.stringify(oneByteOut), /Video (?:attachment )?omitted/u);
+
+	// Baseline within 1 byte of maxRequestBytes where even the shortest replacement marker cannot fit:
+	// must fail locally with RouteCapabilityError instead of emitting an oversized payload.
+	const tinyTextPayload = {
+		model: "gemini-4-hydrogen",
+		input: [{ type: "function_result", call_id: "call_tiny", name: "watch_video", result: "x" }],
+	};
+	const tinyCap = Buffer.byteLength(JSON.stringify(tinyTextPayload)) + 1;
+	assert.throws(
+		() =>
+			injectToolResultVideos(
+				tinyTextPayload,
+				{ wire: "interactions", maxRequestBytes: tinyCap, formats: ["mp4"] },
+				"gemini-4-hydrogen",
+				[{ toolCallId: "call_tiny", ordinal: 0, video: clip500 }],
+			),
+		RouteCapabilityError,
+	);
+});
+
+await test("uploadVideoToFilesApi does not start a remote upload if the caller aborts while awaiting auth", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-wv-abort-auth-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const videoPath = join(dir, "clip.mp4");
+	await writeFile(videoPath, Buffer.alloc(64, 0x22));
+
+	let fetchCalls = 0;
+	t.mock.method(globalThis, "fetch", () => {
+		fetchCalls += 1;
+		return Promise.reject(new Error("fetch must not run after abort during auth"));
+	});
+
+	const controller = new AbortController();
+	const fakeRegistry = {
+		getApiKeyAndHeaders: async () => {
+			await Promise.resolve();
+			controller.abort(new Error("caller canceled during auth"));
+			return { ok: true as const, apiKey: "test-key" };
+		},
+	};
+	const googleModel: Model<"google-generative-ai"> = {
+		id: "gemini-4-hydrogen",
+		name: "gemini-4-hydrogen",
+		api: "google-generative-ai",
+		provider: "google",
+		baseUrl: google,
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 4096,
+	};
+
+	await assert.rejects(
+		uploadVideoToFilesApi({
+			path: videoPath,
+			size: 64,
+			mtimeMs: 1234,
+			format: "mp4",
+			mimeType: "video/mp4",
+			wireMime: "video/mp4",
+			model: googleModel,
+			registry: fakeRegistry,
+			cache: new UploadedVideoCache(),
+			signal: controller.signal,
+		}),
+		/caller canceled during auth/u,
+	);
+	assert.equal(fetchCalls, 0);
 });

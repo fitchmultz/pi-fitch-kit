@@ -30,6 +30,10 @@ export type UploadedVideoFile = {
 	headers: Record<string, string>;
 };
 
+export type FilesAuthRegistry = Partial<
+	Pick<ModelRegistry, "getApiKeyAndHeaders" | "getApiKeyForProvider">
+>;
+
 export type UploadVideoRequest = {
 	path: string;
 	format: VideoFormat;
@@ -38,7 +42,7 @@ export type UploadVideoRequest = {
 	size: number;
 	mtimeMs: number;
 	model: Model<Api>;
-	registry: ModelRegistry;
+	registry: FilesAuthRegistry;
 	cache: UploadedVideoCache;
 	signal: AbortSignal | undefined;
 	bypassCache?: boolean;
@@ -207,7 +211,7 @@ const copyStringHeaders = (source: Record<string, unknown> | undefined): Record<
 };
 
 async function readRegistryAuth(
-	registry: ModelRegistry,
+	registry: FilesAuthRegistry,
 	model: Model<Api>,
 ): Promise<{ baseUrl: string; headers: Record<string, string>; apiKey?: string }> {
 	if (typeof registry.getApiKeyAndHeaders === "function") {
@@ -233,7 +237,7 @@ async function readRegistryAuth(
 }
 
 export async function resolveGoogleFilesAuth(
-	registry: ModelRegistry,
+	registry: FilesAuthRegistry,
 	model: Model<Api>,
 ): Promise<GoogleFilesAuth> {
 	const { baseUrl, headers, apiKey } = await readRegistryAuth(registry, model);
@@ -552,12 +556,14 @@ function awaitSharedUpload(
 export async function uploadVideoToFilesApi(
 	request: UploadVideoRequest,
 ): Promise<{ entry: UploadedVideoFile; cached: boolean }> {
+	request.signal?.throwIfAborted();
 	if (request.size > MAX_FILES_API_BYTES) {
 		throw new RouteCapabilityError(
 			`This video is ${request.size.toLocaleString("en-US")} bytes; Gemini Files API supports up to ${MAX_FILES_API_BYTES.toLocaleString("en-US")} bytes (2 GB). Trim or compress the video and try again.`,
 		);
 	}
 	const auth = await resolveGoogleFilesAuth(request.registry, request.model);
+	request.signal?.throwIfAborted();
 	const cacheKey = `${request.path}\0${String(request.size)}\0${String(request.mtimeMs)}\0${auth.fingerprint}`;
 	if (request.bypassCache !== true) {
 		const hit = request.cache.get(cacheKey);
