@@ -44,6 +44,7 @@ export type PrepareVideoMediaRequest = {
 	signal: AbortSignal | undefined;
 	bypassUploadCache?: boolean;
 	forceFilesApi?: boolean;
+	pollTimeoutMs?: number;
 };
 
 export type PreparedVideoMedia = {
@@ -174,6 +175,7 @@ async function uploadOversizedMedia(
 		cache: request.uploadedCache,
 		signal: request.signal,
 		bypassCache: request.bypassUploadCache === true,
+		...(request.pollTimeoutMs !== undefined ? { pollTimeoutMs: request.pollTimeoutMs } : {}),
 	});
 	return {
 		source: { kind: "file_uri", uri: entry.uri, format, mimeType, bytes: info.size },

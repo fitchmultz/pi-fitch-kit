@@ -633,6 +633,11 @@ const reloadInlineOrOmit = async (
 	}
 };
 
+// ContextEvent carries no caller AbortSignal, so background Files API reuploads on history replay
+// bound post-upload PROCESSING polling (matching Google's 10-minute gemini-skills reference) without
+// cutting off progressing large uploads.
+const CONTEXT_REUPLOAD_POLL_TIMEOUT_MS = 10 * 60 * 1000;
+
 const loadFilesApiContextVideo = async (
 	details: NativeVideoDetails,
 	activeModel: Model<Api>,
@@ -667,6 +672,7 @@ const loadFilesApiContextVideo = async (
 			uploadedCache: caches.uploaded,
 			overheadBytes: 0,
 			signal: undefined,
+			pollTimeoutMs: CONTEXT_REUPLOAD_POLL_TIMEOUT_MS,
 		});
 		if (prepared.source.kind === "inline") {
 			caches.inline.set(details.path, prepared.source.video);
@@ -675,6 +681,9 @@ const loadFilesApiContextVideo = async (
 	} catch (error) {
 		if (error instanceof RouteCapabilityError) {
 			return { omitReason: error.message };
+		}
+		if (error instanceof Error && error.name === "TimeoutError") {
+			return { omitReason: "timed out waiting for Gemini Files API to process the clip" };
 		}
 		return undefined;
 	}

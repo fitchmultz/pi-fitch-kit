@@ -1503,6 +1503,179 @@ await test("native direct Google session attaches oversized clips via Files API,
 	assert.match(openRouterJson, /does not support video options/u);
 });
 
+await test("context Files API reupload lets slow transfers finish while timing out stalled PROCESSING polls cleanly", async (t) => {
+	const paddedBox = Buffer.alloc(12_000);
+	paddedBox.writeUInt32BE(12_000, 0);
+	paddedBox.write("free", 4, "ascii");
+	const bigBytes = Buffer.concat([clip, paddedBox]);
+	const bigName = "stalled-context-reupload.mp4";
+	await writeFile(join(cwd, bigName), bigBytes);
+
+	const tightHydrogen: Model<Api> = {
+		...hydrogen,
+		inputLimits: { maxRequestBytes: 14_000 },
+	};
+	registry.registerProvider("google-project-slow-upload", {
+		api: "google-generative-ai",
+		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+		apiKey: "project-slow-upload-key",
+		models: [
+			{
+				id: "gemini-4-hydrogen",
+				name: "gemini-4-hydrogen",
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: 128_000,
+				maxTokens: 4096,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			},
+		],
+	});
+	const slowUploadModel = registry.find("google-project-slow-upload", "gemini-4-hydrogen");
+	assert.ok(slowUploadModel);
+	const tightSlowUpload: Model<Api> = {
+		...slowUploadModel,
+		inputLimits: { maxRequestBytes: 14_000 },
+	};
+	registry.registerProvider("google-project-stalled", {
+		api: "google-generative-ai",
+		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+		apiKey: "project-stalled-distinct-key",
+		models: [
+			{
+				id: "gemini-4-hydrogen",
+				name: "gemini-4-hydrogen",
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: 128_000,
+				maxTokens: 4096,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			},
+		],
+	});
+	const stalledModel = registry.find("google-project-stalled", "gemini-4-hydrogen");
+	assert.ok(stalledModel);
+	const tightStalledModel: Model<Api> = {
+		...stalledModel,
+		inputLimits: { maxRequestBytes: 14_000 },
+	};
+
+	const { session } = await createSession(tightHydrogen);
+	t.after(() => session.dispose());
+
+	const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+	t.mock.method(AbortSignal, "timeout", (ms: number) => realTimeout(ms > 5_000 ? 120 : ms));
+
+	const deleted: string[] = [];
+	const generateBodies: Record<string, unknown>[] = [];
+	let uploadCount = 0;
+	let turn = 0;
+	t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+		const request = new Request(input, init);
+		const url = new URL(request.url);
+		if (url.pathname === "/upload/v1beta/files" && !url.searchParams.has("upload_id")) {
+			uploadCount += 1;
+			return new Response(null, {
+				status: 200,
+				headers: {
+					"x-goog-upload-url": `https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=replay${String(uploadCount)}`,
+				},
+			});
+		}
+		if (url.pathname === "/upload/v1beta/files" && url.searchParams.has("upload_id")) {
+			await request.arrayBuffer();
+			const id = url.searchParams.get("upload_id") ?? "replay1";
+			if (id === "replay2") {
+				// Simulate a progressing large upload that takes longer than the 120 ms mocked poll timeout.
+				await new Promise<void>((resolveDelay) => {
+					setTimeout(resolveDelay, 200);
+				});
+			}
+			const state = id === "replay3" ? "PROCESSING" : "ACTIVE";
+			return Response.json({
+				file: {
+					name: `files/${id}`,
+					uri: `https://generativelanguage.googleapis.com/v1beta/files/${id}`,
+					state,
+					videoMetadata: { videoDuration: "10s" },
+				},
+			});
+		}
+		if (url.pathname.startsWith("/v1beta/files/") && request.method === "GET") {
+			const name = url.pathname.slice("/v1beta/".length);
+			return Response.json({
+				name,
+				uri: `https://generativelanguage.googleapis.com/v1beta/${name}`,
+				state: "PROCESSING",
+			});
+		}
+		if (url.pathname.startsWith("/v1beta/files/") && request.method === "DELETE") {
+			deleted.push(url.pathname.slice("/v1beta/".length));
+			return new Response(null, { status: 200 });
+		}
+		const body = requireRecord(
+			JSON.parse(Buffer.from(await request.arrayBuffer()).toString()),
+			"stalled reupload request",
+		);
+		generateBodies.push(body);
+		turn += 1;
+		if (turn === 1) {
+			return sse([
+				{
+					candidates: [
+						{
+							content: {
+								role: "model",
+								parts: [
+									{
+										functionCall: {
+											id: "call-stall-reupload",
+											name: "watch_video",
+											args: { path: bigName },
+										},
+									},
+								],
+							},
+							finishReason: "STOP",
+						},
+					],
+				},
+			]);
+		}
+		return sse([
+			{
+				candidates: [
+					{
+						content: { role: "model", parts: [{ text: "Turn finished cleanly" }] },
+						finishReason: "STOP",
+					},
+				],
+			},
+		]);
+	});
+
+	await session.prompt("Watch oversized clip first");
+	assert.equal(generateBodies.length, 2);
+
+	// 1. Slow progressing transfer (> pollTimeoutMs) finishes cleanly and attaches the new URI.
+	await session.setModel(tightSlowUpload);
+	await session.prompt("Follow up with slow upload");
+	assert.equal(generateBodies.length, 3);
+	assert.match(
+		JSON.stringify(generateBodies[2]),
+		/"fileUri":"https:\/\/generativelanguage\.googleapis\.com\/v1beta\/files\/replay2"/u,
+	);
+
+	// 2. Stalled PROCESSING poll after transfer completes times out cleanly, deletes remote file, and omits.
+	await session.setModel(tightStalledModel);
+	await session.prompt("Follow up while Gemini stalls in PROCESSING");
+	assert.equal(generateBodies.length, 4);
+	assert.ok(deleted.includes("files/replay3"), "stalled context reupload must delete remote file");
+	const followUpJson = JSON.stringify(generateBodies[3]);
+	assert.ok(!followUpJson.includes("files/replay3"));
+	assert.match(followUpJson, /timed out waiting for Gemini Files API to process the clip/u);
+});
+
 await test("watch_video resolves relative paths against pi-change-working-dir and surfaces cwd errors", async (t) => {
 	const { session } = await createSession(completions);
 	t.after(() => session.dispose());
