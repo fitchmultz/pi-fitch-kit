@@ -1595,7 +1595,7 @@ for (const count of [781, 43_000]) {
 	branch.mock.restore();
 }
 
-// Use the host's real SDK serializers, including Interactions when the host exposes it.
+// Use the host's real SDK serializers for API-key Google models.
 const { getApiProvider, googleGenerativeAIApi } = await import("@earendil-works/pi-ai/compat");
 const googleApi = googleGenerativeAIApi();
 const { googleProvider } = await import("@earendil-works/pi-ai/providers/google");
@@ -1787,11 +1787,14 @@ assert.equal(
 );
 assert.equal(statWatchers(), watcherBaseline, "UI sessions must not start StatWatcher pollers");
 assert.equal(status.get("anthropic-fast"), undefined);
-writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled: true }));
+const externalState = join(agentDir, ".external-state");
+writeFileSync(externalState, JSON.stringify({ enabled: true }));
+renameSync(externalState, join(agentDir, "anthropic-fast.json"));
 await waitForStatus("anthropic-fast", "accent:fast");
 await runHandlers("model_select", {}, uiCtx(gatewayGoogle));
 assert.equal(status.get("google-tier"), undefined);
-writeFileSync(googleStatePath, JSON.stringify({ tier: "flex" }));
+writeFileSync(externalState, JSON.stringify({ tier: "flex" }));
+renameSync(externalState, googleStatePath);
 await waitForStatus("google-tier", "accent:Google flex");
 const readsBeforeUnrelated = toggleFileReads.mock.callCount();
 writeFileSync(join(agentDir, "unrelated-note.json"), "{}\n");

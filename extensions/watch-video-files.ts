@@ -30,9 +30,7 @@ export type UploadedVideoFile = {
 	headers: Record<string, string>;
 };
 
-export type FilesAuthRegistry = Partial<
-	Pick<ModelRegistry, "getApiKeyAndHeaders" | "getApiKeyForProvider">
->;
+export type FilesAuthRegistry = Pick<ModelRegistry, "getApiKeyAndHeaders">;
 
 export type UploadVideoRequest = {
 	path: string;
@@ -211,30 +209,19 @@ const copyStringHeaders = (source: Record<string, unknown> | undefined): Record<
 	return result;
 };
 
-async function readRegistryAuth(
-	registry: FilesAuthRegistry,
-	model: Model<Api>,
-): Promise<{ baseUrl: string; headers: Record<string, string>; apiKey?: string }> {
-	if (typeof registry.getApiKeyAndHeaders === "function") {
-		const resolved = await registry.getApiKeyAndHeaders(model);
-		if (!resolved.ok) {
-			throw new Error(`Unable to authenticate Gemini Files API upload: ${resolved.error}`);
-		}
-		const baseUrl =
+async function readRegistryAuth(registry: FilesAuthRegistry, model: Model<Api>) {
+	const resolved = await registry.getApiKeyAndHeaders(model);
+	if (!resolved.ok) {
+		throw new Error(`Unable to authenticate Gemini Files API upload: ${resolved.error}`);
+	}
+	return {
+		apiKey: resolved.apiKey,
+		baseUrl:
 			resolved.baseUrl !== undefined && resolved.baseUrl.length > 0
 				? resolved.baseUrl
-				: model.baseUrl;
-		return {
-			baseUrl,
-			headers: copyStringHeaders(resolved.headers),
-			...(resolved.apiKey !== undefined ? { apiKey: resolved.apiKey } : {}),
-		};
-	}
-	const apiKey =
-		typeof registry.getApiKeyForProvider === "function"
-			? await registry.getApiKeyForProvider(model.provider)
-			: undefined;
-	return { baseUrl: model.baseUrl, headers: {}, ...(apiKey !== undefined ? { apiKey } : {}) };
+				: model.baseUrl,
+		headers: copyStringHeaders(resolved.headers),
+	};
 }
 
 export async function resolveGoogleFilesAuth(

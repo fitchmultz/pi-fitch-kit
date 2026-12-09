@@ -88,7 +88,7 @@ export class CopyMessagePickerState {
 	render(
 		width: number,
 		theme: CopyMessageTheme,
-		keybindings?: PickerKeybindings,
+		keybindings: PickerKeybindings,
 		tuiMode: TuiMode = "regular",
 	): string[] {
 		const view: ViewContext = {
@@ -119,15 +119,13 @@ export class CopyMessagePickerState {
 		return lines.map((line) => truncateToWidth(line, width, ""));
 	}
 
-	handleInput(data: string, keybindings?: PickerKeybindings): PickerInputResult {
+	handleInput(data: string, keybindings: PickerKeybindings): PickerInputResult {
 		return (
 			this.pastedText(data) ??
 			this.configuredActions(data, keybindings) ??
 			this.filterShortcut(data) ??
 			this.searchEditing(data) ??
-			this.fallbackMovement(data, keybindings) ??
 			this.jumpKeys(data) ??
-			this.fallbackConfirmOrCancel(data, keybindings) ??
 			"none"
 		);
 	}
@@ -192,10 +190,7 @@ export class CopyMessagePickerState {
 		return "render";
 	}
 
-	private configuredActions(data: string, keybindings: PickerKeybindings | undefined): RuleResult {
-		if (keybindings === undefined) {
-			return undefined;
-		}
+	private configuredActions(data: string, keybindings: PickerKeybindings): RuleResult {
 		for (const action of SELECT_ACTIONS) {
 			if (keybindings.matches(data, `tui.select.${action}`)) {
 				this.move(step(action), backwards(action) ? -1 : 1);
@@ -243,19 +238,6 @@ export class CopyMessagePickerState {
 		return undefined;
 	}
 
-	private fallbackMovement(data: string, keybindings: PickerKeybindings | undefined): RuleResult {
-		if (keybindings !== undefined) {
-			return undefined;
-		}
-		for (const action of SELECT_ACTIONS) {
-			if (matchesKey(data, action)) {
-				this.move(step(action), backwards(action) ? -1 : 1);
-				return "render";
-			}
-		}
-		return undefined;
-	}
-
 	private jumpKeys(data: string): RuleResult {
 		if (matchesKey(data, "ctrl+pageUp")) {
 			this.move(MAX_VISIBLE_MESSAGES, -1);
@@ -272,22 +254,6 @@ export class CopyMessagePickerState {
 		if (matchesKey(data, "ctrl+end") || matchesKey(data, "end")) {
 			this.jumpToBottom();
 			return "render";
-		}
-		return undefined;
-	}
-
-	private fallbackConfirmOrCancel(
-		data: string,
-		keybindings: PickerKeybindings | undefined,
-	): RuleResult {
-		if (keybindings !== undefined) {
-			return undefined;
-		}
-		if (matchesKey(data, "enter") || matchesKey(data, "return")) {
-			return this.visibleMessages.length > 0 ? "copy" : "none";
-		}
-		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
-			return "cancel";
 		}
 		return undefined;
 	}

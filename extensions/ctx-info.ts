@@ -6,8 +6,6 @@ import {
 } from "@earendil-works/pi-ai";
 import { type BreakdownInput, buildBreakdown, sanitizeLabel } from "./ctx-info/breakdown.ts";
 import { activeTools, prepareCodemodePreview, previewTools } from "./ctx-info/loadout.ts";
-import { resolveExecutionCwd } from "./execution-cwd.ts";
-import { onStandaloneAbsent } from "./retired-standalone.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 import { PREVIEW_SECTIONS_EVENT, type PreviewSectionsRequest } from "./system-prompt-preview.ts";
 import {
@@ -167,7 +165,7 @@ function wrapSection(tag: string, body: string): string {
 	return body.length > 0 ? `<${tag}>\n${body}\n</${tag}>` : "";
 }
 
-function fallbackSectionsOnLegacyHost(options: SystemPromptOptions): SystemSectionsInput {
+function fallbackSectionsOnOfficialHost(options: SystemPromptOptions): SystemSectionsInput {
 	const skills = options.skills ?? [];
 	const skillFileReadTool = resolveSkillFileReadTool(options);
 	const builtSkills =
@@ -199,7 +197,7 @@ function fallbackSectionsInput(options: SystemPromptOptions): SystemSectionsInpu
 	if (hostBuildSystemPromptSections !== undefined) {
 		return preparedSectionsInput(options, hostBuildSystemPromptSections(options));
 	}
-	return fallbackSectionsOnLegacyHost(options);
+	return fallbackSectionsOnOfficialHost(options);
 }
 
 function previewPrompt(ctx: CtxCommandContext, pi: ExtensionAPI, base: SystemPromptOptions) {
@@ -230,7 +228,6 @@ function takeSnapshot(
 	pi: ExtensionAPI,
 	codemodePreview: CodemodePreview,
 	prepared: PreparedPrompt | undefined,
-	cwd: string,
 ): Snapshot {
 	const base = ctx.getSystemPromptOptions();
 	const branch = getDeferredBranch(ctx.sessionManager);
@@ -241,7 +238,7 @@ function takeSnapshot(
 			: undefined;
 	const input: BreakdownInput = {
 		...(observed === undefined ? previewPrompt(ctx, pi, base) : observedPrompt(base, observed)),
-		tools: snapshotTools(pi, base, codemodePreview, observed, cwd),
+		tools: snapshotTools(pi, base, codemodePreview, observed),
 		// The projection counts the active branch and compaction window without hydrating archived images.
 		messages: projection.messages.map((message) =>
 			Object.assign({}, message, { tokens: estimateTokens(message) }),
@@ -266,19 +263,14 @@ function snapshotTools(
 	base: SystemPromptOptions,
 	preview: CodemodePreview,
 	observed: PreparedPrompt | undefined,
-	cwd: string,
 ) {
 	const hidden = base.hiddenTools ?? [];
 	return observed === undefined
-		? previewTools(pi, hidden, preview, cwd)
+		? previewTools(pi, hidden, preview)
 		: observed.tools.filter((tool) => !hidden.includes(tool.name));
 }
 
-export default function register(pi: ExtensionAPI): void {
-	onStandaloneAbsent(pi, "pi-ctx-info", () => registerCtx(pi));
-}
-
-async function registerCtx(pi: ExtensionAPI): Promise<void> {
+export default async function registerCtx(pi: ExtensionAPI): Promise<void> {
 	const codemodePreview = await prepareCodemodePreview(pi);
 	let prepared: PreparedPrompt | undefined;
 	let pending: codingAgent.ContextWithSystemEvent["messages"] | undefined;
@@ -329,16 +321,7 @@ async function registerCtx(pi: ExtensionAPI): Promise<void> {
 				ctx.ui.notify("/ctx requires interactive mode", "warning");
 				return;
 			}
-			const readSnapshot = () => {
-				const resolved = resolveExecutionCwd(pi, ctx);
-				return takeSnapshot(
-					ctx,
-					pi,
-					codemodePreview,
-					prepared,
-					resolved.ok ? resolved.cwd : ctx.cwd,
-				);
-			};
+			const readSnapshot = () => takeSnapshot(ctx, pi, codemodePreview, prepared);
 			const snapshot = readSnapshot();
 			await ctx.ui.custom(
 				(tui: OverlayTui, theme: OverlayTheme, keybindings: OverlayKeybindings, done) =>

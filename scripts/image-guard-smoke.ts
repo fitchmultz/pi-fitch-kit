@@ -498,7 +498,7 @@ assert.equal(
 	undefined,
 );
 
-// Official Pi 1.8.0 catalog entries declare maxPerRequest + ingestion resize (not enforced at
+// Official Pi catalog entries declare maxPerRequest + ingestion resize (not enforced at
 // request time when images.autoResize is false); the kit guard must stay active on that shape.
 await runHandlers("session_start");
 const officialCatalogMessages = [

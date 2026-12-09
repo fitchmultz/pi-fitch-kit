@@ -1,7 +1,7 @@
 {
   "schemaVersion": 9,
   "runtime": {
-    "pi": ">=1.8.0",
+    "pi": ">=1.9.0",
     "node": ">=24.22.3 <25 || >=26.13.1"
   },
   "kit": {
@@ -101,14 +101,17 @@
     "npm:pi-ask-question",
     "git:github.com/fitchmultz/pi-ctx-info",
     "npm:@fitchmultz/pi-ctx-info",
-    "npm:pi-ctx-info"
+    "npm:pi-ctx-info",
+    "git:github.com/fitchmultz/pi-followups",
+    "npm:@fitchmultz/pi-followups",
+    "npm:pi-followups"
   ],
   "retiredPackageSourcesWithBuiltinChangeWorkingDir": [
     "git:github.com/fitchmultz/pi-change-working-dir",
     "npm:pi-change-working-dir",
     "npm:@fitchmultz/pi-change-working-dir"
   ],
-  "retiredPackageSourcesNote": "Remove unconditional retirements when applying setup. Remove the standalone working-directory package only where the host provides the enabled built-in replacement. Folded kit extensions yield to enabled standalone copies during migration.",
+  "retiredPackageSourcesNote": "Remove unconditional retirements when applying setup. Remove the standalone working-directory package only where the host provides the enabled built-in replacement.",
   "modelContextWindows": {
     "anthropic/claude-fable-5-2": 400000,
     "cloudflare-ai-gateway/claude-opus-5-5": 400000,

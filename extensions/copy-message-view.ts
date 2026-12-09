@@ -29,7 +29,7 @@ export type PickerKeybindings = Pick<KeybindingsManager, "getKeys" | "matches">;
 export interface ViewContext {
 	width: number;
 	theme: CopyMessageTheme;
-	keybindings?: PickerKeybindings | undefined;
+	keybindings: PickerKeybindings;
 	tuiMode: TuiMode;
 	total: number;
 }
@@ -56,13 +56,6 @@ const JUMP_HINTS: Record<TuiMode, Hint[]> = {
 const PEEK_HINT: Hint = { label: "Tab", data: "\t" };
 const CUSTOM_HINT: Hint = { label: "Alt+C", data: "\x1b[99;3u" };
 const META_HINT: Hint = { label: "Alt+M", data: "\x1b[109;3u" };
-
-const DEFAULT_HINTS: Record<"up" | "down" | "confirm" | "cancel", string> = {
-	up: "up",
-	down: "down",
-	confirm: "enter",
-	cancel: "escape/ctrl+c",
-};
 
 export function filterLabel(
 	theme: CopyMessageTheme,
@@ -168,12 +161,9 @@ export function renderPeekLines(
 }
 
 export function bindingHint(
-	keybindings: PickerKeybindings | undefined,
+	keybindings: PickerKeybindings,
 	action: "up" | "down" | "confirm" | "cancel",
 ): string {
-	if (keybindings === undefined) {
-		return DEFAULT_HINTS[action];
-	}
 	const keys = keybindings.getKeys(`tui.select.${action}`);
 	return keys.reduce(
 		(shortest, key) => (visibleWidth(key) < visibleWidth(shortest) ? key : shortest),
@@ -181,8 +171,8 @@ export function bindingHint(
 	);
 }
 
-function available(data: string, keybindings: PickerKeybindings | undefined): boolean {
-	return keybindings === undefined || !bound(data, keybindings);
+function available(data: string, keybindings: PickerKeybindings): boolean {
+	return !bound(data, keybindings);
 }
 
 function bound(data: string, keybindings: PickerKeybindings): boolean {

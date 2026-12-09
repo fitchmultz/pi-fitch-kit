@@ -11,7 +11,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { resolveExecutionCwd } from "./execution-cwd.ts";
-import { onStandaloneAbsent } from "./retired-standalone.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 import { showDraftPicker } from "./stash-picker.ts";
 import {
@@ -454,7 +453,7 @@ async function runStashCommand(
 	}
 }
 
-async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext): Promise<void> {
+export default function stashExtension(pi: ExtensionAPI): void {
 	const cwdWatcher = "pi-stash:cwd";
 	let generation = 0;
 	let sessionController = new AbortController();
@@ -614,9 +613,4 @@ async function registerStash(pi: ExtensionAPI, initialContext: ExtensionContext)
 		await enqueue(ctx, (signal) => importSessionDrafts(pi, ctx, signal));
 	};
 	pi.on("session_start", (_event, ctx) => start(ctx));
-	await start(initialContext);
-}
-
-export default function stashExtension(pi: ExtensionAPI): void {
-	onStandaloneAbsent(pi, "pi-stash", (ctx) => registerStash(pi, ctx));
 }

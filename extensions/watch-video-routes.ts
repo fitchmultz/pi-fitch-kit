@@ -17,7 +17,10 @@ export type VideoFile = {
 	mimeType: string;
 };
 
-type VideoModel = Pick<Model<Api>, "baseUrl" | "id" | "inputLimits"> & { api: string };
+type VideoModel = Pick<Model<Api>, "baseUrl" | "id" | "inputLimits"> & {
+	api: string;
+	provider?: string;
+};
 
 // OpenRouter /api/v1/models?input_modalities=video, checked 2026-11-25.
 // Keep explicit IDs: the same model can be video-capable on its direct API and image-only here.
@@ -155,9 +158,9 @@ const MB = 1_000_000;
 // https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/video-understanding#api-endpoint-and-context-window-limits
 const vertexInlineBudget = 256 * MB;
 
-/** The endpoint and wire API must agree; a provider label can describe any local proxy. */
+/** The endpoint and wire API must agree. Google AI Ultra uses a separate OAuth transport. */
 export function resolveVideoRoute(model: VideoModel | undefined): VideoRoute | undefined {
-	if (model === undefined) {
+	if (model === undefined || model.provider === "google-ai-ultra") {
 		return undefined;
 	}
 	const url = URL.parse(model.baseUrl);

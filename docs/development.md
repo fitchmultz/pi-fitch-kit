@@ -2,6 +2,8 @@
 
 ## Local and CI checks
 
+Use a host that meets the [Pi requirements](reference.md#requirements).
+
 ```bash
 npm ci --ignore-scripts
 npm run check:compat

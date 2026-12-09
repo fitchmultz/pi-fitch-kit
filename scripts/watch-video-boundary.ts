@@ -485,7 +485,7 @@ const wireFixtures = [
 for (const fixture of wireFixtures) {
 	const { model, turns, parts, part, path } = fixture;
 	await test(
-		`native wire serializer: ${model?.api ?? "google-interactions (Fitch Pi only)"}`,
+		`native wire serializer: ${model?.api ?? "API-key Google Interactions (Fitch Pi only)"}`,
 		{ skip: model === undefined },
 		async (t) => {
 			assert.ok(model);

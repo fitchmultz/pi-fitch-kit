@@ -2,10 +2,9 @@
  * Transient in-context video attachment for `watch_video`.
  *
  * Architectural boundary:
- * 1. `pi-fitch-kit` supports both official `@earendil-works/pi-coding-agent` (`1.8.0`, whose
- *    `@earendil-works/pi-ai` `ToolResultMessage.content` union accepts only `TextContent | ImageContent`)
- *    and Fitch Pi (`docs/development.md`), so fork-only `pi-ai` content union changes cannot replace
- *    host-portable payload injection.
+ * 1. Official Pi's `ToolResultMessage.content` has no video type. Its Google Interactions
+ *    route is the stateless Google AI Ultra subscription, not Fitch Pi's native video route
+ *    for API-key Interactions. Keep payload injection portable across supported video routes.
  * 2. `SessionManager` persists `ToolResultMessage.content` verbatim into `.jsonl` session journals.
  *    Recording only a `NativeVideoDetails` pointer in `details` and splicing video bytes (or a Files API
  *    URI) transiently in `before_provider_request` keeps multi-megabyte base64 strings out of `.jsonl`

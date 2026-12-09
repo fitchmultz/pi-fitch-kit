@@ -16,7 +16,6 @@ import {
 	messageByDefaultNumber,
 } from "./copy-message-content.ts";
 import { CopyMessagePickerState, type PickerInputResult } from "./copy-message-state.ts";
-import { onStandaloneAbsent } from "./retired-standalone.ts";
 
 const COPY_METADATA_FLAGS = ["--with-meta", "--with-metadata", "--with-role"];
 const COPY_LATEST_SELECTORS = ["latest", "last", "newest"];
@@ -247,28 +246,22 @@ async function copyMessageCommand(
 }
 
 export default function copyMessageExtension(pi: ExtensionAPI): void {
-	onStandaloneAbsent(pi, "pi-copy-message", () => {
-		const session = new PickerSession();
-		pi.on("session_start", () => session.reset());
-		pi.on("session_shutdown", () => session.reset());
-		pi.on("session_tree", () => session.reset());
-		pi.registerCommand("copy-message", {
-			description: "Select a session message and copy its text to the clipboard",
-			getArgumentCompletions: (argumentPrefix) => copyArgumentCompletions(argumentPrefix, true),
-			handler: async (args, ctx) => {
-				await copyMessageCommand(session, parseCopyArgs(args), ctx);
-			},
-		});
-		pi.registerCommand("copy-user", {
-			description: "Copy the most recent user message to the clipboard",
-			getArgumentCompletions: (argumentPrefix) => copyArgumentCompletions(argumentPrefix, false),
-			handler: async (args, ctx) => {
-				await copyMostRecentUserMessage(
-					ctx,
-					session.notifications(ctx),
-					parseCopyArgs(args).format,
-				);
-			},
-		});
+	const session = new PickerSession();
+	pi.on("session_start", () => session.reset());
+	pi.on("session_shutdown", () => session.reset());
+	pi.on("session_tree", () => session.reset());
+	pi.registerCommand("copy-message", {
+		description: "Select a session message and copy its text to the clipboard",
+		getArgumentCompletions: (argumentPrefix) => copyArgumentCompletions(argumentPrefix, true),
+		handler: async (args, ctx) => {
+			await copyMessageCommand(session, parseCopyArgs(args), ctx);
+		},
+	});
+	pi.registerCommand("copy-user", {
+		description: "Copy the most recent user message to the clipboard",
+		getArgumentCompletions: (argumentPrefix) => copyArgumentCompletions(argumentPrefix, false),
+		handler: async (args, ctx) => {
+			await copyMostRecentUserMessage(ctx, session.notifications(ctx), parseCopyArgs(args).format);
+		},
 	});
 }

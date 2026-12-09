@@ -354,7 +354,10 @@ try {
 	active.setActiveToolsByName(["name_session"]);
 	assert.ok(
 		active.getActiveToolNames().includes("name_session"),
-		JSON.stringify(active.getAllTools()),
+		`Registered tools: ${active
+			.getAllTools()
+			.map(({ name }) => name)
+			.join(", ")}`,
 	);
 	await prompt("naming enabled");
 	extendsPrefix(beforeEnable);
