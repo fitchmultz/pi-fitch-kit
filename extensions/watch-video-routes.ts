@@ -7,6 +7,8 @@ export type VideoRoute = {
 	wire: "interactions" | "generate-content" | "converse" | "completions" | "responses" | "minimax";
 	maxRequestBytes: number;
 	formats: readonly VideoFormat[];
+	supportsFilesApi?: boolean;
+	isVertex?: boolean;
 };
 
 export type VideoFile = {
@@ -208,8 +210,31 @@ function googleEndpoint(
 	return direct ? "direct" : undefined;
 }
 
+export const cleanGeminiModelId = (id: string): string =>
+	id.replace(/^(?:(?:publishers\/)?google\/(?:models\/)?|models\/)/u, "");
+
+export const isGemini2Model = (modelId: string): boolean =>
+	/^gemini-2(?:\.|$)/u.test(cleanGeminiModelId(modelId));
+
+/** Models supporting Gemini's agentic video understanding and static content_layers. */
+const geminiAgenticModels = new Set([
+	"gemini-3.5-flash-lite",
+	"gemini-3.6-flash",
+	"gemini-3.8-flash",
+	"gemini-4-argon",
+	"gemini-4-carbon",
+	"gemini-4-hydrogen",
+	"gemini-4-neon",
+	"gemini-pro-latest",
+]);
+
+export const supportsGeminiAgenticVideo = (modelId: string): boolean => {
+	const clean = cleanGeminiModelId(modelId);
+	return geminiAgenticModels.has(clean) || clean.startsWith("gemini-4-");
+};
+
 function googleRoute(api: string, id: string, url: URL): VideoRoute | undefined {
-	const model = id.replace(/^(?:(?:publishers\/)?google\/(?:models\/)?|models\/)/u, "");
+	const model = cleanGeminiModelId(id);
 	if (!geminiModels.has(model) && !/^gemini-robotics-er-2(?:\.\d+)?(?:-preview)?$/u.test(model)) {
 		return undefined;
 	}
@@ -225,6 +250,8 @@ function googleRoute(api: string, id: string, url: URL): VideoRoute | undefined 
 			vertex ? vertexInlineBudget : 100 * MB,
 		),
 		formats: geminiFormats,
+		supportsFilesApi: endpoint === "direct" && !vertex,
+		isVertex: vertex,
 	};
 }
 

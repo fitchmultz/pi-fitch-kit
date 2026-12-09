@@ -1,8 +1,5 @@
-import { constants } from "node:fs";
-import { open } from "node:fs/promises";
 import { homedir } from "node:os";
-import { extname, resolve } from "node:path";
-import { buffer } from "node:stream/consumers";
+import { resolve } from "node:path";
 import { contentText, type Api, type Model } from "@earendil-works/pi-ai";
 import type {
 	ExtensionAPI,
@@ -10,17 +7,43 @@ import type {
 	ModelRegistry,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { fileTypeFromBuffer } from "file-type";
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
 import { resolveExecutionCwd } from "./execution-cwd.ts";
+import { applyGoogleTierToPayload } from "./google-tier.ts";
 import {
 	collectContextVideos,
+	compareVideoCandidates,
+	type ContextVideoLoadResult,
 	formatAttachmentNotice,
 	type NativeVideoDetails,
-	rankFallbackCandidate,
 	recordWatchVideoUsage,
+	resolveExplicitModelCandidates,
 	VideoContextCache,
 } from "./watch-video-context.ts";
+import { formatProviderErrorDetail } from "./watch-video-errors.ts";
+import {
+	isExpiredFileUriError,
+	resolveGoogleFilesAuth,
+	UploadedVideoCache,
+} from "./watch-video-files.ts";
+import {
+	isVideoFormat,
+	prepareVideoMedia,
+	type PrepareVideoMediaRequest,
+	readVideo,
+	videoFormatForPath,
+	videoMimes,
+} from "./watch-video-media.ts";
+import {
+	assertRouteSupportsVideoOptions,
+	DEFAULT_DELEGATED_THINKING,
+	formatDisplayTimestamp,
+	normalizeVideoIngestionOptions,
+	RouteCapabilityError,
+	type VideoIngestionOptions,
+	type VideoThinkingLevel,
+} from "./watch-video-options.ts";
+import { checkVideoBudget, injectVideo, type VideoMediaSource } from "./watch-video-parts.ts";
 import {
 	resolveVideoRoute,
 	type VideoFile,
@@ -31,200 +54,18 @@ import {
 	injectToolResultVideos,
 	nativeVideoTurnEnvelopeBytes,
 	type PreparedToolVideo,
-	videoWireMime,
 } from "./watch-video-wire.ts";
 
-export { resolveVideoRoute, type VideoFile, type VideoFormat, type VideoRoute };
-
-const videoMimes = {
-	mp4: "video/mp4",
-	mov: "video/quicktime",
-	webm: "video/webm",
-	mpeg: "video/mpeg",
-	avi: "video/x-msvideo",
-	mkv: "video/x-matroska",
-	wmv: "video/x-ms-wmv",
-	"3gp": "video/3gpp",
-	flv: "video/x-flv",
-} satisfies Record<VideoFormat, string>;
-
-type ReadVideoRequest = {
-	path: string;
-	cwd: string;
-	route: VideoRoute;
-	question: string;
-	signal: AbortSignal | undefined;
+export {
+	checkVideoBudget,
+	injectVideo,
+	readVideo,
+	resolveVideoRoute,
+	RouteCapabilityError,
+	type VideoFile,
+	type VideoFormat,
+	type VideoRoute,
 };
-
-const isVideoFormat = (value: string): value is VideoFormat => Object.hasOwn(videoMimes, value);
-function canonicalFormat(value: string): string {
-	switch (value) {
-		case "m4v":
-			return "mp4";
-		case "mpg":
-			return "mpeg";
-		default:
-			return value;
-	}
-}
-
-export class RouteCapabilityError extends Error {}
-
-export function checkVideoBudget(size: number, overhead: number, limit: number): void {
-	if (Math.ceil(size / 3) * 4 + overhead > limit) {
-		const available = Math.max(0, Math.floor((limit - overhead) / 4) * 3);
-		throw new RouteCapabilityError(
-			`This video is ${size.toLocaleString("en-US")} bytes; the selected route can fit at most ` +
-				`${available.toLocaleString("en-US")} file bytes inline for this request. Trim or compress the video and try again.`,
-		);
-	}
-}
-
-function videoFormatForPath(path: string, formats: readonly VideoFormat[]): VideoFormat {
-	const format = canonicalFormat(extname(path).slice(1).toLowerCase());
-	if (!isVideoFormat(format)) {
-		throw new Error(
-			"Use a video file with an MP4/M4V, MOV, WebM, MPEG/MPG, AVI, MKV, WMV, 3GP, or FLV extension.",
-		);
-	}
-	if (!formats.includes(format)) {
-		throw new RouteCapabilityError(
-			`This route does not accept .${format} inline. Use ${formats.join(", ")}.`,
-		);
-	}
-	return format;
-}
-
-async function matchesFormat(bytes: Buffer, format: VideoFormat): Promise<boolean> {
-	const detected = await fileTypeFromBuffer(bytes);
-	const detectedFormat =
-		detected?.mime === "video/x-ms-asf" ? "wmv" : canonicalFormat(detected?.ext ?? "");
-	return detectedFormat === format;
-}
-
-/** Validate and read a single bounded file from one descriptor. */
-export async function readVideo({
-	path,
-	cwd,
-	route,
-	question,
-	signal,
-}: ReadVideoRequest): Promise<VideoFile> {
-	const resolvedPath = resolve(cwd, path.replace(/^~(?=\/|$)/u, homedir()));
-	const format = videoFormatForPath(resolvedPath, route.formats);
-
-	const file = await open(resolvedPath, constants.O_RDONLY | constants.O_NONBLOCK);
-	try {
-		const info = await file.stat();
-		if (!info.isFile() || info.size === 0) {
-			throw new Error("The path must point to a non-empty, readable video file.");
-		}
-		checkVideoBudget(info.size, Buffer.byteLength(JSON.stringify(question)), route.maxRequestBytes);
-		signal?.throwIfAborted();
-		const bytes = await buffer(
-			file.createReadStream({
-				start: 0,
-				end: info.size - 1,
-				autoClose: false,
-				...(signal === undefined ? {} : { signal }),
-			}),
-		);
-		if (bytes.length !== info.size || !(await matchesFormat(bytes, format))) {
-			throw new Error(
-				`The file contents do not match .${format}. Check the file or export the video again.`,
-			);
-		}
-		return { bytes, format, mimeType: videoMimes[format] };
-	} finally {
-		await file.close();
-	}
-}
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
-
-function appendToUserTurn(
-	payload: unknown,
-	shape: { turns: string; roleKey: string; userRole: string; parts: string },
-	part: unknown,
-): Record<string, unknown> {
-	const turns = isRecord(payload) ? payload[shape.turns] : undefined;
-	if (!isRecord(payload) || !Array.isArray(turns)) {
-		throw new Error(
-			"The selected Pi route did not serialize a video request in the expected format.",
-		);
-	}
-	const index = turns.findLastIndex(
-		(turn: unknown) => isRecord(turn) && turn[shape.roleKey] === shape.userRole,
-	);
-	const user: unknown = turns[index];
-	const parts = isRecord(user) ? user[shape.parts] : undefined;
-	if (!isRecord(user) || !Array.isArray(parts)) {
-		throw new Error("The selected Pi route did not serialize a user content list for the video.");
-	}
-	const content: unknown[] = parts;
-	return {
-		...payload,
-		[shape.turns]: turns.with(index, { ...user, [shape.parts]: [...content, part] }),
-	};
-}
-
-/** Pi's provider hooks see SDK inputs, before translation to the HTTP request. */
-export function injectVideo(
-	payload: unknown,
-	route: VideoRoute,
-	video: VideoFile,
-): Record<string, unknown> {
-	const empty = appendVideo(payload, route, video, { data: "", bytes: "" });
-	checkVideoBudget(
-		video.bytes.length,
-		Buffer.byteLength(JSON.stringify(empty)),
-		route.maxRequestBytes,
-	);
-	const data = route.wire === "converse" ? "" : video.bytes.toString("base64");
-	return appendVideo(payload, route, video, { data, bytes: video.bytes });
-}
-
-function appendVideo(
-	payload: unknown,
-	route: VideoRoute,
-	video: VideoFile,
-	{ data, bytes }: { data: string; bytes: Uint8Array | "" },
-): Record<string, unknown> {
-	const msg = { turns: "messages", roleKey: "role", userRole: "user", parts: "content" };
-	const mime = videoWireMime(video, route.wire);
-	switch (route.wire) {
-		case "interactions": {
-			const shape = { turns: "input", roleKey: "type", userRole: "user_input", parts: "content" };
-			const part = { type: "video", mime_type: mime, data };
-			return { ...appendToUserTurn(payload, shape, part), store: false };
-		}
-		case "generate-content": {
-			const shape = { ...msg, turns: "contents", parts: "parts" };
-			return appendToUserTurn(payload, shape, { inlineData: { mimeType: mime, data } });
-		}
-		case "converse": {
-			const format = video.format === "3gp" ? "three_gp" : video.format;
-			return appendToUserTurn(payload, msg, { video: { format, source: { bytes } } });
-		}
-		case "completions":
-			return appendToUserTurn(payload, msg, {
-				type: "video_url",
-				video_url: { url: `data:${mime};base64,${data}` },
-			});
-		case "responses":
-			return appendToUserTurn(
-				payload,
-				{ ...msg, turns: "input" },
-				{ type: "input_video", video_url: `data:${mime};base64,${data}` },
-			);
-		case "minimax":
-			return appendToUserTurn(payload, msg, {
-				type: "video",
-				source: { type: "base64", media_type: mime, data },
-			});
-	}
-}
 
 const name = "watch_video";
 const questionDefault =
@@ -239,158 +80,90 @@ const parameters = Type.Object({
 			description: "What to look for. Defaults to a timestamped summary of the video and audio.",
 		}),
 	),
+	start: Type.Optional(
+		Type.Union([Type.Number(), Type.String()], {
+			description:
+				"Start timestamp for static clipping: seconds (e.g. 12.5) or MM:SS / HH:MM:SS. Gemini routes only; cannot combine with processing: 'agentic'.",
+		}),
+	),
+	end: Type.Optional(
+		Type.Union([Type.Number(), Type.String()], {
+			description:
+				"End timestamp for static clipping: seconds (e.g. 30) or MM:SS / HH:MM:SS. Gemini routes only; cannot combine with processing: 'agentic'.",
+		}),
+	),
+	fps: Type.Optional(
+		Type.Number({
+			description:
+				"Frame sampling rate in (0, 24] (default 1). Lower (0.25-0.5) for slow footage/fast checks; higher (2-6) for rapid UI glitches. Gemini routes only; cannot combine with processing: 'agentic'.",
+		}),
+	),
+	resolution: Type.Optional(
+		Type.Enum(["low", "high"], {
+			type: "string",
+			description:
+				"Per-frame detail on Gemini 3/4: 'low' (default, 70 tok/frame) for general scenes; 'high' (280 tok/frame) for dense text, code, or small UI elements.",
+		}),
+	),
+	layers: Type.Optional(
+		Type.Array(Type.Enum(["frames", "audio", "transcript"], { type: "string" }), {
+			description:
+				"Content layers in static mode (default ['frames', 'audio']). Use ['frames'] for silent UI captures or ['transcript'] to scan long recordings cheaply. Gemini 4 / supported Gemini 3.5+ routes only; cannot combine with processing: 'agentic'.",
+		}),
+	),
+	processing: Type.Optional(
+		Type.Enum(["static", "agentic"], {
+			type: "string",
+			description:
+				"Gemini video processing mode: 'static' (default, single-pass lowest latency for short clips) or 'agentic' (dynamic timeline navigation for >5 min recordings or targeted lookups; cannot combine with start/end/fps/layers).",
+		}),
+	),
+	thinking: Type.Optional(
+		Type.Enum(["low", "medium", "high", "xhigh"], {
+			type: "string",
+			description:
+				"Reasoning level for delegated video analysis (default 'medium'). Use 'low' for fast checks, 'high'/'xhigh' for deep inspection.",
+		}),
+	),
+	model: Type.Optional(
+		Type.String({
+			description:
+				"Optional video model override for delegated analysis: bare ID (e.g. 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon') or exact 'provider/id'. Passing model on a native-video session runs an isolated delegated sub-call.",
+		}),
+	),
 });
+
+type WatchVideoParams = Static<typeof parameters>;
 
 // ExtensionContext provides Pi's registry model with an untyped API parameter.
 const hasModelApi = (model: ExtensionContext["model"]): model is Model<Api> =>
 	typeof model?.api === "string";
 
-const maxErrorExcerptChars = 300;
-const minClipPrefixChars = 8;
-const minClipSubstringChars = 12;
-
-function collectRawErrorTokens(
-	raw: string,
-	pushUnique: (token: string | undefined) => void,
-): string | undefined {
-	const httpMatch =
-		/(?:^|\bHTTP\/[\d.]+\s+|\bAPI error\s*\(|\b(?:status(?:\s+code)?|code)["':=\s]+)([45]\d{2})\b/iu.exec(
-			raw,
-		);
-	pushUnique(httpMatch?.[1]);
-	const stopMatch =
-		/\b(?:Provider (?:stopped with|finish_reason)|prompt blocked):\s*([A-Za-z][A-Za-z0-9_.-]{0,63})\b/iu.exec(
-			raw,
-		);
-	pushUnique(stopMatch?.[1]);
-	const apiCodeMatch =
-		/\b((?!TYPE_)[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+|[a-z][a-z0-9]*(?:_[a-z0-9]+)*_error)\b/u.exec(raw);
-	pushUnique(apiCodeMatch?.[1]);
-	return /\bstatus:\s*([a-z][a-z0-9_-]*)\b/iu.exec(raw)?.[1];
-}
-
-function extractProviderErrorCode(
-	raw: string | undefined,
-	rawStopReason?: string,
-): string | undefined {
-	const parts: string[] = [];
-	const pushUnique = (token: string | undefined): void => {
-		if (token !== undefined && token !== "" && !parts.includes(token)) {
-			parts.push(token);
-		}
-	};
-	if (rawStopReason !== undefined && /^[A-Za-z0-9_.-]{1,64}$/u.test(rawStopReason)) {
-		pushUnique(rawStopReason);
-	}
-	if (raw !== undefined) {
-		const streamStatus = collectRawErrorTokens(raw, pushUnique);
-		if (parts.length === 0 && streamStatus !== undefined) {
-			parts.push(`status: ${streamStatus}`);
-		}
-	}
-	return parts.length > 0 ? parts.join(" ") : undefined;
-}
-
-function redactCredentials(text: string): string {
-	return text
-		.replace(/\bBearer\s+(?:[A-Za-z0-9._~+/=-]{4,}|\[redacted\])/giu, "Bearer [redacted]")
-		.replace(
-			/([?&](?:api_?key|key|token|access_token|x-goog-api-key)=)[^&\s"',;}\]]+/giu,
-			"$1[redacted]",
-		)
-		.replace(
-			/(\b(?:authorization|x-goog-api-key|x-api-key|cf-aig-authorization|api[_-]?key)\b\s*[:=]\s*["']?)(?:Bearer\s+)?(?:\[redacted\]|[^\s"',;}\]]+)/giu,
-			"$1[redacted]",
-		)
-		.replace(
-			/\b(?:sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,}|xai-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,})\b/gu,
-			"[redacted]",
-		);
-}
-
-function matchesClipSample(token: string, clipBase64: string): boolean {
-	if (clipBase64.length === 0 || token === "redacted") {
-		return false;
-	}
-	const normalized = token.replace(/\\\//gu, "/");
-	if (normalized.length >= minClipPrefixChars && clipBase64.startsWith(normalized)) {
-		return true;
-	}
-	return normalized.length >= minClipSubstringChars && clipBase64.includes(normalized);
-}
-
-function redactMediaTokens(text: string, videoBytes: Buffer): string {
-	const clipBase64 = videoBytes.toString("base64");
-	return text
-		.replace(/\bdata:[^;,\s"']+;base64,(?:[A-Za-z0-9+/=]|\\\/)*/giu, "[redacted]")
-		.replace(/(?:[A-Za-z0-9+/=]|\\\/){8,}/gu, (token) =>
-			token.length >= 128 || matchesClipSample(token, clipBase64) ? "[redacted]" : token,
-		);
-}
-
-function sanitizeProviderErrorMessage(
-	raw: string | undefined,
-	videoBytes: Buffer,
-): string | undefined {
-	if (raw === undefined) {
-		return undefined;
-	}
-	const cleaned = redactMediaTokens(redactCredentials(raw), videoBytes)
-		.replace(/[\s\u0000-\u001f\u007f]+/gu, " ")
-		.replace(/\[redacted\](?: \[redacted\])+/gu, "[redacted]")
-		.trim();
-	if (cleaned.length === 0) {
-		return undefined;
-	}
-	if (cleaned.length <= maxErrorExcerptChars) {
-		return cleaned;
-	}
-	return `${cleaned
-		.slice(0, maxErrorExcerptChars - 1)
-		.trimEnd()
-		.toWellFormed()}…`;
-}
-
-function formatProviderErrorDetail(
-	raw: string | undefined,
-	rawStopReason: string | undefined,
-	videoBytes: Buffer,
-): string | undefined {
-	const code = extractProviderErrorCode(raw, rawStopReason);
-	const excerpt = sanitizeProviderErrorMessage(raw, videoBytes);
-	if (code === undefined) {
-		return excerpt;
-	}
-	if (excerpt === undefined || excerpt === code) {
-		return code;
-	}
-	if (excerpt.startsWith(`${code} `) || excerpt.startsWith(`${code}:`)) {
-		return excerpt;
-	}
-	return `${code}: ${excerpt}`;
-}
-
 type VideoCompletion = {
 	pi: ExtensionAPI;
-	registry: ModelRegistry;
+	ctx: ExtensionContext;
 	model: Model<Api>;
 	route: VideoRoute;
-	video: VideoFile;
+	source: VideoMediaSource;
 	question: string;
+	thinking: VideoThinkingLevel;
+	options: VideoIngestionOptions | undefined;
 	signal: AbortSignal | undefined;
 };
 
 async function completeVideo({
 	pi,
-	registry,
+	ctx,
 	model,
 	route,
-	video,
+	source,
 	question,
+	thinking,
+	options,
 	signal,
 }: VideoCompletion): Promise<string> {
 	const injection: { attached?: true; error?: Error } = {};
-	const response = await registry
+	const response = await ctx.modelRegistry
 		.streamSimple(
 			model,
 			{
@@ -400,11 +173,12 @@ async function completeVideo({
 			},
 			{
 				cacheRetention: "none",
-				reasoning: "high",
+				reasoning: thinking,
 				...(signal === undefined ? {} : { signal }),
 				onPayload(payload) {
 					try {
-						const request = injectVideo(payload, route, video);
+						const tiered = applyGoogleTierToPayload(payload, model, ctx) ?? payload;
+						const request = injectVideo(tiered, route, source, options);
 						injection.attached = true;
 						return request;
 					} catch (error) {
@@ -423,10 +197,11 @@ async function completeVideo({
 	}
 	signal?.throwIfAborted();
 	if (response.stopReason !== "stop" || injection.attached !== true) {
+		const rawBytes = source.kind === "inline" ? source.video.bytes : undefined;
 		const detail = formatProviderErrorDetail(
 			response.errorMessage,
 			response.stopReason === "error" ? response.rawStopReason : undefined,
-			video.bytes,
+			rawBytes,
 		);
 		const suffix = detail === undefined ? "" : ` Provider error: ${detail}`;
 		throw new Error(
@@ -443,15 +218,15 @@ async function completeVideo({
 const resolveFallbackCandidates = (
 	registry: ModelRegistry,
 ): Array<{ model: Model<Api>; route: VideoRoute }> => {
-	const candidates: Array<{ model: Model<Api>; route: VideoRoute; rank: number }> = [];
+	const candidates: Array<{ model: Model<Api>; route: VideoRoute }> = [];
 	for (const candidate of registry.getAvailable()) {
 		const route = resolveVideoRoute(candidate);
 		if (route !== undefined) {
-			candidates.push({ model: candidate, route, rank: rankFallbackCandidate(candidate) });
+			candidates.push({ model: candidate, route });
 		}
 	}
-	candidates.sort((a, b) => a.rank - b.rank);
-	return candidates.map(({ model, route }) => ({ model, route }));
+	candidates.sort(compareVideoCandidates);
+	return candidates;
 };
 
 const isTransientServiceError = (error: unknown): boolean =>
@@ -460,12 +235,129 @@ const isTransientServiceError = (error: unknown): boolean =>
 const shouldAdvanceFallbackCandidate = (error: unknown): boolean =>
 	error instanceof RouteCapabilityError || isTransientServiceError(error);
 
+const assertStartWithinDuration = (
+	options: VideoIngestionOptions | undefined,
+	durationSec: number | undefined,
+): void => {
+	if (
+		options?.startSec !== undefined &&
+		durationSec !== undefined &&
+		options.startSec >= durationSec
+	) {
+		throw new Error(
+			`Start offset (${formatDisplayTimestamp(options.startSec)}) is at or past the video duration (${formatDisplayTimestamp(durationSec)}).`,
+		);
+	}
+};
+
+const mediaByteCount = (source: VideoMediaSource): number =>
+	source.kind === "file_uri" ? source.bytes : source.video.bytes.length;
+
+const mediaMimeType = (source: VideoMediaSource): string =>
+	source.kind === "file_uri" ? source.mimeType : source.video.mimeType;
+
+type DelegatedVideoRequest = {
+	path: string;
+	cwd: string;
+	prompt: string;
+	thinking: VideoThinkingLevel;
+	options: VideoIngestionOptions | undefined;
+	uploadedCache: UploadedVideoCache;
+	signal: AbortSignal | undefined;
+};
+
+type DelegatedVideoResult = {
+	answer: string;
+	bytes: number;
+	mimeType: string;
+	model: Model<Api>;
+	transport: "inline" | "files_api";
+	durationSec?: number;
+};
+
+async function completeOrRecoverMedia(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	entry: { model: Model<Api>; route: VideoRoute },
+	request: DelegatedVideoRequest,
+	basePrepare: PrepareVideoMediaRequest,
+) {
+	let prepared = await prepareVideoMedia(basePrepare);
+	assertStartWithinDuration(request.options, prepared.durationSec);
+	const runCompletion = () =>
+		completeVideo({
+			pi,
+			ctx,
+			model: entry.model,
+			route: entry.route,
+			source: prepared.source,
+			question: request.prompt,
+			thinking: request.thinking,
+			options: request.options,
+			signal: request.signal,
+		});
+	try {
+		return { answer: await runCompletion(), prepared };
+	} catch (error) {
+		if (
+			prepared.transport === "inline" &&
+			entry.route.supportsFilesApi === true &&
+			error instanceof RouteCapabilityError
+		) {
+			prepared = await prepareVideoMedia({ ...basePrepare, forceFilesApi: true });
+			assertStartWithinDuration(request.options, prepared.durationSec);
+			return { answer: await runCompletion(), prepared };
+		}
+		if (
+			prepared.cachedUpload === true &&
+			prepared.source.kind === "file_uri" &&
+			isExpiredFileUriError(error)
+		) {
+			request.uploadedCache.deleteByUri(prepared.source.uri);
+			prepared = await prepareVideoMedia({ ...basePrepare, bypassUploadCache: true });
+			assertStartWithinDuration(request.options, prepared.durationSec);
+			return { answer: await runCompletion(), prepared };
+		}
+		throw error;
+	}
+}
+
+async function runDelegatedCandidate(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	entry: { model: Model<Api>; route: VideoRoute },
+	request: DelegatedVideoRequest,
+): Promise<DelegatedVideoResult> {
+	const questionOverhead = Buffer.byteLength(JSON.stringify(request.prompt));
+	assertRouteSupportsVideoOptions(entry.route, entry.model.id, request.options, "delegated");
+	const basePrepare: PrepareVideoMediaRequest = {
+		path: request.path,
+		cwd: request.cwd,
+		route: entry.route,
+		model: entry.model,
+		registry: ctx.modelRegistry,
+		uploadedCache: request.uploadedCache,
+		overheadBytes: questionOverhead,
+		signal: request.signal,
+	};
+	const { answer, prepared } = await completeOrRecoverMedia(pi, ctx, entry, request, basePrepare);
+	return {
+		answer,
+		bytes: mediaByteCount(prepared.source),
+		mimeType: mediaMimeType(prepared.source),
+		model: entry.model,
+		transport: prepared.transport,
+		...(prepared.durationSec !== undefined ? { durationSec: prepared.durationSec } : {}),
+	};
+}
+
 const runDelegatedVideo = async (
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
 	candidates: ReadonlyArray<{ model: Model<Api>; route: VideoRoute }>,
-	request: { path: string; cwd: string; prompt: string; signal: AbortSignal | undefined },
-): Promise<{ answer: string; video: VideoFile; model: Model<Api> }> => {
+	request: DelegatedVideoRequest,
+): Promise<DelegatedVideoResult> => {
+	let lastRuntimeError: Error | undefined;
 	let lastError: unknown;
 	for (let index = 0; index < candidates.length; index += 1) {
 		const entry = candidates[index];
@@ -473,123 +365,253 @@ const runDelegatedVideo = async (
 			continue;
 		}
 		try {
-			const video = await readVideo({
-				path: request.path,
-				cwd: request.cwd,
-				route: entry.route,
-				question: request.prompt,
-				signal: request.signal,
-			});
-			const answer = await completeVideo({
-				pi,
-				registry: ctx.modelRegistry,
-				model: entry.model,
-				route: entry.route,
-				video,
-				question: request.prompt,
-				signal: request.signal,
-			});
-			return { answer, video, model: entry.model };
+			return await runDelegatedCandidate(pi, ctx, entry, request);
 		} catch (error) {
 			lastError = error;
-			if (!shouldAdvanceFallbackCandidate(error) || index === candidates.length - 1) {
+			if (error instanceof Error && !(error instanceof RouteCapabilityError)) {
+				lastRuntimeError = error;
+			}
+			if (!shouldAdvanceFallbackCandidate(error)) {
 				throw error;
 			}
 		}
 	}
-	throw lastError instanceof Error
-		? lastError
+	const failure = lastRuntimeError ?? lastError;
+	throw failure instanceof Error
+		? failure
 		: new Error(
 				"The active model does not support native video and no configured video-capable fallback route (such as google/gemini-4-hydrogen) is available.",
 			);
 };
 
+const optionalFields = <T extends Record<string, unknown>>(
+	fields: T,
+): { [K in keyof T]?: Exclude<T[K], undefined> } => {
+	const result: { [K in keyof T]?: Exclude<T[K], undefined> } = {};
+	for (const key of Object.keys(fields)) {
+		const value = fields[key];
+		if (value !== undefined) {
+			Object.assign(result, { [key]: value });
+		}
+	}
+	return result;
+};
+
+type NativeVideoExecutionInput = {
+	toolCallId: string;
+	params: WatchVideoParams;
+	cwd: string;
+	requested: string;
+	options: VideoIngestionOptions | undefined;
+	model: Model<Api>;
+	route: VideoRoute;
+	signal: AbortSignal | undefined;
+	ctx: ExtensionContext;
+};
+
+async function executeNativeVideo(
+	input: NativeVideoExecutionInput,
+	caches: { inline: VideoContextCache; uploaded: UploadedVideoCache },
+) {
+	const { toolCallId, params, cwd, requested, options, model, route, signal, ctx } = input;
+	assertRouteSupportsVideoOptions(route, model.id, options, "native");
+	const resolvedPath = resolve(cwd, params.path.replace(/^~(?=\/|$)/u, homedir()));
+	const format = videoFormatForPath(resolvedPath, route.formats);
+	const mimeType = videoMimes[format];
+	const thinkingIgnored = params.thinking !== undefined;
+	const optionMeta = optionalFields({
+		options,
+		thinkingIgnored: thinkingIgnored ? true : undefined,
+	});
+	const estimatedNotice = formatAttachmentNotice(
+		params.path,
+		{ mimeType, bytes: 9_999_999_999 },
+		requested,
+		optionMeta,
+	);
+	const estimatedOverhead = nativeVideoTurnEnvelopeBytes(
+		route.wire,
+		model.id,
+		toolCallId,
+		estimatedNotice,
+		{ format, mimeType, ...optionalFields({ options }) },
+	);
+	const prepared = await prepareVideoMedia({
+		path: params.path,
+		cwd,
+		route,
+		model,
+		registry: ctx.modelRegistry,
+		uploadedCache: caches.uploaded,
+		overheadBytes: estimatedOverhead,
+		signal,
+	});
+	assertStartWithinDuration(options, prepared.durationSec);
+	const byteLength = mediaByteCount(prepared.source);
+	const attachmentNotice = formatAttachmentNotice(
+		params.path,
+		{ mimeType, bytes: byteLength },
+		requested,
+		{
+			transport: prepared.transport,
+			...optionalFields({ durationSec: prepared.durationSec }),
+			...optionMeta,
+		},
+	);
+	if (prepared.source.kind === "inline") {
+		const exactOverhead = nativeVideoTurnEnvelopeBytes(
+			route.wire,
+			model.id,
+			toolCallId,
+			attachmentNotice,
+			{ format, mimeType, ...optionalFields({ options }) },
+		);
+		checkVideoBudget(prepared.source.video.bytes.length, exactOverhead, route.maxRequestBytes);
+		caches.inline.set(prepared.resolvedPath, prepared.source.video);
+	}
+	const details: NativeVideoDetails = {
+		mode: "native",
+		path: prepared.resolvedPath,
+		format,
+		mimeType,
+		bytes: byteLength,
+		model: `${model.provider}/${model.id}`,
+		transport: prepared.transport,
+		...optionalFields({
+			fileUri: prepared.source.kind === "file_uri" ? prepared.source.uri : undefined,
+			durationSec: prepared.durationSec,
+			options,
+		}),
+	};
+	return { content: [{ type: "text" as const, text: attachmentNotice }], details };
+}
+
+function selectDelegatedCandidates(
+	requestedModel: string,
+	activeModel: ExtensionContext["model"],
+	activeRoute: VideoRoute | undefined,
+	registry: ModelRegistry,
+): Array<{ model: Model<Api>; route: VideoRoute }> {
+	if (requestedModel !== "") {
+		return resolveExplicitModelCandidates(registry, requestedModel);
+	}
+	if (hasModelApi(activeModel) && activeRoute !== undefined) {
+		return [{ model: activeModel, route: activeRoute }];
+	}
+	return resolveFallbackCandidates(registry);
+}
+
+async function executeDelegatedVideo(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	input: {
+		params: WatchVideoParams;
+		cwd: string;
+		prompt: string;
+		requestedModel: string;
+		options: VideoIngestionOptions | undefined;
+		route: VideoRoute | undefined;
+		uploadedCache: UploadedVideoCache;
+		signal: AbortSignal | undefined;
+	},
+) {
+	const thinking: VideoThinkingLevel = input.params.thinking ?? DEFAULT_DELEGATED_THINKING;
+	const candidates = selectDelegatedCandidates(
+		input.requestedModel,
+		ctx.model,
+		input.route,
+		ctx.modelRegistry,
+	);
+	const delegated = await runDelegatedVideo(pi, ctx, candidates, {
+		path: input.params.path,
+		cwd: input.cwd,
+		prompt: input.prompt,
+		thinking,
+		options: input.options,
+		uploadedCache: input.uploadedCache,
+		signal: input.signal,
+	});
+	return {
+		content: [{ type: "text" as const, text: delegated.answer }],
+		details: {
+			mode: "delegated",
+			bytes: delegated.bytes,
+			mimeType: delegated.mimeType,
+			model: `${delegated.model.provider}/${delegated.model.id}`,
+			thinking,
+			transport: delegated.transport,
+			...optionalFields({ durationSec: delegated.durationSec, options: input.options }),
+		},
+	};
+}
+
+const resolveNativeTarget = (
+	toolCallId: string,
+	requestedModel: string,
+	model: ExtensionContext["model"],
+	route: VideoRoute | undefined,
+): { model: Model<Api>; route: VideoRoute } | undefined => {
+	if (requestedModel !== "" || toolCallId.includes("/") || route === undefined) {
+		return undefined;
+	}
+	return hasModelApi(model) ? { model, route } : undefined;
+};
+
 const createTool = (
 	pi: ExtensionAPI,
 	cache: VideoContextCache,
+	uploadedCache: UploadedVideoCache,
 ): ToolDefinition<typeof parameters> => ({
 	name,
 	label: "Watch video",
 	description:
-		"Attach a local video for direct native inspection when the active model supports video, or delegate video analysis to Gemini 4 when it does not.",
+		"Inspect a local video natively when the active model supports video, or delegate to Gemini 4 (default google/gemini-4-hydrogen, thinking 'medium'). Supports static clipping (start/end/fps/layers), resolution ('low'/'high'), agentic processing, Files API uploads up to 2 GB on direct Google routes, and delegated thinking/model overrides.",
 	parameters,
-	async execute(toolCallId, { path, question }, signal, _onUpdate, ctx) {
+	async execute(toolCallId, params, signal, _onUpdate, ctx) {
 		const resolvedCwd = resolveExecutionCwd(pi, ctx);
 		if (!resolvedCwd.ok) {
 			throw new Error(resolvedCwd.error);
 		}
-		const requested = question?.trim() ?? "";
-		const prompt = requested === "" ? questionDefault : requested;
-		const { model } = ctx;
-		const route = resolveVideoRoute(model);
-		const isNestedCodemodeCall = toolCallId.includes("/");
-		if (hasModelApi(model) && route !== undefined && !isNestedCodemodeCall) {
-			const resolvedPath = resolve(resolvedCwd.cwd, path.replace(/^~(?=\/|$)/u, homedir()));
-			const video = await readVideo({
-				path,
-				cwd: resolvedCwd.cwd,
-				route,
-				question: prompt,
-				signal,
-			});
-			const attachmentNotice = formatAttachmentNotice(path, video, requested);
-			// Reject clips whose own tool-result turn exceeds the route's inline cap;
-			// before_provider_request enforces full-request payload budgets at send time.
-			const overhead = nativeVideoTurnEnvelopeBytes(
-				route.wire,
-				model.id,
-				toolCallId,
-				attachmentNotice,
-				video,
+		const options = normalizeVideoIngestionOptions(params);
+		const requested = params.question?.trim() ?? "";
+		const requestedModel = params.model?.trim() ?? "";
+		const route = resolveVideoRoute(ctx.model);
+		const nativeTarget = resolveNativeTarget(toolCallId, requestedModel, ctx.model, route);
+		if (nativeTarget !== undefined) {
+			return await executeNativeVideo(
+				{
+					toolCallId,
+					params,
+					cwd: resolvedCwd.cwd,
+					requested,
+					options,
+					model: nativeTarget.model,
+					route: nativeTarget.route,
+					signal,
+					ctx,
+				},
+				{ inline: cache, uploaded: uploadedCache },
 			);
-			checkVideoBudget(video.bytes.length, overhead, route.maxRequestBytes);
-			cache.set(resolvedPath, video);
-			return {
-				content: [{ type: "text", text: attachmentNotice }],
-				details: {
-					mode: "native",
-					path: resolvedPath,
-					format: video.format,
-					mimeType: video.mimeType,
-					bytes: video.bytes.length,
-					model: `${model.provider}/${model.id}`,
-				} satisfies NativeVideoDetails,
-			};
 		}
-		const candidates =
-			hasModelApi(model) && route !== undefined
-				? [{ model, route }]
-				: resolveFallbackCandidates(ctx.modelRegistry);
-		const delegated = await runDelegatedVideo(pi, ctx, candidates, {
-			path,
+		return await executeDelegatedVideo(pi, ctx, {
+			params,
 			cwd: resolvedCwd.cwd,
-			prompt,
+			prompt: requested === "" ? questionDefault : requested,
+			requestedModel,
+			options,
+			route,
+			uploadedCache,
 			signal,
 		});
-		return {
-			content: [{ type: "text", text: delegated.answer }],
-			details: {
-				mode: "delegated",
-				bytes: delegated.video.bytes.length,
-				mimeType: delegated.video.mimeType,
-				model: `${delegated.model.provider}/${delegated.model.id}`,
-			},
-		};
 	},
 });
 
-const loadCachedOrDiskVideo = async (
+const reloadInlineOrOmit = async (
 	details: NativeVideoDetails,
 	route: VideoRoute,
-	cache: VideoContextCache,
-): Promise<VideoFile | undefined> => {
-	if (!route.formats.includes(details.format)) {
-		return undefined;
-	}
-	const cached = cache.get(details.path, details.bytes);
-	if (cached !== undefined) {
-		return cached;
-	}
+	inlineCache: VideoContextCache,
+	fromFilesApi: boolean,
+): Promise<ContextVideoLoadResult> => {
 	try {
 		const loaded = await readVideo({
 			path: details.path,
@@ -598,37 +620,129 @@ const loadCachedOrDiskVideo = async (
 			question: "",
 			signal: undefined,
 		});
-		cache.set(details.path, loaded);
-		return loaded;
-	} catch {
+		inlineCache.set(details.path, loaded);
+		return { kind: "inline", video: loaded };
+	} catch (error) {
+		if (fromFilesApi && error instanceof RouteCapabilityError) {
+			return {
+				omitReason:
+					"this video was attached via Gemini Files API and exceeds the active route's inline cap",
+			};
+		}
 		return undefined;
 	}
 };
 
+const loadFilesApiContextVideo = async (
+	details: NativeVideoDetails,
+	activeModel: Model<Api>,
+	route: VideoRoute,
+	registry: ModelRegistry,
+	caches: { inline: VideoContextCache; uploaded: UploadedVideoCache },
+): Promise<ContextVideoLoadResult> => {
+	if (route.supportsFilesApi !== true) {
+		return await reloadInlineOrOmit(details, route, caches.inline, true);
+	}
+	try {
+		const auth = await resolveGoogleFilesAuth(registry, activeModel);
+		const cachedUpload =
+			details.fileUri !== undefined
+				? caches.uploaded.findByUri(details.fileUri, auth.fingerprint)
+				: undefined;
+		if (cachedUpload !== undefined) {
+			return {
+				kind: "file_uri",
+				uri: cachedUpload.uri,
+				format: details.format,
+				mimeType: details.mimeType,
+				bytes: details.bytes,
+			};
+		}
+		const prepared = await prepareVideoMedia({
+			path: details.path,
+			cwd: "/",
+			route,
+			model: activeModel,
+			registry,
+			uploadedCache: caches.uploaded,
+			overheadBytes: 0,
+			signal: undefined,
+		});
+		if (prepared.source.kind === "inline") {
+			caches.inline.set(details.path, prepared.source.video);
+		}
+		return prepared.source;
+	} catch (error) {
+		if (error instanceof RouteCapabilityError) {
+			return { omitReason: error.message };
+		}
+		return undefined;
+	}
+};
+
+const loadContextVideo = async (
+	details: NativeVideoDetails,
+	activeModel: Model<Api>,
+	route: VideoRoute,
+	registry: ModelRegistry,
+	caches: { inline: VideoContextCache; uploaded: UploadedVideoCache },
+): Promise<ContextVideoLoadResult> => {
+	if (!route.formats.includes(details.format)) {
+		return undefined;
+	}
+	try {
+		assertRouteSupportsVideoOptions(route, activeModel.id, details.options, "native");
+	} catch (error) {
+		if (error instanceof RouteCapabilityError) {
+			return { omitReason: error.message };
+		}
+		throw error;
+	}
+	if (details.transport === "files_api" && details.fileUri !== undefined) {
+		return await loadFilesApiContextVideo(details, activeModel, route, registry, caches);
+	}
+	const cached = caches.inline.get(details.path, details.bytes);
+	if (cached !== undefined) {
+		return { kind: "inline", video: cached };
+	}
+	return await reloadInlineOrOmit(details, route, caches.inline, false);
+};
+
 export default function watchVideo(pi: ExtensionAPI): void {
 	const cache = new VideoContextCache();
+	const uploadedCache = new UploadedVideoCache();
 	let requestVideos: PreparedToolVideo[] = [];
-	const resetState = (): void => {
+	const resetInlineState = (): void => {
 		cache.clear();
 		requestVideos = [];
 	};
-	pi.registerTool({ ...createTool(pi, cache), exposure: "direct" });
-	pi.on("session_start", resetState);
-	pi.on("session_tree", resetState);
-	pi.on("session_compact", resetState);
-	pi.on("session_shutdown", resetState);
+	pi.registerTool({ ...createTool(pi, cache, uploadedCache), exposure: "direct" });
+	pi.on("session_start", () => {
+		resetInlineState();
+		uploadedCache.clear();
+	});
+	pi.on("session_tree", resetInlineState);
+	pi.on("session_compact", resetInlineState);
+	pi.on("session_shutdown", async () => {
+		resetInlineState();
+		await uploadedCache.cleanupAll();
+	});
 	pi.on("context", async (event, ctx) => {
 		const route = resolveVideoRoute(ctx.model);
-		const activeRoute = hasModelApi(ctx.model) ? route : undefined;
+		const activeModel = hasModelApi(ctx.model) ? ctx.model : undefined;
+		const activeRoute = activeModel !== undefined ? route : undefined;
 		const collected = await collectContextVideos(
 			event.messages,
 			name,
 			isVideoFormat,
 			activeRoute,
 			(details) =>
-				activeRoute === undefined
+				activeModel === undefined || activeRoute === undefined
 					? Promise.resolve(undefined)
-					: loadCachedOrDiskVideo(details, activeRoute, cache),
+					: loadContextVideo(details, activeModel, activeRoute, ctx.modelRegistry, {
+							inline: cache,
+							uploaded: uploadedCache,
+						}),
 		);
 		requestVideos = collected.videos;
 		return collected.messages === undefined ? undefined : { messages: collected.messages };

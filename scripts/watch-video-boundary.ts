@@ -24,9 +24,18 @@ import { injectVideo, resolveVideoRoute } from "../extensions/watch-video.ts";
 import { jsonList, requireRecord } from "./test-harness.ts";
 
 const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-"));
+const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+process.env.PI_CODING_AGENT_DIR = cwd;
 let activeVideoExecCwd: string | undefined;
 let activeVideoExecError: string | undefined;
-process.once("exit", () => rmSync(cwd, { recursive: true, force: true }));
+process.once("exit", () => {
+	if (previousAgentDir === undefined) {
+		delete process.env.PI_CODING_AGENT_DIR;
+	} else {
+		process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	}
+	rmSync(cwd, { recursive: true, force: true });
+});
 const extension = fileURLToPath(new URL("../extensions/watch-video.ts", import.meta.url));
 const filename = "clip.MP4";
 // An ISO BMFF file-type box is sufficient to exercise the file-signature check and byte-preserving transport.
@@ -850,7 +859,7 @@ await test("provider failure messages preserve structured codes and sanitized ex
 	);
 });
 
-await test("delegated fallback selects google/gemini-4-hydrogen with high reasoning over the wire and native Hydrogen stays in-context", async (t) => {
+await test("delegated fallback selects google/gemini-4-hydrogen with medium reasoning by default, supports thinking overrides, and keeps native Hydrogen in-context", async (t) => {
 	const requests: Wire[] = [];
 	t.mock.method(
 		globalThis,
@@ -892,12 +901,73 @@ await test("delegated fallback selects google/gemini-4-hydrogen with high reason
 	const genConfig = requireRecord(wireReq.body.generationConfig, "generationConfig");
 	const thinkingConfig = requireRecord(genConfig.thinkingConfig, "thinkingConfig");
 	assert.equal(thinkingConfig.includeThoughts, true);
-	assert.ok(
-		thinkingConfig.thinkingLevel === "HIGH" || typeof thinkingConfig.thinkingBudget === "number",
-		`expected high reasoning config, got ${JSON.stringify(thinkingConfig)}`,
-	);
+	assert.equal(thinkingConfig.thinkingLevel, "MEDIUM");
 
-	// Native Hydrogen keeps video in-context via session.prompt without delegating.
+	// Explicit thinking: "low" + static ingestion options serialize directly onto the Google wire.
+	await toolOf(nonVideoSession).execute(
+		"verify-hydrogen-low",
+		{
+			path: filename,
+			question: "Quick static check",
+			start: "0:02",
+			end: "0:04.5",
+			fps: 2,
+			resolution: "high",
+			layers: ["frames"],
+			thinking: "low",
+		},
+		AbortSignal.timeout(5000),
+		undefined,
+		ctx,
+	);
+	assert.equal(requests.length, 2);
+	const lowReq = requests[1];
+	assert.ok(lowReq);
+	const lowThinking = requireRecord(
+		requireRecord(lowReq.body.generationConfig, "low generationConfig").thinkingConfig,
+		"low thinkingConfig",
+	);
+	assert.equal(lowThinking.thinkingLevel, "LOW");
+	const lowParts = userParts(lowReq.body, "contents", "parts");
+	assert.deepEqual(lowParts[1], {
+		inlineData: { mimeType: "video/mp4", data },
+		mediaResolution: { level: "MEDIA_RESOLUTION_HIGH" },
+		videoMetadata: {
+			startOffset: "2s",
+			endOffset: "4.5s",
+			fps: 2,
+			contentLayers: ["FRAMES"],
+		},
+	});
+
+	// Explicit processing: "agentic" + thinking: "high" serialize onto the Google wire.
+	await toolOf(nonVideoSession).execute(
+		"verify-hydrogen-agentic",
+		{
+			path: filename,
+			question: "Search the full clip",
+			processing: "agentic",
+			thinking: "high",
+		},
+		AbortSignal.timeout(5000),
+		undefined,
+		ctx,
+	);
+	assert.equal(requests.length, 3);
+	const agenticReq = requests[2];
+	assert.ok(agenticReq);
+	const highThinking = requireRecord(
+		requireRecord(agenticReq.body.generationConfig, "high generationConfig").thinkingConfig,
+		"high thinkingConfig",
+	);
+	assert.equal(highThinking.thinkingLevel, "HIGH");
+	const agenticParts = userParts(agenticReq.body, "contents", "parts");
+	assert.deepEqual(agenticParts[1], {
+		inlineData: { mimeType: "video/mp4", data },
+		mediaProcessing: "AGENTIC",
+	});
+
+	// Native Hydrogen keeps video in-context via session.prompt without delegating, carrying per-call options.
 	const { session: hydrogenSession } = await createSession(hydrogen);
 	t.after(() => hydrogenSession.dispose());
 	requests.length = 0;
@@ -920,7 +990,14 @@ await test("delegated fallback selects google/gemini-4-hydrogen with high reason
 											functionCall: {
 												id: "call-h2",
 												name: "watch_video",
-												args: { path: filename },
+												args: {
+													path: filename,
+													start: 1,
+													end: 3,
+													fps: 4,
+													resolution: "high",
+													layers: ["frames"],
+												},
 											},
 										},
 									],
@@ -945,7 +1022,485 @@ await test("delegated fallback selects google/gemini-4-hydrogen with high reason
 	);
 	await hydrogenSession.prompt("Watch on native Hydrogen");
 	assert.equal(requests.length, 2);
-	assert.ok(JSON.stringify(requests[1]?.body).includes(data));
+	const secondBody = JSON.stringify(requests[1]?.body);
+	assert.ok(secondBody.includes(data));
+	assert.match(secondBody, /"startOffset":"1s"/u);
+	assert.match(secondBody, /"endOffset":"3s"/u);
+	assert.match(secondBody, /"fps":4/u);
+	assert.match(secondBody, /"MEDIA_RESOLUTION_HIGH"/u);
+	assert.match(secondBody, /"FRAMES"/u);
+});
+
+await test("explicit model override delegates from a native-video session and delegated Google calls honor /google-tier", async (t) => {
+	const requests: Wire[] = [];
+	t.mock.method(
+		globalThis,
+		"fetch",
+		captureFetch((request) => {
+			requests.push(request);
+			return sse([
+				{
+					candidates: [
+						{
+							content: { role: "model", parts: [{ text: "Carbon delegated answer" }] },
+							finishReason: "STOP",
+						},
+					],
+				},
+			]);
+		}),
+	);
+
+	const tierPath = join(cwd, "google-tier.json");
+	await writeFile(tierPath, `${JSON.stringify({ tier: "priority" })}\n`);
+	t.after(() => rmSync(tierPath, { force: true }));
+
+	const { session: hydrogenSession } = await createSession(hydrogen);
+	t.after(() => hydrogenSession.dispose());
+	const ctx = hydrogenSession.extensionRunner.createToolContext(
+		"override-model",
+		AbortSignal.timeout(5000),
+	);
+	const carbonGoogle = { ...hydrogen, id: "gemini-4-carbon", name: "gemini-4-carbon" };
+	t.mock.method(ctx.modelRegistry, "getAvailable", () => [hydrogen, carbonGoogle]);
+
+	// Passing model on a native Hydrogen session runs an isolated delegated call to Carbon
+	// and honors /google-tier priority on direct google models.
+	const delegated = await toolOf(hydrogenSession).execute(
+		"override-model",
+		{ path: filename, model: "gemini-4-carbon", thinking: "low", question: "Quick delegate" },
+		AbortSignal.timeout(5000),
+		undefined,
+		ctx,
+	);
+	assert.deepEqual(delegated.content, [{ type: "text", text: "Carbon delegated answer" }]);
+	assert.equal(requests.length, 1);
+	const wireReq = requests[0];
+	assert.ok(wireReq);
+	assert.match(wireReq.url.pathname, /models\/gemini-4-carbon:streamGenerateContent$/u);
+	assert.equal(wireReq.body.serviceTier, "priority");
+
+	// Passing thinking WITHOUT model on a native session keeps native mode and notes the ignored thinking.
+	const nativeWithThinking = await toolOf(hydrogenSession).execute(
+		"native-thinking-note",
+		{ path: filename, thinking: "low" },
+		AbortSignal.timeout(5000),
+		undefined,
+		ctx,
+	);
+	assert.equal(requests.length, 1, "native call with thinking only must not delegate");
+	const textBlock = nativeWithThinking.content[0];
+	assert.ok(textBlock !== undefined && textBlock.type === "text");
+	assert.match(textBlock.text, /thinking applies to delegated calls/u);
+});
+
+await test("oversized clips on direct Google automatically use Gemini Files API, deduplicate parallel uploads, cache URIs across zoom-ins, recover from expired URIs, redact error secrets, clean up on poll failure/shutdown, and fall back from gateway", async (t) => {
+	// 6 KB valid MP4 (ftyp + free box): base64 is ~8 KB (> 7,000 B inline cap), while JSON + file_uri (~5 KB) fits <= 7,000 B.
+	const paddedBox = Buffer.alloc(6000);
+	paddedBox.writeUInt32BE(6000, 0);
+	paddedBox.write("free", 4, "ascii");
+	const bigClipBytes = Buffer.concat([clip, paddedBox]);
+	const bigFilename = "big-clip.mp4";
+	await writeFile(join(cwd, bigFilename), bigClipBytes);
+
+	const tightHydrogen: Model<Api> = {
+		...hydrogen,
+		inputLimits: { maxRequestBytes: 7000 },
+	};
+	const tightGateway = registerModel({
+		provider: "video-gateway-tight",
+		api: "google-generative-ai",
+		baseUrl: "https://gateway.ai.cloudflare.com/v1/acct/gw/google-ai-studio/v1beta",
+		id: "google/gemini-4-hydrogen",
+		reasoning: true,
+	});
+	const tightGatewayModel: Model<Api> = {
+		...tightGateway,
+		inputLimits: { maxRequestBytes: 7000 },
+	};
+
+	const events: string[] = [];
+	let uploadSeq = 0;
+	let pollChecks = 0;
+	let failNextGenerateAsExpired = false;
+	let failNextStartWithSecret = false;
+	let failNextPollWith503 = false;
+
+	t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+		const request = new Request(input, init);
+		const url = new URL(request.url);
+		if (
+			url.pathname === "/upload/v1beta/files" &&
+			request.method === "POST" &&
+			!url.searchParams.has("upload_id")
+		) {
+			if (failNextStartWithSecret) {
+				failNextStartWithSecret = false;
+				return new Response(
+					"Bad request echoing x-goog-api-key: offline-test-key and upload_id=supersecret99",
+					{ status: 400 },
+				);
+			}
+			uploadSeq += 1;
+			events.push(`start:${String(uploadSeq)}`);
+			assert.equal(request.headers.get("x-goog-api-key"), "offline-test-key");
+			return new Response(null, {
+				status: 200,
+				headers: {
+					"x-goog-upload-url": `https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=u${String(uploadSeq)}`,
+				},
+			});
+		}
+		if (url.pathname === "/upload/v1beta/files" && url.searchParams.has("upload_id")) {
+			const uploadedBytes = Buffer.from(await request.arrayBuffer());
+			assert.deepEqual(uploadedBytes, bigClipBytes);
+			const id = url.searchParams.get("upload_id") ?? "u1";
+			events.push(`upload:${id}`);
+			return Response.json({
+				file: {
+					name: `files/${id}`,
+					uri: `https://generativelanguage.googleapis.com/v1beta/files/${id}`,
+					state: "PROCESSING",
+				},
+			});
+		}
+		if (url.pathname.startsWith("/v1beta/files/") && request.method === "GET") {
+			pollChecks += 1;
+			const name = url.pathname.slice("/v1beta/".length);
+			events.push(`poll:${name}:${String(pollChecks)}`);
+			if (failNextPollWith503) {
+				failNextPollWith503 = false;
+				return new Response("Backend 503 with key=offline-test-key", { status: 503 });
+			}
+			return Response.json({
+				name,
+				uri: `https://generativelanguage.googleapis.com/v1beta/${name}`,
+				state: "ACTIVE",
+				videoMetadata: { videoDuration: "10s" },
+			});
+		}
+		if (url.pathname.startsWith("/v1beta/files/") && request.method === "DELETE") {
+			events.push(`delete:${url.pathname.slice("/v1beta/".length)}`);
+			return new Response(null, { status: 200 });
+		}
+		if (url.pathname.endsWith(":streamGenerateContent")) {
+			const raw = Buffer.from(await request.arrayBuffer());
+			const body = requireRecord(JSON.parse(raw.toString()), "generateContent body");
+			const parts = userParts(body, "contents", "parts");
+			const mediaPart = requireRecord(parts[1], "video part");
+			const fileData = requireRecord(mediaPart.fileData, "fileData");
+			events.push(`generate:${String(fileData.fileUri)}`);
+			if (failNextGenerateAsExpired) {
+				failNextGenerateAsExpired = false;
+				return new Response(
+					JSON.stringify({
+						error: {
+							code: 403,
+							status: "PERMISSION_DENIED",
+							message: "File URI not found or permission denied",
+						},
+					}),
+					{ status: 403, headers: { "content-type": "application/json" } },
+				);
+			}
+			return sse([
+				{
+					candidates: [
+						{
+							content: { role: "model", parts: [{ text: `Analyzed ${String(fileData.fileUri)}` }] },
+							finishReason: "STOP",
+						},
+					],
+				},
+			]);
+		}
+		throw new Error(`Unexpected fetch ${request.method} ${url.toString()}`);
+	});
+
+	const { session } = await createSession(stillImage);
+	const ctx = session.extensionRunner.createToolContext("files-api-1", AbortSignal.timeout(10_000));
+	t.mock.method(ctx.modelRegistry, "getAvailable", () => [tightGatewayModel, tightHydrogen]);
+
+	// 0a. Files API errors redact echoed API keys and upload_id tokens.
+	failNextStartWithSecret = true;
+	await assert.rejects(
+		toolOf(session).execute(
+			"files-api-redact",
+			{ path: bigFilename },
+			AbortSignal.timeout(10_000),
+			undefined,
+			ctx,
+		),
+		(error: Error) => {
+			assert.match(error.message, /HTTP 400/u);
+			assert.doesNotMatch(error.message, /offline-test-key/u);
+			assert.doesNotMatch(error.message, /supersecret99/u);
+			return true;
+		},
+	);
+
+	// 0b. Failed status poll after upload finalization immediately deletes the uploaded remote file.
+	events.length = 0;
+	failNextPollWith503 = true;
+	await assert.rejects(
+		toolOf(session).execute(
+			"files-api-poll-503",
+			{ path: bigFilename },
+			AbortSignal.timeout(10_000),
+			undefined,
+			ctx,
+		),
+		(error: Error) => {
+			assert.match(error.message, /HTTP 503/u);
+			assert.doesNotMatch(error.message, /offline-test-key/u);
+			return true;
+		},
+	);
+	assert.deepEqual(events, ["start:1", "upload:u1", "poll:files/u1:1", "delete:files/u1"]);
+
+	// 1. Two parallel calls for the same oversized clip deduplicate to ONE upload and share the URI.
+	events.length = 0;
+	const [parA, parB] = await Promise.all([
+		toolOf(session).execute(
+			"files-api-par-a",
+			{ path: bigFilename, layers: ["transcript"], thinking: "low" },
+			AbortSignal.timeout(10_000),
+			undefined,
+			ctx,
+		),
+		toolOf(session).execute(
+			"files-api-par-b",
+			{ path: bigFilename, start: "0:02", end: "0:08", fps: 2 },
+			AbortSignal.timeout(10_000),
+			undefined,
+			ctx,
+		),
+	]);
+	assert.deepEqual(parA.content, [
+		{ type: "text", text: "Analyzed https://generativelanguage.googleapis.com/v1beta/files/u2" },
+	]);
+	assert.deepEqual(parB.content, [
+		{ type: "text", text: "Analyzed https://generativelanguage.googleapis.com/v1beta/files/u2" },
+	]);
+	assert.equal(events.filter((e) => e.startsWith("upload:")).length, 1);
+
+	// 2. Subsequent pass reuses cached URI (zero re-upload!).
+	events.length = 0;
+	const pass2 = await toolOf(session).execute(
+		"files-api-2",
+		{ path: bigFilename, start: "0:02", end: "0:08", fps: 4, resolution: "high" },
+		AbortSignal.timeout(10_000),
+		undefined,
+		ctx,
+	);
+	assert.deepEqual(pass2.content, [
+		{ type: "text", text: "Analyzed https://generativelanguage.googleapis.com/v1beta/files/u2" },
+	]);
+	assert.deepEqual(events, ["generate:https://generativelanguage.googleapis.com/v1beta/files/u2"]);
+
+	// 3. Out-of-range start offset fails immediately against Files API duration (10s).
+	events.length = 0;
+	await assert.rejects(
+		toolOf(session).execute(
+			"files-api-range",
+			{ path: bigFilename, start: 12 },
+			AbortSignal.timeout(10_000),
+			undefined,
+			ctx,
+		),
+		/at or past the video duration \(0:10\)/u,
+	);
+	assert.deepEqual(events, []);
+
+	// 4. Expired cached URI triggers one automatic cache eviction + re-upload + retry.
+	events.length = 0;
+	failNextGenerateAsExpired = true;
+	const pass3 = await toolOf(session).execute(
+		"files-api-3",
+		{ path: bigFilename, question: "Retry after expiry" },
+		AbortSignal.timeout(10_000),
+		undefined,
+		ctx,
+	);
+	assert.deepEqual(pass3.content, [
+		{ type: "text", text: "Analyzed https://generativelanguage.googleapis.com/v1beta/files/u3" },
+	]);
+	assert.deepEqual(events, [
+		"generate:https://generativelanguage.googleapis.com/v1beta/files/u2",
+		"start:3",
+		"upload:u3",
+		"poll:files/u3:3",
+		"generate:https://generativelanguage.googleapis.com/v1beta/files/u3",
+	]);
+
+	// 5. Session shutdown cleans up all still-tracked uploaded files via DELETE.
+	events.length = 0;
+	await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+	assert.deepEqual(
+		events.toSorted((a: string, b: string) => a.localeCompare(b)),
+		["delete:files/u2", "delete:files/u3"],
+	);
+	session.dispose();
+});
+
+await test("native direct Google session attaches oversized clips via Files API, re-uploads cleanly on auth/project switch, keeps journal clean, and emits omission notice when switching to an incompatible route", async (t) => {
+	// 12 KB valid MP4 (~16 KB base64 > 14,000 B cap; native JSON + file_uri ~8 KB <= 14,000 B cap).
+	const paddedBox = Buffer.alloc(12_000);
+	paddedBox.writeUInt32BE(12_000, 0);
+	paddedBox.write("free", 4, "ascii");
+	const nativeBigBytes = Buffer.concat([clip, paddedBox]);
+	const nativeBigName = "native-big.mp4";
+	await writeFile(join(cwd, nativeBigName), nativeBigBytes);
+
+	const tightHydrogen: Model<Api> = {
+		...hydrogen,
+		inputLimits: { maxRequestBytes: 14_000 },
+	};
+	registry.registerProvider("google-project-b", {
+		api: "google-generative-ai",
+		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+		apiKey: "project-b-distinct-key",
+		models: [
+			{
+				id: "gemini-4-hydrogen",
+				name: "gemini-4-hydrogen",
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: 128_000,
+				maxTokens: 4096,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			},
+		],
+	});
+	const projectBModel = registry.find("google-project-b", "gemini-4-hydrogen");
+	assert.ok(projectBModel);
+	const tightProjectB: Model<Api> = {
+		...projectBModel,
+		inputLimits: { maxRequestBytes: 14_000 },
+	};
+
+	const { session, journal } = await createSession(tightHydrogen);
+	t.after(() => session.dispose());
+
+	const generateBodies: Record<string, unknown>[] = [];
+	const uploadKeys: string[] = [];
+	let uploadCount = 0;
+	let turn = 0;
+	t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+		const request = new Request(input, init);
+		const url = new URL(request.url);
+		if (url.pathname === "/upload/v1beta/files" && !url.searchParams.has("upload_id")) {
+			uploadCount += 1;
+			uploadKeys.push(request.headers.get("x-goog-api-key") ?? "");
+			return new Response(null, {
+				status: 200,
+				headers: {
+					"x-goog-upload-url": `https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=native${String(uploadCount)}`,
+				},
+			});
+		}
+		if (url.pathname === "/upload/v1beta/files" && url.searchParams.has("upload_id")) {
+			await request.arrayBuffer();
+			const id = url.searchParams.get("upload_id") ?? "native1";
+			return Response.json({
+				file: {
+					name: `files/${id}`,
+					uri: `https://generativelanguage.googleapis.com/v1beta/files/${id}`,
+					state: "ACTIVE",
+					videoMetadata: { videoDuration: "15s" },
+				},
+			});
+		}
+		if (url.pathname.startsWith("/v1beta/files/") && request.method === "DELETE") {
+			return new Response(null, { status: 200 });
+		}
+		const body = requireRecord(
+			JSON.parse(Buffer.from(await request.arrayBuffer()).toString()),
+			"native request",
+		);
+		generateBodies.push(body);
+		turn += 1;
+		if (turn === 1) {
+			return sse([
+				{
+					candidates: [
+						{
+							content: {
+								role: "model",
+								parts: [
+									{
+										functionCall: {
+											id: "call-native-big",
+											name: "watch_video",
+											args: {
+												path: nativeBigName,
+												start: 2,
+												end: 8,
+												fps: 2,
+												resolution: "high",
+												layers: ["frames"],
+											},
+										},
+									},
+								],
+							},
+							finishReason: "STOP",
+						},
+					],
+				},
+			]);
+		}
+		if (url.hostname === "openrouter.ai") {
+			return completion({ content: "Switched away cleanly" });
+		}
+		return sse([
+			{
+				candidates: [
+					{
+						content: { role: "model", parts: [{ text: "Native Files API OK" }] },
+						finishReason: "STOP",
+					},
+				],
+			},
+		]);
+	});
+
+	await session.prompt("Watch oversized clip natively");
+	assert.equal(generateBodies.length, 2);
+	const secondJson = JSON.stringify(generateBodies[1]);
+	assert.match(
+		secondJson,
+		/"fileUri":"https:\/\/generativelanguage\.googleapis\.com\/v1beta\/files\/native1"/u,
+	);
+	assert.match(secondJson, /"startOffset":"2s"/u);
+	assert.match(secondJson, /"MEDIA_RESOLUTION_HIGH"/u);
+	assert.ok(!secondJson.includes(data), "Files API attachment must not send base64 bytes");
+	assert.ok(
+		!JSON.stringify(journal.getEntries()).includes(data),
+		"journal must never contain base64 bytes",
+	);
+	assert.deepEqual(uploadKeys, ["offline-test-key"]);
+
+	// Switching to another direct Google route with a different API key must NOT send project A's URI:
+	// it re-uploads under project B's key and attaches the new URI.
+	await session.setModel(tightProjectB);
+	await session.prompt("Follow up on project B");
+	assert.equal(generateBodies.length, 3);
+	const projectBJson = JSON.stringify(generateBodies[2]);
+	assert.match(
+		projectBJson,
+		/"fileUri":"https:\/\/generativelanguage\.googleapis\.com\/v1beta\/files\/native2"/u,
+	);
+	assert.deepEqual(uploadKeys, ["offline-test-key", "project-b-distinct-key"]);
+
+	// Switching mid-session to OpenRouter (which cannot honor Gemini video options) omits with an explicit notice.
+	await session.setModel(completions);
+	await session.prompt("Follow up on OpenRouter");
+	assert.equal(generateBodies.length, 4);
+	const openRouterJson = JSON.stringify(generateBodies[3]);
+	assert.ok(!openRouterJson.includes("files/native"));
+	assert.match(openRouterJson, /not attached to this request/u);
+	assert.match(openRouterJson, /does not support video options/u);
 });
 
 await test("watch_video resolves relative paths against pi-change-working-dir and surfaces cwd errors", async (t) => {

@@ -13,16 +13,30 @@ import {
 	type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { soleExtension, toolContextFrom } from "./test-harness.ts";
-import { checkVideoBudget, injectVideo, resolveVideoRoute } from "../extensions/watch-video.ts";
 import {
+	checkVideoBudget,
+	injectVideo,
+	resolveVideoRoute,
+	RouteCapabilityError,
+} from "../extensions/watch-video.ts";
+import {
+	buildGenerateContentVideoPart,
+	buildInteractionsVideoPart,
 	collectContextVideos,
 	injectToolResultVideos,
 	MAX_VIDEO_CACHE_BYTES,
 	rankFallbackCandidate,
+	resolveExplicitModelCandidates,
 	toolResultVideoEnvelopeBytes,
 	toolResultWirePayload,
 	VideoContextCache,
 } from "../extensions/watch-video-context.ts";
+import {
+	assertRouteSupportsVideoOptions,
+	formatIngestionSummary,
+	normalizeVideoIngestionOptions,
+	parseTimestampSeconds,
+} from "../extensions/watch-video-options.ts";
 
 const google = "https://generativelanguage.googleapis.com/v1beta";
 const vertex = "https://{location}-aiplatform.googleapis.com";
@@ -771,7 +785,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 	assert.equal(fallbackUsage.length, 1);
 });
 
-await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated completeVideo passes reasoning: high, and native Gemini 4 Carbon/Hydrogen/Neon stay in-context", async (t) => {
+await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated completeVideo defaults to reasoning: medium (overridable via thinking), and native Gemini 4 Carbon/Hydrogen/Neon stay in-context", async (t) => {
 	assert.equal(rankFallbackCandidate({ provider: "google", id: "gemini-4-hydrogen" }), 0);
 	assert.equal(rankFallbackCandidate({ provider: "google", id: "gemini-4-neon" }), 1);
 	assert.equal(rankFallbackCandidate({ provider: "google", id: "gemini-4-carbon" }), 2);
@@ -935,8 +949,26 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 		);
 		assert.equal(selectedProvider, "google");
 		assert.equal(selectedId, "gemini-4-hydrogen");
-		assert.equal(selectedReasoning, "high");
+		assert.equal(selectedReasoning, "medium");
 		assert.deepEqual(delegatedResult.content, [{ type: "text", text: "Hydrogen analysis" }]);
+
+		await tool.execute(
+			"call-hydrogen-low",
+			{ path: mp4Path, thinking: "low" },
+			undefined,
+			undefined,
+			delegatedCtx,
+		);
+		assert.equal(selectedReasoning, "low");
+
+		await tool.execute(
+			"call-hydrogen-high",
+			{ path: mp4Path, thinking: "high" },
+			undefined,
+			undefined,
+			delegatedCtx,
+		);
+		assert.equal(selectedReasoning, "high");
 	}
 });
 
@@ -1042,5 +1074,426 @@ await test("injectToolResultVideos filters Interactions delta payloads before bu
 			candidates,
 		),
 		undefined,
+	);
+});
+
+await test("timestamp parsing, video ingestion option validation, and route capability assertions reject invalid or unsupported combinations", () => {
+	assert.equal(parseTimestampSeconds(0, "start"), 0);
+	assert.equal(parseTimestampSeconds(12.5, "start"), 12.5);
+	assert.equal(parseTimestampSeconds("84", "start"), 84);
+	assert.equal(parseTimestampSeconds("12.5s", "end"), 12.5);
+	assert.equal(parseTimestampSeconds("01:24", "start"), 84);
+	assert.equal(parseTimestampSeconds("99:59.25", "end"), 5999.25);
+	assert.equal(parseTimestampSeconds("1:02:03.5", "end"), 3723.5);
+	for (const bad of [
+		-1,
+		Number.NaN,
+		Number.POSITIVE_INFINITY,
+		"",
+		"abc",
+		"01:60",
+		"1:60:00",
+		"-5s",
+	]) {
+		assert.throws(() => parseTimestampSeconds(bad, "start"), /Invalid start timestamp/u);
+	}
+
+	assert.equal(normalizeVideoIngestionOptions({}), undefined);
+	const normalized = normalizeVideoIngestionOptions({
+		start: "0:14",
+		end: "0:22.5",
+		fps: 4,
+		resolution: "high",
+		layers: ["frames", "audio", "frames"],
+	});
+	assert.deepEqual(normalized, {
+		startSec: 14,
+		endSec: 22.5,
+		fps: 4,
+		resolution: "high",
+		layers: ["frames", "audio"],
+	});
+	assert.equal(formatIngestionSummary(normalized), "0:14–0:22.5, 4 fps, high res, frames+audio");
+
+	assert.deepEqual(normalizeVideoIngestionOptions({ processing: "agentic", resolution: "high" }), {
+		processing: "agentic",
+		resolution: "high",
+	});
+	assert.throws(
+		() => normalizeVideoIngestionOptions({ start: "0:20", end: "0:10" }),
+		/must be earlier than end/u,
+	);
+	assert.throws(
+		() => normalizeVideoIngestionOptions({ start: 10, end: 10 }),
+		/must be earlier than end/u,
+	);
+	assert.throws(() => normalizeVideoIngestionOptions({ fps: 0 }), /Invalid fps/u);
+	assert.throws(() => normalizeVideoIngestionOptions({ fps: 25 }), /Invalid fps/u);
+	assert.throws(() => normalizeVideoIngestionOptions({ layers: [] }), /Invalid layers/u);
+	assert.throws(
+		() => normalizeVideoIngestionOptions({ processing: "agentic", fps: 2 }),
+		/cannot be combined with static options/u,
+	);
+	assert.throws(
+		() => normalizeVideoIngestionOptions({ processing: "agentic", start: 5 }),
+		/cannot be combined with static options/u,
+	);
+	assert.throws(
+		() => normalizeVideoIngestionOptions({ processing: "agentic", layers: ["frames"] }),
+		/cannot be combined with static options/u,
+	);
+
+	const geminiDirect = resolveVideoRoute({
+		api: "google-interactions",
+		baseUrl: google,
+		id: "gemini-4-hydrogen",
+	});
+	const geminiVertex = resolveVideoRoute({
+		api: "google-vertex",
+		baseUrl: vertex,
+		id: "gemini-4-neon",
+	});
+	const geminiGateway = resolveVideoRoute({
+		api: "google-interactions",
+		baseUrl: gateway,
+		id: "google/gemini-4-neon",
+	});
+	const bedrockRoute = resolveVideoRoute({
+		api: "bedrock-converse-stream",
+		baseUrl: bedrock,
+		id: "amazon.nova-pro-v1:0",
+	});
+	assert.ok(geminiDirect !== undefined);
+	assert.ok(geminiVertex !== undefined);
+	assert.ok(geminiGateway !== undefined);
+	assert.ok(bedrockRoute !== undefined);
+	assert.equal(geminiDirect.supportsFilesApi, true);
+	assert.equal(geminiVertex.supportsFilesApi, false);
+	assert.equal(geminiVertex.isVertex, true);
+	assert.equal(geminiGateway.supportsFilesApi, false);
+
+	assert.doesNotThrow(() =>
+		assertRouteSupportsVideoOptions(geminiDirect, "gemini-4-hydrogen", normalized, "native"),
+	);
+	assert.doesNotThrow(() =>
+		assertRouteSupportsVideoOptions(
+			geminiDirect,
+			"gemini-4-hydrogen",
+			{ processing: "agentic", resolution: "high" },
+			"native",
+		),
+	);
+	assert.throws(
+		() =>
+			assertRouteSupportsVideoOptions(bedrockRoute, "amazon.nova-pro-v1:0", normalized, "native"),
+		RouteCapabilityError,
+	);
+	assert.throws(
+		() =>
+			assertRouteSupportsVideoOptions(
+				geminiDirect,
+				"gemini-2.5-flash",
+				{ resolution: "high" },
+				"delegated",
+			),
+		RouteCapabilityError,
+	);
+	assert.throws(
+		() =>
+			assertRouteSupportsVideoOptions(
+				geminiDirect,
+				"gemini-3.1-pro-preview",
+				{ layers: ["transcript"] },
+				"delegated",
+			),
+		RouteCapabilityError,
+	);
+	assert.throws(
+		() =>
+			assertRouteSupportsVideoOptions(
+				geminiVertex,
+				"gemini-4-neon",
+				{ processing: "agentic" },
+				"native",
+			),
+		RouteCapabilityError,
+	);
+	assert.doesNotThrow(() =>
+		assertRouteSupportsVideoOptions(
+			geminiVertex,
+			"gemini-4-neon",
+			{ processing: "agentic" },
+			"delegated",
+		),
+	);
+});
+
+await test("wire builders serialize Gemini static/agentic options and Files API URIs across Interactions and GenerateContent without base64 budgeting", () => {
+	const staticOptions = {
+		startSec: 14,
+		endSec: 22.5,
+		fps: 4,
+		resolution: "high" as const,
+		layers: ["frames" as const, "transcript" as const],
+	};
+	assert.deepEqual(
+		buildInteractionsVideoPart(
+			"video/mp4",
+			{ kind: "file_uri", uri: "https://generativelanguage.googleapis.com/v1beta/files/abc" },
+			staticOptions,
+		),
+		{
+			type: "video",
+			mime_type: "video/mp4",
+			uri: "https://generativelanguage.googleapis.com/v1beta/files/abc",
+			resolution: "high",
+			processing: {
+				type: "static",
+				start_offset: "14s",
+				end_offset: "22.5s",
+				fps: 4,
+				content_layers: ["frames", "transcript"],
+			},
+		},
+	);
+	assert.deepEqual(
+		buildInteractionsVideoPart(
+			"video/mp4",
+			{ kind: "inline", data: "AAAA" },
+			{ processing: "agentic", resolution: "low" },
+		),
+		{
+			type: "video",
+			mime_type: "video/mp4",
+			data: "AAAA",
+			resolution: "low",
+			processing: "agentic",
+		},
+	);
+	assert.deepEqual(
+		buildGenerateContentVideoPart(
+			"video/mp4",
+			{ kind: "file_uri", uri: "https://generativelanguage.googleapis.com/v1beta/files/abc" },
+			staticOptions,
+		),
+		{
+			fileData: {
+				fileUri: "https://generativelanguage.googleapis.com/v1beta/files/abc",
+				mimeType: "video/mp4",
+			},
+			mediaResolution: { level: "MEDIA_RESOLUTION_HIGH" },
+			videoMetadata: {
+				startOffset: "14s",
+				endOffset: "22.5s",
+				fps: 4,
+				contentLayers: ["FRAMES", "TRANSCRIPT"],
+			},
+		},
+	);
+	assert.deepEqual(
+		buildGenerateContentVideoPart(
+			"video/mp4",
+			{ kind: "inline", data: "AAAA" },
+			{ processing: "agentic" },
+		),
+		{
+			inlineData: { mimeType: "video/mp4", data: "AAAA" },
+			mediaProcessing: "AGENTIC",
+		},
+	);
+
+	// A 500 MB file_uri clip fits comfortably inside a tiny 4 KB request budget because no base64 is attached.
+	const tinyRoute = {
+		wire: "interactions" as const,
+		maxRequestBytes: 4096,
+		formats: ["mp4" as const],
+		supportsFilesApi: true,
+	};
+	const injected = injectToolResultVideos(
+		{
+			model: "gemini-4-hydrogen",
+			input: [
+				{
+					type: "function_result",
+					call_id: "call_big",
+					name: "watch_video",
+					result: "Attached big clip",
+				},
+			],
+		},
+		tinyRoute,
+		"gemini-4-hydrogen",
+		[
+			{
+				toolCallId: "call_big",
+				ordinal: 0,
+				source: {
+					kind: "file_uri",
+					uri: "https://generativelanguage.googleapis.com/v1beta/files/big500mb",
+					format: "mp4",
+					mimeType: "video/mp4",
+					bytes: 500_000_000,
+				},
+				options: staticOptions,
+			},
+		],
+	);
+	assert.ok(injected !== undefined);
+	assert.match(JSON.stringify(injected), /files\/big500mb/u);
+	assert.match(JSON.stringify(injected), /"start_offset":"14s"/u);
+});
+
+await test("resolveExplicitModelCandidates resolves bare Gemini IDs preferring direct google, pins exact provider/id, and reports helpful errors", () => {
+	const mkModel = (
+		provider: string,
+		api: "google-interactions" | "google-generative-ai" | "openai-completions",
+		baseUrl: string,
+		id: string,
+	) =>
+		({
+			id,
+			provider,
+			api,
+			baseUrl,
+			name: id,
+			input: ["text", "image"],
+			reasoning: true,
+			contextWindow: 1_000_000,
+			maxTokens: 4096,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		}) satisfies Model<typeof api>;
+
+	const directNeon = mkModel("google", "google-interactions", google, "gemini-4-neon");
+	const gatewayNeon = mkModel(
+		"cloudflare-ai-gateway",
+		"google-interactions",
+		gateway,
+		"google/gemini-4-neon",
+	);
+	const openRouterNeon = mkModel(
+		"openrouter",
+		"openai-completions",
+		openRouter,
+		"google/gemini-4-neon",
+	);
+	const nonVideo = mkModel("openai", "openai-completions", "https://api.openai.com/v1", "gpt-5");
+	const fakeRegistry = {
+		getAvailable: () => [openRouterNeon, gatewayNeon, directNeon, nonVideo],
+	};
+
+	const bare = resolveExplicitModelCandidates(fakeRegistry, "gemini-4-neon");
+	assert.deepEqual(
+		bare.map(({ model }) => `${model.provider}/${model.id}`),
+		[
+			"google/gemini-4-neon",
+			"cloudflare-ai-gateway/google/gemini-4-neon",
+			"openrouter/google/gemini-4-neon",
+		],
+	);
+
+	const pinned = resolveExplicitModelCandidates(
+		fakeRegistry,
+		"cloudflare-ai-gateway/google/gemini-4-neon",
+	);
+	assert.deepEqual(
+		pinned.map(({ model }) => `${model.provider}/${model.id}`),
+		["cloudflare-ai-gateway/google/gemini-4-neon"],
+	);
+
+	// Provider-qualified override must not silently fall back to another provider with a matching model ID.
+	const withoutDirectGoogle = {
+		getAvailable: () => [openRouterNeon, gatewayNeon, nonVideo],
+	};
+	assert.throws(
+		() => resolveExplicitModelCandidates(withoutDirectGoogle, "google/gemini-4-neon"),
+		/not configured or available/u,
+	);
+
+	assert.throws(
+		() => resolveExplicitModelCandidates(fakeRegistry, "openai/gpt-5"),
+		/does not support native video analysis/u,
+	);
+	assert.throws(
+		() => resolveExplicitModelCandidates(fakeRegistry, "gemini-4-missing"),
+		/not configured or available.*Available video routes: google\/gemini-4-neon/u,
+	);
+});
+
+await test("injectVideo and injectToolResultVideos enforce maxRequestBytes for file_uri payloads and account for omission-notice bytes", () => {
+	const tightRoute = {
+		wire: "interactions" as const,
+		maxRequestBytes: 1000,
+		formats: ["mp4" as const],
+		supportsFilesApi: true,
+	};
+	// Delegated file_uri request exceeding 1,000 bytes must be rejected by injectVideo.
+	const nearLimitUserPayload = {
+		model: "gemini-4-hydrogen",
+		input: [{ type: "user_input", content: [{ type: "text", text: "x".repeat(860) }] }],
+	};
+	assert.throws(
+		() =>
+			injectVideo(nearLimitUserPayload, tightRoute, {
+				kind: "file_uri",
+				uri: "https://generativelanguage.googleapis.com/v1beta/files/oversized_uri_envelope",
+				format: "mp4",
+				mimeType: "video/mp4",
+				bytes: 500_000_000,
+			}),
+		RouteCapabilityError,
+	);
+
+	// Native file_uri clip exceeding remaining budget must be omitted rather than overflowing maxRequestBytes.
+	const nearLimitNativePayload = {
+		model: "gemini-4-hydrogen",
+		input: [
+			{
+				type: "function_result",
+				call_id: "call_uri",
+				name: "watch_video",
+				result: "x".repeat(840),
+			},
+		],
+	};
+	const uriOmitted = injectToolResultVideos(
+		nearLimitNativePayload,
+		tightRoute,
+		"gemini-4-hydrogen",
+		[
+			{
+				toolCallId: "call_uri",
+				ordinal: 0,
+				source: {
+					kind: "file_uri",
+					uri: "https://generativelanguage.googleapis.com/v1beta/files/too_tight",
+					format: "mp4",
+					mimeType: "video/mp4",
+					bytes: 500_000_000,
+				},
+			},
+		],
+	);
+	assert.ok(uriOmitted !== undefined);
+	assert.doesNotMatch(JSON.stringify(uriOmitted), /files\/too_tight/u);
+	assert.match(JSON.stringify(uriOmitted), /Video attachment omitted/u);
+
+	// Two 500-byte inline clips under a 1,000-byte cap: omission notice cost must be budgeted so
+	// the resulting payload never exceeds 1,000 bytes (demoting the newer clip too if needed).
+	const clip500 = { bytes: Buffer.alloc(500, 0x33), format: "mp4" as const, mimeType: "video/mp4" };
+	const twoClipPayload = {
+		model: "gemini-4-hydrogen",
+		input: [
+			{ type: "function_result", call_id: "call_1", name: "watch_video", result: "Clip 1" },
+			{ type: "function_result", call_id: "call_2", name: "watch_video", result: "Clip 2" },
+		],
+	};
+	const budgeted = injectToolResultVideos(twoClipPayload, tightRoute, "gemini-4-hydrogen", [
+		{ toolCallId: "call_1", ordinal: 0, video: clip500 },
+		{ toolCallId: "call_2", ordinal: 1, video: clip500 },
+	]);
+	assert.ok(budgeted !== undefined);
+	assert.ok(
+		Buffer.byteLength(JSON.stringify(budgeted)) <= tightRoute.maxRequestBytes,
+		`expected payload <= 1000 bytes, got ${String(Buffer.byteLength(JSON.stringify(budgeted)))}`,
 	);
 });

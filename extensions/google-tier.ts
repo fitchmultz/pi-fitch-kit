@@ -41,34 +41,43 @@ const eligible = (model: FastModel): boolean =>
 
 const selectedTier = (): GoogleTier | undefined => {
 	try {
-		const state: unknown = JSON.parse(readFileSync(GOOGLE_TIER_STATE_PATH, "utf8"));
+		const state: unknown = JSON.parse(
+			readFileSync(join(getAgentDir(), "google-tier.json"), "utf8"),
+		);
 		return isRecord(state) && isGoogleTier(state.tier) ? state.tier : undefined;
 	} catch {
 		return undefined;
 	}
 };
 
-const requestTier = (
-	event: BeforeProviderRequestEvent,
+/** Apply the shared Google request tier to a provider payload when eligible. */
+export function applyGoogleTierToPayload(
+	payload: unknown,
+	model: FastModel,
 	ctx: ExtensionContext,
-): Record<string, unknown> | undefined => {
-	if (isDelegatedSubagent(ctx) || !eligible(ctx.model)) {
+): Record<string, unknown> | undefined {
+	if (isDelegatedSubagent(ctx) || !eligible(model)) {
 		return undefined;
 	}
 	const tier = selectedTier();
-	if (tier === undefined || !isRecord(event.payload)) {
+	if (tier === undefined || !isRecord(payload)) {
 		return undefined;
 	}
-	if (ctx.model?.api === "google-interactions") {
-		return { ...event.payload, service_tier: tier };
+	if (model?.api === "google-interactions") {
+		return { ...payload, service_tier: tier };
 	}
-	const { config } = event.payload;
+	const { config } = payload;
 	if (config !== undefined && !isRecord(config)) {
 		return undefined;
 	}
 	// Pi's Google hook receives SDK parameters; the SDK moves this onto the wire.
-	return { ...event.payload, config: { ...config, serviceTier: tier } };
-};
+	return { ...payload, config: { ...config, serviceTier: tier } };
+}
+
+const requestTier = (
+	event: BeforeProviderRequestEvent,
+	ctx: ExtensionContext,
+): Record<string, unknown> | undefined => applyGoogleTierToPayload(event.payload, ctx.model, ctx);
 
 const updateFooter = (ctx: ExtensionContext): void => {
 	if (!ctx.hasUI) {

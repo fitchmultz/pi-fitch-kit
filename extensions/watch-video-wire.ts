@@ -1,9 +1,30 @@
-import type { VideoFile, VideoRoute } from "./watch-video-routes.ts";
+import type { VideoIngestionOptions } from "./watch-video-options.ts";
+import {
+	buildGenerateContentVideoPart,
+	buildInteractionsVideoPart,
+	type VideoMediaSource,
+	videoWireMime,
+} from "./watch-video-parts.ts";
+import {
+	isGemini2Model,
+	type VideoFile,
+	type VideoFormat,
+	type VideoRoute,
+} from "./watch-video-routes.ts";
+
+export {
+	buildGenerateContentVideoPart,
+	buildInteractionsVideoPart,
+	type VideoMediaSource,
+	videoWireMime,
+};
 
 export type PreparedToolVideo = {
 	toolCallId: string;
 	ordinal: number;
-	video: VideoFile;
+	video?: VideoFile;
+	source?: VideoMediaSource;
+	options?: VideoIngestionOptions;
 };
 
 type OmittedToolVideo = {
@@ -12,10 +33,15 @@ type OmittedToolVideo = {
 	notice: string;
 };
 
-type EncodedToolVideo = PreparedToolVideo & {
-	mime: string;
-	data: string;
-	rawBytes: Uint8Array | "";
+type EncodedMedia =
+	| { kind: "inline"; mime: string; format: VideoFormat; data: string; rawBytes: Uint8Array | "" }
+	| { kind: "file_uri"; mime: string; format: VideoFormat; uri: string };
+
+type EncodedToolVideo = {
+	toolCallId: string;
+	ordinal: number;
+	media: EncodedMedia;
+	options?: VideoIngestionOptions;
 };
 
 type WireVideoPlan = {
@@ -30,29 +56,6 @@ const isUnknownArray = (value: unknown): value is unknown[] => Array.isArray(val
 
 const formatBudgetOmissionNotice = (maxRequestBytes: number): string =>
 	`[Video attachment omitted: total request exceeded this route's ${maxRequestBytes.toLocaleString("en-US")}-byte inline cap. Trim or compress the clip, or compact context before retrying; do not guess video contents.]`;
-
-export function videoWireMime(
-	{ format, mimeType }: Pick<VideoFile, "format" | "mimeType">,
-	wire: VideoRoute["wire"],
-): string {
-	if (format === "mov" && wire !== "converse") {
-		return "video/mov";
-	}
-	if (wire === "generate-content" || wire === "interactions" || wire === "minimax") {
-		if (format === "avi") {
-			return "video/avi";
-		}
-		if (format === "wmv") {
-			return "video/wmv";
-		}
-	}
-	return mimeType;
-}
-
-const isGemini2Model = (modelId: string): boolean => {
-	const clean = modelId.replace(/^(?:(?:publishers\/)?google\/(?:models\/)?|models\/)/u, "");
-	return /^gemini-2(?:\.|$)/u.test(clean);
-};
 
 /**
  * Wire envelope for a single `watch_video` tool-result turn before video bytes are spliced in:
@@ -182,12 +185,16 @@ const injectInteractionsVideos = (
 		seenWatchResults += 1;
 		if (matched !== undefined) {
 			changed = true;
+			const videoPart = buildInteractionsVideoPart(
+				matched.media.mime,
+				matched.media.kind === "file_uri"
+					? { kind: "file_uri", uri: matched.media.uri }
+					: { kind: "inline", data: matched.media.data },
+				matched.options,
+			);
 			nextInput.push({
 				...step,
-				result: [
-					...interactionsResultArray(step.result),
-					{ type: "video", mime_type: matched.mime, data: matched.data },
-				],
+				result: [...interactionsResultArray(step.result), videoPart],
 			});
 			continue;
 		}
@@ -227,6 +234,37 @@ type GenContentTurnContext = {
 	multimodalFnResponse: boolean;
 };
 
+const attachGenContentMatchedPart = (
+	part: Record<string, unknown>,
+	fnResp: Record<string, unknown>,
+	matched: EncodedToolVideo,
+	multimodalFnResponse: boolean,
+): { nextPart: Record<string, unknown>; followUp?: Record<string, unknown> } => {
+	const videoPart = buildGenerateContentVideoPart(
+		matched.media.mime,
+		matched.media.kind === "file_uri"
+			? { kind: "file_uri", uri: matched.media.uri }
+			: { kind: "inline", data: matched.media.data },
+		matched.options,
+	);
+	if (!multimodalFnResponse) {
+		return {
+			nextPart: part,
+			followUp: {
+				role: "user",
+				parts: [{ text: "Attached video from watch_video:" }, videoPart],
+			},
+		};
+	}
+	const existingParts = isUnknownArray(fnResp.parts) ? fnResp.parts : [];
+	return {
+		nextPart: {
+			...part,
+			functionResponse: { ...fnResp, parts: [...existingParts, videoPart] },
+		},
+	};
+};
+
 const injectGenContentTurn = (
 	turn: Record<string, unknown>,
 	ctx: GenContentTurnContext,
@@ -256,20 +294,11 @@ const injectGenContentTurn = (
 		seen += 1;
 		if (matched !== undefined) {
 			changed = true;
-			const inlinePart = { inlineData: { mimeType: matched.mime, data: matched.data } };
-			if (!ctx.multimodalFnResponse) {
-				followUps.push({
-					role: "user",
-					parts: [{ text: "Attached video from watch_video:" }, inlinePart],
-				});
-				nextParts.push(part);
-				continue;
+			const attached = attachGenContentMatchedPart(part, fnResp, matched, ctx.multimodalFnResponse);
+			nextParts.push(attached.nextPart);
+			if (attached.followUp !== undefined) {
+				followUps.push(attached.followUp);
 			}
-			const existingParts = isUnknownArray(fnResp.parts) ? fnResp.parts : [];
-			nextParts.push({
-				...part,
-				functionResponse: { ...fnResp, parts: [...existingParts, inlinePart] },
-			});
 			continue;
 		}
 		if (dropped !== undefined) {
@@ -338,13 +367,13 @@ const rewriteConverseBlock = (
 		return undefined;
 	}
 	const matched = plan.encoded.find((v) => matchesCallId(tr.toolUseId, v.toolCallId));
-	if (matched !== undefined) {
-		const format = matched.video.format === "3gp" ? "three_gp" : matched.video.format;
+	if (matched !== undefined && matched.media.kind === "inline") {
+		const format = matched.media.format === "3gp" ? "three_gp" : matched.media.format;
 		return {
 			...block,
 			toolResult: {
 				...tr,
-				content: [...tr.content, { video: { format, source: { bytes: matched.rawBytes } } }],
+				content: [...tr.content, { video: { format, source: { bytes: matched.media.rawBytes } } }],
 			},
 		};
 	}
@@ -430,11 +459,11 @@ const injectCompletionsVideos = (
 				continue;
 			}
 			nextMessages.push(msg);
-			if (matched !== undefined) {
+			if (matched !== undefined && matched.media.kind === "inline") {
 				changed = true;
 				pendingParts.push({
 					type: "video_url",
-					video_url: { url: `data:${matched.mime};base64,${matched.data}` },
+					video_url: { url: `data:${matched.media.mime};base64,${matched.media.data}` },
 				});
 			}
 			continue;
@@ -469,13 +498,16 @@ const injectResponsesVideos = (
 				continue;
 			}
 			nextInput.push(item);
-			if (matched !== undefined) {
+			if (matched !== undefined && matched.media.kind === "inline") {
 				changed = true;
 				nextInput.push({
 					role: "user",
 					content: [
 						{ type: "input_text", text: "Attached video from watch_video:" },
-						{ type: "input_video", video_url: `data:${matched.mime};base64,${matched.data}` },
+						{
+							type: "input_video",
+							video_url: `data:${matched.media.mime};base64,${matched.media.data}`,
+						},
 					],
 				});
 			}
@@ -506,11 +538,11 @@ const rewriteMinimaxBlocks = (
 			continue;
 		}
 		nextBlocks.push(block);
-		if (matched !== undefined) {
+		if (matched !== undefined && matched.media.kind === "inline") {
 			changed = true;
 			extra.push({
 				type: "video",
-				source: { type: "base64", media_type: matched.mime, data: matched.data },
+				source: { type: "base64", media_type: matched.media.mime, data: matched.media.data },
 			});
 		}
 	}
@@ -565,32 +597,37 @@ const applyWireVideoPlan = (
 	}
 };
 
+type EnvelopeVideoDescriptor = Pick<VideoFile, "format" | "mimeType"> & {
+	uri?: string;
+	options?: VideoIngestionOptions;
+};
+
 const emptyEncodedVideo = (
 	wire: VideoRoute["wire"],
-	video: Pick<VideoFile, "format" | "mimeType">,
+	video: EnvelopeVideoDescriptor,
 ): EncodedToolVideo => ({
 	toolCallId: "watch_video",
 	ordinal: 0,
-	video: { bytes: Buffer.alloc(0), format: video.format, mimeType: video.mimeType },
-	mime: videoWireMime(video, wire),
-	data: "",
-	rawBytes: "",
+	media:
+		video.uri !== undefined
+			? { kind: "file_uri", mime: videoWireMime(video, wire), format: video.format, uri: video.uri }
+			: {
+					kind: "inline",
+					mime: videoWireMime(video, wire),
+					format: video.format,
+					data: "",
+					rawBytes: "",
+				},
+	...(video.options !== undefined ? { options: video.options } : {}),
 });
 
 /**
- * Exact UTF-8 JSON wrapper bytes added by `applyWireVideoPlan` per clip (excluding base64 payload bytes):
- * - interactions: wraps scalar `"<result>"` in `[{"type":"text","text":<result>},{"type":"video","mime_type":<mime>,"data":""}]`
- * - generate-content (Gemini 2): appends `,{"role":"user","parts":[{"text":"Attached video from watch_video:"},{"inlineData":{"mimeType":<mime>,"data":""}}]}`
- * - generate-content (Gemini 3+): splices `,"parts":[{"inlineData":{"mimeType":<mime>,"data":""}}]` into `functionResponse`
- * - converse: appends `,{"video":{"format":<format>,"source":{"bytes":""}}}`
- * - completions: appends `,{"role":"user","content":[{"type":"text","text":"Attached video from watch_video:"},{"type":"video_url","video_url":{"url":"data:<mime>;base64,"}}]}`
- * - responses: appends `,{"role":"user","content":[{"type":"input_text","text":"Attached video from watch_video:"},{"type":"input_video","video_url":"data:<mime>;base64,"}]}`
- * - minimax: appends `,{"type":"video","source":{"type":"base64","media_type":<mime>,"data":""}}`
+ * Exact UTF-8 JSON wrapper bytes added by `applyWireVideoPlan` per clip (excluding inline base64 bytes).
  */
 export function toolResultVideoEnvelopeBytes(
 	wire: VideoRoute["wire"],
 	modelId: string,
-	video: Pick<VideoFile, "format" | "mimeType">,
+	video: EnvelopeVideoDescriptor,
 ): number {
 	const base = toolResultWirePayload(wire, modelId, "watch_video", "x");
 	const injected = applyWireVideoPlan(
@@ -604,16 +641,23 @@ export function toolResultVideoEnvelopeBytes(
 	);
 }
 
-/** Exact UTF-8 JSON bytes for a native `watch_video` tool-result turn plus its empty-data video wrapper. */
+/** Exact UTF-8 JSON bytes for a native `watch_video` tool-result turn plus its video wrapper. */
 export const nativeVideoTurnEnvelopeBytes = (
 	wire: VideoRoute["wire"],
 	modelId: string,
 	toolCallId: string,
 	notice: string,
-	video: Pick<VideoFile, "format" | "mimeType">,
+	video: EnvelopeVideoDescriptor,
 ): number =>
 	Buffer.byteLength(JSON.stringify(toolResultWirePayload(wire, modelId, toolCallId, notice))) +
 	toolResultVideoEnvelopeBytes(wire, modelId, video);
+
+const mediaSourceOf = (item: PreparedToolVideo): VideoMediaSource | undefined => {
+	if (item.source !== undefined) {
+		return item.source;
+	}
+	return item.video === undefined ? undefined : { kind: "inline", video: item.video };
+};
 
 const filterInteractionsCandidates = (
 	payload: Record<string, unknown>,
@@ -639,30 +683,124 @@ const filterInteractionsCandidates = (
 	return candidates.filter((candidate) => matched.has(candidate));
 };
 
+const toolResultOmissionEnvelopeBytes = (
+	wire: VideoRoute["wire"],
+	modelId: string,
+	notice: string,
+): number => {
+	const base = toolResultWirePayload(wire, modelId, "watch_video", "x");
+	const omitted = applyWireVideoPlan(
+		base,
+		{ wire, maxRequestBytes: Number.MAX_SAFE_INTEGER, formats: ["mp4"] },
+		modelId,
+		{ encoded: [], omitted: [{ toolCallId: "watch_video", ordinal: 0, notice }] },
+	);
+	return (
+		Buffer.byteLength(JSON.stringify(omitted ?? base)) - Buffer.byteLength(JSON.stringify(base))
+	);
+};
+
+const clipEncodedCost = (
+	route: VideoRoute,
+	modelId: string,
+	item: PreparedToolVideo,
+	source: VideoMediaSource,
+): number => {
+	const optionFields = item.options === undefined ? {} : { options: item.options };
+	if (source.kind === "file_uri") {
+		return toolResultVideoEnvelopeBytes(route.wire, modelId, {
+			format: source.format,
+			mimeType: source.mimeType,
+			uri: source.uri,
+			...optionFields,
+		});
+	}
+	return (
+		Math.ceil(source.video.bytes.length / 3) * 4 +
+		toolResultVideoEnvelopeBytes(route.wire, modelId, {
+			format: source.video.format,
+			mimeType: source.video.mimeType,
+			...optionFields,
+		})
+	);
+};
+
 const selectVideosWithinBudget = (
 	baseOverhead: number,
 	route: VideoRoute,
 	modelId: string,
 	candidates: readonly PreparedToolVideo[],
-): { admitted: PreparedToolVideo[]; omitted: OmittedToolVideo[] } => {
+): {
+	admitted: Array<{ item: PreparedToolVideo; source: VideoMediaSource }>;
+	omitted: OmittedToolVideo[];
+} => {
 	let remaining = route.maxRequestBytes - baseOverhead;
-	const admitted: PreparedToolVideo[] = [];
+	const admitted: Array<{ item: PreparedToolVideo; source: VideoMediaSource; cost: number }> = [];
 	const omitted: OmittedToolVideo[] = [];
 	const notice = formatBudgetOmissionNotice(route.maxRequestBytes);
+	const omissionCost = toolResultOmissionEnvelopeBytes(route.wire, modelId, notice);
 	for (const item of candidates.toReversed()) {
-		const encodedCost =
-			Math.ceil(item.video.bytes.length / 3) * 4 +
-			toolResultVideoEnvelopeBytes(route.wire, modelId, item.video);
+		const source = mediaSourceOf(item);
+		if (source === undefined) {
+			continue;
+		}
+		const encodedCost = clipEncodedCost(route, modelId, item, source);
 		if (encodedCost <= remaining) {
 			remaining -= encodedCost;
-			admitted.push(item);
-		} else {
-			omitted.push({ toolCallId: item.toolCallId, ordinal: item.ordinal, notice });
+			admitted.push({ item, source, cost: encodedCost });
+			continue;
+		}
+		remaining -= omissionCost;
+		omitted.push({ toolCallId: item.toolCallId, ordinal: item.ordinal, notice });
+		while (remaining < 0 && admitted.length > 0) {
+			const demoted = admitted.pop();
+			if (demoted === undefined) {
+				break;
+			}
+			remaining += demoted.cost - omissionCost;
+			omitted.push({
+				toolCallId: demoted.item.toolCallId,
+				ordinal: demoted.item.ordinal,
+				notice,
+			});
 		}
 	}
 	admitted.reverse();
 	omitted.reverse();
-	return { admitted, omitted };
+	return {
+		admitted: admitted.map(({ item, source }) => ({ item, source })),
+		omitted,
+	};
+};
+
+const encodeAdmittedVideo = (
+	wire: VideoRoute["wire"],
+	entry: { item: PreparedToolVideo; source: VideoMediaSource },
+): EncodedToolVideo => {
+	const media: EncodedMedia =
+		entry.source.kind === "file_uri"
+			? {
+					kind: "file_uri",
+					mime: videoWireMime(entry.source, wire),
+					format: entry.source.format,
+					uri: entry.source.uri,
+				}
+			: {
+					kind: "inline",
+					mime: videoWireMime(entry.source.video, wire),
+					format: entry.source.video.format,
+					data: wire === "converse" ? "" : entry.source.video.bytes.toString("base64"),
+					rawBytes: wire === "converse" ? entry.source.video.bytes : "",
+				};
+	const encoded: EncodedToolVideo = {
+		toolCallId: entry.item.toolCallId,
+		ordinal: entry.item.ordinal,
+		media,
+	};
+	if (entry.item.options !== undefined) {
+		encoded.options = entry.item.options;
+	}
+	return encoded;
 };
 
 export function injectToolResultVideos(
@@ -686,13 +824,6 @@ export function injectToolResultVideos(
 		modelId,
 		activeCandidates,
 	);
-	const encoded: EncodedToolVideo[] = admitted.map(({ toolCallId, ordinal, video }) => ({
-		toolCallId,
-		ordinal,
-		video,
-		mime: videoWireMime(video, route.wire),
-		data: route.wire === "converse" ? "" : video.bytes.toString("base64"),
-		rawBytes: route.wire === "converse" ? video.bytes : "",
-	}));
+	const encoded = admitted.map((entry) => encodeAdmittedVideo(route.wire, entry));
 	return applyWireVideoPlan(payload, route, modelId, { encoded, omitted });
 }
