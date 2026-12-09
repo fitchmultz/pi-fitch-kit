@@ -236,7 +236,12 @@ function interaction(n: number, cached?: number): Response {
 
 await test(
 	"Interactions distinguishes chained hits, omitted and zero counts, and native 400 replay",
-	{ skip: getApiProvider("google-interactions") === undefined && "host has no Interactions route" },
+	{
+		skip:
+			(getApiProvider("google-interactions") === undefined ||
+				getApiProvider("google-ai-plan") === undefined) &&
+			"host has no stateful Gemini Developer API Interactions route",
+	},
 	async (t) => {
 		const { cwd, session, close } = await openSession(t, "google-interactions", "gemini-4-neon");
 		const path = join(cwd, "telemetry.jsonl");

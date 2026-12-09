@@ -122,7 +122,8 @@ const vertex = registerModel({
 	id: "gemini-2.5-flash",
 });
 const neon =
-	getApiProvider("google-interactions") !== undefined
+	getApiProvider("google-interactions") !== undefined &&
+	getApiProvider("google-ai-plan") !== undefined
 		? registerModel({
 				provider: "video-interactions-test",
 				api: "google-interactions",
