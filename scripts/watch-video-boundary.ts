@@ -121,9 +121,13 @@ const vertex = registerModel({
 	baseUrl: "https://aiplatform.googleapis.com",
 	id: "gemini-2.5-flash",
 });
+const { googleProvider: videoBoundaryGoogleProvider } =
+	await import("@earendil-works/pi-ai/providers/google");
 const neon =
 	getApiProvider("google-interactions") !== undefined &&
-	getApiProvider("google-ai-plan") !== undefined
+	videoBoundaryGoogleProvider()
+		.getModels()
+		.some((entry: { api: string }) => entry.api === "google-interactions")
 		? registerModel({
 				provider: "video-interactions-test",
 				api: "google-interactions",
