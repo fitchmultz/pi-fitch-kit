@@ -39,8 +39,7 @@ Return the result grouped by repo, with repos from the repository-wide scan firs
 
 Output format:
 
-Write the full per-repository issue/PR inventory (grouped with repository-wide scan repos first and additional authored-item repos second, each item's type, title, author, and URL) to a durable note or report file when there are more than a handful of items, and return a terse chat summary (counts scanned, total open issues/PRs, any query completeness gaps, top highlights, and the report/note path) without dumping multi-table walls into chat.
-| PR | PR title | @author | https://github.com/owner/repo/pull/456 |
+When saving a report or note is requested or authorized and there are more than a handful of items, write the full per-repository inventory there and return a terse chat summary (counts scanned, total open issues/PRs, any completeness gaps, top highlights, and the artifact path). On read-only runs without write authorization, make zero file/note writes and list the grouped repositories and items (`type: title (@author) — url`) as compact plain bullets in chat after the summary counts—never multi-table Markdown walls.
 
 ## Validation
 
