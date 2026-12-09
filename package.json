@@ -18,6 +18,7 @@
     "themes/",
     "examples/settings.json",
     "docs/",
+    ".github/readme/kit-overview.png",
     "setup-manifest.json",
     "README.md",
     "CHANGELOG.md",
