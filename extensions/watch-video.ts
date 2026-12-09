@@ -633,6 +633,10 @@ const reloadInlineOrOmit = async (
 	}
 };
 
+// ContextEvent carries no caller AbortSignal, so background Files API reuploads on history replay
+// use a bounded timeout to avoid hanging a turn if Gemini stalls in PROCESSING.
+const CONTEXT_REUPLOAD_TIMEOUT_MS = 60_000;
+
 const loadFilesApiContextVideo = async (
 	details: NativeVideoDetails,
 	activeModel: Model<Api>,
@@ -643,6 +647,7 @@ const loadFilesApiContextVideo = async (
 	if (route.supportsFilesApi !== true) {
 		return await reloadInlineOrOmit(details, route, caches.inline, true);
 	}
+	let reuploadSignal: AbortSignal | undefined;
 	try {
 		const auth = await resolveGoogleFilesAuth(registry, activeModel);
 		const cachedUpload =
@@ -658,6 +663,7 @@ const loadFilesApiContextVideo = async (
 				bytes: details.bytes,
 			};
 		}
+		reuploadSignal = AbortSignal.timeout(CONTEXT_REUPLOAD_TIMEOUT_MS);
 		const prepared = await prepareVideoMedia({
 			path: details.path,
 			cwd: "/",
@@ -666,7 +672,7 @@ const loadFilesApiContextVideo = async (
 			registry,
 			uploadedCache: caches.uploaded,
 			overheadBytes: 0,
-			signal: undefined,
+			signal: reuploadSignal,
 		});
 		if (prepared.source.kind === "inline") {
 			caches.inline.set(details.path, prepared.source.video);
@@ -675,6 +681,9 @@ const loadFilesApiContextVideo = async (
 	} catch (error) {
 		if (error instanceof RouteCapabilityError) {
 			return { omitReason: error.message };
+		}
+		if (reuploadSignal?.aborted === true) {
+			return { omitReason: "timed out re-uploading the clip to Gemini Files API" };
 		}
 		return undefined;
 	}
