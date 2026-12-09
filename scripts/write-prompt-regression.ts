@@ -13,6 +13,7 @@ import {
 import { mock } from "node:test";
 import {
 	KeybindingsManager,
+	setKeybindings,
 	stripTerminalSequences,
 	TUI_KEYBINDINGS,
 	type TuiMouseEvent,
@@ -1011,6 +1012,7 @@ const smallTui = {
 	terminal: { rows: 20 },
 };
 const defaultBindings = new KeybindingsManager(TUI_KEYBINDINGS);
+setKeybindings(defaultBindings);
 const scrolledView = dialogFactory(smallTui, fakeTheme, defaultBindings, (value) =>
 	chosen.push(value),
 );
@@ -1527,6 +1529,8 @@ const bindings = new KeybindingsManager(TUI_KEYBINDINGS, {
 	"tui.select.pageUp": "u",
 	"tui.select.pageDown": "d",
 });
+// Interactive Pi shares the injected manager with SelectList and the hint helpers.
+setKeybindings(bindings);
 let releaseCompletion: (value: unknown) => void = () => {
 	throw new Error("completion release before the provider call started");
 };
@@ -1583,7 +1587,7 @@ await started.promise;
 if (view === undefined) {
 	assert.fail("expected the loader widget to be created");
 }
-view.handleInput("\x1b");
+view.handleInput("q");
 await cancelledWriter;
 assert.equal(apiSignal?.aborted, true);
 releaseCompletion({ role: "assistant", content: [], stopReason: "aborted" });
@@ -1680,7 +1684,7 @@ for (const command of ["draft", "unreasonable", "ste", "side-question"]) {
 		}
 		const currentView = latestView();
 		assert.ok(currentView !== undefined, "expected the loader widget to be created");
-		currentView.handleInput("\x1b");
+		currentView.handleInput("q");
 		await pending;
 		retired = true;
 		if (phase === "provider rejection") {
@@ -1741,8 +1745,8 @@ await writerCommand("draft").handler(
 	}),
 );
 
-// Exercise the actual TUI menu and keyboard selection, including the recovery action.
-for (const action of ["Accept", "Restore original"] as const) {
+// Exercise wraparound and remapped confirmation/cancellation in the TUI menu.
+for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	let calls = 0;
 	let editorText = "";
 	let menuIdle = true;
@@ -1776,8 +1780,18 @@ for (const action of ["Accept", "Restore original"] as const) {
 						const screen = menu.render(80).join("\n");
 						assert.match(screen, /better prompt/);
 						assert.match(screen, /Restore original/);
-						for (let i = 0; i < (action === "Accept" ? 0 : 3); i++) {
+						if (action === "Cancel") {
+							menu.handleInput("q");
+							return;
+						}
+						menu.handleInput("k");
+						assert.match(menu.render(80).join("\n"), /→ Deny/);
+						if (action === "Accept") {
 							menu.handleInput("j");
+							assert.match(menu.render(80).join("\n"), /→ Accept/);
+						} else {
+							menu.handleInput("k");
+							assert.match(menu.render(80).join("\n"), /→ Restore original/);
 						}
 						menuIdle = false;
 						menu.handleInput("x");
@@ -1791,7 +1805,7 @@ for (const action of ["Accept", "Restore original"] as const) {
 		assert.deepEqual(sendOptions, { deliverAs: "steer" });
 	} else {
 		assert.equal(sent, undefined);
-		assert.equal(editorText, "/draft original TUI input");
+		assert.equal(editorText, action === "Restore original" ? "/draft original TUI input" : "");
 	}
 }
 
