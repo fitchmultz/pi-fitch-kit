@@ -24,12 +24,6 @@
     "CHANGELOG.md",
     "LICENSE"
   ],
-  "os": [
-    "darwin",
-    "linux",
-    "android",
-    "win32"
-  ],
   "type": "module",
   "scripts": {
     "check": "node scripts/run-gates.ts",
