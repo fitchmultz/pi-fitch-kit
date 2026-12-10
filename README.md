@@ -11,6 +11,8 @@ Fitch Kit is a package for [Pi](https://github.com/earendil-works/pi), a termina
 
 I run [Fitch Pi](https://github.com/fitchmultz/pi), my fork of Pi. The kit and every package in the setup also run on official Pi. Use the latest stable official Pi or the current Fitch Pi build, on a current Node.js 24 release. The kit needs the [supported Pi version](docs/reference.md#requirements) and **Node.js 24.22.3+ within 24.x, or 26.13.1+**. Some packages that setup installs need newer versions; setup checks them before it installs anything.
 
+Apple Silicon macOS and Linux are actively tested, as is native Android/Termux. Windows (`win32`) support is best-effort and is not tested in CI. If you encounter a Windows issue, please file an issue or open a PR.
+
 1. Install Pi if you do not have it.
 
    ```bash
