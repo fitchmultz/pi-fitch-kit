@@ -5,7 +5,6 @@ import { createHook } from "node:async_hooks";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/compat";
 import type { Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
@@ -122,9 +121,7 @@ if (selected === undefined || selected === "source") {
 		cwd: agentDir,
 		agentDir,
 		settingsManager: SettingsManager.inMemory({}),
-		additionalExtensionPaths: [
-			fileURLToPath(new URL("../extensions/anthropic-image-guard.ts", import.meta.url)),
-		],
+		additionalExtensionPaths: [join(import.meta.dirname, "../extensions/anthropic-image-guard.ts")],
 		noExtensions: true,
 		noSkills: true,
 		noPromptTemplates: true,

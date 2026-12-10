@@ -16,7 +16,7 @@ import {
 	requireRecord,
 } from "./test-harness.ts";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const root = resolve(import.meta.dirname, "..");
 const manifest: Record<string, unknown> = requireRecord(
 	JSON.parse(readFileSync(join(root, "setup-manifest.json"), "utf8")),
 	"setup-manifest.json",

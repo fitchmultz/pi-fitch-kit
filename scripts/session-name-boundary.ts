@@ -49,7 +49,7 @@ const isHostAi = (module: unknown): module is HostAi =>
 	"InMemoryCredentialStore" in module &&
 	typeof module.InMemoryCredentialStore === "function";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
+const root = resolve(import.meta.dirname, "..");
 const host =
 	process.argv[2] !== undefined
 		? resolve(process.argv[2])

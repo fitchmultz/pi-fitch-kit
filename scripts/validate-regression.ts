@@ -3,9 +3,8 @@ import assert from "node:assert/strict";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
 import {
 	jsonField,
 	jsonList,
@@ -25,7 +24,7 @@ type ValidatorInput = {
 /** Derives one regression case's inputs from the checked-in ones. */
 type ValidatorChange = (base: ValidatorInput) => ValidatorInput;
 
-const root = fileURLToPath(new URL("..", import.meta.url));
+const root = resolve(import.meta.dirname, "..");
 const fixture = mkdtempSync(join(tmpdir(), "pi-kit-validator-"));
 after(() => rmSync(fixture, { recursive: true, force: true }));
 cpSync(root, fixture, {

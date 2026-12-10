@@ -4,7 +4,7 @@ import { createHook } from "node:async_hooks";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import {
 	commandFor,
 	drivenCommands,
@@ -70,8 +70,7 @@ const {
 	SettingsManager: HostSettingsManager,
 } = sdkModule;
 const guardPath =
-	process.argv[3] ??
-	fileURLToPath(new URL("../extensions/anthropic-image-guard.ts", import.meta.url));
+	process.argv[3] ?? join(import.meta.dirname, "../extensions/anthropic-image-guard.ts");
 const loader = new HostLoader({
 	cwd,
 	agentDir,

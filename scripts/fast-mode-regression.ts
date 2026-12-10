@@ -10,7 +10,7 @@ import fs, {
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 import { mock, test } from "node:test";
 import {
@@ -73,7 +73,7 @@ const { discoverAndLoadExtensions, SessionManager } =
 import type { ProviderConfig } from "@earendil-works/pi-coding-agent";
 const defaultSession = SessionManager.inMemory(agentDir);
 const loaded = await discoverAndLoadExtensions(
-	[fileURLToPath(new URL("../extensions/fast-mode.ts", import.meta.url))],
+	[join(import.meta.dirname, "../extensions/fast-mode.ts")],
 	agentDir,
 	agentDir,
 );
@@ -984,7 +984,7 @@ assert.equal(
 	"same-ID resume restores the override",
 );
 const reloaded = await discoverAndLoadExtensions(
-	[fileURLToPath(new URL("../extensions/fast-mode.ts", import.meta.url))],
+	[join(import.meta.dirname, "../extensions/fast-mode.ts")],
 	agentDir,
 	agentDir,
 );
@@ -1124,7 +1124,7 @@ assert.equal(
 const recreatedInputs: DrivenHandler[] = [];
 for (const reason of ["reload", "new", "resume", "fork"] as const) {
 	const fresh = await discoverAndLoadExtensions(
-		[fileURLToPath(new URL("../extensions/fast-mode.ts", import.meta.url))],
+		[join(import.meta.dirname, "../extensions/fast-mode.ts")],
 		agentDir,
 		agentDir,
 	);
@@ -1411,7 +1411,7 @@ await test("a successful Fitch fallback pauses its tier durably on the active br
 		await runHandlers("session_shutdown", { reason: "reload" }, ctx);
 
 		const reloadLoad = await discoverAndLoadExtensions(
-			[fileURLToPath(new URL("../extensions/fast-mode.ts", import.meta.url))],
+			[join(import.meta.dirname, "../extensions/fast-mode.ts")],
 			agentDir,
 			agentDir,
 		);
@@ -1734,7 +1734,7 @@ assert.equal(status.get("google-tier"), "accent:Google flex");
 await commandFor(commands, "google-tier").handler("status", uiCtx(MODELS.openai));
 assert.match(notices.at(-1) ?? "", /inactive on this model/);
 const anotherFactory = await discoverAndLoadExtensions(
-	[fileURLToPath(new URL("../extensions/fast-mode.ts", import.meta.url))],
+	[join(import.meta.dirname, "../extensions/fast-mode.ts")],
 	agentDir,
 	agentDir,
 );

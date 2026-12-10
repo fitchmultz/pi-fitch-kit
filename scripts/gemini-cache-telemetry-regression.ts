@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import { InMemoryCredentialStore, type Api, type AssistantMessage } from "@earendil-works/pi-ai";
 import { getApiProvider } from "@earendil-works/pi-ai/compat";
 import {
@@ -19,9 +18,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { gate, requireRecord } from "./test-harness.ts";
 
-const extension = fileURLToPath(
-	new URL("../extensions/gemini-cache-telemetry.ts", import.meta.url),
-);
+const extension = join(import.meta.dirname, "../extensions/gemini-cache-telemetry.ts");
 const override = "PI_GEMINI_CACHE_TELEMETRY_PATH";
 const baseUrl = "https://generativelanguage.googleapis.com/v1beta";
 const secretPrompt = "unique private prompt for cache evidence";
