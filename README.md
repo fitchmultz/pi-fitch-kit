@@ -66,6 +66,8 @@ The package loads sixteen extensions, six prompts, and the `calm` theme.
 
 The kit also names sessions so you can find them later, provides `calculator` for 40-digit decimal arithmetic and statistics, and resizes images sent to Claude to fit Anthropic's limits. It refuses shell commands that contain backtick command substitutions or unisolated `tmux kill-server` calls. `/draft`, `/ambitious`, `/unreasonable`, `/ste`, and `/side-question` make model calls with your current provider, model, and thinking level.
 
+[`watch_video`](docs/reference.md#video-analysis) inspects local clips on supported models or delegates video analysis to a configured model.
+
 See the [reference](docs/reference.md#bundled-extensions) for each extension's behavior and settings.
 
 ## What setup installs

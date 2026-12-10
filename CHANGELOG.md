@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Limit `watch_video` to supported native video routes and reject unknown arguments. Question dialogs show `option` instead of `alt` on macOS.
+
 - Require Pi 1.9.0 or later. When using Google AI Ultra, `watch_video` delegates to a configured video-capable route. Bundled extensions no longer skip registration for retired standalones; `/fitch-setup` removes those packages (PEA-243).
 
 - Remove the 1,800-character limit and shortening retry loop on `/ambitious` so all rewrite commands use native provider limits with no kit-specific size cap.

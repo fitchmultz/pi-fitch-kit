@@ -400,49 +400,6 @@ const injectCompletionsVideos = (
 	return changed ? { ...payload, messages: nextMessages } : undefined;
 };
 
-const injectResponsesVideos = (
-	payload: Record<string, unknown>,
-	plan: WireVideoPlan,
-): Record<string, unknown> | undefined => {
-	const input = payload.input;
-	if (!isUnknownArray(input)) {
-		return undefined;
-	}
-	const nextInput: unknown[] = [];
-	let changed = false;
-	for (const item of input) {
-		if (
-			isRecord(item) &&
-			(item.type === "function_call_output" || item.type === "custom_tool_call_output")
-		) {
-			const matched = plan.encoded.find((v) => matchesCallId(item.call_id, v.toolCallId));
-			const dropped = plan.omitted.find((v) => matchesCallId(item.call_id, v.toolCallId));
-			if (dropped !== undefined) {
-				changed = true;
-				nextInput.push({ ...item, output: applyToolStringNotice(item.output, dropped) });
-				continue;
-			}
-			nextInput.push(item);
-			if (matched !== undefined && matched.media.kind === "inline") {
-				changed = true;
-				nextInput.push({
-					role: "user",
-					content: [
-						{ type: "input_text", text: "Attached video from watch_video:" },
-						{
-							type: "input_video",
-							video_url: `data:${matched.media.mime};base64,${matched.media.data}`,
-						},
-					],
-				});
-			}
-			continue;
-		}
-		nextInput.push(item);
-	}
-	return changed ? { ...payload, input: nextInput } : undefined;
-};
-
 const rewriteMinimaxBlocks = (
 	blocks: readonly unknown[],
 	plan: WireVideoPlan,
@@ -515,8 +472,6 @@ export const applyWireVideoPlan = (
 			return injectConverseVideos(payload, plan);
 		case "completions":
 			return injectCompletionsVideos(payload, plan);
-		case "responses":
-			return injectResponsesVideos(payload, plan);
 		case "minimax":
 			return injectMinimaxVideos(payload, plan);
 	}

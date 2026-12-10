@@ -228,12 +228,6 @@ function appendVideo(
 				type: "video_url",
 				video_url: { url: `data:${mime};base64,${data}` },
 			});
-		case "responses":
-			return appendToUserTurn(
-				payload,
-				{ ...msg, turns: "input" },
-				{ type: "input_video", video_url: `data:${mime};base64,${data}` },
-			);
 		case "minimax":
 			return appendToUserTurn(payload, msg, {
 				type: "video",

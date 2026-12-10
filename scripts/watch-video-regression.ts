@@ -43,7 +43,6 @@ const google = "https://generativelanguage.googleapis.com/v1beta";
 const vertex = "https://{location}-aiplatform.googleapis.com";
 const gateway = "https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/google-ai-studio/v1beta";
 const bedrock = "https://bedrock-runtime.us-east-1.amazonaws.com";
-const openRouter = "https://openrouter.ai/api/v1";
 const alibaba = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
 const moonshot = "https://api.moonshot.ai/v1";
 const zai = "https://api.z.ai/api/paas/v4";
@@ -69,14 +68,6 @@ const routes = [
 	["bedrock-converse-stream", bedrock, "amazon.nova-pro-v1:0", "converse"],
 	["bedrock-converse-stream", bedrock, "amazon.nova-premier-v1:0", "converse"],
 	["bedrock-converse-stream", bedrock, "global.amazon.nova-2-lite-v1:0", "converse"],
-	["openai-completions", openRouter, "google/gemini-4-neon", "completions"],
-	["openai-responses", openRouter, "google/gemini-2.5-pro", "responses"],
-	["openai-responses", openRouter, "amazon/nova-2-lite-v1", "responses"],
-	["openai-completions", openRouter, "stepfun/step-5-preview", "completions"],
-	["openai-completions", openRouter, "google/gemma-4-31b-it", "completions"],
-	["openai-completions", openRouter, "xiaomi/mimo-v2.6-flash", "completions"],
-	["openai-completions", openRouter, "z-ai/glm-5v-turbo", "completions"],
-	["openai-responses", openRouter, "qwen/qwen3.5-397b-a17b", "responses"],
 	["openai-completions", alibaba, "qwen2.5-vl-72b-instruct", "completions"],
 	["openai-completions", alibaba, "qwen3-omni-flash", "completions"],
 	["openai-completions", alibaba, "qwen3.5-omni-plus-2026-03-15", "completions"],
@@ -109,13 +100,6 @@ const hidden = [
 		"gemini-4-neon",
 	],
 	["bedrock-converse-stream", bedrock, "amazon.nova-micro-v1:0"],
-	["openai-completions", openRouter, "google/gemini-4-neon:batch"],
-	["openai-responses", openRouter, "openrouter/auto"],
-	["openai-completions", openRouter, "openrouter/auto-code"],
-	["openai-completions", openRouter, "amazon/nova-pro-v1"],
-	["openai-completions", openRouter, "qwen/qwen2.5-vl-72b-instruct"],
-	["openai-completions", openRouter, "z-ai/glm-4.5v"],
-	["openai-completions", openRouter, "openai/gpt-4o"],
 	["openai-completions", "https://api.openai.com/v1", "gpt-4o"],
 	["openai-responses", "https://api.openai.com/v1", "gpt-5"],
 	["openai-responses", "https://api.openai.com/v1", "gpt-6"],
@@ -124,7 +108,6 @@ const hidden = [
 	["openai-completions", "https://api.x.ai/v1", "grok-4"],
 	["openai-completions", "https://api.mistral.ai/v1", "pixtral-large-latest"],
 	["openai-completions", "http://127.0.0.1:11434/v1", "google/gemini-4-neon"],
-	["openai-completions", "https://openrouter.ai.localhost/api/v1", "google/gemini-4-neon"],
 	["openai-completions", alibaba, "qwen3-omni-flash-realtime"],
 	["openai-completions", moonshot, "kimi-k2.5"],
 	["openai-completions", zai, "glm-5.3"],
@@ -151,11 +134,11 @@ await test("watch_video records completed provider usage but skips error and abo
 	};
 
 	const fallbackModel = {
-		id: "google/gemini-4-neon",
-		provider: "openrouter",
+		id: "kimi-k3",
+		provider: "moonshot",
 		api: "openai-completions",
-		baseUrl: openRouter,
-		name: "Gemini 4 Neon",
+		baseUrl: "https://api.moonshot.ai/v1",
+		name: "Kimi K3",
 		input: ["text", "image"],
 		reasoning: false,
 		contextWindow: 128_000,
@@ -163,11 +146,11 @@ await test("watch_video records completed provider usage but skips error and abo
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	} satisfies Model<"openai-completions">;
 	const activeNonVideoModel = {
-		id: "anthropic/claude-sonnet-4-6",
-		provider: "openrouter",
+		id: "gpt-4o",
+		provider: "openai",
 		api: "openai-completions",
-		baseUrl: openRouter,
-		name: "Claude Sonnet 4.6",
+		baseUrl: "https://api.openai.com/v1",
+		name: "GPT-4o",
 		input: ["text", "image"],
 		reasoning: false,
 		contextWindow: 128_000,
@@ -185,9 +168,9 @@ await test("watch_video records completed provider usage but skips error and abo
 	for (const stopReason of ["stop", "error", "aborted"] as const) {
 		const message = {
 			...fauxAssistantMessage("Video answer", { stopReason }),
-			provider: "openrouter",
+			provider: "moonshot",
 			model: fallbackModel.id,
-			responseModel: "google/gemini-4-neon-actual",
+			responseModel: "kimi-k3-actual",
 			usage,
 		};
 		const ctx = toolContextFrom({
@@ -219,7 +202,7 @@ await test("watch_video records completed provider usage but skips error and abo
 	}
 
 	assert.deepEqual(records, [
-		{ kind: "watch_video", provider: "openrouter", model: "google/gemini-4-neon-actual", usage },
+		{ kind: "watch_video", provider: "moonshot", model: "kimi-k3-actual", usage },
 	]);
 });
 
@@ -313,18 +296,7 @@ await test("Google Interactions uses default video processing and honors configu
 	]);
 });
 
-await test("OpenRouter uses its configured request ceiling instead of the 10 MB fallback", () => {
-	const model = { api: "openai-responses", baseUrl: openRouter, id: "google/gemini-4-neon" };
-	assert.equal(resolveVideoRoute(model)?.maxRequestBytes, 10_000_000);
-	for (const maxRequestBytes of [600, 25_000_000]) {
-		assert.equal(
-			resolveVideoRoute({ ...model, inputLimits: { maxRequestBytes } })?.maxRequestBytes,
-			maxRequestBytes,
-		);
-	}
-});
-
-await test("injectToolResultVideos attaches videos across all six provider wire formats and admits newest clips within budget", () => {
+await test("injectToolResultVideos attaches videos across all five provider wire formats and admits newest clips within budget", () => {
 	const bytes = Buffer.from("000000186674797069736f6d0000020069736f6d6d703431", "hex");
 	const b64 = bytes.toString("base64");
 	const video = { bytes, format: "mp4" as const, mimeType: "video/mp4" };
@@ -488,41 +460,7 @@ await test("injectToolResultVideos attaches videos across all six provider wire 
 			toolResultVideoEnvelopeBytes("completions", "google/gemini-4-neon", video),
 	);
 
-	// 4. OpenAI Responses: synthetic user message after function_call_output
-	const responsesBase = toolResultWirePayload(
-		"responses",
-		"google/gemini-4-neon",
-		"call_1",
-		"Attached",
-	);
-	const responsesOut = injectToolResultVideos(
-		responsesBase,
-		{ wire: "responses", maxRequestBytes: 1_000_000, formats: ["mp4"] },
-		"google/gemini-4-neon",
-		prepared,
-	);
-	assert.deepEqual(responsesOut, {
-		model: "google/gemini-4-neon",
-		store: false,
-		input: [
-			{ type: "function_call_output", call_id: "call_1", output: "Attached" },
-			{
-				role: "user",
-				content: [
-					{ type: "input_text", text: "Attached video from watch_video:" },
-					{ type: "input_video", video_url: `data:video/mp4;base64,${b64}` },
-				],
-			},
-		],
-	});
-	assert.equal(
-		Buffer.byteLength(JSON.stringify(responsesOut)),
-		Buffer.byteLength(JSON.stringify(responsesBase)) +
-			b64.length +
-			toolResultVideoEnvelopeBytes("responses", "google/gemini-4-neon", video),
-	);
-
-	// 5. MiniMax Anthropic-compatible: tool_result.content[].video
+	// 4. MiniMax Anthropic-compatible: tool_result.content[].video
 	const minimaxBase = toolResultWirePayload("minimax", "MiniMax-M3", "call_1", "Attached");
 	const minimaxOut = injectToolResultVideos(
 		minimaxBase,
@@ -549,7 +487,7 @@ await test("injectToolResultVideos attaches videos across all six provider wire 
 			toolResultVideoEnvelopeBytes("minimax", "MiniMax-M3", video),
 	);
 
-	// 6. Newest-first budget admission drops older clips when cumulative encoded size exceeds maxRequestBytes
+	// 5. Newest-first budget admission drops older clips when cumulative encoded size exceeds maxRequestBytes
 	const twoClips = [
 		{ toolCallId: "call_old", ordinal: 0, video },
 		{ toolCallId: "call_new", ordinal: 1, video },
@@ -622,7 +560,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 	t.after(() => rm(cwd, { recursive: true, force: true }));
 	const mp4Path = join(cwd, "clip.mp4");
 	await writeFile(mp4Path, Buffer.from("000000186674797069736f6dfbffffff69736f6d6d703431", "hex"));
-	// ISO BMFF 3GP container (ftyp3gp4) — OpenRouter Gemini rejects .3gp while MiniMax M3 accepts it.
+	// ISO BMFF 3GP container (ftyp3gp4).
 	const threeGpBytes = Buffer.from("0000001466747970336770340000020069736f6d", "hex");
 	const threeGpPath = join(cwd, "clip.3gp");
 	await writeFile(threeGpPath, threeGpBytes);
@@ -642,12 +580,12 @@ await test("native execute rejects upfront on full context, context rewrites mis
 
 	// A. Native execute rejects only when the clip's own turn exceeds route.maxRequestBytes;
 	// large prior session screenshots/context never trigger a false pre-flight rejection.
-	const nativeOpenRouter = {
-		id: "google/gemini-4-neon",
-		provider: "openrouter",
+	const nativeMoonshot = {
+		id: "kimi-k3",
+		provider: "moonshot",
 		api: "openai-completions",
-		baseUrl: openRouter,
-		name: "Gemini 4 Neon",
+		baseUrl: "https://api.moonshot.ai/v1",
+		name: "Kimi K3",
 		input: ["text", "image"],
 		reasoning: false,
 		contextWindow: 128_000,
@@ -658,7 +596,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 	smallSession.appendMessage({ role: "user", content: "short turn", timestamp: 1 });
 	const smallCtx = toolContextFrom({
 		cwd,
-		model: nativeOpenRouter,
+		model: nativeMoonshot,
 		sessionManager: smallSession,
 	});
 	const okNative = await tool.execute("call-ok", { path: mp4Path }, undefined, undefined, smallCtx);
@@ -675,7 +613,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 	});
 	const screenshotCtx = toolContextFrom({
 		cwd,
-		model: nativeOpenRouter,
+		model: nativeMoonshot,
 		sessionManager: screenshotSession,
 	});
 	const screenshotTurnOk = await tool.execute(
@@ -696,7 +634,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 	// Oversized clip on its own turn still rejects upfront in execute()
 	const tightNativeCtx = toolContextFrom({
 		cwd,
-		model: { ...nativeOpenRouter, inputLimits: { maxRequestBytes: 250 } },
+		model: { ...nativeMoonshot, inputLimits: { maxRequestBytes: 250 } },
 		sessionManager: smallSession,
 	});
 	await assert.rejects(
@@ -741,19 +679,16 @@ await test("native execute rejects upfront on full context, context rewrites mis
 	assert.equal(missingCollected.videos.length, 0);
 	assert.match(JSON.stringify(missingCollected.messages), /could not be reloaded from disk/u);
 
-	// C. Delegated fallback advances past a candidate that rejects .3gp (OpenRouter) and succeeds on Gemini API
+	// C. Delegated fallback skips Gemini's unsupported MKV and succeeds on MiniMax.
+	const mkvPath = join(cwd, "clip.mkv");
+	await writeFile(mkvPath, Buffer.from("1a45dfa38b4282886d6174726f736b61", "hex"));
 	const activeNonVideo = {
-		id: "anthropic/claude-sonnet-4-6",
-		provider: "openrouter",
-		api: "openai-completions",
-		baseUrl: openRouter,
-		name: "Claude Sonnet 4.6",
-		input: ["text", "image"],
-		reasoning: false,
-		contextWindow: 128_000,
-		maxTokens: 4096,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	} satisfies Model<"openai-completions">;
+		...nativeMoonshot,
+		id: "gpt-4o",
+		provider: "openai",
+		baseUrl: "https://api.openai.com/v1",
+		name: "GPT-4o",
+	};
 	const googleCandidate = {
 		id: "gemini-3-flash-preview",
 		provider: "google",
@@ -770,36 +705,45 @@ await test("native execute rejects upfront on full context, context rewrites mis
 		cwd,
 		model: activeNonVideo,
 		modelRegistry: {
-			getAvailable: () => [nativeOpenRouter, googleCandidate],
+			getAvailable: () => [
+				googleCandidate,
+				{
+					...nativeMoonshot,
+					id: "MiniMax-M3",
+					provider: "minimax",
+					api: "anthropic-messages",
+					baseUrl: minimax,
+				},
+			],
 			streamSimple: (
 				chosen: Model<never>,
 				_context: unknown,
 				options: Parameters<ModelRegistry["streamSimple"]>[2],
 			) => ({
 				result: async () => {
-					assert.equal(chosen.id, "gemini-3-flash-preview");
+					assert.equal(chosen.id, "MiniMax-M3");
 					await options?.onPayload?.(
-						{ contents: [{ role: "user", parts: [{ text: "question" }] }] },
+						{ messages: [{ role: "user", content: [{ type: "text", text: "question" }] }] },
 						chosen,
 					);
 					return {
-						...fauxAssistantMessage("3GP analyzed via Gemini API fallback"),
-						provider: "google",
-						model: "gemini-3-flash-preview",
+						...fauxAssistantMessage("MKV analyzed via MiniMax fallback"),
+						provider: "minimax",
+						model: "MiniMax-M3",
 					};
 				},
 			}),
 		},
 	});
-	const threeGpAnswer = await tool.execute(
+	const mkvAnswer = await tool.execute(
 		"call-fallback",
-		{ path: threeGpPath },
+		{ path: mkvPath },
 		undefined,
 		undefined,
 		delegatedCtx,
 	);
-	assert.deepEqual(threeGpAnswer.content, [
-		{ type: "text", text: "3GP analyzed via Gemini API fallback" },
+	assert.deepEqual(mkvAnswer.content, [
+		{ type: "text", text: "MKV analyzed via MiniMax fallback" },
 	]);
 	assert.equal(fallbackUsage.length, 1);
 });
@@ -810,15 +754,17 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 	assert.equal(rankFallbackCandidate({ provider: "google", id: "gemini-4-carbon" }), 2);
 	assert.equal(rankFallbackCandidate({ provider: "google", id: "gemini-4-argon" }), 2);
 	assert.equal(
-		rankFallbackCandidate({ provider: "openrouter", id: "google/gemini-4-hydrogen" }),
-		3,
-	);
-	assert.equal(
 		rankFallbackCandidate({ provider: "cloudflare-ai-gateway", id: "google/gemini-4-hydrogen" }),
 		3,
 	);
-	assert.equal(rankFallbackCandidate({ provider: "openrouter", id: "google/gemini-4-neon" }), 4);
-	assert.equal(rankFallbackCandidate({ provider: "openrouter", id: "google/gemini-4-carbon" }), 5);
+	assert.equal(
+		rankFallbackCandidate({ provider: "cloudflare-ai-gateway", id: "google/gemini-4-neon" }),
+		4,
+	);
+	assert.equal(
+		rankFallbackCandidate({ provider: "cloudflare-ai-gateway", id: "google/gemini-4-carbon" }),
+		5,
+	);
 	assert.equal(
 		rankFallbackCandidate({ provider: "amazon-bedrock", id: "amazon.nova-pro-v1:0" }),
 		6,
@@ -869,19 +815,6 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 			maxTokens: 4096,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		}) satisfies Model<"google-generative-ai" | "google-interactions">;
-	const openRouterHydrogen = {
-		id: "google/gemini-4-hydrogen",
-		provider: "openrouter",
-		api: "openai-completions",
-		baseUrl: openRouter,
-		name: "OpenRouter Hydrogen",
-		input: ["text", "image"],
-		reasoning: true,
-		contextWindow: 1_000_000,
-		maxTokens: 4096,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	} satisfies Model<"openai-completions">;
-
 	const carbon = googleDirect("gemini-4-carbon");
 	const carbonInteractions = googleDirect("gemini-4-carbon", "google-interactions");
 	const neonDirect = googleDirect("gemini-4-neon", "google-interactions");
@@ -918,7 +851,7 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 		);
 	}
 
-	// Non-video route picks google/gemini-4-hydrogen over Neon/Carbon/OpenRouter and sends reasoning: "high".
+	// Non-video route picks google/gemini-4-hydrogen over Neon and Carbon and sends reasoning: "high".
 	for (const [hydrogenCandidate, wireDraft] of [
 		[hydrogen, { contents: [{ role: "user", parts: [{ text: "question" }] }] }],
 		[
@@ -933,7 +866,7 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 			cwd,
 			model: nonVideo,
 			modelRegistry: {
-				getAvailable: () => [carbon, openRouterHydrogen, neonDirect, hydrogenCandidate],
+				getAvailable: () => [carbon, neonDirect, hydrogenCandidate],
 				streamSimple: (
 					chosen: Model<never>,
 					_context: unknown,
@@ -1389,25 +1322,15 @@ await test("resolveExplicitModelCandidates resolves bare Gemini IDs preferring d
 		gateway,
 		"google/gemini-4-neon",
 	);
-	const openRouterNeon = mkModel(
-		"openrouter",
-		"openai-completions",
-		openRouter,
-		"google/gemini-4-neon",
-	);
 	const nonVideo = mkModel("openai", "openai-completions", "https://api.openai.com/v1", "gpt-5");
 	const fakeRegistry = {
-		getAvailable: () => [openRouterNeon, gatewayNeon, directNeon, nonVideo],
+		getAvailable: () => [gatewayNeon, directNeon, nonVideo],
 	};
 
 	const bare = resolveExplicitModelCandidates(fakeRegistry, "gemini-4-neon");
 	assert.deepEqual(
 		bare.map(({ model }) => `${model.provider}/${model.id}`),
-		[
-			"google/gemini-4-neon",
-			"cloudflare-ai-gateway/google/gemini-4-neon",
-			"openrouter/google/gemini-4-neon",
-		],
+		["google/gemini-4-neon", "cloudflare-ai-gateway/google/gemini-4-neon"],
 	);
 
 	const pinned = resolveExplicitModelCandidates(
@@ -1421,7 +1344,7 @@ await test("resolveExplicitModelCandidates resolves bare Gemini IDs preferring d
 
 	// Provider-qualified override must not silently fall back to another provider with a matching model ID.
 	const withoutDirectGoogle = {
-		getAvailable: () => [openRouterNeon, gatewayNeon, nonVideo],
+		getAvailable: () => [gatewayNeon, nonVideo],
 	};
 	assert.throws(
 		() => resolveExplicitModelCandidates(withoutDirectGoogle, "google/gemini-4-neon"),
