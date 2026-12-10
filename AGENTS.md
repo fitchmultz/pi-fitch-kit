@@ -9,7 +9,7 @@
 
 ## Host and extension invariants
 
-- Target Apple Silicon macOS, Linux, and Android/Termux only. Windows is unsupported.
+- Apple Silicon macOS and Linux are actively tested, as is native Android/Termux. Windows (`win32`) support is best-effort and is not tested in CI. If you encounter a Windows issue, please file an issue or open a PR.
 - Use the [supported Pi floor](docs/reference.md#requirements). Qualify latest stable official Pi and current Fitch Pi separately using public APIs on both hosts; a matching version string does not identify the fork build, and no shims or dropped APIs are restored for older hosts. Do not reintroduce a kit `/restart` command.
 - Keep bundled extensions listed individually in `package.json#pi.extensions` and `setup-manifest.json#kitResources.extensions` so `-extensions/...` package filters stay individually toggleable. `/fitch-setup` removes retired standalones; bundled extensions do not probe for them at runtime.
 - **Guards (`backtick-guard.ts`, `tmux-guard.ts`):** Parse commands with `sh-syntax` (never naïve string scans that reject quoted heredocs), inspect script/subprocess wrappers in `tmux-guard`, require explicit non-default `-L <name>` or `-S <path>` sockets (never `TMUX_TMPDIR` alone) for server/all-session kills, and put remediation guidance in refusal messages rather than system prompts.
