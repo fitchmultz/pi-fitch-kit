@@ -16,10 +16,9 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import {
 	DefaultResourceLoader,
 	initTheme,
@@ -42,7 +41,7 @@ import {
 	soleExtension,
 } from "./test-harness.ts";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
+const root = resolve(import.meta.dirname, "..");
 initTheme("dark", false);
 
 await test("calculator evaluates 40-digit decimals, exact sparse sums, statistics, arrays, and safety bounds", () => {
@@ -162,7 +161,7 @@ await test(
 	async (t) => {
 		const agentDir = mkdtempSync(join(tmpdir(), "pi-kit-stash-writers-"));
 		const children = Array.from({ length: 8 }, () =>
-			fork(new URL("stash-process-fixture.ts", import.meta.url), [], {
+			fork(join(import.meta.dirname, "stash-process-fixture.ts"), [], {
 				env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
 				stdio: ["ignore", "inherit", "inherit", "ipc"],
 			}),
@@ -418,7 +417,7 @@ await test("stash atomically saves by virtual cwd, updates its footer, defers br
 						done: (value: unknown) => void,
 					) => Record<string, unknown>,
 				) =>
-					await new Promise((resolve) => {
+					await new Promise((done) => {
 						const comp = factory(
 							{
 								requestRender: () => {
@@ -431,7 +430,7 @@ await test("stash atomically saves by virtual cwd, updates its footer, defers br
 								bold: (text: string) => text,
 							},
 							undefined,
-							resolve,
+							done,
 						);
 						capturedPicker = comp;
 						const renderFn = comp.render;
@@ -610,7 +609,7 @@ await test("stash atomically saves by virtual cwd, updates its footer, defers br
 						done: (value: unknown) => void,
 					) => unknown,
 				) =>
-					await new Promise((resolve) => {
+					await new Promise((done) => {
 						const comp = requireRecord(
 							factory(
 								{
@@ -624,12 +623,12 @@ await test("stash atomically saves by virtual cwd, updates its footer, defers br
 									bold: (text: string) => text,
 								},
 								undefined,
-								resolve,
+								done,
 							),
 							"copy picker component",
 						);
 						copyCapturesViewport = comp.capturesViewportInput;
-						resolve(null);
+						done(null);
 					}),
 			},
 		};

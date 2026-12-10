@@ -42,7 +42,7 @@ type InstalledFooter = (
 	},
 ) => { render: (width: number) => string[]; dispose?: () => void };
 
-const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const root = resolve(import.meta.dirname, "..");
 const packageJson = requireRecord(
 	JSON.parse(readFileSync(join(root, "package.json"), "utf8")),
 	"package.json",

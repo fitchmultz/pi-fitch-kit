@@ -4,7 +4,6 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, type Model } from "@earendil-works/pi-ai";
 import {
 	discoverAndLoadExtensions,
@@ -121,7 +120,7 @@ await test("watch_video records completed provider usage but skips error and abo
 	const path = join(cwd, "clip.mp4");
 	await writeFile(path, Buffer.from("000000186674797069736f6dfbffffff69736f6d6d703431", "hex"));
 	const loaded = await discoverAndLoadExtensions(
-		[fileURLToPath(new URL("../extensions/watch-video.ts", import.meta.url))],
+		[join(import.meta.dirname, "../extensions/watch-video.ts")],
 		cwd,
 		cwd,
 	);
@@ -566,7 +565,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 	await writeFile(threeGpPath, threeGpBytes);
 
 	const loaded = await discoverAndLoadExtensions(
-		[fileURLToPath(new URL("../extensions/watch-video.ts", import.meta.url))],
+		[join(import.meta.dirname, "../extensions/watch-video.ts")],
 		cwd,
 		cwd,
 	);
@@ -776,7 +775,7 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 	const mp4Path = join(cwd, "clip.mp4");
 	await writeFile(mp4Path, Buffer.from("000000186674797069736f6dfbffffff69736f6d6d703431", "hex"));
 	const loaded = await discoverAndLoadExtensions(
-		[fileURLToPath(new URL("../extensions/watch-video.ts", import.meta.url))],
+		[join(import.meta.dirname, "../extensions/watch-video.ts")],
 		cwd,
 		cwd,
 	);

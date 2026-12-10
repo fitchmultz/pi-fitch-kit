@@ -77,7 +77,7 @@ type ChatModelConfig = Extract<ProviderModelConfig, { reasoning: boolean }>;
 /** A held request: opened when it starts, released by the test. */
 type HeldRequest = { started: ReturnType<typeof gate>; release: ReturnType<typeof gate> };
 
-const root = fileURLToPath(new URL("..", import.meta.url));
+const root = resolve(import.meta.dirname, "..");
 const host =
 	process.argv[2] !== undefined
 		? resolve(process.argv[2])
@@ -86,7 +86,7 @@ const apis = ["openai-completions", "openai-responses", "openai-codex-responses"
 const api = process.argv[3];
 if (api === undefined) {
 	for (const route of apis) {
-		execFileSync(process.execPath, [fileURLToPath(import.meta.url), host, route], {
+		execFileSync(process.execPath, [import.meta.filename, host, route], {
 			stdio: "inherit",
 		});
 	}

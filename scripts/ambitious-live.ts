@@ -313,9 +313,7 @@ Preserve tenant isolation. Do not introduce new dependencies.
 		cwd,
 		agentDir,
 		settingsManager,
-		additionalExtensionPaths: [
-			fileURLToPath(new URL("../extensions/write-prompt.ts", import.meta.url)),
-		],
+		additionalExtensionPaths: [join(import.meta.dirname, "../extensions/write-prompt.ts")],
 		noExtensions: true,
 		noSkills: true,
 		noPromptTemplates: true,

@@ -107,7 +107,7 @@ async function makeSession(
 
 const prompt = { messageType: "user", prompt: "Check the prepared prompt", images: [] } as const;
 
-const kit = fileURLToPath(new URL("..", import.meta.url));
+const kit = resolve(import.meta.dirname, "..");
 
 function runPrint(agentDir: string, args: string[], command: string) {
 	const host = fileURLToPath(new URL("..", import.meta.resolve("@earendil-works/pi-coding-agent")));

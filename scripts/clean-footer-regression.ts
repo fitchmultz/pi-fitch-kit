@@ -10,7 +10,7 @@ import fs, {
 } from "node:fs";
 import { findPackageJSON, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -163,7 +163,7 @@ console.log(
 	JSON.stringify({ host: process.env.PI_COMPAT_HOST ?? "local", version: hostVersion, sdkPath }),
 );
 
-const root = fileURLToPath(new URL("..", import.meta.url));
+const root = resolve(import.meta.dirname, "..");
 // Location text containing CH must not be mistaken for the cache indicator.
 const temp = mkdtempSync(join(tmpdir(), "pi-clean-footer-CH-"));
 const previousHome = process.env.HOME;

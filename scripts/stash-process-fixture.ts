@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { on } from "node:events";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import {
 	DefaultResourceLoader,
 	SessionManager,
@@ -21,7 +21,7 @@ const loader = new DefaultResourceLoader({
 	cwd: agentDir,
 	agentDir,
 	settingsManager: SettingsManager.inMemory({}),
-	additionalExtensionPaths: [fileURLToPath(new URL("../extensions/stash.ts", import.meta.url))],
+	additionalExtensionPaths: [join(import.meta.dirname, "../extensions/stash.ts")],
 	noExtensions: true,
 	noSkills: true,
 	noContextFiles: true,

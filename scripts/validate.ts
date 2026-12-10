@@ -2,8 +2,7 @@
 // Structural checks: the manifest, package metadata, lockfile, settings example, and
 // working-agreement template must agree with each other. Prose is reviewed, not asserted.
 import { globSync, lstatSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 import {
 	isRecord,
 	jsonField,
@@ -14,7 +13,7 @@ import {
 	requireRecord,
 } from "./test-harness.ts";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const root = resolve(import.meta.dirname, "..");
 /** A parsed JSON document, kept unknown until a check establishes its shape. */
 const jsonDocument = (path: string): Record<string, unknown> =>
 	requireRecord(JSON.parse(readFileSync(join(root, path), "utf-8")), path);

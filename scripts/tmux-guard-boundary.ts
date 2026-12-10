@@ -67,7 +67,7 @@ type HostAi = { InMemoryCredentialStore: typeof InMemoryCredentialStore };
 const isHostAi = (module: unknown): module is HostAi =>
 	isRecord(module) && typeof module.InMemoryCredentialStore === "function";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
+const root = resolve(import.meta.dirname, "..");
 const host =
 	process.argv[2] !== undefined
 		? realpathSync(resolve(process.argv[2]))

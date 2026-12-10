@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 import { InMemoryCredentialStore, type Api, type Model } from "@earendil-works/pi-ai";
 import { getApiProvider } from "@earendil-works/pi-ai/compat";
@@ -36,7 +35,7 @@ process.once("exit", () => {
 	}
 	rmSync(cwd, { recursive: true, force: true });
 });
-const extension = fileURLToPath(new URL("../extensions/watch-video.ts", import.meta.url));
+const extension = join(import.meta.dirname, "../extensions/watch-video.ts");
 const filename = "clip.MP4";
 // An ISO BMFF file-type box is sufficient to exercise the file-signature check and byte-preserving transport.
 const clip = Buffer.from("000000186674797069736f6dfbffffff69736f6d6d703431", "hex");
