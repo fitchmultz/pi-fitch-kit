@@ -1,6 +1,11 @@
 /** Full-screen question form component with paging and cooperative answers. */
 
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import {
+	keyText as piKeyText,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type Theme,
+} from "@earendil-works/pi-coding-agent";
 import {
 	Key,
 	matchesKey,
@@ -223,11 +228,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 	}
 
 	keyText(binding: Keybinding): string {
-		// Match Pi’s key labels while reading the bindings owned by this view.
-		const label = this.keys.getKeys(binding).join("/");
-		return process.platform === "darwin"
-			? label.replace(/(^|[+/])alt(?=[+/]|$)/giu, "$1option")
-			: label;
+		return piKeyText(binding);
 	}
 
 	renderEditor(width: number): string[] {
