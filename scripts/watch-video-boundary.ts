@@ -83,24 +83,17 @@ function registerModel({
 	return model;
 }
 
-const router = "https://openrouter.ai/api/v1";
 const completions = registerModel({
 	provider: "video-chat-test",
 	api: "openai-completions",
-	baseUrl: router,
-	id: "google/gemini-4-neon",
+	baseUrl: "https://api.moonshot.ai/v1",
+	id: "kimi-k3",
 });
 const stillImage = registerModel({
 	provider: "video-hidden-test",
 	api: "openai-completions",
-	baseUrl: router,
-	id: "openai/gpt-4o",
-});
-const responses = registerModel({
-	provider: "video-responses-test",
-	api: "openai-responses",
-	baseUrl: router,
-	id: "google/gemini-4-neon",
+	baseUrl: "https://api.openai.com/v1",
+	id: "gpt-4o",
 });
 const google = registerModel({
 	provider: "video-google-test",
@@ -357,6 +350,26 @@ await test("watch_video stays directly exposed across non-video and video models
 	assert.ok(!entriesText.includes(data));
 });
 
+await test("watch_video rejects unknown arguments before attaching a clip", async (t) => {
+	const { session, journal } = await createSession(completions);
+	t.after(() => session.dispose());
+	const requests: Wire[] = [];
+	t.mock.method(
+		globalThis,
+		"fetch",
+		captureFetch((request) => {
+			requests.push(request);
+			return requests.length === 1
+				? callTool("watch_video", { path: filename, typo: true })
+				: completion({ content: "Invalid arguments" });
+		}),
+	);
+	await session.prompt("Try an unknown argument.");
+	assert.equal(requests.length, 2);
+	assert.doesNotMatch(JSON.stringify(requests[1]?.body), /data:video/u);
+	assert.match(JSON.stringify(journal.getEntries()), /typo: unknown field/u);
+});
+
 await test("a native video-capable model attaches the clip in-context, keeps bytes out of journal, and omits video after switching to a non-video model", async (t) => {
 	const { session, journal } = await createSession(completions);
 	t.after(() => session.dispose());
@@ -440,14 +453,13 @@ await test("local file and base64 request budgets reject before the provider sen
 	await writeFile(join(cwd, "large.mp4"), clip);
 	await truncate(join(cwd, "large.mp4"), 1024);
 	await assert.rejects(executeVideo(session, "not-video.mp4", "?"), /contents do not match/u);
-	await assert.rejects(executeVideo(session, "wrong.webm", "?"), /contents do not match/u);
+	await assert.rejects(executeVideo(session, "wrong.webm", "?"), /does not accept \.webm/u);
 	await assert.rejects(executeVideo(session, "missing.mp4", "?"), /ENOENT/u);
 	await assert.rejects(executeVideo(session, "large.mp4", "?"), /fit at most.*Trim or compress/u);
 	await assert.rejects(executeVideo(session, filename, "?"), /fit at most.*Trim or compress/u);
 	assert.equal(fetch.mock.callCount(), 0);
 });
 
-const dataUrl = `data:video/mp4;base64,${data}`;
 const inline = { inlineData: { mimeType: "video/mp4", data } };
 const nativeVideo = { type: "video", mime_type: "video/mp4", data };
 const wireFixtures = [
@@ -464,13 +476,6 @@ const wireFixtures = [
 		parts: "parts",
 		part: inline,
 		path: /:streamGenerateContent$/u,
-	},
-	{
-		model: responses,
-		turns: "input",
-		parts: "content",
-		part: { type: "input_video", video_url: dataUrl },
-		path: /\/responses$/u,
 	},
 	{
 		model: minimax,
@@ -517,7 +522,7 @@ for (const fixture of wireFixtures) {
 			const { body, url } = request;
 			assert.match(url.pathname, path);
 			assert.equal(body.tools, undefined);
-			if (model.api === "google-interactions" || model.api === "openai-responses") {
+			if (model.api === "google-interactions") {
 				assert.equal(body.store, false);
 			}
 			const user = userParts(body, turns, parts);
@@ -708,8 +713,6 @@ await test("provider failure messages preserve structured codes and sanitized ex
 	t.after(() => session.dispose());
 	const { session: googleSession } = await createSession(google);
 	t.after(() => googleSession.dispose());
-	const { session: responsesSession } = await createSession(responses);
-	t.after(() => responsesSession.dispose());
 	const longBase64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".repeat(3);
 	const shortPrefix = data.slice(0, 16);
 	const verboseReason = `Unsupported codec detail: ${"invalid frame rate ".repeat(30)}`;
@@ -744,7 +747,6 @@ await test("provider failure messages preserve structured codes and sanitized ex
 					},
 				},
 			]),
-		() => Response.json({ error: { message: `Quota exceeded: ${data}` } }, { status: 429 }),
 		() => completion({ content: "truncated" }, "length"),
 		() =>
 			Response.json(
@@ -815,16 +817,6 @@ await test("provider failure messages preserve structured codes and sanitized ex
 		executeDelegatedVideo(googleSession, filename, "Check Google safety prompt block"),
 		(error: Error) => {
 			assert.match(error.message, /Provider error: SAFETY HARM_CATEGORY_DANGEROUS_CONTENT/u);
-			return true;
-		},
-	);
-
-	await assert.rejects(
-		executeDelegatedVideo(responsesSession, filename, "Check responses 429"),
-		(error: Error) => {
-			assert.match(error.message, /Provider error: 429/u);
-			assert.match(error.message, /Quota exceeded:/u);
-			assert.ok(!error.message.includes(data));
 			return true;
 		},
 	);
@@ -1455,7 +1447,7 @@ await test("native direct Google session attaches oversized clips via Files API,
 				},
 			]);
 		}
-		if (url.hostname === "openrouter.ai") {
+		if (url.hostname === "api.moonshot.ai") {
 			return completion({ content: "Switched away cleanly" });
 		}
 		return sse([
@@ -1498,14 +1490,14 @@ await test("native direct Google session attaches oversized clips via Files API,
 	);
 	assert.deepEqual(uploadKeys, ["offline-test-key", "project-b-distinct-key"]);
 
-	// Switching mid-session to OpenRouter (which cannot honor Gemini video options) omits with an explicit notice.
+	// Switching mid-session to Moonshot (which cannot honor Gemini video options) omits with an explicit notice.
 	await session.setModel(completions);
-	await session.prompt("Follow up on OpenRouter");
+	await session.prompt("Follow up on Moonshot");
 	assert.equal(generateBodies.length, 4);
-	const openRouterJson = JSON.stringify(generateBodies[3]);
-	assert.ok(!openRouterJson.includes("files/native"));
-	assert.match(openRouterJson, /not attached to this request/u);
-	assert.match(openRouterJson, /does not support video options/u);
+	const moonshotJson = JSON.stringify(generateBodies[3]);
+	assert.ok(!moonshotJson.includes("files/native"));
+	assert.match(moonshotJson, /not attached to this request/u);
+	assert.match(moonshotJson, /does not support video options/u);
 });
 
 await test("context Files API reupload lets slow transfers finish while timing out stalled PROCESSING polls cleanly", async (t) => {

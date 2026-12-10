@@ -657,7 +657,10 @@ async function stopInteractive(mode: { stop: () => void | Promise<void> }): Prom
 await test(
 	"question form handles fullscreen paging and wheel and leaves conversation reading with Ctrl+O or Esc",
 	{ timeout: 8_000 },
-	async () => {
+	async (t) => {
+		const keybindingsPath = join(cwd, "keybindings.json");
+		writeFileSync(keybindingsPath, JSON.stringify({ "tui.select.confirm": ["enter", "alt+x"] }));
+		t.after(() => rmSync(keybindingsPath));
 		const settingsManager = SettingsManager.inMemory({
 			tuiMode: "fullscreen",
 			theme: "dark",
@@ -711,6 +714,8 @@ await test(
 			const answer = tool.execute("tui-choice", { question, options: ["Accept", "Decline"] });
 			await delay(35);
 			assert.match(device.output(), /Decision line 1\b/);
+			const modifier = process.platform === "darwin" ? "option" : "alt";
+			assert.ok(device.output().includes(`enter/${modifier}+x select`));
 			device.clear();
 			device.send("\x1b[6~");
 			await delay(35);

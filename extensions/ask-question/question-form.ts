@@ -223,7 +223,11 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 	}
 
 	keyText(binding: Keybinding): string {
-		return this.keys.getKeys(binding).join("/");
+		// Match Pi’s key labels while reading the bindings owned by this view.
+		const label = this.keys.getKeys(binding).join("/");
+		return process.platform === "darwin"
+			? label.replace(/(^|[+/])alt(?=[+/]|$)/giu, "$1option")
+			: label;
 	}
 
 	renderEditor(width: number): string[] {

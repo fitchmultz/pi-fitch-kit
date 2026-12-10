@@ -45,7 +45,7 @@ export type ContextMessage = ContextEvent["messages"][number];
 // Cap in-memory raw video retention at Google Vertex AI GenerateContent's documented 256 MB
 // inline-part limit (https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/2-5-pro),
 // the largest per-request inline video limit among our verified native-video routes (Z.ai is 200 MB,
-// Moonshot 100 MiB, Gemini API 100 MB, MiniMax 64 MB, Bedrock 25 MB, OpenRouter/Alibaba 10 MB).
+// Moonshot 100 MiB, Gemini API 100 MB, MiniMax 64 MB, Bedrock 25 MB, Alibaba 10 MB).
 export const MAX_VIDEO_CACHE_BYTES = 256_000_000;
 
 export type NativeVideoDetails = {

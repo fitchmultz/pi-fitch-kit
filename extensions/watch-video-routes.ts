@@ -4,7 +4,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 export type VideoFormat = "mp4" | "mov" | "webm" | "mpeg" | "avi" | "mkv" | "wmv" | "3gp" | "flv";
 
 export type VideoRoute = {
-	wire: "interactions" | "generate-content" | "converse" | "completions" | "responses" | "minimax";
+	wire: "interactions" | "generate-content" | "converse" | "completions" | "minimax";
 	maxRequestBytes: number;
 	formats: readonly VideoFormat[];
 	supportsFilesApi?: boolean;
@@ -21,88 +21,6 @@ type VideoModel = Pick<Model<Api>, "baseUrl" | "id" | "inputLimits"> & {
 	api: string;
 	provider?: string;
 };
-
-// OpenRouter /api/v1/models?input_modalities=video, checked 2026-11-25.
-// Keep explicit IDs: the same model can be video-capable on its direct API and image-only here.
-const openRouterVideoModels: ReadonlySet<string> = new Set([
-	"amazon/nova-2-lite-v1",
-	"bytedance-seed/seed-2-1-turbo",
-	"bytedance-seed/seed-2.0-lite",
-	"bytedance-seed/seed-2.0-mini",
-	"elorian/glimpse",
-	"google/gemini-2.5-flash",
-	"google/gemini-2.5-flash-lite",
-	"google/gemini-2.5-pro",
-	"google/gemini-3-flash-preview",
-	"google/gemini-3.1-flash-lite",
-	"google/gemini-3.1-flash-lite-preview",
-	"google/gemini-3.1-pro-preview",
-	"google/gemini-3.1-pro-preview-customtools",
-	"google/gemini-3.5-flash",
-	"google/gemini-3.5-flash-lite",
-	"google/gemini-3.6-flash",
-	"google/gemini-3.7-flash",
-	"google/gemini-3.8-flash",
-	"google/gemini-4-argon",
-	"google/gemini-4-carbon",
-	"google/gemini-4-hydrogen",
-	"google/gemini-4-neon",
-	"google/gemini-omni-1.1-flash",
-	"google/gemini-omni-1.2-flash",
-	"google/gemma-4-26b-a4b-it",
-	"google/gemma-4-26b-a4b-it:free",
-	"google/gemma-4-31b-it",
-	"google/gemma-4-31b-it:free",
-	"inclusionai/ling-3.0-flash-vl",
-	"meta/muse-ember",
-	"meta/muse-spark-1.1",
-	"meta/muse-spark-1.2",
-	"meta/muse-spark-1.2-contributor",
-	"meta/muse-spark-1.3",
-	"meta/muse-spark-1.3-contributor",
-	"meta/muse-spark-open",
-	"meta/muse-wonder",
-	"minimax/minimax-m3",
-	"minimax/minimax-m3.1-flash",
-	"moonshotai/kimi-k3",
-	"moonshotai/kimi-k3.1-pro",
-	"nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-	"nvidia/nemotron-3.5-super-vl",
-	"nvidia/nemotron-3.5-super-vl:free",
-	"perceptron/perceptron-mk1",
-	"perceptron/perceptron-mk1.5",
-	"qwen/qwen3.5-122b-a10b",
-	"qwen/qwen3.5-27b",
-	"qwen/qwen3.5-35b-a3b",
-	"qwen/qwen3.5-397b-a17b",
-	"qwen/qwen3.5-9b",
-	"qwen/qwen3.5-flash-02-23",
-	"qwen/qwen3.5-plus-02-15",
-	"qwen/qwen3.5-plus-20260420",
-	"qwen/qwen3.6-27b",
-	"qwen/qwen3.6-35b-a3b",
-	"qwen/qwen3.6-flash",
-	"qwen/qwen3.6-plus",
-	"qwen/qwen3.7-flash",
-	"qwen/qwen3.8-27b",
-	"qwen/qwen3.8-flash",
-	"qwen/qwen3.8-max-0902",
-	"qwen/qwen3.8-max-prime",
-	"qwen/qwen3.8-omni-flash",
-	"qwen/qwen4-max",
-	"rekaai/reka-edge",
-	"stepfun/step-3.7-flash",
-	"stepfun/step-5-preview",
-	"xiaomi/mimo-v2.6-flash",
-	"xiaomi/mimo-v2.6-flash-mopd",
-	"xiaomi/mimo-v2.6-pro",
-	"xiaomi/mimo-v2.6-pro-ultraspeed",
-	"z-ai/glm-4.6v",
-	"z-ai/glm-5.3-flash",
-	"z-ai/glm-5.3-flashx",
-	"z-ai/glm-5.3-flashx-legal",
-	"z-ai/glm-5v-turbo",
-]);
 
 const geminiModels = new Set([
 	"gemini-2.5-flash",
@@ -150,7 +68,6 @@ const converseFormats: readonly VideoFormat[] = [
 	"3gp",
 	"flv",
 ];
-const openRouterFormats: readonly VideoFormat[] = ["mp4", "mov", "webm", "mpeg"];
 const minimaxFormats: readonly VideoFormat[] = ["mp4", "mov", "avi", "mkv"];
 const alibabaFormats: readonly VideoFormat[] = ["mp4", "mov", "avi", "mkv", "flv", "wmv"];
 const MB = 1_000_000;
@@ -185,11 +102,7 @@ function nativeRoute(model: VideoModel, url: URL): VideoRoute | undefined {
 		case "bedrock-converse-stream":
 			return bedrockRoute(id, url);
 		case "openai-completions":
-		case "openai-responses":
-			return (
-				openRouterRoute(model, url) ??
-				(api === "openai-completions" ? directCompletionsRoute(id, url) : undefined)
-			);
+			return directCompletionsRoute(id, url);
 		case "anthropic-messages":
 			return minimaxRoute(id, url);
 		default:
@@ -269,24 +182,6 @@ function bedrockRoute(id: string, { hostname }: URL): VideoRoute | undefined {
 	return endpoint.test(hostname) && nova.test(model)
 		? { wire: "converse", maxRequestBytes: 25 * MB, formats: converseFormats }
 		: undefined;
-}
-
-function openRouterRoute(
-	{ api, id, inputLimits }: VideoModel,
-	{ hostname, pathname }: URL,
-): VideoRoute | undefined {
-	if (
-		!/^(?:(?:us|eu)\.)?openrouter\.ai$/u.test(hostname) ||
-		!/^\/api\/v1\/?$/u.test(pathname) ||
-		!openRouterVideoModels.has(id)
-	) {
-		return undefined;
-	}
-	return {
-		wire: api === "openai-responses" ? "responses" : "completions",
-		maxRequestBytes: inputLimits?.maxRequestBytes ?? 10 * MB,
-		formats: openRouterFormats,
-	};
 }
 
 const directCompletions: ReadonlyArray<

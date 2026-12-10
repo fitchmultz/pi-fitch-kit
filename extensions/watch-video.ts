@@ -70,68 +70,71 @@ export {
 const name = "watch_video";
 const questionDefault =
 	"Describe the video concisely in chronological order with timestamps. Include visual scenes, on-screen text, and any audio or speech you can identify.";
-const parameters = Type.Object({
-	path: Type.String({
-		description:
-			"Path to a local video file, relative to the working directory or absolute (~ is supported).",
-	}),
-	question: Type.Optional(
-		Type.String({
-			description: "What to look for. Defaults to a timestamped summary of the video and audio.",
-		}),
-	),
-	start: Type.Optional(
-		Type.Union([Type.Number(), Type.String()], {
+const parameters = Type.Object(
+	{
+		path: Type.String({
 			description:
-				"Start timestamp for static clipping: seconds (e.g. 12.5) or MM:SS / HH:MM:SS. Gemini routes only; cannot combine with processing: 'agentic'.",
+				"Path to a local video file, relative to the working directory or absolute (~ is supported).",
 		}),
-	),
-	end: Type.Optional(
-		Type.Union([Type.Number(), Type.String()], {
-			description:
-				"End timestamp for static clipping: seconds (e.g. 30) or MM:SS / HH:MM:SS. Gemini routes only; cannot combine with processing: 'agentic'.",
-		}),
-	),
-	fps: Type.Optional(
-		Type.Number({
-			description:
-				"Frame sampling rate in (0, 24] (default 1). Lower (0.25-0.5) for slow footage/fast checks; higher (2-6) for rapid UI glitches. Gemini routes only; cannot combine with processing: 'agentic'.",
-		}),
-	),
-	resolution: Type.Optional(
-		Type.Enum(["low", "high"], {
-			type: "string",
-			description:
-				"Per-frame detail on Gemini 3/4: 'low' (default, 70 tok/frame) for general scenes; 'high' (280 tok/frame) for dense text, code, or small UI elements.",
-		}),
-	),
-	layers: Type.Optional(
-		Type.Array(Type.Enum(["frames", "audio", "transcript"], { type: "string" }), {
-			description:
-				"Content layers in static mode (default ['frames', 'audio']). Use ['frames'] for silent UI captures or ['transcript'] to scan long recordings cheaply. Gemini 4 / supported Gemini 3.5+ routes only; cannot combine with processing: 'agentic'.",
-		}),
-	),
-	processing: Type.Optional(
-		Type.Enum(["static", "agentic"], {
-			type: "string",
-			description:
-				"Gemini video processing mode: 'static' (default, single-pass lowest latency for short clips) or 'agentic' (dynamic timeline navigation for >5 min recordings or targeted lookups; cannot combine with start/end/fps/layers).",
-		}),
-	),
-	thinking: Type.Optional(
-		Type.Enum(["low", "medium", "high", "xhigh"], {
-			type: "string",
-			description:
-				"Reasoning level for delegated video analysis (default 'medium'). Use 'low' for fast checks, 'high'/'xhigh' for deep inspection.",
-		}),
-	),
-	model: Type.Optional(
-		Type.String({
-			description:
-				"Optional video model override for delegated analysis: bare ID (e.g. 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon') or exact 'provider/id'. Passing model on a native-video session runs an isolated delegated sub-call.",
-		}),
-	),
-});
+		question: Type.Optional(
+			Type.String({
+				description: "What to look for. Defaults to a timestamped summary of the video and audio.",
+			}),
+		),
+		start: Type.Optional(
+			Type.Union([Type.Number(), Type.String()], {
+				description:
+					"Start timestamp for static clipping: seconds (e.g. 12.5) or MM:SS / HH:MM:SS. Gemini routes only; cannot combine with processing: 'agentic'.",
+			}),
+		),
+		end: Type.Optional(
+			Type.Union([Type.Number(), Type.String()], {
+				description:
+					"End timestamp for static clipping: seconds (e.g. 30) or MM:SS / HH:MM:SS. Gemini routes only; cannot combine with processing: 'agentic'.",
+			}),
+		),
+		fps: Type.Optional(
+			Type.Number({
+				description:
+					"Frame sampling rate in (0, 24] (default 1). Lower (0.25-0.5) for slow footage/fast checks; higher (2-6) for rapid UI glitches. Gemini routes only; cannot combine with processing: 'agentic'.",
+			}),
+		),
+		resolution: Type.Optional(
+			Type.Enum(["low", "high"], {
+				type: "string",
+				description:
+					"Per-frame detail on Gemini 3/4: 'low' (default, 70 tok/frame) for general scenes; 'high' (280 tok/frame) for dense text, code, or small UI elements.",
+			}),
+		),
+		layers: Type.Optional(
+			Type.Array(Type.Enum(["frames", "audio", "transcript"], { type: "string" }), {
+				description:
+					"Content layers in static mode (default ['frames', 'audio']). Use ['frames'] for silent UI captures or ['transcript'] to scan long recordings cheaply. Gemini 4 / supported Gemini 3.5+ routes only; cannot combine with processing: 'agentic'.",
+			}),
+		),
+		processing: Type.Optional(
+			Type.Enum(["static", "agentic"], {
+				type: "string",
+				description:
+					"Gemini video processing mode: 'static' (default, single-pass lowest latency for short clips) or 'agentic' (dynamic timeline navigation for >5 min recordings or targeted lookups; cannot combine with start/end/fps/layers).",
+			}),
+		),
+		thinking: Type.Optional(
+			Type.Enum(["low", "medium", "high", "xhigh"], {
+				type: "string",
+				description:
+					"Reasoning level for delegated video analysis (default 'medium'). Use 'low' for fast checks, 'high'/'xhigh' for deep inspection.",
+			}),
+		),
+		model: Type.Optional(
+			Type.String({
+				description:
+					"Optional video model override for delegated analysis: bare ID (e.g. 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon') or exact 'provider/id'. Passing model on a native-video session runs an isolated delegated sub-call.",
+			}),
+		),
+	},
+	{ additionalProperties: false },
+);
 
 type WatchVideoParams = Static<typeof parameters>;
 

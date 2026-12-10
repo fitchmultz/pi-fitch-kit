@@ -43,7 +43,6 @@ const formatBudgetOmissionNotice = (maxRequestBytes: number): string =>
  * - generate-content: `{"contents":[{"role":"user","parts":[{"functionResponse":{"id":<callId>,"name":"watch_video","response":{"output":<notice>}}}]}]}`
  * - converse: `{"messages":[{"role":"user","content":[{"toolResult":{"toolUseId":<callId>,"content":[{"text":<notice>}]}}]}]}`
  * - completions: `{"model":<id>,"messages":[{"role":"tool","tool_call_id":<callId>,"content":<notice>}]}`
- * - responses: `{"model":<id>,"store":false,"input":[{"type":"function_call_output","call_id":<callId>,"output":<notice>}]}`
  * - minimax: `{"model":<id>,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":<callId>,"content":<notice>}]}]}`
  */
 export function toolResultWirePayload(
@@ -82,12 +81,6 @@ export function toolResultWirePayload(
 			return {
 				model: modelId,
 				messages: [{ role: "tool", tool_call_id: toolCallId, content: notice }],
-			};
-		case "responses":
-			return {
-				model: modelId,
-				store: false,
-				input: [{ type: "function_call_output", call_id: toolCallId, output: notice }],
 			};
 		case "minimax":
 			return {
