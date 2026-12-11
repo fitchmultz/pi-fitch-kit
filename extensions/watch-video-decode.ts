@@ -81,7 +81,7 @@ type Metadata = {
 };
 export type ClientVideoSource = { path: string; videoId: string; metadata: Metadata };
 
-export class MissingVideoDecoderError extends Error {
+class MissingVideoDecoderError extends Error {
 	constructor() {
 		super("Native video requires ffmpeg and ffprobe on PATH.");
 	}
@@ -135,8 +135,17 @@ async function decode(
 	}
 }
 
-export async function checkClientVideoDecoder(signal: AbortSignal | undefined): Promise<void> {
-	await decode("ffmpeg", ["-version"], MiB, signal);
+export async function hasClientVideoDecoders(signal: AbortSignal | undefined): Promise<boolean> {
+	try {
+		await decode("ffmpeg", ["-version"], MiB, signal);
+		await decode("ffprobe", ["-version"], MiB, signal);
+		return true;
+	} catch (error) {
+		if (error instanceof MissingVideoDecoderError) {
+			return false;
+		}
+		throw error;
+	}
 }
 
 async function identifyVideo(path: string): Promise<{ path: string; videoId: string }> {

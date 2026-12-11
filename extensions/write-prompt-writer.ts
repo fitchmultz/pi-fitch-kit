@@ -8,9 +8,6 @@ import {
 import { getDeferredSystemMessages } from "./session-entries.ts";
 import type { WriterCandidate } from "./write-prompt-config.ts";
 
-/** A cancelled dialog result. */
-const cancelled = (): string | undefined => undefined;
-
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -380,12 +377,12 @@ export async function runWriter(
 	}
 	return ctx.ui.custom<string | undefined>((tui, theme, _kb, done) => {
 		const view = new BorderedLoader(tui, theme, status.loader);
-		view.onAbort = () => done(cancelled());
+		// Escape aborts the native signal immediately. Close once, after any final usage is recorded.
 		const settle = async (): Promise<void> => {
 			done(await complete(view.signal));
 		};
 		settle().catch(() => {
-			// The command UI can be retired by the time a cancelled request settles.
+			// A session switch can retire the command UI while the provider settles.
 		});
 		return view;
 	});

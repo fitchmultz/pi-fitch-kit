@@ -1775,7 +1775,6 @@ let view: WidgetHandle | undefined;
 const latestView = (): WidgetHandle | undefined => view;
 let apiSignal: AbortSignal | undefined;
 const started = gate();
-const settled = gate();
 const cancelledUsageStart = usageRecords.length;
 let doneCount = 0;
 let cancelledAttempts = 0;
@@ -1813,9 +1812,7 @@ const cancelledWriter = writerCommand("draft").handler(
 						(value: unknown) => {
 							widget.dispose();
 							resolve(value);
-							if (++doneCount === 2) {
-								settled.open();
-							}
+							doneCount++;
 						},
 					);
 					view = widget;
@@ -1828,7 +1825,7 @@ if (view === undefined) {
 	assert.fail("expected the loader widget to be created");
 }
 view.handleInput("q");
-await cancelledWriter;
+assert.equal(doneCount, 0, "the writer still owns the session while cancellation settles");
 assert.equal(apiSignal?.aborted, true);
 releaseCompletion({
 	...piAi.fauxAssistantMessage("", { stopReason: "aborted" }),
@@ -1836,7 +1833,8 @@ releaseCompletion({
 	model: googleWriter.id,
 	usage: writerUsage,
 });
-await settled.promise;
+await cancelledWriter;
+assert.equal(doneCount, 1);
 assert.equal(cancelledAttempts, 1);
 assert.deepEqual(
 	usageRecords.slice(cancelledUsageStart).map((entry) => entry.provider),
@@ -1853,7 +1851,6 @@ for (const command of ["draft", "unreasonable", "ste", "side-question"]) {
 			throw new Error("rejection before the provider call started");
 		};
 		const providerStarted = gate();
-		const finished = gate();
 		let doneCalls = 0;
 		const context = ctx({
 			mode: "tui",
@@ -1905,10 +1902,7 @@ for (const command of ["draft", "unreasonable", "ste", "side-question"]) {
 							(value: unknown) => {
 								widget.dispose();
 								resolve(value);
-								// The abort closes the loader first; the completion's own return is the second call.
-								if (++doneCalls === 2) {
-									finished.open();
-								}
+								doneCalls++;
 							},
 						);
 						view = widget;
@@ -1935,13 +1929,13 @@ for (const command of ["draft", "unreasonable", "ste", "side-question"]) {
 		const currentView = latestView();
 		assert.ok(currentView !== undefined, "expected the loader widget to be created");
 		currentView.handleInput("q");
-		await pending;
-		retired = true;
 		if (phase === "provider rejection") {
+			assert.equal(doneCalls, 0);
 			rejectCompletion(new Error("late provider failure"));
-		} else {
-			await finished.promise;
 		}
+		await pending;
+		assert.equal(doneCalls, 1);
+		retired = true;
 		await new Promise<void>((resolve) => {
 			setImmediate(resolve);
 		});

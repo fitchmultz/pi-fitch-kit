@@ -9,11 +9,10 @@ import {
 } from "./watch-video-context.ts";
 import {
 	assertSameClientVideo,
-	checkClientVideoDecoder,
 	clientVideoAudioBudget,
 	type ClientVideoSource,
+	hasClientVideoDecoders,
 	metadataParameters,
-	MissingVideoDecoderError,
 	probeClientVideo,
 	readClientVideo,
 	readParameters,
@@ -64,18 +63,6 @@ const errorResult = (error: unknown) => ({
 	...result(error instanceof Error ? error.message : "Could not read the local video."),
 	isError: true,
 });
-
-async function probeAvailableClientVideo(path: string, signal: AbortSignal | undefined) {
-	try {
-		await checkClientVideoDecoder(signal);
-		return await probeClientVideo(path, signal);
-	} catch (error) {
-		if (error instanceof MissingVideoDecoderError) {
-			return;
-		}
-		throw error;
-	}
-}
 
 export function createClientVideo(pi: ExtensionAPI, watchToolName: string): ClientVideo {
 	// Official Pi and older Fitch Pi do not surface client video items as tool calls.
@@ -198,11 +185,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 	return {
 		async attach({ path, question, options, thinkingIgnored, ctx, signal }) {
 			const route = await routeFor(ctx);
-			if (route === undefined) {
-				return;
-			}
-			const source = await probeAvailableClientVideo(path, signal);
-			if (source === undefined) {
+			if (route === undefined || !(await hasClientVideoDecoders(signal))) {
 				return;
 			}
 			if (
@@ -217,6 +200,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 			} catch {
 				throw new Error(`Unsupported video container. Use ${route.formats.join(", ")}.`);
 			}
+			const source = await probeClientVideo(path, signal);
 			sources.set(source.videoId, source);
 			const details: ClientVideoDetails = {
 				mode: "native",
