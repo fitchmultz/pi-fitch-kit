@@ -14,11 +14,7 @@ import {
 	type OpenAIRequestPolicy,
 	type SessionOpenAIMode,
 } from "./fast-mode-policy.ts";
-import {
-	type ForkStreamRequest,
-	isDelegatedSubagent,
-	isFreshDelegatedSubagent,
-} from "./delegated-subagent.ts";
+import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 
 const TERMINAL_RESPONSES = new Set<unknown>([
@@ -139,8 +135,7 @@ export class FastModeSession {
 	private readonly appendEntry: ExtensionAPI["appendEntry"];
 	private sessionId: string | undefined;
 	private localMode: SessionOpenAIMode | undefined;
-	private footerContext: ExtensionContext | undefined;
-	private lastContext: Pick<ExtensionContext, "hasUI" | "model" | "sessionManager"> | undefined;
+	private lastContext: ExtensionContext | undefined;
 	private lastReply: { model: NonNullable<ExtensionContext["model"]>; status: string } | undefined;
 	private pending: TierRequest | undefined;
 	private rejected = new Set<string>();
@@ -150,7 +145,6 @@ export class FastModeSession {
 	}
 
 	adoptSession(ctx: ExtensionContext): void {
-		this.lastContext = ctx;
 		this.sessionId = ctx.sessionManager.getSessionId();
 		this.localMode = restoreSessionOpenAIMode(ctx);
 		this.lastReply = undefined;
@@ -164,14 +158,11 @@ export class FastModeSession {
 	}
 
 	release(): void {
-		this.footerContext = undefined;
 		this.lastContext = undefined;
 	}
 
-	isDelegated(request?: ForkStreamRequest): boolean {
-		// Anthropic speed: "fast" splits prompt caches by speed tier, so preserve it on
-		// same-model cache-sharing fork turns while suppressing fresh children and standalone calls.
-		return isFreshDelegatedSubagent(this.lastContext, request);
+	get requestContext(): ExtensionContext | undefined {
+		return this.lastContext;
 	}
 
 	policy(ctx: ExtensionContext): OpenAIRequestPolicy {
@@ -295,12 +286,11 @@ export class FastModeSession {
 
 	updateFooter(ctx: ExtensionContext, policy = this.policy(ctx)): void {
 		this.lastContext = ctx;
-		this.footerContext = ctx;
 		updateFooterStatus(ctx, policy);
 	}
 
 	refreshFooter(): void {
-		const ctx = this.footerContext;
+		const ctx = this.lastContext;
 		if (ctx !== undefined) {
 			updateFooterStatus(ctx, this.policy(ctx));
 		}

@@ -11,7 +11,7 @@ import {
 import { type AutocompleteItem, fuzzyFilter } from "@earendil-works/pi-tui";
 import { fitClaudeRequest, sharedImageCache } from "./anthropic-image-guard.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
-import { getDeferredEntries } from "./session-entries.ts";
+import { getDeferredBranch, getDeferredEntries } from "./session-entries.ts";
 
 // Anthropic's fast-mode research preview bills double and rejects the `speed`
 // field without its beta header, so payload and header must travel together.
@@ -383,27 +383,68 @@ const isFullStream = (options: SimpleStreamOptions | undefined): boolean =>
 	FULL_STREAM_KEYS.some((key) => options !== undefined && key in options) ||
 	(options !== undefined && "toolChoice" in options && options.reasoning === undefined);
 
+function usesInheritedCache(
+	manager: ExtensionContext["sessionManager"] & { getCacheSessionId?: () => string },
+	options: SimpleStreamOptions | undefined,
+): boolean {
+	const cacheId = manager.getCacheSessionId?.();
+	return (
+		cacheId !== undefined &&
+		cacheId !== "" &&
+		cacheId !== manager.getSessionId() &&
+		options?.sessionId === cacheId &&
+		options.cacheRetention !== "none"
+	);
+}
+
+// Anthropic splits the cache by speed. Only a recorded Fast reply on the copied
+// branch justifies the premium; the current setting cannot tell us what ran.
+function parentUsedFast(manager: ExtensionContext["sessionManager"], model: Model<Api>): boolean {
+	const header = manager.getHeader();
+	if (header?.parentSession === undefined) {
+		return false;
+	}
+	const forkTime = Date.parse(header.timestamp);
+	const parent = getDeferredBranch(manager).findLast(
+		(entry) =>
+			(entry.type === "model_change" ||
+				(entry.type === "message" && entry.message.role === "assistant")) &&
+			Date.parse(entry.timestamp) <= forkTime,
+	);
+	return (
+		parent?.type === "message" &&
+		parent.message.role === "assistant" &&
+		parent.message.provider === model.provider &&
+		parent.message.model === model.id &&
+		"serviceTier" in parent.message &&
+		parent.message.serviceTier === "fast"
+	);
+}
+
 const anthropicFastEnabled = (
 	model: Model<Api>,
 	options: SimpleStreamOptions | undefined,
-	delegated: boolean,
+	ctx: ExtensionContext | undefined,
 ): boolean =>
-	!delegated &&
 	anthropicEligible(model) &&
 	!(options !== undefined && "client" in options) &&
-	enabled(ANTHROPIC_TOGGLE.statePath);
+	enabled(ANTHROPIC_TOGGLE.statePath) &&
+	(!isDelegatedSubagent(ctx) ||
+		(ctx !== undefined &&
+			usesInheritedCache(ctx.sessionManager, options) &&
+			parentUsedFast(ctx.sessionManager, model)));
 
 export function fastStream(
 	model: Model<Api>,
 	context: Parameters<typeof messagesApi.streamSimple>[1],
 	options?: SimpleStreamOptions,
-	delegated = isDelegatedSubagent(undefined),
+	ctx?: ExtensionContext,
 ): ReturnType<typeof messagesApi.stream> {
 	const resolved = resolveCloudflareModel(model, options?.env);
 	// One snapshot per request: a mid-request toggle must not split body and header.
 	// A caller-supplied client bypasses options.fetch in pi-ai, so the mandatory beta header
 	// cannot be attached; never send speed without it.
-	const fast = anthropicFastEnabled(resolved, options, delegated);
+	const fast = anthropicFastEnabled(resolved, options, ctx);
 	const target = fast ? fastModel(resolved) : resolved;
 	const baseOptions = fast ? fastOptions(options) : options;
 	const streamOptions: SimpleStreamOptions = {
@@ -418,9 +459,22 @@ export function fastStream(
 		},
 	};
 	// toolChoice is shared by both APIs; explicit reasoning identifies a simple call.
-	return isFullStream(options)
+	const stream = isFullStream(options)
 		? messagesApi.stream(target, context, streamOptions)
 		: messagesApi.streamSimple(target, context, streamOptions);
+	if (fast && options?.cacheRetention !== "none") {
+		// Pi journals the terminal message returned by result(). Register before
+		// handing the stream to Pi so the request snapshot travels with that reply.
+		stream
+			.result()
+			.then((message) => {
+				if (message.stopReason !== "error" && message.stopReason !== "aborted") {
+					Object.assign(message, { serviceTier: "fast" });
+				}
+			})
+			.catch(() => undefined); // The stream consumer owns provider failures.
+	}
+	return stream;
 }
 
 type FooterLabel = { text: string; color: "accent" | "muted" } | undefined;
