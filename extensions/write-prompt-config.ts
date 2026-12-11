@@ -1,7 +1,7 @@
 import { hash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Api, Message, Model } from "@earendil-works/pi-ai";
+import { type Api, clampThinkingLevel, type Message, type Model } from "@earendil-works/pi-ai";
 import {
 	buildSessionContext,
 	convertToLlm,
@@ -170,7 +170,17 @@ function defaultCandidates(
 		}
 	}
 	if (isRegistryModel(ctx.model)) {
-		candidates.push({ model: ctx.model, requestedThinking, announce: announceSession });
+		const sessionModel = ctx.model;
+		const sessionLevel = clampThinkingLevel(sessionModel, requestedThinking);
+		const alreadyIncluded = candidates.some(
+			(candidate) =>
+				candidate.model.provider === sessionModel.provider &&
+				candidate.model.id === sessionModel.id &&
+				clampThinkingLevel(candidate.model, candidate.requestedThinking) === sessionLevel,
+		);
+		if (!alreadyIncluded) {
+			candidates.push({ model: sessionModel, requestedThinking, announce: announceSession });
+		}
 	}
 	if (candidates.length === 0) {
 		throw new Error("No model selected");
