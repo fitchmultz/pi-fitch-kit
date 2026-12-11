@@ -37,7 +37,7 @@ import type {
 	ThinkingContent,
 	ToolCall,
 } from "@earendil-works/pi-ai";
-import { gate, isRecord, jsonList, requireRecord } from "./test-harness.ts";
+import { gate, isRecord, jsonList, jsonString, requireRecord } from "./test-harness.ts";
 
 /** The host-selected Pi SDK surface this writer boundary drives. */
 type HostSdk = {
@@ -258,6 +258,12 @@ const inputs: unknown[] = [];
 let editorText = "";
 let expectedDraft = "WRITER_REPLY";
 const sentinel = "CURRENT_WRITER_INSTRUCTIONS";
+const forcedPrompt = "FORCED_WRITER_INSTRUCTIONS";
+const foregroundSection =
+	"<model>\nYou are powered by the model writer (provider: writer-boundary).\n</model>";
+const overrideSection =
+	"<model>\nYou are powered by the model Override Writer (id: override, provider: writer-boundary).\n</model>";
+const appendInstructions = `ADDED_WRITER_INSTRUCTIONS\n\nExample identity:\n${foregroundSection}`;
 const historicalTool = {
 	name: "historical_tool",
 	description: "OLD_SCHEMA_SENTINEL",
@@ -274,7 +280,7 @@ try {
 	const registry = new sdk.ModelRegistry(runtime);
 	const writerModels: ChatModelConfig[] = ["writer", "override"].map((id) => ({
 		id,
-		name: id,
+		name: id === "override" ? "Override Writer" : id,
 		reasoning: true,
 		thinkingLevelMap: { off: "none", high: "high" },
 		input: ["text", "image"],
@@ -439,6 +445,7 @@ try {
 		noThemes: true,
 		noContextFiles: true,
 		systemPromptOverride: () => sentinel,
+		appendSystemPromptOverride: () => [appendInstructions],
 		extensionFactories: [
 			(pi) => {
 				pi.registerTool({
@@ -458,6 +465,11 @@ try {
 				pi.on("input", (event) => {
 					inputs.push(event);
 				});
+				pi.on("before_agent_start", (event) =>
+					event.messageType === "user" && event.prompt === "BUSY_SENTINEL"
+						? { systemPrompt: forcedPrompt }
+						: undefined,
+				);
 				pi.on("session_before_compact", (event) => ({
 					compaction: {
 						summary: "HANDOFF_SENTINEL",
@@ -538,7 +550,24 @@ try {
 		current.dispose();
 		session = undefined;
 	};
-	const check = (body: Record<string, unknown>, history: boolean = true): void => {
+	const wirePrompt = (body: Record<string, unknown>): string => {
+		const head = requireRecord(
+			jsonList(responses ? body.input : body.messages, "request messages")[0],
+			"leading instruction message",
+		);
+		assert.ok(head.role === "system" || head.role === "developer");
+		return jsonString(head.content, "leading instruction content");
+	};
+	const check = (body: Record<string, unknown>, expectedModel: string, history: boolean): void => {
+		assert.equal(body.model, expectedModel, "writer uses the resolved model on the wire");
+		const prompt = wirePrompt(body);
+		const expectedSection = expectedModel === "writer" ? foregroundSection : overrideSection;
+		assert.ok(prompt.startsWith(`${sentinel}\n\n<addendum>\n${appendInstructions}\n</addendum>`));
+		assert.equal(
+			/<model>\n[^\n]+\n<\/model>(?=\n\n<cwd>\n)/.exec(prompt)?.[0],
+			expectedSection,
+			"the host's model identity agrees with the writer route",
+		);
 		const serialized = JSON.stringify(body);
 		assert.equal(
 			serialized.split(sentinel).length - 1,
@@ -650,6 +679,7 @@ try {
 	const exercise = async (
 		sm: SessionManager,
 		label: string,
+		expectedModel: "writer" | "override",
 		history: boolean = true,
 	): Promise<unknown> => {
 		const active = session;
@@ -710,7 +740,7 @@ try {
 				);
 			}
 			for (const body of requests.slice(start)) {
-				check(body, history);
+				check(body, expectedModel, history);
 			}
 			assert.match(JSON.stringify(requests[start + 1]), /WRITER_REPLY.*FOLLOWUP_SENTINEL/);
 			assert.equal(actions.length, 0);
@@ -745,7 +775,7 @@ try {
 		return identity;
 	};
 	await open(manager);
-	const activeId = await exercise(manager, "active branch");
+	const activeId = await exercise(manager, "active branch", "writer");
 	// Persist only our synthetic active branch, then use the native JSONL reader.
 	const file = join(temp, "saved.jsonl");
 	writeFileSync(
@@ -760,16 +790,15 @@ try {
 		join(agentDir, "write-prompt.json"),
 		JSON.stringify({ model: "writer-boundary/override" }),
 	);
-	const resumedId = await exercise(resumed, "file-backed resume + override");
+	const resumedId = await exercise(resumed, "file-backed resume + override", "override");
 	assert.equal(resumedId, activeId, "resuming a session keeps its writer provider session");
-	assert.equal(requireRecord(requests.at(-1), "override request").model, "override");
 	// Replace history through public compaction, without a model-generated summary.
 	const resumedActive = session;
 	if (resumedActive === undefined) {
 		throw new Error("no open session");
 	}
 	await resumedActive.compact();
-	assert.equal(await exercise(resumed, "compacted context", false), resumedId);
+	assert.equal(await exercise(resumed, "compacted context", "override", false), resumedId);
 	assert.match(JSON.stringify(requests.at(-1)), /HANDOFF_SENTINEL/);
 	assert.doesNotMatch(
 		JSON.stringify(requests.at(-1)),
@@ -788,7 +817,7 @@ try {
 	await close();
 	const forked = sdk.SessionManager.forkFrom(file, cwd, join(temp, "forks"));
 	await open(forked);
-	const forkedId = await exercise(forked, "forked compacted session", false);
+	const forkedId = await exercise(forked, "forked compacted session", "override", false);
 	assert.notEqual(
 		forkedId,
 		resumedId,
@@ -797,7 +826,7 @@ try {
 	await close();
 	const fresh = sdk.SessionManager.inMemory(cwd);
 	const freshActive = await open(fresh);
-	const freshId = await exercise(fresh, "fresh session", false);
+	const freshId = await exercise(fresh, "fresh session", "override", false);
 	assert.ok(
 		![activeId, forkedId].includes(freshId),
 		"a new session gets its own writer provider session",
@@ -915,6 +944,17 @@ try {
 		activeRun = freshActive.prompt("BUSY_SENTINEL");
 		await hold.started.promise;
 		assert.equal(freshActive.extensionRunner.createContext().isIdle(), false);
+		const configPath = join(agentDir, "write-prompt.json");
+		writeFileSync(configPath, JSON.stringify({ model: "writer-boundary/override" }));
+		try {
+			actions.push("Deny");
+			await freshActive.prompt("/draft FORCED_PROMPT_SOURCE");
+			const request = requireRecord(requests.at(-1), "writer request under forced prompt");
+			assert.equal(request.model, "override");
+			assert.equal(wirePrompt(request), forcedPrompt, "writer preserves a forced prompt verbatim");
+		} finally {
+			rmSync(configPath);
+		}
 		return "Accept";
 	});
 	try {

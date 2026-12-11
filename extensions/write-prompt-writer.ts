@@ -46,6 +46,42 @@ export type WriterRequest = {
 	recordUsage: (response: piAi.AssistantMessage) => void;
 };
 
+function modelSection({
+	name,
+	id,
+	provider,
+}: Pick<WriterRequest["model"], "name" | "id" | "provider">): string {
+	const identity =
+		name !== "" && name !== id
+			? `${name} (id: ${id}, provider: ${provider})`
+			: `${id} (provider: ${provider})`;
+	return `<model>\nYou are powered by the model ${identity}.\n</model>`;
+}
+
+/** Retarget Pi's model section without rebuilding the surrounding prompt. */
+export function writerSystemPrompt(
+	ctx: ExtensionCommandContext,
+	model: WriterRequest["model"],
+): string {
+	const prompt = ctx.getSystemPrompt();
+	if (ctx.model === undefined || ctx.model === model) {
+		return prompt;
+	}
+	const current = modelSection(ctx.model);
+	const replacement = modelSection(model);
+	// Fresh Pi 1.9.1 prompts place <model> immediately before <cwd>.
+	const beforeCwd = `${current}\n\n<cwd>\n`;
+	if (prompt.includes(beforeCwd)) {
+		return prompt.replace(beforeCwd, () => `${replacement}\n\n<cwd>\n`);
+	}
+	// Upgraded pre-1.9.1 sessions append <model> as the final top-level section.
+	const trailing = `\n\n${current}`;
+	if (prompt.endsWith(trailing)) {
+		return `${prompt.slice(0, -current.length)}${replacement}`;
+	}
+	return prompt;
+}
+
 /** Flattens one assistant message to plain text, dropping thinking blocks and tool calls. */
 function assistantMessage(message: piAi.Message & { role: "assistant" }): piAi.Message {
 	const parts: piAi.TextContent[] = [];

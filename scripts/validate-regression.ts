@@ -250,6 +250,20 @@ suite.push(
 );
 
 suite.push(
+	test("prompt frontmatter accepts CRLF checkouts", () => {
+		const promptFile = join(fixture, "prompts/fitch-setup.md");
+		const originalPrompt = readFileSync(promptFile, "utf8");
+		try {
+			writeFileSync(promptFile, originalPrompt.replace(/\r?\n/g, "\r\n"));
+			const result = validate();
+			assert.equal(result.status, 0, result.stderr);
+		} finally {
+			writeFileSync(promptFile, originalPrompt);
+		}
+	}),
+);
+
+suite.push(
 	test("prompt frontmatter rejects non-portable model or thinking overrides", () => {
 		const promptFile = join(fixture, "prompts/fitch-setup.md");
 		const originalPrompt = readFileSync(promptFile, "utf8");

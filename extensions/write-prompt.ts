@@ -10,7 +10,7 @@ import {
 	writerSessionId,
 } from "./write-prompt-config.ts";
 import { pickAction } from "./write-prompt-dialog.ts";
-import { runWriter, type WriterRequest } from "./write-prompt-writer.ts";
+import { runWriter, writerSystemPrompt, type WriterRequest } from "./write-prompt-writer.ts";
 
 export { WRITE_PROMPT_FILE, parseModelRef } from "./write-prompt-config.ts";
 export { flattenToolHistory } from "./write-prompt-writer.ts";
@@ -104,7 +104,7 @@ function prepare(
 		model: writer.model,
 		thinkingLevel: writer.thinkingLevel,
 		messages: sessionPrefix(ctx, includeImages),
-		systemPrompt: ctx.getSystemPrompt(),
+		systemPrompt: writerSystemPrompt(ctx, writer.model),
 		sessionId: writerSessionId(ctx),
 		recordUsage(response) {
 			if (response.stopReason !== "error" && response.stopReason !== "aborted") {
