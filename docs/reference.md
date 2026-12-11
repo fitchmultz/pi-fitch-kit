@@ -6,7 +6,7 @@ The kit runs on official Pi and [Fitch Pi](https://github.com/fitchmultz/pi) thr
 
 ## Requirements
 
-Requires Pi 1.9.0 or later. Apple Silicon macOS and Linux are actively tested, as is native Android/Termux. Windows (`win32`) support is best-effort and is not tested in CI. If you encounter a Windows issue, please file an issue or open a PR.
+Requires Pi 1.10.0 or later. Apple Silicon macOS and Linux are actively tested, as is native Android/Termux. Windows (`win32`) support is best-effort and is not tested in CI. If you encounter a Windows issue, please file an issue or open a PR.
 
 ## Bundled extensions
 

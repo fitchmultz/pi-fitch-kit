@@ -6,7 +6,8 @@
 
 - Limit `watch_video` to supported native video routes and reject unknown arguments. Question dialogs show `option` instead of `alt` on macOS.
 
-- Require Pi 1.9.0 or later. When using Google AI Ultra, `watch_video` delegates to a configured video-capable route. Bundled extensions no longer skip registration for retired standalones; `/fitch-setup` removes those packages (PEA-243).
+- Raise the [Pi requirement](docs/reference.md#requirements) to the release that includes GPT-6.3 Astra on both official OpenAI providers (PEA-246).
+- When using Google AI Ultra, `watch_video` delegates to a configured video-capable route. Bundled extensions no longer skip registration for retired standalones; `/fitch-setup` removes those packages (PEA-243).
 
 - Remove the 1,800-character limit and shortening retry loop on `/ambitious` so all rewrite commands use native provider limits with no kit-specific size cap.
 - Expand `watch_video` with Gemini video ingestion controls (`start`/`end` in seconds or `MM:SS`/`HH:MM:SS`, `fps`, `resolution`, `layers`, `processing`), delegated `thinking` (default `"medium"`) and `model` overrides (bare ID or `provider/id`), `/google-tier` support on delegated Google calls, and automatic resumable Gemini Files API uploads up to 2 GB with session URI caching and shutdown cleanup.
