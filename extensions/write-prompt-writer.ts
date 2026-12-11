@@ -120,6 +120,29 @@ function retargetFromTranscript(
 	};
 }
 
+function retargetIdlePrompt(
+	ctx: WriterPromptContext,
+	prompt: string,
+	current: string,
+	replacement: string,
+): string {
+	if (typeof ctx.getSystemPromptOptions !== "function") {
+		const trailing = `\n\n${current}`;
+		return prompt.endsWith(trailing) ? `${prompt.slice(0, -current.length)}${replacement}` : prompt;
+	}
+	const options = ctx.getSystemPromptOptions();
+	if (options.forceSystemPrompt !== undefined) {
+		return prompt;
+	}
+	const beforeTail = stripTrailingHostAndSections(prompt, options);
+	const modelAndCwd = `\n\n${current}\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>`;
+	if (beforeTail === undefined || !beforeTail.endsWith(modelAndCwd)) {
+		return prompt;
+	}
+	const modelStart = beforeTail.length - modelAndCwd.length + 2;
+	return `${prompt.slice(0, modelStart)}${replacement}${prompt.slice(modelStart + current.length)}`;
+}
+
 /** Retarget Pi's host-owned `<model>` section without touching quoted examples or forced prompts. */
 export function writerSystemPrompt(
 	ctx: WriterPromptContext,
@@ -135,26 +158,7 @@ export function writerSystemPrompt(
 	if (fromTranscript.matched) {
 		return fromTranscript.value;
 	}
-	if (ctx.isIdle?.() === false || typeof ctx.getSystemPromptOptions !== "function") {
-		if (typeof ctx.getSystemPromptOptions !== "function" && ctx.isIdle?.() !== false) {
-			const trailing = `\n\n${current}`;
-			return prompt.endsWith(trailing)
-				? `${prompt.slice(0, -current.length)}${replacement}`
-				: prompt;
-		}
-		return prompt;
-	}
-	const options = ctx.getSystemPromptOptions();
-	if (options.forceSystemPrompt !== undefined) {
-		return prompt;
-	}
-	const beforeTail = stripTrailingHostAndSections(prompt, options);
-	const modelAndCwd = `\n\n${current}\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>`;
-	if (beforeTail === undefined || !beforeTail.endsWith(modelAndCwd)) {
-		return prompt;
-	}
-	const modelStart = beforeTail.length - modelAndCwd.length + 2;
-	return `${prompt.slice(0, modelStart)}${replacement}${prompt.slice(modelStart + current.length)}`;
+	return ctx.isIdle?.() === false ? prompt : retargetIdlePrompt(ctx, prompt, current, replacement);
 }
 
 /** Flattens one assistant message to plain text, dropping thinking blocks and tool calls. */
