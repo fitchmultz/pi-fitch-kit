@@ -26,7 +26,10 @@ import { jsonList, requireRecord } from "./test-harness.ts";
 
 const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-"));
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+const previousParentSessionId = process.env.PI_INTERCOM_PARENT_SESSION_ID;
 process.env.PI_CODING_AGENT_DIR = cwd;
+// These fixtures simulate independent sessions even when launched by a delegated agent.
+delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
 let activeVideoExecCwd: string | undefined;
 let activeVideoExecError: string | undefined;
 process.once("exit", () => {
@@ -34,6 +37,9 @@ process.once("exit", () => {
 		delete process.env.PI_CODING_AGENT_DIR;
 	} else {
 		process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	}
+	if (previousParentSessionId !== undefined) {
+		process.env.PI_INTERCOM_PARENT_SESSION_ID = previousParentSessionId;
 	}
 	rmSync(cwd, { recursive: true, force: true });
 });
@@ -43,6 +49,9 @@ const filename = "clip.MP4";
 const clip = Buffer.from("000000186674797069736f6dfbffffff69736f6d6d703431", "hex");
 const data = clip.toString("base64");
 const answer = "Video analysis text.";
+// Fitch Pi falls back to the device's /google-api setting even in a separate agent directory.
+// Pin GenerateContent for its wire fixtures; the Interactions fixtures use their own provider.
+await writeFile(join(cwd, "google-api.json"), `${JSON.stringify({ api: "generate-content" })}\n`);
 await writeFile(join(cwd, filename), clip);
 const movedVideoDir = join(cwd, "moved-video");
 await mkdir(movedVideoDir, { recursive: true });
