@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import semver from "semver";
 import {
 	discoveredPromptNames,
 	jsonField,
@@ -35,17 +36,6 @@ assert.ok(
 );
 const expectedExtensions = declaredExtensions.map((entry) => resolve(root, entry)).sort();
 const runtimePi = jsonString(jsonField(manifest, "runtime", "manifest runtime").pi, "runtime.pi");
-const minimumPi = runtimePi.replace(/^>=/, "");
-const versionAtLeast = (actual: string, minimum: string): boolean => {
-	const left = actual.split(".").map(Number);
-	const right = minimum.split(".").map(Number);
-	for (let index = 0; index < Math.max(left.length, right.length); index++) {
-		if ((left[index] ?? 0) !== (right[index] ?? 0)) {
-			return (left[index] ?? 0) > (right[index] ?? 0);
-		}
-	}
-	return true;
-};
 const temp = mkdtempSync(join(tmpdir(), "pi-fitch-kit-lifecycle-"));
 const agentDir = join(temp, "agent");
 const home = join(temp, "home");
@@ -109,7 +99,7 @@ const pi = (...args: string[]) =>
 
 try {
 	const piVersion = pi("--version").trim();
-	assert.ok(versionAtLeast(piVersion, minimumPi), `Pi ${piVersion} must satisfy ${runtimePi}`);
+	assert.ok(semver.satisfies(piVersion, runtimePi), `Pi ${piVersion} must satisfy ${runtimePi}`);
 	pi("install", root);
 	assert.ok(
 		pi("list").includes(root),

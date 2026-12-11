@@ -3,6 +3,7 @@
 // working-agreement template must agree with each other. Prose is reviewed, not asserted.
 import { globSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import semver from "semver";
 import {
 	isRecord,
 	jsonField,
@@ -28,25 +29,8 @@ const assert: (condition: boolean, message: string) => asserts condition = (cond
 	}
 };
 
-type Release = readonly [major: bigint, minor: bigint, patch: bigint];
-const canonicalRelease = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
-
-const parseRelease = (version: string): Release | undefined => {
-	const [, major, minor, patch] = canonicalRelease.exec(version) ?? [];
-	if (major === undefined || minor === undefined || patch === undefined) {
-		return undefined;
-	}
-	return [BigInt(major), BigInt(minor), BigInt(patch)];
-};
-
-const releaseAtMost = (left: Release, right: Release): boolean => {
-	for (const index of [0, 1, 2] as const) {
-		if (left[index] !== right[index]) {
-			return left[index] < right[index];
-		}
-	}
-	return true;
-};
+const isExactRelease = (version: string): boolean =>
+	semver.valid(version) === version && semver.prerelease(version) === null;
 
 const checkPromptFrontmatter = (promptPath: string): void => {
 	const raw = readFileSync(join(root, promptPath), "utf-8");
@@ -75,8 +59,11 @@ assert(packageJson.private === true, "package.json must stay private");
 // Runtime floors and package metadata.
 const runtime = jsonField(manifest, "runtime", "manifest runtime");
 const runtimePi = jsonString(runtime.pi, "runtime.pi");
-const piFloor = runtimePi.startsWith(">=") ? parseRelease(runtimePi.slice(2)) : undefined;
-assert(piFloor !== undefined, "runtime.pi must be a >=x.y.z floor without leading zeros");
+const piFloor = runtimePi.startsWith(">=") ? runtimePi.slice(2) : undefined;
+assert(
+	piFloor !== undefined && isExactRelease(piFloor),
+	"runtime.pi must be a >=x.y.z floor without leading zeros",
+);
 assert(
 	jsonField(packageJson, "engines", "package engines").node === runtime.node,
 	"package and manifest Node floors must match",
@@ -109,9 +96,8 @@ const piDevVersion = jsonString(
 	devDependencies["@earendil-works/pi-coding-agent"],
 	"@earendil-works/pi-coding-agent development version",
 );
-const piDevRelease = parseRelease(piDevVersion);
 assert(
-	piDevRelease !== undefined,
+	isExactRelease(piDevVersion),
 	"@earendil-works/pi-coding-agent must pin an exact Pi development baseline without leading zeros",
 );
 const peerDependencies = jsonField(packageJson, "peerDependencies", "package peerDependencies");
@@ -127,7 +113,7 @@ for (const dependency of [
 ]) {
 	const devVersion = devDependencies[dependency];
 	assert(
-		typeof devVersion === "string" && canonicalRelease.test(devVersion),
+		typeof devVersion === "string" && isExactRelease(devVersion),
 		`${dependency} must pin an exact Pi development baseline without leading zeros`,
 	);
 	assert(devVersion === piDevVersion, `${dependency} must use the coherent Pi development cohort`);
@@ -139,7 +125,7 @@ for (const dependency of [
 	);
 }
 assert(
-	releaseAtMost(piFloor, piDevRelease),
+	semver.lte(piFloor, piDevVersion),
 	"manifest runtime.pi floor must not exceed the Pi development version",
 );
 

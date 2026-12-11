@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { after, test } from "node:test";
@@ -32,6 +32,7 @@ cpSync(root, fixture, {
 	recursive: true,
 	filter: (path: string) => ![".git", "node_modules", ".dogfood"].includes(basename(path)),
 });
+symlinkSync(join(root, "node_modules"), join(fixture, "node_modules"), "junction");
 /** Registered node:test cases; collected so the runner owns execution order. */
 const suite: Array<Promise<unknown>> = [];
 
