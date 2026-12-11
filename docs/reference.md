@@ -356,8 +356,8 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 
 | Key                                                       | Value                                                | Effect                                                                                                                             |
 | --------------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `defaultProvider`, `defaultModel`, `defaultThinkingLevel` | `openai-codex`, `gpt-6.3-astra`, `xhigh`             | The startup model                                                                                                                  |
-| `enabledModels`                                           | Ten routes                                           | The models used for startup selection and model cycling. Each is a key of `modelContextWindows`.                                   |
+| `defaultProvider`, `defaultModel`, `defaultThinkingLevel` | `openai-codex`, `gpt-6.3-astra`, `high`              | The startup model                                                                                                                  |
+| `enabledModels`                                           | See the [example](../examples/settings.json)         | The models used for startup selection and model cycling. Each is a key of `modelContextWindows`.                                   |
 | `defaultTools`                                            | `+codemode`, `+tool_search`, `+grep`, `+find`, `+ls` | Adds these built-in tools to Pi's default selection                                                                                |
 | `extensions`                                              | `-builtin:mcp`                                       | Turns off Pi's built-in MCP support, which `pi-mcp-adapter` replaces. Without it, Pi reports the replacement in a startup warning. |
 | `steeringMode`                                            | `all`                                                | Delivers every queued steering message at once                                                                                     |
@@ -366,18 +366,16 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 | `terminal.imageWidthCells`                                | `120`                                                | Preferred inline image width                                                                                                       |
 | `compaction`                                              | Reserve 64,000; keep 30,000 recent                   | Where automatic compaction starts, and how much recent conversation it keeps. Posthorse uses the same values for rollover.         |
 
-The manifest's `modelContextWindows` sets each route to 400,000 tokens. Setup merges a selected route into `models.json` as `providers.<provider>.modelOverrides.<model-id>.contextWindow`, which keeps the model's native capabilities and pricing. With the example's 64,000-token reserve, context rolls over at about 336,000 tokens.
-
-For some routes, 400,000 is above Pi's native window for the model. On OpenAI routes, input above 272,000 tokens uses long-context pricing for the whole request. Check a route's pricing before you raise its window.
+Setup merges each selected [context budget](pi-setup.md#long-tasks-and-context) into `models.json` as `providers.<provider>.modelOverrides.<model-id>.contextWindow`. This preserves native capabilities and pricing. Check the route's long-context price tier before raising its window.
 
 ### Working agreement
 
 [`templates/working-agreement.md`](../templates/working-agreement.md) has two managed blocks that setup can merge into `AGENTS.md` in the Pi agent directory:
 
 - **Baseline** covers authority, evidence, and delivery through a repository's PR workflow.
-- **Process** adds team habits: an issue tracker, a worktree per task, and a fresh independent review before a shared-team PR is ready.
+- **Process** covers issue tracking, worktrees, child session reuse, and review.
 
-The process block requires an independent review, not a particular tool. A delegated child session with fresh context is one way to get it. If a required review is unavailable, the gate stays unsatisfied; self-review does not satisfy it.
+Independent review is optional unless the user or repository requires it. A fresh child session can review the work when the applicable rules permit it. Self-review does not satisfy an independent review requirement.
 
 A working agreement is model policy. It is not a technical authorization boundary.
 

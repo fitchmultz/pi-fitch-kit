@@ -31,6 +31,7 @@ Skip this section in `verify` mode. Reuse choices already given and ask only for
 2. **Working agreement.** The baseline block, the process block, both, or neither, from `<package-root>/templates/working-agreement.md`.
 3. **Settings.** Each key in `<package-root>/examples/settings.json` is a separate, optional choice. Explain the non-obvious ones:
    - `enabledModels` and the default model: offer only routes the session reports as available. If the example's default route is unavailable, ask which available route to use.
+   - Before adding `openai/*`, explain that signing into `openai-codex` does not sign the user into `openai`. An available `openai` route can charge an API key per token even without a context override. For subscription-only use, leave it out unless the user confirms separate ChatGPT sign-in for `openai`. Do not inspect credentials.
    - `images.autoResize: false` sends source images at full detail. The kit's image guard still resizes images sent to Claude.
    - `compaction` sets the reserve and the recent tail. With Posthorse installed, the same values set where context rolls over.
    - `defaultTools` turns on Pi's built-in `codemode`, `tool_search`, `grep`, `find`, and `ls`.

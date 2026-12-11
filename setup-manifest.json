@@ -109,16 +109,14 @@
   ],
   "retiredPackageSourcesNote": "Remove unconditional retirements when applying setup. Remove the standalone working-directory package only where the host provides the enabled built-in replacement.",
   "modelContextWindows": {
-    "anthropic/claude-fable-5-2": 400000,
-    "cloudflare-ai-gateway/claude-opus-5-5": 400000,
-    "openai-codex/gpt-6.3-astra": 400000,
-    "openai-codex/gpt-6.2-sol": 400000,
-    "openai-codex/gpt-6.1-terra": 400000,
-    "openai-codex/gpt-6-luna": 400000,
-    "cloudflare-ai-gateway/gpt-6.3-astra": 400000,
-    "cloudflare-ai-gateway/gpt-6.1-sol": 400000,
-    "cloudflare-ai-gateway/gpt-6.1-terra": 400000,
-    "cloudflare-ai-gateway/gpt-6-luna": 400000
+    "openai-codex/gpt-6.3-astra": 464000,
+    "openai-codex/gpt-6.2-sol": 464000,
+    "openai/gpt-6.3-astra": 464000,
+    "openai/gpt-6.2-sol": 464000,
+    "cloudflare-ai-gateway/gpt-6.3-astra": 320000,
+    "cloudflare-ai-gateway/gpt-6.2-sol": 320000,
+    "google/gemini-4-carbon": 464000,
+    "google/gemini-4-neon": 464000
   },
   "modelContextWindowsNote": "The model routes this setup uses and the context window chosen for each. Every route is optional and needs the user's own authentication. Setup offers only routes available in the running session and merges a selected window as modelOverrides { contextWindow }, which keeps the model's native capabilities and pricing. A window can be larger or smaller than the route's native value; check the route's long-context pricing before raising one.",
   "workingAgreementSections": ["baseline", "process"]
