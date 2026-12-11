@@ -6,7 +6,7 @@ import {
 	sharedImageCache,
 } from "./anthropic-image-guard.ts";
 import { getDeferredSystemMessages } from "./session-entries.ts";
-import type { ThinkingLevel } from "./write-prompt-config.ts";
+import type { WriterCandidate } from "./write-prompt-config.ts";
 
 /** A cancelled dialog result. */
 const cancelled = (): string | undefined => undefined;
@@ -37,12 +37,12 @@ function providerSummaryStandIn(messages: readonly piAi.Message[]): piAi.UserMes
 	return isUserMessage(standIn) ? standIn : undefined;
 }
 
-/** Everything one writer run needs, resolved once per command invocation. */
+export type WriterRoute = WriterCandidate & { systemPrompt: string; prefix: piAi.Message[] };
+
+/** The session snapshot and private follow-up history for one command invocation. */
 export type WriterRequest = {
-	model: piAi.Model<piAi.Api>;
-	thinkingLevel: ThinkingLevel;
-	systemPrompt: string;
-	messages: piAi.Message[];
+	routes: WriterRoute[];
+	history: piAi.Message[];
 	sessionId: string;
 	recordUsage: (response: piAi.AssistantMessage) => void;
 };
@@ -51,7 +51,7 @@ function modelSection({
 	name,
 	id,
 	provider,
-}: Pick<WriterRequest["model"], "name" | "id" | "provider">): string {
+}: Pick<WriterCandidate["model"], "name" | "id" | "provider">): string {
 	const identity =
 		name !== "" && name !== id
 			? `${name} (id: ${id}, provider: ${provider})`
@@ -87,7 +87,7 @@ type WriterPromptContext = {
 	readonly getSystemPrompt: () => string;
 	readonly getSystemPromptOptions?: ExtensionCommandContext["getSystemPromptOptions"];
 	readonly isIdle?: () => boolean;
-	readonly model: Pick<WriterRequest["model"], "id" | "name" | "provider"> | undefined;
+	readonly model: Pick<WriterCandidate["model"], "id" | "name" | "provider"> | undefined;
 	readonly sessionManager: Parameters<typeof getDeferredSystemMessages>[0];
 };
 
@@ -146,7 +146,7 @@ function retargetIdlePrompt(
 /** Retarget Pi's host-owned `<model>` section without touching quoted examples or forced prompts. */
 export function writerSystemPrompt(
 	ctx: WriterPromptContext,
-	model: Pick<WriterRequest["model"], "id" | "name" | "provider">,
+	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
 ): string {
 	const prompt = ctx.getSystemPrompt();
 	if (ctx.model === undefined || ctx.model === model) {
@@ -224,6 +224,63 @@ export function flattenToolHistory(messages: piAi.Message[]): piAi.Message[] {
 	return out;
 }
 
+function writerThinking(ctx: ExtensionCommandContext, route: WriterRoute) {
+	const { model, requestedThinking, announce } = route;
+	const level = piAi.clampThinkingLevel(model, requestedThinking);
+	const name = `${model.provider}/${model.id}`;
+	if (level !== requestedThinking) {
+		ctx.ui.notify(
+			`${name} does not support ${requestedThinking} thinking; using ${level}`,
+			"warning",
+		);
+	}
+	if (announce) {
+		ctx.ui.notify(`Using ${name} (${level} thinking)`, "info");
+	}
+	return level;
+}
+
+const isAborted = (signal: AbortSignal | undefined): boolean => signal?.aborted === true;
+
+async function completeCandidate(
+	ctx: ExtensionCommandContext,
+	request: WriterRequest,
+	route: WriterRoute,
+	pending: piAi.UserMessage,
+	signal?: AbortSignal,
+): Promise<{ response: piAi.AssistantMessage; text: string } | undefined> {
+	const thinkingLevel = writerThinking(ctx, route);
+	const outgoing = flattenToolHistory([...route.prefix, ...request.history, pending]);
+	await prepareClaudeImages(route.model, outgoing, sharedImageCache());
+	if (isAborted(signal)) {
+		return undefined;
+	}
+	const context = { systemPrompt: route.systemPrompt, messages: outgoing };
+	const options = {
+		cacheRetention: "short" as const,
+		reasoningSummary: null,
+		sessionId: request.sessionId,
+		onPayload: (payload: unknown) => fitClaudeRequest(route.model, payload, sharedImageCache()),
+		...(signal !== undefined ? { signal } : {}),
+		...(thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {}),
+	};
+	const response = await ctx.modelRegistry.streamSimple(route.model, context, options).result();
+	if (isAborted(signal) || response.stopReason === "aborted") {
+		return undefined;
+	}
+	if (response.stopReason !== "stop") {
+		throw new Error(response.errorMessage ?? `Writer stopped (${response.stopReason})`);
+	}
+	const text = piAi.contentText(response.content).trim();
+	if (text === "") {
+		throw new Error("Writer returned no text");
+	}
+	return { response, text };
+}
+
+/** Loader and failure labels for one writer run. */
+type WriterStatus = { loader: string; failure: string };
+
 async function completeWriter(
 	ctx: ExtensionCommandContext,
 	request: WriterRequest,
@@ -235,40 +292,36 @@ async function completeWriter(
 		content: [{ type: "text", text: userText }],
 		timestamp: Date.now(),
 	};
-	const outgoing = flattenToolHistory([...request.messages, pending]);
-	await prepareClaudeImages(request.model, outgoing, sharedImageCache());
-	if (signal !== undefined && signal.aborted) {
+	for (const [index, route] of request.routes.entries()) {
+		if (isAborted(signal)) {
+			return undefined;
+		}
+		let result: Awaited<ReturnType<typeof completeCandidate>>;
+		try {
+			result = await completeCandidate(ctx, request, route, pending, signal);
+		} catch (error) {
+			if (isAborted(signal)) {
+				return undefined;
+			}
+			const next = request.routes[index + 1];
+			if (next === undefined) {
+				throw error;
+			}
+			ctx.ui.notify(
+				`Writer failed on ${route.model.provider}/${route.model.id}; trying ${next.model.provider}/${next.model.id}`,
+				"warning",
+			);
+			continue;
+		}
+		if (result !== undefined && !isAborted(signal)) {
+			request.recordUsage(result.response);
+			request.history.push(pending, result.response);
+			return result.text;
+		}
 		return undefined;
 	}
-	const context = { systemPrompt: request.systemPrompt, messages: outgoing };
-	const options = {
-		cacheRetention: "short" as const,
-		reasoningSummary: null,
-		sessionId: request.sessionId,
-		onPayload: (payload: unknown) => fitClaudeRequest(request.model, payload, sharedImageCache()),
-		...(signal !== undefined ? { signal } : {}),
-		...(request.thinkingLevel !== "off" ? { reasoning: request.thinkingLevel } : {}),
-	};
-	const response = await ctx.modelRegistry.streamSimple(request.model, context, options).result();
-	request.recordUsage(response);
-	if (response.stopReason === "aborted") {
-		return undefined;
-	}
-	if (response.stopReason !== "stop") {
-		ctx.ui.notify(response.errorMessage ?? `Writer stopped (${response.stopReason})`, "error");
-		return undefined;
-	}
-	const text = piAi.contentText(response.content).trim();
-	if (text === "") {
-		ctx.ui.notify("Writer returned no text", "error");
-		return undefined;
-	}
-	request.messages.push(pending, response);
-	return text;
+	return undefined;
 }
-
-/** Loader and failure labels for one writer run. */
-type WriterStatus = { loader: string; failure: string };
 
 export async function runWriter(
 	ctx: ExtensionCommandContext,
@@ -276,30 +329,27 @@ export async function runWriter(
 	userText: string,
 	status: WriterStatus,
 ): Promise<string | undefined> {
-	if (ctx.mode !== "tui") {
+	const complete = async (signal: AbortSignal | undefined): Promise<string | undefined> => {
 		try {
-			return await completeWriter(ctx, request, userText, ctx.signal);
+			return await completeWriter(ctx, request, userText, signal);
 		} catch (error) {
-			ctx.ui.notify(error instanceof Error ? error.message : status.failure, "error");
+			if (!isAborted(signal)) {
+				ctx.ui.notify(error instanceof Error ? error.message : status.failure, "error");
+			}
 			return undefined;
 		}
+	};
+	if (ctx.mode !== "tui") {
+		return await complete(ctx.signal);
 	}
 	return ctx.ui.custom<string | undefined>((tui, theme, _kb, done) => {
 		const view = new BorderedLoader(tui, theme, status.loader);
 		view.onAbort = () => done(cancelled());
 		const settle = async (): Promise<void> => {
-			try {
-				done(await completeWriter(ctx, request, userText, view.signal));
-			} catch (error) {
-				if (view.signal.aborted) {
-					return;
-				}
-				ctx.ui.notify(error instanceof Error ? error.message : status.failure, "error");
-				done(cancelled());
-			}
+			done(await complete(view.signal));
 		};
 		settle().catch(() => {
-			// settle() reports its own failures and resolves done itself.
+			// The command UI can be retired by the time a cancelled request settles.
 		});
 		return view;
 	});

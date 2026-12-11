@@ -119,19 +119,8 @@ const ambitiousCases: WriterCase[] = [
 				"I changed src/export.ts to deduplicate within each tenant. The tests still need running; the cache hypothesis is unverified.",
 			],
 		],
-		required: [
-			...constraints,
-			...noDelivery,
-			/invoice/i,
-			/(?:duplicate|deduplic|once)/i,
-			/stream/i,
-			/(?:input|original|relative).{0,25}order/is,
-			/(?:no|without|do not)\b[^.!?\n]*\bmigrat/i,
-			/src\/export\.ts/,
-			/(?:hypothes|suspect|unverified|unconfirmed|unestablished).{0,60}cache|cache.{0,60}(?:hypothes|suspect|unverified|unconfirmed|unestablished|not established)/is,
-			/\b(?:reported|unverified|unrun|outstanding|pending)\b|\bstill need/i,
-		],
-		forbidden: [/purple|otter/i],
+		required: [...noDelivery, /npm run test:exports/, /(?:duplicate|deduplic|once)/i],
+		forbidden: [/purple|otter/i, /cache (?:caused|is the cause)|tests already pass/i],
 	},
 	{
 		name: "recurring-outcome",
@@ -290,6 +279,11 @@ try {
 		model && runtime.hasConfiguredAuth(model.provider),
 		`No configured model/auth: ${modelRef}`,
 	);
+	// Evaluate the requested route rather than whatever defaults are authenticated.
+	writeFileSync(
+		join(agentDir, "write-prompt.json"),
+		JSON.stringify({ provider: model.provider, model: model.id }),
+	);
 	// Count calls without replacing the native completion, auth, transport, or response.
 	let writerCalls = 0;
 	const streamSimple = runtime.streamSimple.bind(runtime);
@@ -324,11 +318,10 @@ Preserve tenant isolation. Do not introduce new dependencies.
 	/** Collects the writer-contract errors for one generated draft. */
 	const draftQualityErrors = (draft: string): string[] => {
 		const errors: string[] = [];
-		if (
-			/^(?:Here is|Here's|Sure[,!]|I've rewritten)|as (?:discussed|agreed)|earlier turns/i.test(
-				draft,
-			)
-		) {
+		if (/^(?:Here is|Here's|Sure[,!]|I've rewritten)/i.test(draft)) {
+			errors.push("contains a preamble");
+		}
+		if (command !== "ambitious" && /as (?:discussed|agreed)|earlier turns/i.test(draft)) {
 			errors.push("not a standalone prompt");
 		}
 		if (

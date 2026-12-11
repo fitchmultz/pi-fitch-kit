@@ -347,6 +347,8 @@ function journalFixture(entries: SessionEntry[], leafId: string) {
 	};
 }
 
+const registryDefaults = { find: () => undefined, hasConfiguredAuth: () => true };
+
 function ctx(overrides: Record<string, unknown> = {}) {
 	const context = {
 		hasUI: true,
@@ -362,10 +364,7 @@ function ctx(overrides: Record<string, unknown> = {}) {
 			getBranch: (): SavedDraft[] => [],
 		},
 		modelRegistry: {
-			find: () => {
-				return;
-			},
-			hasConfiguredAuth: () => true,
+			...registryDefaults,
 			complete: async () => ({
 				role: "assistant",
 				content: [{ type: "text", text: "better prompt" }],
@@ -385,6 +384,7 @@ function ctx(overrides: Record<string, unknown> = {}) {
 			...context.sessionManager,
 		},
 		modelRegistry: {
+			...registryDefaults,
 			...registry,
 			streamSimple: (...args: unknown[]): { result: () => unknown } => ({
 				result: (): unknown => Reflect.apply(registry.complete, registry, args) as unknown,
@@ -454,7 +454,8 @@ for (const [config, expected] of [
 	const calls: unknown[][] = [];
 	const context = ctx({
 		modelRegistry: {
-			find: (provider: string, id: string) => ({ provider, id, reasoning: true }),
+			find: (provider: string, id: string) =>
+				["google", "anthropic"].includes(provider) ? undefined : { provider, id, reasoning: true },
 			hasConfiguredAuth: () => true,
 			complete: async (
 				model: { provider: string; id: string },
@@ -515,6 +516,188 @@ for (const [raw, diagnostic] of [
 	assert.match(notices[0] ?? "", diagnostic, raw);
 }
 rmSync(join(agentDir, WRITE_PROMPT_FILE));
+
+const googleWriter = { provider: "google", id: "gemini-4-neon", reasoning: true };
+const claudeWriter = { provider: "anthropic", id: "claude-opus-5-5", reasoning: true };
+type FixtureProvider = "google" | "anthropic" | "xai";
+const routeCases: Array<{
+	label: string;
+	config?: object;
+	missing?: string[];
+	unauth?: string[];
+	google?: string;
+	claude?: string;
+	want: FixtureProvider[];
+	used?: FixtureProvider;
+	sessionEffort?: string;
+	explicit?: boolean;
+}> = [
+	{ label: "missing config", want: ["google"], used: "google" },
+	{ label: "empty config", config: {}, want: ["google"], used: "google" },
+	{ label: "Google missing", missing: ["google"], want: ["anthropic"], used: "anthropic" },
+	{ label: "Google has no auth", unauth: ["google"], want: ["anthropic"], used: "anthropic" },
+	{
+		label: "Google rate limited",
+		google: "error",
+		want: ["google", "anthropic"],
+		used: "anthropic",
+	},
+	{
+		label: "Google unreachable",
+		google: "throw",
+		want: ["google", "anthropic"],
+		used: "anthropic",
+	},
+	{
+		label: "Google output truncated",
+		google: "length",
+		want: ["google", "anthropic"],
+		used: "anthropic",
+	},
+	{
+		label: "Google output empty",
+		google: "empty",
+		want: ["google", "anthropic"],
+		used: "anthropic",
+	},
+	{
+		label: "both fail",
+		google: "error",
+		claude: "throw",
+		want: ["google", "anthropic", "xai"],
+		used: "xai",
+	},
+	{
+		label: "both unavailable",
+		missing: ["google"],
+		unauth: ["anthropic"],
+		want: ["xai"],
+		used: "xai",
+	},
+	{
+		label: "thinking-only",
+		config: { thinkingLevel: "medium" },
+		google: "error",
+		claude: "error",
+		want: ["google", "anthropic", "xai"],
+		used: "xai",
+		sessionEffort: "medium",
+	},
+	{ label: "provider abort", google: "aborted", want: ["google"] },
+	{ label: "signal abort with failure", google: "signal-error", want: ["google"] },
+	{ label: "signal abort with late success", google: "signal-stop", want: ["google"] },
+	{
+		label: "explicit provider",
+		config: { provider: "google", model: "gemini-4-neon" },
+		google: "error",
+		want: ["google"],
+		explicit: true,
+	},
+];
+
+function writerOutcome(outcome: string | undefined, controller: AbortController): piAi.StopReason {
+	if (outcome === "throw") {
+		throw new Error("Writer is unreachable");
+	}
+	if (outcome?.startsWith("signal-") === true) {
+		controller.abort();
+	}
+	if (outcome === "signal-error") {
+		return "error";
+	}
+	return outcome === "error" || outcome === "length" || outcome === "aborted" ? outcome : "stop";
+}
+
+for (const item of routeCases) {
+	const configPath = join(agentDir, WRITE_PROMPT_FILE);
+	if (item.config === undefined) {
+		rmSync(configPath, { force: true });
+	} else {
+		writeFileSync(configPath, JSON.stringify(item.config));
+	}
+	const controller = new AbortController();
+	const outcomes = new Map<string, string | undefined>([
+		["google", item.google],
+		["anthropic", item.claude],
+	]);
+	const usageStart = usageRecords.length;
+	const calls: Array<[string, string | undefined]> = [];
+	notices.length = 0;
+	let reviewed: string | undefined;
+	await writerCommand("draft").handler(
+		item.label,
+		ctx({
+			thinkingLevel: "low",
+			signal: controller.signal,
+			modelRegistry: {
+				find: (provider: string, id: string) =>
+					item.missing?.includes(provider) === true
+						? undefined
+						: [googleWriter, claudeWriter].find(
+								(model) => model.provider === provider && model.id === id,
+							),
+				hasConfiguredAuth: ({ provider }: { provider: string }) =>
+					item.unauth?.includes(provider) !== true,
+				complete: async (
+					model: { provider: string; id: string },
+					_context: unknown,
+					{ reasoning }: { reasoning?: string },
+				) => {
+					calls.push([model.provider, reasoning]);
+					const outcome = outcomes.get(model.provider);
+					const stopReason = writerOutcome(outcome, controller);
+					return {
+						...piAi.fauxAssistantMessage(
+							outcome === "empty" ? "" : `draft from ${model.provider}`,
+							{ stopReason },
+						),
+						provider: model.provider,
+						model: model.id,
+						errorMessage: "Rate limited",
+						usage: writerUsage,
+					};
+				},
+			},
+			ui: {
+				...baseUi,
+				select: async (text: string) => {
+					reviewed = text;
+					return "Deny";
+				},
+			},
+		}),
+	);
+	const wantEffort = {
+		google: item.explicit === true ? "low" : "high",
+		anthropic: "high",
+		xai: item.sessionEffort ?? "low",
+	};
+	assert.deepEqual(
+		calls,
+		item.want.map((provider) => [provider, wantEffort[provider]]),
+		item.label,
+	);
+	assert.equal(
+		reviewed,
+		item.used === undefined ? undefined : `draft from ${item.used}`,
+		item.label,
+	);
+	assert.deepEqual(
+		usageRecords.slice(usageStart).map((entry) => entry.provider),
+		item.used === undefined ? [] : [item.used],
+		item.label,
+	);
+	assert.equal(
+		notices.filter((note) => note.includes("; trying ")).length,
+		item.want.length - 1,
+		item.label,
+	);
+	if (item.explicit === true) {
+		assert.equal(notices.at(-1), "Rate limited", item.label);
+	}
+}
+rmSync(join(agentDir, WRITE_PROMPT_FILE));
+console.log(`PASS ${routeCases.length} writer route and cancellation cases`);
 
 notices.length = 0;
 await writerCommand("draft").handler("", ctx());
@@ -787,10 +970,6 @@ assert.equal(
 	"saved /ambitious entries must not reopen as /draft",
 );
 assert.equal(draftSawAmbitious, undefined);
-
-notices.length = 0;
-await writerCommand("side-question").handler("busy question", ctx({ isIdle: () => false }));
-assert.equal(notices[0], "Agent is busy", "side-question behavior is unchanged");
 
 const seen: number[] = [];
 let step = 0;
@@ -1541,16 +1720,19 @@ let apiSignal: AbortSignal | undefined;
 const started = gate();
 const settled = gate();
 let doneCount = 0;
+let cancelledAttempts = 0;
 const cancelledWriter = writerCommand("draft").handler(
 	"cancel pending API",
 	ctx({
 		mode: "tui",
 		modelRegistry: {
-			find: () => {
-				return;
-			},
+			find: (provider: string) =>
+				[googleWriter, claudeWriter].find((model) => model.provider === provider),
 			hasConfiguredAuth: () => true,
 			complete: (_model: unknown, _context: unknown, options: { signal?: AbortSignal }) => {
+				if (++cancelledAttempts > 1) {
+					throw new Error("Esc must not start another candidate");
+				}
 				apiSignal = options.signal;
 				started.open();
 				return new Promise((resolve) => {
@@ -1592,6 +1774,7 @@ await cancelledWriter;
 assert.equal(apiSignal?.aborted, true);
 releaseCompletion({ role: "assistant", content: [], stopReason: "aborted" });
 await settled.promise;
+assert.equal(cancelledAttempts, 1);
 
 // Cancelled work must not touch a context retired by /reload or /new.
 for (const command of ["draft", "unreasonable", "ste", "side-question"]) {

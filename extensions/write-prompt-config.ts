@@ -1,7 +1,7 @@
 import { hash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Api, clampThinkingLevel, type Message, type Model } from "@earendil-works/pi-ai";
+import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import {
 	buildSessionContext,
 	convertToLlm,
@@ -23,6 +23,10 @@ const THINKING_LEVELS: readonly ThinkingLevel[] = [
 	"xhigh",
 	"max",
 ];
+const DEFAULT_WRITERS = [
+	{ provider: "google", id: "gemini-4-neon" },
+	{ provider: "anthropic", id: "claude-opus-5-5" },
+] as const;
 
 type WriterConfig = {
 	provider?: string | undefined;
@@ -117,10 +121,10 @@ function readWriterConfig(): WriterConfig {
 	}
 }
 
-/** The resolved writer model and thinking level for one command run. */
-export type ResolvedWriter = {
+export type WriterCandidate = {
 	model: Model<Api>;
-	thinkingLevel: ThinkingLevel;
+	requestedThinking: ThinkingLevel;
+	announce: boolean;
 };
 
 /** Recognizes the session's registry model; the command context types it as Model<any>. */
@@ -141,14 +145,7 @@ function overrideTarget(
 	return { provider, id };
 }
 
-/** Picks the configured override model or the session model. */
-function selectModel(config: WriterConfig, ctx: ExtensionCommandContext): ResolvedWriter["model"] {
-	if (config.provider === undefined && config.model === undefined) {
-		if (!isRegistryModel(ctx.model)) {
-			throw new Error("No model selected");
-		}
-		return ctx.model;
-	}
+function overrideModel(config: WriterConfig, ctx: ExtensionCommandContext): Model<Api> {
 	const { provider, id } = overrideTarget(config, ctx);
 	const model = ctx.modelRegistry.find(provider, id);
 	if (model === undefined) {
@@ -160,27 +157,39 @@ function selectModel(config: WriterConfig, ctx: ExtensionCommandContext): Resolv
 	return model;
 }
 
-/** Resolves the configured or session writer model, notifying the user on problems. */
-export function resolveWriter(
+function defaultCandidates(
+	ctx: ExtensionCommandContext,
+	requestedThinking: ThinkingLevel,
+	announceSession: boolean,
+): WriterCandidate[] {
+	const candidates: WriterCandidate[] = [];
+	for (const { provider, id } of DEFAULT_WRITERS) {
+		const model = ctx.modelRegistry.find(provider, id);
+		if (model !== undefined && ctx.modelRegistry.hasConfiguredAuth(model)) {
+			candidates.push({ model, requestedThinking: "high", announce: false });
+		}
+	}
+	if (isRegistryModel(ctx.model)) {
+		candidates.push({ model: ctx.model, requestedThinking, announce: announceSession });
+	}
+	if (candidates.length === 0) {
+		throw new Error("No model selected");
+	}
+	return candidates;
+}
+
+/** Explicit overrides have no fallback; otherwise try authenticated defaults, then the session model. */
+export function resolveWriterCandidates(
 	ctx: ExtensionCommandContext,
 	sessionThinking: ThinkingLevel,
-): ResolvedWriter | undefined {
+): WriterCandidate[] | undefined {
 	try {
 		const config = readWriterConfig();
-		const model = selectModel(config, ctx);
-		const requested = config.thinkingLevel ?? sessionThinking;
-		const thinkingLevel = clampThinkingLevel(model, requested);
-		if (thinkingLevel !== requested) {
-			ctx.ui.notify(
-				`${model.provider}/${model.id} does not support ${requested} thinking; using ${thinkingLevel}`,
-				"warning",
-			);
+		const requestedThinking = config.thinkingLevel ?? sessionThinking;
+		if (config.provider !== undefined || config.model !== undefined) {
+			return [{ model: overrideModel(config, ctx), requestedThinking, announce: true }];
 		}
-		const override = config.provider !== undefined || config.model !== undefined;
-		if (override || config.thinkingLevel !== undefined) {
-			ctx.ui.notify(`Using ${model.provider}/${model.id} (${thinkingLevel} thinking)`, "info");
-		}
-		return { model, thinkingLevel };
+		return defaultCandidates(ctx, requestedThinking, config.thinkingLevel !== undefined);
 	} catch (error) {
 		ctx.ui.notify(
 			`${WRITE_PROMPT_FILE}: ${error instanceof Error ? error.message : String(error)}`,

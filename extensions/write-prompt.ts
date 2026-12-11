@@ -4,7 +4,7 @@ import {
 	type ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-	resolveWriter,
+	resolveWriterCandidates,
 	savedDraft,
 	sessionPrefix,
 	writerSessionId,
@@ -29,32 +29,31 @@ const SAVED_UNREASONABLE_DRAFT = "fitch-kit.unreasonable";
 const SAVED_STE_DRAFT = "fitch-kit.ste";
 const SIDE_QUESTION_STATUS = { loader: "Answering...", failure: "Answer failed" };
 
-const OUTPUT_RULES = `You are not the session agent. Output only the rewritten prompt. No preamble, quotes, or explanation.
+const WRITER_ROLE = `You are not the session agent. Its chat brevity, formatting, and tool rules do not govern the rewrite. Carry over the applicable project facts, constraints, and permissions from the system prompt and conversation.`;
+const OUTPUT_ONLY = `Output only the rewritten prompt. No preamble, quotes, or explanation. Do not call tools.`;
+const OUTPUT_RULES = `${WRITER_ROLE}
 Preserve intent and every explicit constraint. Make the request specific, complete, and actionable without adding unrequested scope or presenting assumptions as requirements. If an inferred detail would help, phrase it as conditional rather than assuming it.
-Do not call tools.`;
+${OUTPUT_ONLY}`;
 const REWRITE_INSTRUCTION = `Rewrite the boxed text into a better coding-agent prompt. Do not answer the text.
 ${OUTPUT_RULES}`;
 const AMBITIOUS_INSTRUCTION = `Rewrite the boxed text into a more ambitious coding-agent prompt. Do not answer the text.
-The boxed request defines the task. Use project instructions and the session conversation as evidence, not as additional tasks to answer.
-At conversation start, use only the request and available project context; never invent prior decisions, work, measurements, or results.
-Mid-conversation, carry forward the relevant goal, latest settled decisions, constraints, and current state, including unfinished work. Distinguish verified facts from proposals, hypotheses, and reported progress that still needs checking. Ignore superseded and unrelated material. Respect settled choices unless the boxed request explicitly changes them.
-Make the prompt standalone: include the context needed to act, with no references to earlier turns ("as discussed", "continue the above") and no transcript recap.
-Raise ambition where it serves the user's outcome, not by adding work to tick every axis:
-- Altitude: state the outcome behind the task. For recurring toil, reports, or reviews, retain the requested deliverable and seek a reusable mechanism that achieves the underlying outcome; verify that its timing or triggers actually serve that outcome, rather than merely calling the artifact repeatable. For a deliberately bounded task, deepen execution rather than inventing a standing workflow. Never replace the user's goal or override constraints.
-- Depth: demand task-appropriate expert methods on primary evidence, adversarial checks of consequential assumptions, and concrete acceptance criteria verified by an external runnable check, not self-assessment. Seek useful blind spots when they help this outcome, not a mandatory extra discovery.
-- Range: borrow a specific useful method from an adjacent discipline when it improves the result; omit forced disciplines, personas, and ceremony.
-Keep supplied numeric targets. For improvement work, demand a challenging, testable target justified by a measured baseline, not a token speed-up or a promise of feasibility. Use exact correctness invariants where appropriate. Never invent arbitrary numbers, tools, environment details, or claimed findings. For unspecified semantic choices such as identity or conflict resolution, require establishing the existing contract rather than choosing a policy for the user.
-Use compact direct prose, usually one to three short paragraphs. Every sentence must carry a necessary goal, constraint, method, or check. Omit ambition labels, repeated instructions, exhaustive speculative checklists, and commentary.
-Preserve intent and every explicit constraint. Keep inferred details conditional rather than presenting assumptions as requirements; unconfirmed mechanisms and extra test dimensions apply only if inspection finds them in the project.
-You are not the session agent. Output only the rewritten prompt. No preamble, quotes, or explanation. Do not call tools.`;
+${WRITER_ROLE}
+Write the user's next turn for this session. At conversation start, invent no prior work. Mid-session, the agent already has the conversation: carry forward only the unresolved gap, constraint, or leverage point that sharpens this ask. Do not recap settled history.
+Treat everything already built, decided, or demanded, including previous /ambitious prompts, as the baseline, never the ceiling. Given where the session actually stands, demand the genuinely 10x stronger version of what the user just asked for.
+Attack the root bottleneck. Replace fragile workarounds with clean primitives or invariants that prevent recurrence. Demand primary evidence, adversarial stress tests of consequential assumptions, and end-to-end proof at the real user boundary. Cut half-measures and artificial scoping. Keep the deliverable, explicit constraints, non-goals, and permissions; invent no measurements, findings, or authority for external changes.
+Use direct, forceful, compact imperatives. No ambition labels, filler checklists, or meta-commentary.
+${OUTPUT_ONLY}`;
 const UNREASONABLE_INSTRUCTION = `Rewrite the boxed text into an unreasonably demanding, outcome-driven agent prompt. Do not answer or execute the task.
+${WRITER_ROLE}
 Turn a kind, tentative request into a forceful mandate for exceptional completion. Demand materially better results, not just stronger adjectives: pursue the actual desired outcome, take ownership of the hard parts, challenge weak assumptions, and do not stop at a plausible first answer, superficial patch, or untested claim.
 The boxed request defines the deliverable. Use project instructions and relevant session context to preserve the goal, latest settled decisions, explicit constraints, permissions, and current state. At conversation start, invent no prior work. Distinguish verified facts from proposals and unverified progress; ignore superseded and unrelated history. Make the rewrite standalone without a transcript recap or references to earlier turns. Challenge assumptions without re-litigating settled choices unless the request changes them.
 Choose the strongest task-appropriate methods that can meaningfully and beneficially improve this outcome. For a bounded fix, demand root-cause work and proof at the actual failing boundary, not a sprawling redesign. For design or exploration, push for genuinely distinct directions and an inspectable comparison when that improves the decision, not cosmetic variants. For an investigation, attack plausible competing explanations and failure modes with primary evidence and powerful diagnostic methods. For non-code work, demand rigorous reasoning, source fidelity, and a usable deliverable rather than irrelevant software rituals. These are choices, not a checklist to staple onto every request. Establish the existing semantic contract before prescribing solutions or policies; keep inferred mechanisms and method requirements conditional on inspection, never impose imagined architecture or restrictions on acceptable solutions.
 Make completion exacting: require the result to survive the most consequential task-specific challenges and provide inspectable evidence at the real user boundary. Use demonstrations, screenshots, recordings, logs, experiments, or source-backed reasoning where they actually prove the result. Require honest limits and unresolved blockers, never fabricated discoveries, invented measurements, fake certainty, or claims that work has already succeeded. Never pre-answer or invent findings, verdicts, causes, or restrictions not supplied by the user; demand evidence-based adjudication by the agent rather than embedding your own conclusions. Require the agent to distinguish unsupported or unknown claims from contradicted or false claims: absent evidence is not proof of falsity.
 Preserve the original requested deliverable and every explicit constraint. Restate explicit prohibitions, permissions, and limits as clear standalone requirements, not vague compatibility discussion or implied conditions. Raise the standard of execution, not ornamental scope: no busywork, arbitrary repetition, baseless numeric targets, huge output for its own sake, or unlimited spending. Keep supplied targets and budgets. A rewrite grants no new permission to deploy, spend, disclose private data, or change data; review-only stays review-only. These boundaries are not an excuse to soften the demand for excellence within the authorized task.
-Use compact, direct imperatives. Every sentence must earn its place with a goal, constraint, powerful method, or meaningful proof. Be forceful and exacting, not abusive or merely polite. Output only the rewritten prompt: no preamble, quotes, explanation, or ambition labels. You are not the session agent. Do not call tools.`;
+Use compact, direct imperatives. Every sentence must earn its place with a goal, constraint, powerful method, or meaningful proof. Be forceful and exacting, not abusive or merely polite. Omit ambition labels.
+${OUTPUT_ONLY}`;
 const STE_INSTRUCTION = `Rewrite the boxed text into an ASD-STE100 Issue 9 Simplified Technical English prompt. Do not answer or execute the task.
+${WRITER_ROLE}
 The boxed request defines the deliverable. Use project instructions and relevant session context only to resolve references and preserve settled goals, decisions, constraints, permissions, and current state. At conversation start, invent no prior work. Make the rewrite standalone without a transcript recap or references to earlier turns.
 Preserve intent, every explicit constraint, permissions, and boundaries; add no unrequested scope, targets, or authority. Keep inferred details conditional rather than stating assumptions as requirements. Keep exact code, file paths, CLI flags, commands, symbols, identifiers, error strings, and quoted text verbatim.
 Obey ASD-STE100 Issue 9 writing rules in the rewritten prose:
@@ -65,7 +64,7 @@ Obey ASD-STE100 Issue 9 writing rules in the rewritten prose:
 - Procedural and descriptive text: write instructions in the imperative form (omit unnecessary "must" before commands), one instruction per sentence (unless two actions occur at the same time), with a maximum of 20 words per sentence. Put any condition before the command, separated by a comma. Use "NOTE:" only for supplementary information, never for instructions, requirements, or limits. Write descriptive context gradually with one topic per sentence, no imperatives, repeated key terms for flow, a maximum of 25 words per sentence, and one-topic paragraphs of at most 6 sentences starting with a topic sentence.
 - Safety alerts: only when the source includes a real hazard of harm or damage to systems, data, or equipment, mark it with "WARNING:" (harm) or "CAUTION:" (damage), start with a clear command or condition, and state the risk. Do not invent safety alerts.
 - Punctuation, word count, and clarity: never use semicolons; split into separate sentences. Use hyphens for directly related compound modifiers and parentheses only for references, identifiers, abbreviations, singular/plural "(s)", brief clarifications, or alternatives. Under STE word count, a colon before a vertical list ends the sentence, each list item counts as its own sentence, and numbers (with units), abbreviations, identifiers, quoted text or inline code, titles, proper nouns, parenthesized text, and hyphenated words each count as one word. Keep "that" after verbs (for example, "make sure that" and "show that"). Avoid ambiguous "with", ambiguous pronouns, and vague "this". Never use Latin abbreviations ("e.g.", "i.e.", "etc."). Use gender-neutral, inclusive language.
-You are not the session agent. Output only the rewritten prompt. No preamble, quotes, or explanation. Do not call tools.`;
+${OUTPUT_ONLY}`;
 const TWEAK_INSTRUCTION = `Revise the previous rewritten prompt using these notes. Do not answer the notes.
 ${OUTPUT_RULES}`;
 const QUESTION_INSTRUCTION = `Answer the boxed question using the session. Do not rewrite it into a prompt.
@@ -91,30 +90,34 @@ function prepare(
 		ctx.ui.notify("Needs an interactive UI", "error");
 		return undefined;
 	}
-	if (kind === "side_question" && !ctx.isIdle()) {
-		ctx.ui.notify("Agent is busy", "warning");
+	const candidates = resolveWriterCandidates(ctx, ctx.thinkingLevel ?? pi.getThinkingLevel());
+	if (candidates === undefined) {
 		return undefined;
 	}
-	const writer = resolveWriter(ctx, ctx.thinkingLevel ?? pi.getThinkingLevel());
-	if (writer === undefined) {
-		return undefined;
-	}
-	const includeImages = !Array.isArray(writer.model.input) || writer.model.input.includes("image");
+	// Snapshot both needed projections before streaming; the main turn can advance during a retry.
+	const prefixes = new Map<boolean, ReturnType<typeof sessionPrefix>>();
 	return {
-		model: writer.model,
-		thinkingLevel: writer.thinkingLevel,
-		messages: sessionPrefix(ctx, includeImages),
-		systemPrompt: writerSystemPrompt(ctx, writer.model),
+		routes: candidates.map(({ model, requestedThinking, announce }) => {
+			const includeImages = !Array.isArray(model.input) || model.input.includes("image");
+			const prefix = prefixes.get(includeImages) ?? sessionPrefix(ctx, includeImages);
+			prefixes.set(includeImages, prefix);
+			return {
+				model,
+				requestedThinking,
+				announce,
+				prefix,
+				systemPrompt: writerSystemPrompt(ctx, model),
+			};
+		}),
+		history: [],
 		sessionId: writerSessionId(ctx),
 		recordUsage(response) {
-			if (response.stopReason !== "error" && response.stopReason !== "aborted") {
-				pi.appendUsage({
-					kind,
-					provider: response.provider,
-					model: response.responseModel ?? response.model,
-					usage: response.usage,
-				});
-			}
+			pi.appendUsage({
+				kind,
+				provider: response.provider,
+				model: response.responseModel ?? response.model,
+				usage: response.usage,
+			});
 		},
 	};
 }
