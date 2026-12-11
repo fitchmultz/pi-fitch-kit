@@ -1,18 +1,16 @@
 {
   "defaultProvider": "openai-codex",
   "defaultModel": "gpt-6.3-astra",
-  "defaultThinkingLevel": "xhigh",
+  "defaultThinkingLevel": "high",
   "enabledModels": [
-    "anthropic/claude-fable-5-2",
-    "cloudflare-ai-gateway/claude-opus-5-5",
     "openai-codex/gpt-6.3-astra",
     "openai-codex/gpt-6.2-sol",
-    "openai-codex/gpt-6.1-terra",
-    "openai-codex/gpt-6-luna",
+    "openai/gpt-6.3-astra",
+    "openai/gpt-6.2-sol",
     "cloudflare-ai-gateway/gpt-6.3-astra",
-    "cloudflare-ai-gateway/gpt-6.1-sol",
-    "cloudflare-ai-gateway/gpt-6.1-terra",
-    "cloudflare-ai-gateway/gpt-6-luna"
+    "cloudflare-ai-gateway/gpt-6.2-sol",
+    "google/gemini-4-carbon",
+    "google/gemini-4-neon"
   ],
   "defaultTools": ["+codemode", "+tool_search", "+grep", "+find", "+ls"],
   "extensions": ["-builtin:mcp"],
