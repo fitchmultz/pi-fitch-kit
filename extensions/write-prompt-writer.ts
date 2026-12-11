@@ -366,9 +366,8 @@ export async function runWriter(
 		try {
 			return await completeWriter(ctx, request, userText, signal);
 		} catch (error) {
-			if (!isAborted(signal)) {
-				ctx.ui.notify(error instanceof Error ? error.message : status.failure, "error");
-			}
+			// completeWriter already suppresses cancelled provider errors. A usage write can still fail.
+			ctx.ui.notify(error instanceof Error ? error.message : status.failure, "error");
 			return undefined;
 		}
 	};

@@ -24,7 +24,7 @@ The footer caches journal-derived name and cache-hit facts incrementally outside
 
 ### Setup model check
 
-[`setup-models`](../extensions/setup-models.ts) provides `fitch_setup_models` for `/fitch-setup` to check requested model routes in the running session's registry and whether the host ships built-in working-directory support. It reads the current snapshot without opening credential files, making network calls, or starting another Pi process; a trusted project's models may be present, so the model results describe this session rather than proving user-global availability.
+[`setup-models`](../extensions/setup-models.ts) provides `fitch_setup_models` for `/fitch-setup` to check requested routes in the running session and whether Pi ships built-in working-directory support. `available` describes this session. `sessionOnly` flags routes using a runtime authentication override such as `--api-key`. The check uses Pi's registry and provider status without reading credentials, making network calls, or starting another Pi process.
 
 ### Calculator
 
@@ -327,7 +327,7 @@ The existing `{ "model": "provider/model-id" }` form remains supported when `pro
 Setup does these things:
 
 - Checks that the running Node.js and Pi versions satisfy the manifest's supported version ranges and each selected package's requirements. It stops before any write if a host version is outside those ranges, including an excluded major or vulnerable patch. It does not upgrade Node.js or Pi.
-- Checks routes with `fitch_setup_models`. Start `pi --no-approve` without extra extensions to verify user-wide availability. If a trusted project or a one-off extension could supply models, setup leaves the startup pair, `enabledModels`, and context windows alone and continues with other choices.
+- Checks routes with `fitch_setup_models`. Start `pi --no-approve` without extra extensions or authentication overrides to verify user-wide availability. Setup excludes session-only routes from the startup pair, `enabledModels`, and context windows. If a trusted project or a one-off extension could supply models, setup skips those settings and continues with other choices.
 - Installs each selected package with `pi install <source> --no-approve`, exactly as the manifest lists it.
 - Keeps a package that is already installed from the other channel. Pi treats npm and Git sources as different packages, and two copies would register the same tools twice.
 - Offers to remove an installed package that the manifest lists as retired, because its replacement registers the same tool or command.

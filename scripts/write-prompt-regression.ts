@@ -717,7 +717,7 @@ for (const scenario of ["zero-error", "accounting-error", "accounting-success"] 
 	const start = usageRecords.length;
 	const calls: string[] = [];
 	notices.length = 0;
-	usageFailure = failAccounting ? new Error("Accounting failed") : undefined;
+	usageFailure = failAccounting ? new Error("Journal full") : undefined;
 	await writerCommand("draft").handler(
 		"accounting",
 		ctx({
@@ -750,7 +750,7 @@ for (const scenario of ["zero-error", "accounting-error", "accounting-success"] 
 		failAccounting ? [] : ["anthropic"],
 	);
 	if (failAccounting) {
-		assert.equal(notices.at(-1), "Accounting failed");
+		assert.equal(notices.at(-1), "Could not record writer usage: Journal full");
 	}
 }
 
@@ -1767,82 +1767,97 @@ const bindings = new KeybindingsManager(TUI_KEYBINDINGS, {
 });
 // Interactive Pi shares the injected manager with SelectList and the hint helpers.
 setKeybindings(bindings);
-let releaseCompletion: (value: unknown) => void = () => {
-	throw new Error("completion release before the provider call started");
-};
 let view: WidgetHandle | undefined;
 /** The latest widget a custom callback created, if any, read across a call boundary. */
 const latestView = (): WidgetHandle | undefined => view;
-let apiSignal: AbortSignal | undefined;
-const started = gate();
-const cancelledUsageStart = usageRecords.length;
-let doneCount = 0;
-let cancelledAttempts = 0;
-notices.length = 0;
-const cancelledWriter = writerCommand("draft").handler(
-	"cancel pending API",
-	ctx({
-		mode: "tui",
-		modelRegistry: {
-			find: (provider: string) =>
-				[googleWriter, claudeWriter].find((model) => model.provider === provider),
-			hasConfiguredAuth: () => true,
-			complete: (_model: unknown, _context: unknown, options: { signal?: AbortSignal }) => {
-				if (++cancelledAttempts > 1) {
-					throw new Error("Esc must not start another candidate");
-				}
-				apiSignal = options.signal;
-				started.open();
-				return new Promise((resolve) => {
-					releaseCompletion = resolve;
-				});
+for (const failure of [undefined, new Error("Journal full")]) {
+	let releaseCompletion: (value: unknown) => void = () => {
+		throw new Error("completion release before the provider call started");
+	};
+	let apiSignal: AbortSignal | undefined;
+	const started = gate();
+	const cancelledUsageStart = usageRecords.length;
+	let doneCount = 0;
+	let cancelledAttempts = 0;
+	notices.length = 0;
+	const cancelledWriter = writerCommand("draft").handler(
+		"cancel pending API",
+		ctx({
+			mode: "tui",
+			modelRegistry: {
+				find: (provider: string) =>
+					[googleWriter, claudeWriter].find((model) => model.provider === provider),
+				hasConfiguredAuth: () => true,
+				complete: (_model: unknown, _context: unknown, options: { signal?: AbortSignal }) => {
+					if (++cancelledAttempts > 1) {
+						throw new Error("Esc must not start another candidate");
+					}
+					apiSignal = options.signal;
+					started.open();
+					return new Promise((resolve) => {
+						releaseCompletion = resolve;
+					});
+				},
 			},
-		},
-		ui: {
-			...baseUi,
-			custom: (factory: WidgetFactory) =>
-				new Promise((resolve) => {
-					const widget = factory(
-						{
-							requestRender() {
-								return;
+			ui: {
+				...baseUi,
+				custom: (factory: WidgetFactory) =>
+					new Promise((resolve) => {
+						const widget = factory(
+							{
+								requestRender() {
+									return;
+								},
 							},
-						},
-						{ fg: (_color: string, value: string) => value },
-						bindings,
-						(value: unknown) => {
-							widget.dispose();
-							resolve(value);
-							doneCount++;
-						},
-					);
-					view = widget;
-				}),
-		},
-	}),
-);
-await started.promise;
-if (view === undefined) {
-	assert.fail("expected the loader widget to be created");
+							{ fg: (_color: string, value: string) => value },
+							bindings,
+							(value: unknown) => {
+								widget.dispose();
+								resolve(value);
+								doneCount++;
+							},
+						);
+						view = widget;
+					}),
+			},
+		}),
+	);
+	await started.promise;
+	const currentView = latestView();
+	if (currentView === undefined) {
+		assert.fail("expected the loader widget to be created");
+	}
+	currentView.handleInput("q");
+	currentView.handleInput("q");
+	assert.deepEqual(
+		notices,
+		["Cancelling…"],
+		"acknowledge cancellation only once before settlement",
+	);
+	assert.equal(doneCount, 0, "the writer still owns the session while cancellation settles");
+	assert.equal(apiSignal?.aborted, true);
+	usageFailure = failure;
+	releaseCompletion({
+		...piAi.fauxAssistantMessage("", { stopReason: "aborted" }),
+		provider: "google",
+		model: googleWriter.id,
+		usage: writerUsage,
+	});
+	await cancelledWriter;
+	usageFailure = undefined;
+	assert.deepEqual(
+		notices,
+		failure === undefined
+			? ["Cancelling…"]
+			: ["Cancelling…", "Could not record writer usage: Journal full"],
+	);
+	assert.equal(doneCount, 1);
+	assert.equal(cancelledAttempts, 1);
+	assert.deepEqual(
+		usageRecords.slice(cancelledUsageStart).map((entry) => entry.provider),
+		failure === undefined ? ["google"] : [],
+	);
 }
-view.handleInput("q");
-view.handleInput("q");
-assert.deepEqual(notices, ["Cancelling…"], "acknowledge cancellation only once before settlement");
-assert.equal(doneCount, 0, "the writer still owns the session while cancellation settles");
-assert.equal(apiSignal?.aborted, true);
-releaseCompletion({
-	...piAi.fauxAssistantMessage("", { stopReason: "aborted" }),
-	provider: "google",
-	model: googleWriter.id,
-	usage: writerUsage,
-});
-await cancelledWriter;
-assert.equal(doneCount, 1);
-assert.equal(cancelledAttempts, 1);
-assert.deepEqual(
-	usageRecords.slice(cancelledUsageStart).map((entry) => entry.provider),
-	["google"],
-);
 
 // Cancelled work must not touch a context retired by /reload or /new.
 for (const command of ["draft", "unreasonable", "ste", "side-question"]) {

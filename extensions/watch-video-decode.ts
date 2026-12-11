@@ -138,23 +138,24 @@ async function decode(
 export async function checkClientVideoDecoders(
 	signal: AbortSignal | undefined,
 ): Promise<MissingVideoDecoderError | undefined> {
-	const checks = await Promise.allSettled([
-		decode("ffmpeg", ["-version"], MiB, signal),
-		decode("ffprobe", ["-version"], MiB, signal),
-	]);
+	const programs = ["ffmpeg", "ffprobe"] as const;
+	const checks = await Promise.all(
+		programs.map(async (program) => {
+			try {
+				await decode(program, ["-version"], MiB, signal);
+				return;
+			} catch (error) {
+				return error instanceof MissingVideoDecoderError ? error : program;
+			}
+		}),
+	);
 	signal?.throwIfAborted();
 	// A missing executable must not hide a failure in the other decoder.
-	let missing: MissingVideoDecoderError | undefined;
-	for (const check of checks) {
-		if (check.status === "fulfilled") {
-			continue;
-		}
-		if (!(check.reason instanceof MissingVideoDecoderError)) {
-			throw check.reason instanceof Error ? check.reason : decodeError(check.reason);
-		}
-		missing = check.reason;
+	const broken = checks.find((check) => typeof check === "string");
+	if (broken !== undefined) {
+		throw new Error(`Could not run ${broken} -version. Check its installation.`);
 	}
-	return missing;
+	return checks.find((check) => check instanceof MissingVideoDecoderError);
 }
 
 async function identifyVideo(path: string): Promise<{ path: string; videoId: string }> {
