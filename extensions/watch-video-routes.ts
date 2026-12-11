@@ -1,5 +1,6 @@
 import { constants as bufferConstants } from "node:buffer";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
 
 export type VideoFormat = "mp4" | "mov" | "webm" | "mpeg" | "avi" | "mkv" | "wmv" | "3gp" | "flv";
 
@@ -9,6 +10,12 @@ export type VideoRoute = {
 	formats: readonly VideoFormat[];
 	supportsFilesApi?: boolean;
 	isVertex?: boolean;
+};
+
+export type ClientVideoRoute = {
+	wire: "openai-responses-video-read";
+	maxRequestBytes: number;
+	formats: readonly VideoFormat[];
 };
 
 export type VideoFile = {
@@ -21,6 +28,10 @@ type VideoModel = Pick<Model<Api>, "baseUrl" | "id" | "inputLimits"> & {
 	api: string;
 	provider?: string;
 };
+
+// ExtensionContext provides Pi's registry model with an untyped API parameter.
+export const hasModelApi = (model: ExtensionContext["model"]): model is Model<Api> =>
+	typeof model?.api === "string";
 
 const geminiModels = new Set([
 	"gemini-2.5-flash",
@@ -71,6 +82,7 @@ const converseFormats: readonly VideoFormat[] = [
 const minimaxFormats: readonly VideoFormat[] = ["mp4", "mov", "avi", "mkv"];
 const alibabaFormats: readonly VideoFormat[] = ["mp4", "mov", "avi", "mkv", "flv", "wmv"];
 const MB = 1_000_000;
+const MiB = 1024 * 1024;
 // Use the GenerateContent inline part limit as a conservative budget for the encoded request.
 // https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/video-understanding#api-endpoint-and-context-window-limits
 const vertexInlineBudget = 256 * MB;
@@ -90,6 +102,77 @@ export function resolveVideoRoute(model: VideoModel | undefined): VideoRoute | u
 	}
 	const modelLimit = model.inputLimits?.maxRequestBytes ?? route.maxRequestBytes;
 	return { ...route, maxRequestBytes: Math.min(modelLimit, route.maxRequestBytes) };
+}
+
+export const isClientVideoModel = (model: VideoModel): boolean =>
+	model.api === "openai-responses" &&
+	/^(?:openai\/)?gpt-6\.3-astra$/u.test(model.id) &&
+	model.provider !== "openai-codex" &&
+	model.provider !== "chatgpt-rotate" &&
+	model.provider !== "azure" &&
+	model.provider !== "azure-openai-responses" &&
+	model.provider !== "azure-openai";
+
+type ClientVideoAuth = Awaited<ReturnType<ModelRegistry["getApiKeyAndHeaders"]>>;
+
+const openAIKey = (value: string | undefined): boolean => /^sk-\S+$/u.test(value ?? "");
+const gatewayKey = (value: string | undefined): boolean => /^(?!eyJ)\S+$/u.test(value ?? "");
+
+const clientEndpoint = (url: URL | null): "direct" | "gateway" | undefined => {
+	if (url === null || url.username + url.password + url.search + url.hash !== "") {
+		return undefined;
+	}
+	if (url.origin === "https://api.openai.com" && /^\/v1\/?$/u.test(url.pathname)) {
+		return "direct";
+	}
+	if (
+		url.origin === "https://gateway.ai.cloudflare.com" &&
+		/^\/v1\/[^/]+\/[^/]+\/openai\/?$/u.test(url.pathname)
+	) {
+		return "gateway";
+	}
+	return undefined;
+};
+
+function hasClientApiKey(
+	auth: Extract<ClientVideoAuth, { ok: true }>,
+	endpoint: "direct" | "gateway",
+): boolean {
+	const headers = Object.entries(auth.headers ?? {});
+	const credential = (name: string) =>
+		headers.find(([key]) => key.toLowerCase() === name)?.[1]?.replace(/^Bearer\s+/iu, "");
+	const authorization = credential("authorization");
+	if (endpoint === "direct") {
+		return openAIKey(authorization ?? auth.apiKey);
+	}
+	return (
+		(authorization === undefined || openAIKey(authorization)) &&
+		(gatewayKey(credential("cf-aig-authorization") ?? auth.apiKey) || openAIKey(authorization))
+	);
+}
+
+/** Fail closed on OAuth and use the effective endpoint, which auth can override. */
+export function resolveClientVideoRoute(
+	model: VideoModel,
+	auth: ClientVideoAuth,
+	usingOAuth: boolean,
+): ClientVideoRoute | undefined {
+	if (!isClientVideoModel(model) || !auth.ok || usingOAuth) {
+		return undefined;
+	}
+	const endpoint = clientEndpoint(URL.parse(auth.baseUrl ?? model.baseUrl));
+	if (endpoint === undefined || !hasClientApiKey(auth, endpoint)) {
+		return undefined;
+	}
+	return {
+		wire: "openai-responses-video-read",
+		// Keep the direct request below 512 MiB, including the JSON envelope.
+		maxRequestBytes: Math.min(
+			endpoint === "direct" ? 511 * MiB : 32 * MiB,
+			model.inputLimits?.maxRequestBytes ?? Infinity,
+		),
+		formats: [...new Set([...geminiFormats, ...converseFormats])],
+	};
 }
 
 function nativeRoute(model: VideoModel, url: URL): VideoRoute | undefined {

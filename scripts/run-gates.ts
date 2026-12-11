@@ -16,6 +16,7 @@ const testFiles = [
 	"scripts/stash-copy-calc-regression.ts",
 	"scripts/folded-extensions-regression.ts",
 	"scripts/watch-video-regression.ts",
+	"scripts/watch-video-client.ts",
 	"scripts/watch-video-boundary.ts",
 	"scripts/write-prompt-regression.ts",
 	"scripts/write-prompt-boundary.ts",

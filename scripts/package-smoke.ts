@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import * as piAi from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, validateToolArguments } from "@earendil-works/pi-ai";
 import {
 	DefaultResourceLoader,
@@ -395,16 +396,18 @@ try {
 		[...tools.values()].map(({ definition }) => definition),
 	);
 	const toolNames = kitTools.map(({ name }) => name).sort();
-	if (
-		JSON.stringify(toolNames) !==
-		JSON.stringify([
-			"ask_question",
-			"calculator",
-			"fitch_setup_models",
-			"name_session",
-			"watch_video",
-		])
-	) {
+	const supportsClientVideo = Array.isArray(
+		Reflect.get(piAi, "OPENAI_RESPONSES_CLIENT_VIDEO_TOOL_NAMES"),
+	);
+	const expectedToolNames = [
+		"ask_question",
+		"calculator",
+		"fitch_setup_models",
+		"name_session",
+		...(supportsClientVideo ? ["video_metadata_call", "video_read_call"] : []),
+		"watch_video",
+	].sort();
+	if (JSON.stringify(toolNames) !== JSON.stringify(expectedToolNames)) {
 		throw new Error(`Unexpected kit tools: ${JSON.stringify(toolNames)}`);
 	}
 	if (kitTools.find(({ name }) => name === "watch_video")?.exposure !== "direct") {

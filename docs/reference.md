@@ -82,6 +82,8 @@ Run `/fitch-setup` to remove archived standalone copies before using the bundled
 
 When `model` is omitted and the active model and endpoint pair natively supports inline video (and the call is not from a nested Codemode script), `watch_video` validates route capability for any requested options, attaches small clips inline or uploads clips exceeding the inline cap via the [Gemini Files API](https://aistudio.google.com/docs/files) (up to 2 GB on direct `generativelanguage.googleapis.com` routes), records only a lightweight file reference and option metadata in the session journal, and splices the video into the main conversation's provider requests (filtering Google Interactions delta payloads to clips present in the delta and enforcing full-request inline byte caps at send time). If conversation growth pushes an inline clip past the route's inline byte cap in a full-replay payload, or if the session switches to a model/route that cannot carry that clip or its options (or the source file is removed after cache eviction), the request replaces or annotates the tool result with an explicit omission notice so the model never answers blind.
 
+On Fitch Pi with client video support, GPT-6.3 Astra reads local videos in-session through the OpenAI Responses API with an API key, either directly or through Cloudflare AI Gateway's `/openai` route. Install `ffmpeg` and `ffprobe` on `PATH`. Astra fetches metadata, frames, and audio as needed; Gemini's static controls and per-frame resolution option do not apply. Media stays out of the session journal; older slices can be read again while the source file is still available. ChatGPT sign-in (including rotation), Codex, Azure, and Pi hosts without the client-video protocol use delegated analysis.
+
 When the active model does not natively support video, when called from a nested Codemode script, or when `model` is passed explicitly, `watch_video` delegates across configured video-capable routes (`google/gemini-4-hydrogen` preferred with `"medium"` reasoning by default, honoring `/google-tier` on eligible direct Google calls outside headless delegated children, and advancing past routes that reject the file's format, options, or inline size cap — including falling back from Cloudflare AI Gateway's 32 MiB cap to direct Google + Files API). Direct Google Files API uploads are cached per session by `(path, size, mtime, auth)` with in-flight deduplication so parallel or multi-pass zoom-in calls share one active URI without re-uploading, automatically recover once if a cached URI expires, re-upload cleanly across auth switches or session forks/resumes, and issue best-effort `DELETE` cleanup on poll failure/abort and session shutdown.
 
 Verified native-video model and endpoint pairs:
@@ -143,7 +145,7 @@ The footer shows the paused tier, and the status command explains why. A success
 
 The example settings start on `openai-codex`; none of their Codex or gateway routes can request Ultrafast. To try it without changing the defaults, authenticate `openai` with `OPENAI_API_KEY` or `/login openai` using an eligible ChatGPT account. Start `pi --model openai/gpt-6.2-sol`, then run `/ultrafast on --session`. If you installed `chatgpt-rotate` separately, you can select `chatgpt-rotate/gpt-6.2-sol` instead.
 
-Ultrafast uses the four exact IDs in [OpenAI's Ultrafast guide](https://developers.openai.com/api/docs/guides/ultrafast-mode): `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, and `gpt-6.1-sol`.
+Ultrafast uses the four exact IDs in [OpenAI's Ultrafast guide](https://developers.openai.com/api/docs/guides/ultrafast-mode): `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, and `gpt-6.1-sol`. `gpt-6.3-astra` supports Fast (`service_tier: "priority"`) and does not support Ultrafast.
 
 | Selected provider | Eligible route                                                                                                                                                    |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -301,7 +303,7 @@ Optional overrides live in `~/.pi/agent/write-prompt.json` (or `write-prompt.jso
 ```json
 {
 	"provider": "openai-codex",
-	"model": "gpt-6.2-astra",
+	"model": "gpt-6.3-astra",
 	"thinkingLevel": "high"
 }
 ```
@@ -350,7 +352,7 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 
 | Key                                                       | Value                                                | Effect                                                                                                                             |
 | --------------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `defaultProvider`, `defaultModel`, `defaultThinkingLevel` | `openai-codex`, `gpt-6.2-astra`, `xhigh`             | The startup model                                                                                                                  |
+| `defaultProvider`, `defaultModel`, `defaultThinkingLevel` | `openai-codex`, `gpt-6.3-astra`, `xhigh`             | The startup model                                                                                                                  |
 | `enabledModels`                                           | Ten routes                                           | The models used for startup selection and model cycling. Each is a key of `modelContextWindows`.                                   |
 | `defaultTools`                                            | `+codemode`, `+tool_search`, `+grep`, `+find`, `+ls` | Adds these built-in tools to Pi's default selection                                                                                |
 | `extensions`                                              | `-builtin:mcp`                                       | Turns off Pi's built-in MCP support, which `pi-mcp-adapter` replaces. Without it, Pi reports the replacement in a startup warning. |
