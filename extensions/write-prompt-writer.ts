@@ -378,6 +378,10 @@ export async function runWriter(
 	return ctx.ui.custom<string | undefined>((tui, theme, _kb, done) => {
 		const view = new BorderedLoader(tui, theme, status.loader);
 		// Escape aborts the native signal immediately. Close once, after any final usage is recorded.
+		view.onAbort = () => {
+			view.onAbort = undefined;
+			ctx.ui.notify("Cancelling…", "info");
+		};
 		const settle = async (): Promise<void> => {
 			done(await complete(view.signal));
 		};

@@ -547,6 +547,10 @@ await test("Astra delegates when either native video decoder is missing", async 
 		const missingFfprobe = await executeVideo(session);
 		assert.equal(requireRecord(missingFfprobe.details, "result").mode, "delegated");
 		assert.equal(requests, 2);
+		await writeFile(join(folder, "ffmpeg"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+		await assert.rejects(executeVideo(session), /Could not decode the local video/u);
+		assert.equal(requests, 2, "missing ffprobe must not mask a broken ffmpeg");
+		await writeFile(join(folder, "ffmpeg"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 		await writeFile(join(folder, "ffprobe"), '#!/bin/sh\n[ "$1" = "-version" ]\n', { mode: 0o755 });
 		await assert.rejects(executeVideo(session, "unsupported.nut"), /Unsupported video container/u);
 		await writeFile(join(folder, "ffmpeg"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });

@@ -76,9 +76,9 @@ Small work skips the ceremony. The structure is for changes where being wrong is
 
 ## Long tasks and context
 
-I set each model route's context window to 400,000 tokens and reserve 64,000 of it. Posthorse starts a fresh context window when a task reaches that line. It keeps a recent tail of about 30,000 tokens and does not ask a model to write a summary. A reminder prompts the session to save task state in notes before the rollover, and the session can search the earlier conversation afterward. The context window is not a deadline for the task.
+I reserve 64,000 tokens in each context window. On the default ChatGPT subscription route, that leaves about 400,000 tokens before Posthorse starts a fresh window. It keeps a recent tail of about 30,000 tokens and does not ask a model to write a summary. A reminder prompts the session to save task state in notes before the rollover, and the session can search the earlier conversation afterward. The context window is not a deadline for the task.
 
-For some routes, 400,000 is above the native window. On OpenAI routes that crosses a long-context price tier. These are my budgets, not a claim that one size suits everyone. Setup offers each window as a separate choice.
+I use a smaller window for metered GPT calls through Cloudflare AI Gateway so automatic rollover starts below OpenAI's long-context price tier. Setup offers each [route budget](reference.md#settings-example) separately.
 
 ## Tools load when needed
 
@@ -88,7 +88,7 @@ Skills work the same way. Pi shows the model a one-line description of each skil
 
 ## Models
 
-My default is `gpt-6.3-astra` through a ChatGPT subscription at `high` thinking. Claude runs through Anthropic directly or through Cloudflare AI Gateway. The [settings example](../examples/settings.json) lists the routes I enable.
+My default is `gpt-6.3-astra` through a ChatGPT subscription at `high` thinking. Setup saves the provider and model together. You choose the thinking level separately. The [settings example](../examples/settings.json) also includes Claude through Anthropic directly or through Cloudflare AI Gateway.
 
 The example targets Fitch Pi. Official Pi may not list the same models. None is required: `/fitch-setup` checks each route in your session before offering it, including alternatives you name.
 

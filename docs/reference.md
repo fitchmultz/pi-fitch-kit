@@ -296,7 +296,9 @@ Tweak keeps the same standards, and a failed Tweak keeps the previous draft avai
 
 `/ste` rewrites a request into [ASD-STE100 Issue 9](https://www.asd-ste100.org/) Simplified Technical English without answering the request or widening scope, targets, or authority. It preserves intent, explicit constraints, settled session context, and exact code, file paths, CLI flags, commands, symbols, identifiers, error strings, and quoted text verbatim while rewriting the surrounding prose to obey STE rules: approved core vocabulary and domain technical nouns/verbs, consistent terminology, multi-word nouns of at most three words, approved verb forms and active voice, no contractions or omitted words, flat vertical lists, direct imperative procedural sentences (maximum 20 words, one instruction per sentence, condition before command), descriptive sentences (maximum 25 words, one-topic paragraphs of at most 6 sentences), no semicolons or Latin abbreviations, and `WARNING:`/`CAUTION:` alerts only for real hazards present in the source. It has **no kit-specific character cap** beyond native provider limits; Tweak retains the same STE rules. It shares the review dialog, configuration, and idle/busy delivery path above; accepted drafts use the separate `fitch-kit.ste` entry type. Blank `/ste` reopens only its own last accepted draft on the current branch without a writer call; Restore original restores the `/ste` invocation.
 
-`/side-question` answers off-transcript and offers Copy answer, Ask again, or Dismiss; it never sends to the agent. Copy does not touch the editor. All five commands work while the agent is streaming and see the current branch, including the in-flight user message and any tool results Pi has already recorded. Completed writer replies add to the session's usage totals, including failed or cancelled calls when the provider reports usage. An accounting failure stops the command without trying another model.
+`/side-question` answers off-transcript and offers Copy answer, Ask again, or Dismiss; it never sends to the agent. Copy does not touch the editor. All five commands work while the agent is streaming and see the current branch, including the in-flight user message and any tool results Pi has already recorded.
+
+Cancelling in the terminal shows “Cancelling…” once and waits for the provider to finish reporting usage before closing. Failed and cancelled calls count toward the session's usage totals when the provider reports usage. An accounting failure stops the command without trying another model.
 
 #### Writer provider, model, and thinking
 
@@ -354,21 +356,28 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 
 [`examples/settings.json`](../examples/settings.json) is the public subset of my Pi settings. It has no credentials, paths, package list, or trust setting.
 
-| Key                                                       | Value                                                | Effect                                                                                                                             |
-| --------------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `defaultProvider`, `defaultModel`, `defaultThinkingLevel` | [Settings example](../examples/settings.json)        | The startup model                                                                                                                  |
-| `enabledModels`                                           | Ten routes                                           | The models used for startup selection and model cycling. Each is a key of `modelContextWindows`.                                   |
-| `defaultTools`                                            | `+codemode`, `+tool_search`, `+grep`, `+find`, `+ls` | Adds these built-in tools to Pi's default selection                                                                                |
-| `extensions`                                              | `-builtin:mcp`                                       | Turns off Pi's built-in MCP support, which `pi-mcp-adapter` replaces. Without it, Pi reports the replacement in a startup warning. |
-| `steeringMode`                                            | `all`                                                | Delivers every queued steering message at once                                                                                     |
-| `compactView`                                             | `true`                                               | Groups tool activity in the transcript. Fitch Pi documents this setting; official Pi does not.                                     |
-| `images.autoResize`                                       | `false`                                              | Sends source images at full detail. See [Image guard](#image-guard).                                                               |
-| `terminal.imageWidthCells`                                | `120`                                                | Preferred inline image width                                                                                                       |
-| `compaction`                                              | Reserve 64,000; keep 30,000 recent                   | Where automatic compaction starts, and how much recent conversation it keeps. Posthorse uses the same values for rollover.         |
+| Key                               | Value                                                | Effect                                                                                                                             |
+| --------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `defaultProvider`, `defaultModel` | [Settings example](../examples/settings.json)        | Setup previews and saves the startup route as a pair or leaves both keys unchanged.                                                |
+| `defaultThinkingLevel`            | [Settings example](../examples/settings.json)        | The initial thinking level, chosen separately from the route.                                                                      |
+| `enabledModels`                   | Ten routes                                           | The models used for startup selection and model cycling. Each is a key of `modelContextWindows`.                                   |
+| `defaultTools`                    | `+codemode`, `+tool_search`, `+grep`, `+find`, `+ls` | Adds these built-in tools to Pi's default selection                                                                                |
+| `extensions`                      | `-builtin:mcp`                                       | Turns off Pi's built-in MCP support, which `pi-mcp-adapter` replaces. Without it, Pi reports the replacement in a startup warning. |
+| `steeringMode`                    | `all`                                                | Delivers every queued steering message at once                                                                                     |
+| `compactView`                     | `true`                                               | Groups tool activity in the transcript. Fitch Pi documents this setting; official Pi does not.                                     |
+| `images.autoResize`               | `false`                                              | Sends source images at full detail. See [Image guard](#image-guard).                                                               |
+| `terminal.imageWidthCells`        | `120`                                                | Preferred inline image width                                                                                                       |
+| `compaction`                      | Reserve 64,000; keep 30,000 recent                   | Where automatic compaction starts, and how much recent conversation it keeps. Posthorse uses the same values for rollover.         |
 
-The manifest's `modelContextWindows` sets each route to 400,000 tokens. Setup merges a selected route into `models.json` as `providers.<provider>.modelOverrides.<model-id>.contextWindow`, which keeps the model's native capabilities and pricing. With the example's 64,000-token reserve, context rolls over at about 336,000 tokens.
+The [manifest](../setup-manifest.json) lists each route's budget in `modelContextWindows`. Setup merges a selected window into `models.json` as `providers.<provider>.modelOverrides.<model-id>.contextWindow`, keeping the model's native capabilities and pricing. With the example's 64,000-token reserve:
 
-For some routes, 400,000 is above Pi's native window for the model. On OpenAI routes, input above 272,000 tokens uses long-context pricing for the whole request. Check a route's pricing before you raise its window.
+| Route                                     | Window (tokens) | Automatic rollover above |
+| ----------------------------------------- | --------------: | -----------------------: |
+| ChatGPT subscription (`openai-codex`)     |         464,000 |                  400,000 |
+| Claude (direct or Cloudflare AI Gateway)  |         400,000 |                  336,000 |
+| Metered GPT through Cloudflare AI Gateway |         320,000 |                  256,000 |
+
+The metered GPT budget puts rollover below OpenAI's 272,000-input-token long-context pricing threshold. It is not a hard request limit: a large turn can still cross the threshold. Check the route's pricing before raising its window.
 
 ### Working agreement
 

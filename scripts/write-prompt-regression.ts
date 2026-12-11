@@ -1778,6 +1778,7 @@ const started = gate();
 const cancelledUsageStart = usageRecords.length;
 let doneCount = 0;
 let cancelledAttempts = 0;
+notices.length = 0;
 const cancelledWriter = writerCommand("draft").handler(
 	"cancel pending API",
 	ctx({
@@ -1825,6 +1826,8 @@ if (view === undefined) {
 	assert.fail("expected the loader widget to be created");
 }
 view.handleInput("q");
+view.handleInput("q");
+assert.deepEqual(notices, ["Cancelling…"], "acknowledge cancellation only once before settlement");
 assert.equal(doneCount, 0, "the writer still owns the session while cancellation settles");
 assert.equal(apiSignal?.aborted, true);
 releaseCompletion({
@@ -1941,7 +1944,7 @@ for (const command of ["draft", "unreasonable", "ste", "side-question"]) {
 		});
 		assert.equal(staleReads, 0, `${command}: cancelled ${phase} must not read retired context`);
 		assert.equal(calls, phase === "provider rejection" ? 1 : 0);
-		assert.deepEqual(notices, [], "cancelled work must not report late errors");
+		assert.deepEqual(notices, ["Cancelling…"], "cancelled work must not report late errors");
 	}
 }
 

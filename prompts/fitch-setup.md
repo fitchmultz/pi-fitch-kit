@@ -29,8 +29,9 @@ Skip this section in `verify` mode. Reuse choices already given and ask only for
 
 1. **Packages.** Complete core means every `corePackages` entry. Otherwise let the user pick; show each entry's `id` and `provides`. Offer each `optionalPackages` entry separately, and only on its `platform`.
 2. **Working agreement.** The baseline block, the process block, both, or neither, from `<package-root>/templates/working-agreement.md`.
-3. **Settings.** Each key in `<package-root>/examples/settings.json` is a separate, optional choice. Explain the non-obvious ones:
-   - `enabledModels` and the default model: offer only routes the session reports as available, including user-selected alternatives outside the example. If the example's default route is unavailable, ask which available route to use; ensure it is also enabled when merging an `enabledModels` list.
+3. **Settings.** Offer the startup route as one choice and each other key in `<package-root>/examples/settings.json` separately. All are optional.
+   - Startup route: offer only verified available routes, including alternatives the user names. If the example's default is unavailable, ask which available route to use. Preview and write `defaultProvider` and `defaultModel` together from the exact selected route. If declined, leave both unchanged. `defaultThinkingLevel` is a separate choice.
+   - `enabledModels`: offer only verified available routes. When merging the list, keep the startup route enabled. If an existing list excludes the new startup route, include the required addition in the preview and get approval before changing either.
    - `images.autoResize: false` sends source images at full detail. The kit's image guard still resizes images sent to Claude.
    - `compaction` sets the reserve and the recent tail. With Posthorse installed, the same values set where context rolls over.
    - `defaultTools` turns on Pi's built-in `codemode`, `tool_search`, `grep`, `find`, and `ls`.
