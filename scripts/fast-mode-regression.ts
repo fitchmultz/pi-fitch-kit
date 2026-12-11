@@ -221,7 +221,11 @@ async function fastRequest(
 				const events = [
 					{
 						type: "message_start",
-						message: { id: "msg_test", model: id, usage: { input_tokens: 1 } },
+						message: {
+							id: "msg_test",
+							model: id,
+							usage: { input_tokens: 1, cache_creation_input_tokens: 4096 },
+						},
 					},
 					{
 						type: "message_delta",
@@ -2088,7 +2092,16 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 	assert.equal(standard.message.stopReason, "stop");
 	assert.equal(snapshot.message.stopReason, "stop");
 	const standardFork = makeFork(standard.message);
+	assert.equal(snapshot.message.usage.cacheWrite, 4096);
 	const anthropicFork = makeFork(snapshot.message);
+	const uncachedFork = makeFork({
+		...snapshot.message,
+		usage: { ...snapshot.message.usage, cacheWrite: 0 },
+	});
+	const readOnlyFork = makeFork({
+		...snapshot.message,
+		usage: { ...snapshot.message.usage, cacheWrite: 0, cacheRead: 4096 },
+	});
 	const officialAnthropicFork = makeFork(snapshot.message, false);
 	const crossModelFork = makeFork({ ...snapshot.message, model: "claude-opus-4-8" });
 	const otherFork = (model: { id: string; provider: string }) =>
@@ -2110,53 +2123,30 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 	writeFileSync(join(agentDir, "xai-fast.json"), JSON.stringify({ enabled: true }));
 	writeFileSync(googleStatePath, JSON.stringify({ tier: "priority" }));
 	try {
-		// 1. Official Pi fork (no getCacheSessionId() capability): Anthropic fast stays suppressed.
-		await runHandlers(
-			"session_start",
-			{ reason: "startup" },
-			{
-				...uiCtx(MODELS.anthropicOpus, officialAnthropicFork.manager),
-				hasUI: false,
-			},
-		);
-		const officialAnthropic = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
-			sessionId: officialAnthropicFork.parent.getSessionId(),
-		});
-		assert.equal(
-			officialAnthropic.payload?.speed,
-			undefined,
-			"fork without host getCacheSessionId() capability must keep Anthropic fast suppressed",
-		);
+		const forkRequest = async ({ parent, manager }: typeof anthropicFork) => {
+			await runHandlers(
+				"session_start",
+				{ reason: "startup" },
+				{ ...uiCtx(MODELS.anthropicOpus, manager), hasUI: false },
+			);
+			return fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+				sessionId: parent.getSessionId(),
+			});
+		};
 
-		await runHandlers(
-			"session_start",
-			{ reason: "startup" },
-			{ ...uiCtx(MODELS.anthropicOpus, standardFork.manager), hasUI: false },
-		);
-		const afterToggle = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
-			sessionId: standardFork.parent.getSessionId(),
-		});
-		assert.equal(
-			afterToggle.payload?.speed,
-			undefined,
-			"turning Fast on mid-request cannot retier a standard parent's fork",
-		);
-		assert.ok(!afterToggle.beta.includes("fast-mode-2026-02-01"));
+		for (const [reason, fork] of [
+			["host without cache ID support", officialAnthropicFork],
+			["standard parent with Fast enabled mid-request", standardFork],
+			["Fast parent without cache reads or writes", uncachedFork],
+			["Fast parent on another Opus model", crossModelFork],
+		] as const) {
+			const result = await forkRequest(fork);
+			assert.equal(result.payload?.speed, undefined, reason);
+			assert.ok(!result.beta.includes("fast-mode-2026-02-01"), reason);
+		}
 
-		// 2. Same-model cache-sharing fork on a cache-ID host: preserves Anthropic speed: "fast"
-		//    on regular fork turns (matching inherited sessionId with caching enabled), while
-		//    keeping standalone compaction calls (fresh sessionId / cacheRetention: "none") suppressed.
-		await runHandlers(
-			"session_start",
-			{ reason: "startup" },
-			{
-				...uiCtx(MODELS.anthropicOpus, anthropicFork.manager),
-				hasUI: false,
-			},
-		);
-		const forkedAnthropic = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
-			sessionId: anthropicFork.parent.getSessionId(),
-		});
+		assert.equal((await forkRequest(readOnlyFork)).payload?.speed, "fast");
+		const forkedAnthropic = await forkRequest(anthropicFork);
 		assert.equal(
 			forkedAnthropic.payload?.speed,
 			"fast",
@@ -2190,25 +2180,7 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 			"cacheRetention: none request inside a qualifying fork must keep Anthropic fast suppressed",
 		);
 
-		// 3. A Fast parent on a different Opus model does not qualify.
-		await runHandlers(
-			"session_start",
-			{ reason: "startup" },
-			{
-				...uiCtx(MODELS.anthropicOpus, crossModelFork.manager),
-				hasUI: false,
-			},
-		);
-		const crossAnthropic = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
-			sessionId: crossModelFork.parent.getSessionId(),
-		});
-		assert.equal(
-			crossAnthropic.payload?.speed,
-			undefined,
-			"cross-model fork must keep Anthropic fast speed suppressed",
-		);
-
-		// 4. OpenAI priority/ultrafast, xAI priority, and Google tiers do not split prompt caches:
+		// OpenAI priority/ultrafast, xAI priority, and Google tiers do not split prompt caches:
 		// keep them suppressed even on same-model cache-sharing forks.
 		assert.equal(
 			await requestPayload(

@@ -397,7 +397,7 @@ function usesInheritedCache(
 	);
 }
 
-// Anthropic splits the cache by speed. Only a recorded Fast reply on the copied
+// Anthropic splits the cache by speed. Only a cached Fast reply on the copied
 // branch justifies the premium; the current setting cannot tell us what ran.
 function parentUsedFast(manager: ExtensionContext["sessionManager"], model: Model<Api>): boolean {
 	const header = manager.getHeader();
@@ -417,7 +417,8 @@ function parentUsedFast(manager: ExtensionContext["sessionManager"], model: Mode
 		parent.message.provider === model.provider &&
 		parent.message.model === model.id &&
 		"serviceTier" in parent.message &&
-		parent.message.serviceTier === "fast"
+		parent.message.serviceTier === "fast" &&
+		parent.message.usage.cacheRead + parent.message.usage.cacheWrite > 0
 	);
 }
 
