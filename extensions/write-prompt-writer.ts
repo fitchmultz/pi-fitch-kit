@@ -8,9 +8,6 @@ import {
 import { getDeferredSystemMessages } from "./session-entries.ts";
 import type { WriterCandidate } from "./write-prompt-config.ts";
 
-/** A cancelled dialog result. */
-const cancelled = (): string | undefined => undefined;
-
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -248,7 +245,7 @@ async function completeCandidate(
 	route: WriterRoute,
 	pending: piAi.UserMessage,
 	signal?: AbortSignal,
-): Promise<{ response: piAi.AssistantMessage; text: string } | undefined> {
+): Promise<piAi.AssistantMessage | undefined> {
 	const thinkingLevel = writerThinking(ctx, route);
 	const outgoing = flattenToolHistory([...route.prefix, ...request.history, pending]);
 	await prepareClaudeImages(route.model, outgoing, sharedImageCache());
@@ -264,18 +261,62 @@ async function completeCandidate(
 		...(signal !== undefined ? { signal } : {}),
 		...(thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {}),
 	};
-	const response = await ctx.modelRegistry.streamSimple(route.model, context, options).result();
-	if (isAborted(signal) || response.stopReason === "aborted") {
+	return await ctx.modelRegistry.streamSimple(route.model, context, options).result();
+}
+
+/** Failed or cancelled responses may still report tokens even for zero-priced subscriptions. */
+function hasUsage(response: piAi.AssistantMessage): boolean {
+	const usage = response.usage;
+	return (
+		usage.input > 0 ||
+		usage.output > 0 ||
+		usage.cacheRead > 0 ||
+		usage.cacheWrite > 0 ||
+		usage.totalTokens > 0 ||
+		usage.cost.total > 0
+	);
+}
+
+async function runCandidate(
+	ctx: ExtensionCommandContext,
+	request: WriterRequest,
+	route: WriterRoute,
+	pending: piAi.UserMessage,
+	signal?: AbortSignal,
+): Promise<string | Error | undefined> {
+	let response: piAi.AssistantMessage | undefined;
+	try {
+		response = await completeCandidate(ctx, request, route, pending, signal);
+	} catch (error) {
+		return error instanceof Error ? error : new Error(String(error));
+	}
+	return response === undefined ? undefined : acceptResponse(request, pending, response, signal);
+}
+
+function acceptResponse(
+	request: WriterRequest,
+	pending: piAi.UserMessage,
+	response: piAi.AssistantMessage,
+	signal?: AbortSignal,
+): string | Error | undefined {
+	const wasCancelled = isAborted(signal) || response.stopReason === "aborted";
+	const text = response.stopReason === "stop" ? piAi.contentText(response.content).trim() : "";
+	// Never retry an accounting failure on a second paid provider.
+	if ((!wasCancelled && text !== "") || hasUsage(response)) {
+		request.recordUsage(response);
+	}
+	if (wasCancelled) {
 		return undefined;
 	}
-	if (response.stopReason !== "stop") {
-		throw new Error(response.errorMessage ?? `Writer stopped (${response.stopReason})`);
-	}
-	const text = piAi.contentText(response.content).trim();
 	if (text === "") {
-		throw new Error("Writer returned no text");
+		return new Error(
+			response.stopReason === "stop"
+				? "Writer returned no text"
+				: (response.errorMessage ?? `Writer stopped (${response.stopReason})`),
+		);
 	}
-	return { response, text };
+	request.history.push(pending, response);
+	return text;
 }
 
 /** Loader and failure labels for one writer run. */
@@ -296,29 +337,21 @@ async function completeWriter(
 		if (isAborted(signal)) {
 			return undefined;
 		}
-		let result: Awaited<ReturnType<typeof completeCandidate>>;
-		try {
-			result = await completeCandidate(ctx, request, route, pending, signal);
-		} catch (error) {
-			if (isAborted(signal)) {
-				return undefined;
-			}
-			const next = request.routes[index + 1];
-			if (next === undefined) {
-				throw error;
-			}
-			ctx.ui.notify(
-				`Writer failed on ${route.model.provider}/${route.model.id}; trying ${next.model.provider}/${next.model.id}`,
-				"warning",
-			);
-			continue;
+		const result = await runCandidate(ctx, request, route, pending, signal);
+		if (isAborted(signal)) {
+			return undefined;
 		}
-		if (result !== undefined && !isAborted(signal)) {
-			request.recordUsage(result.response);
-			request.history.push(pending, result.response);
-			return result.text;
+		if (!(result instanceof Error)) {
+			return result;
 		}
-		return undefined;
+		const next = request.routes[index + 1];
+		if (next === undefined) {
+			throw result;
+		}
+		ctx.ui.notify(
+			`Writer failed on ${route.model.provider}/${route.model.id}; trying ${next.model.provider}/${next.model.id}`,
+			"warning",
+		);
 	}
 	return undefined;
 }
@@ -333,9 +366,8 @@ export async function runWriter(
 		try {
 			return await completeWriter(ctx, request, userText, signal);
 		} catch (error) {
-			if (!isAborted(signal)) {
-				ctx.ui.notify(error instanceof Error ? error.message : status.failure, "error");
-			}
+			// completeWriter already suppresses cancelled provider errors. A usage write can still fail.
+			ctx.ui.notify(error instanceof Error ? error.message : status.failure, "error");
 			return undefined;
 		}
 	};
@@ -344,12 +376,16 @@ export async function runWriter(
 	}
 	return ctx.ui.custom<string | undefined>((tui, theme, _kb, done) => {
 		const view = new BorderedLoader(tui, theme, status.loader);
-		view.onAbort = () => done(cancelled());
+		// Escape aborts the native signal immediately. Close once, after any final usage is recorded.
+		view.onAbort = () => {
+			view.onAbort = undefined;
+			ctx.ui.notify("Cancelling…", "info");
+		};
 		const settle = async (): Promise<void> => {
 			done(await complete(view.signal));
 		};
 		settle().catch(() => {
-			// The command UI can be retired by the time a cancelled request settles.
+			// A session switch can retire the command UI while the provider settles.
 		});
 		return view;
 	});

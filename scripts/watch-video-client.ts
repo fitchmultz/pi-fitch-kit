@@ -375,7 +375,7 @@ await test(
 			await writeFile(
 				join(folder, "ffprobe"),
 				`#!${process.execPath}
-process.on("SIGTERM", () => {});
+process.on("SIGTERM", () => require("node:fs").writeFileSync(process.argv.at(-1) + ".sigterm", "sent"));
 require("node:fs").writeFileSync(process.argv.at(-1) + ".pid", String(process.pid));
 setInterval(() => {}, 60_000);
 `,
@@ -408,6 +408,7 @@ setInterval(() => {}, 60_000);
 				assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 			};
 			await assertKilled(canceled);
+			await assert.rejects(readFile(`${canceled}.sigterm`), { code: "ENOENT" });
 			await deadlineFailure;
 			await assertKilled(deadline);
 		} finally {

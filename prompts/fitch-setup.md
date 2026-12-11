@@ -8,7 +8,7 @@ Run the Fitch Pi setup in `${1:-setup}` mode. Lead it as an ordinary session tas
 ## Rules
 
 1. Find this prompt's installed `@fitchmultz/pi-fitch-kit` package root from Pi's package and resource information. `<package-root>/setup-manifest.json` is the source of truth for packages, model routes, and bundled resources. Read the installed Pi documentation for packages, settings, and models before you change anything.
-2. Install only sources listed in the manifest, exactly as written, with `pi install <source> --no-approve`. Do not add a ref or version, and do not substitute a different package or model.
+2. Install only sources listed in the manifest, exactly as written, with `pi install <source> --no-approve`. Do not add a ref or version or substitute a different package. Use only routes verified for the user account and explicitly selected by the user.
 3. Do not read or copy authentication files, credential stores, browser profiles, saved sessions, or private endpoints. Provider and service login belongs to the user.
 4. Make no service writes, commits, pushes, deployments, or account changes.
 5. Preserve everything you were not asked to change. Merge only the selected JSON keys, and never print a whole configuration file. If a file is malformed or a path holds something unexpected, stop and ask.
@@ -19,7 +19,8 @@ Resolve `<Pi agent dir>` once as `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}`.
 
 - Run `node --version`, `pi --version`, and `pi list --no-approve`. Check that the running Node and Pi versions satisfy the manifest's `runtime` semver ranges, including every upper bound and `||` alternative. A version you cannot establish is unverified, not passing.
 - Each package states its own Node and Pi requirements in its README or package metadata; some are stricter than the kit's. Check them for the packages in scope. If a host version falls outside a supported range, report the required upgrade and stop before any write. Setup does not upgrade Node or Pi.
-- Call `fitch_setup_models` with every key of the manifest's `modelContextWindows`. The result describes the running session, which can include routes from a trusted project. It also reports `supportsBuiltinChangeWorkingDir` for the running Pi. If the tool is unavailable, report both as unverified. Do not start another Pi process to list models: its startup migrations can change files.
+- Call `fitch_setup_models` with every key of the manifest's `modelContextWindows` and any exact alternative routes the user names. It also reports `supportsBuiltinChangeWorkingDir`. If the tool is unavailable, report both checks as unverified. Never start another Pi process to check routes: startup migrations can change files.
+- **User-wide routes:** Require `available: true` and `sessionOnly: false` for each route, with `projectTrusted: false` and no one-off extensions. A runtime override such as `--api-key` verifies a route only for this session. Never use an unverified route for `defaultProvider` and `defaultModel`, `enabledModels`, or context windows. Continue unrelated setup. To recheck, the user can start `pi --no-approve` without overrides and rerun this prompt in the same mode.
 - Leave the kit's own package entry as it is, whatever its source, ref, or resource filters. A local path is a development checkout, and filters are the user's choice. Report an entry that is listed twice or pinned to a ref; do not change it.
 - A package already installed from npm or from Git counts as installed. Pi treats the two channels as different packages, so keep the existing channel and never install a second copy.
 
@@ -29,15 +30,16 @@ Skip this section in `verify` mode. Reuse choices already given and ask only for
 
 1. **Packages.** Complete core means every `corePackages` entry. Otherwise let the user pick; show each entry's `id` and `provides`. Offer each `optionalPackages` entry separately, and only on its `platform`.
 2. **Working agreement.** The baseline block, the process block, both, or neither, from `<package-root>/templates/working-agreement.md`.
-3. **Settings.** Each key in `<package-root>/examples/settings.json` is a separate, optional choice. Explain the non-obvious ones:
-   - `enabledModels` and the default model: offer only routes the session reports as available. If the example's default route is unavailable, ask which available route to use.
+3. **Settings.** Offer the startup route as one choice and each other key in `<package-root>/examples/settings.json` separately. All are optional.
+   - Startup route: offer only verified user-wide routes. If the example's default is unavailable, ask which verified route to use. Check any newly named alternative with `fitch_setup_models` before offering it. Preview and write `defaultProvider` and `defaultModel` together from the exact selected route. If declined or unverified, leave both unchanged. `defaultThinkingLevel` is a separate choice.
+   - `enabledModels`: offer only verified user-wide routes. When merging the list, keep the startup route enabled. If an existing list excludes the new startup route, include the required addition in the preview and get approval before changing either.
    - Before adding `openai/*`, explain that signing into `openai-codex` does not sign the user into `openai`. An available `openai` route can charge an API key per token even without a context override. For subscription-only use, leave it out unless the user confirms separate ChatGPT sign-in for `openai`. Do not inspect credentials.
    - `images.autoResize: false` sends source images at full detail. The kit's image guard still resizes images sent to Claude.
    - `compaction` sets the reserve and the recent tail. With Posthorse installed, the same values set where context rolls over.
    - `defaultTools` turns on Pi's built-in `codemode`, `tool_search`, `grep`, `find`, and `ls`.
    - `extensions: ["-builtin:mcp"]` applies only with the MCP adapter installed. The adapter replaces Pi's built-in MCP support, and Pi reports that in a startup warning until the built-in is turned off. Add the entry to an existing `extensions` list; do not replace the list.
    - `compactView` exists only on a Pi that documents it. Skip it elsewhere.
-4. **Context windows.** For each available route in `modelContextWindows`, whether to merge `providers.<provider>.modelOverrides.<model-id>.contextWindow` into `<Pi agent dir>/models.json`. Show the existing and proposed value for each route, and point out when the new window crosses a long-context price tier in that route's pricing. A route with a different existing value needs an explicit keep-or-overwrite answer. Leave a full `models[]` definition for the same route unchanged and report it, because it replaces the native model and the override would not apply.
+4. **Context windows.** For each verified user-wide route in `modelContextWindows`, whether to merge `providers.<provider>.modelOverrides.<model-id>.contextWindow` into `<Pi agent dir>/models.json`. Show the existing and proposed value for each route, and point out when the new window crosses a long-context price tier in that route's pricing. A route with a different existing value needs an explicit keep-or-overwrite answer. Leave a full `models[]` definition for the same route unchanged and report it, because it replaces the native model and the override would not apply.
 5. **Project trust.** Explain Pi's `defaultProjectTrust` setting and its tradeoffs. Do not copy another person's trust setting.
 
 ## Preview and apply
@@ -73,7 +75,7 @@ In either mode, verification is read-only and happens after the required new pro
 - any installed source that qualifies for removal under the preview rules;
 - whether the kit's bundled extensions, prompts, and theme loaded, and any resource filter that hides one;
 - for each installed package, whether the tools or commands its README documents are registered;
-- model route availability, and the context-window overrides compared with the manifest;
+- user-wide route availability, including the saved startup pair and selected alternatives, and context-window overrides compared with the manifest. Report session-only results as unverified for user-wide use;
 - the selected settings keys compared with the example. A different or absent value is information, not a failure.
 
 Use only harmless checks: version output, package and resource listings, tool presence, and a deterministic calculation. Open a browser page only when the browser package was selected, and only a page that needs no login. Make no provider calls and no service reads. If a capability has no harmless check, list it as a manual step.

@@ -118,6 +118,6 @@
     "google/gemini-4-carbon": 464000,
     "google/gemini-4-neon": 464000
   },
-  "modelContextWindowsNote": "The model routes this setup uses and the context window chosen for each. Every route is optional and needs the user's own authentication. Setup offers only routes available in the running session and merges a selected window as modelOverrides { contextWindow }, which keeps the model's native capabilities and pricing. A window can be larger or smaller than the route's native value; check the route's long-context pricing before raising one.",
+  "modelContextWindowsNote": "The model routes this setup uses and the context window chosen for each. Every route is optional and needs the user's own authentication. Setup offers only routes verified outside project scope and merges a selected window as modelOverrides { contextWindow }, which keeps the model's native capabilities and pricing. A window can be larger or smaller than the route's native value; check the route's long-context pricing before raising one.",
   "workingAgreementSections": ["baseline", "process"]
 }

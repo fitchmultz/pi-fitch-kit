@@ -505,6 +505,78 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 	);
 });
 
+await test("Astra delegates for missing decoders or reports how to restore native video without a fallback", async (t) => {
+	if (
+		process.platform === "win32" ||
+		!Array.isArray(Reflect.get(piAi, "OPENAI_RESPONSES_CLIENT_VIDEO_TOOL_NAMES"))
+	) {
+		t.skip("requires the Fitch Pi client video protocol and POSIX executables");
+		return;
+	}
+	const astra = registerModel({
+		provider: "video-astra-missing-decoder-test",
+		api: "openai-responses",
+		baseUrl: "https://gateway.ai.cloudflare.com/v1/account/gateway/openai",
+		id: "gpt-6.3-astra",
+	});
+	const { session } = await createSession(astra);
+	t.after(() => session.dispose());
+	const folder = await mkdtemp(join(tmpdir(), "pi-video-missing-"));
+	const originalPath = process.env.PATH;
+	let requests = 0;
+	t.mock.method(
+		globalThis,
+		"fetch",
+		captureFetch(() => {
+			requests++;
+			return sse([
+				{
+					candidates: [
+						{ content: { role: "model", parts: [{ text: answer }] }, finishReason: "STOP" },
+					],
+				},
+			]);
+		}),
+	);
+	try {
+		process.env.PATH = folder;
+		const ctx = session.extensionRunner.createToolContext("no-fallback", AbortSignal.timeout(5000));
+		for (const present of ["ffprobe", "ffmpeg"]) {
+			const executable = join(folder, present);
+			await writeFile(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+			const delegated = await executeVideo(session);
+			assert.equal(requireRecord(delegated.details, "result").mode, "delegated");
+			const onlyAstra = t.mock.method(ctx.modelRegistry, "getAvailable", () => [astra]);
+			await assert.rejects(executeVideo(session), /Install ffmpeg and ffprobe on PATH/u);
+			await assert.rejects(executeDelegatedVideo(session), /no configured video-capable fallback/u);
+			onlyAstra.mock.restore();
+			rmSync(executable);
+		}
+		assert.equal(requests, 2);
+		await writeFile(join(folder, "ffmpeg"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+		await assert.rejects(executeVideo(session), {
+			message: "Could not run ffmpeg -version. Check its installation.",
+		});
+		assert.equal(requests, 2, "missing ffprobe must not mask a broken ffmpeg");
+		await writeFile(join(folder, "ffmpeg"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		await writeFile(join(folder, "ffprobe"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+		await assert.rejects(executeVideo(session), {
+			message: "Could not run ffprobe -version. Check its installation.",
+		});
+		await writeFile(join(folder, "ffprobe"), '#!/bin/sh\n[ "$1" = "-version" ]\n', { mode: 0o755 });
+		await assert.rejects(executeVideo(session, "unsupported.nut"), /Unsupported video container/u);
+		await assert.rejects(executeVideo(session), /Could not decode the local video/u);
+		assert.equal(requests, 2, "decoder failures other than a missing executable must not delegate");
+	} finally {
+		if (originalPath === undefined) {
+			delete process.env.PATH;
+		} else {
+			process.env.PATH = originalPath;
+		}
+		rmSync(folder, { recursive: true, force: true });
+	}
+});
+
 function completion(delta: Record<string, unknown>, finishReason = "stop"): Response {
 	return sse([
 		{

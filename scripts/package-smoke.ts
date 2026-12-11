@@ -263,6 +263,7 @@ try {
 	}
 	const models = [
 		{ provider: "openai", id: "gpt-6-astra" },
+		{ provider: "google", id: "gemini-4-neon" },
 		{ provider: "fireworks", id: "accounts/fireworks/routers/kimi-k3-fast" },
 	];
 	const modelStatus = await setupModelsTool.execute(
@@ -270,6 +271,7 @@ try {
 		{
 			routes: [
 				"openai/gpt-6-astra",
+				"google/gemini-4-neon",
 				"fireworks/accounts/fireworks/routers/kimi-k3-fast",
 				"anthropic/missing",
 			],
@@ -279,7 +281,15 @@ try {
 			return;
 		},
 		toolContextFrom({
-			modelRegistry: { getAll: () => models, getAvailable: () => [models[0]] },
+			modelRegistry: {
+				getAll: () => models,
+				getAvailable: () => models.slice(0, 2),
+				getProviderAuthStatus: (provider: string) => ({
+					configured: true,
+					source: provider === "google" ? "runtime" : "stored",
+					label: "not part of the setup result",
+				}),
+			},
 			isProjectTrusted: () => true,
 		}),
 	);
@@ -292,9 +302,15 @@ try {
 		projectTrusted: true,
 		supportsBuiltinChangeWorkingDir,
 		routes: [
-			{ route: "openai/gpt-6-astra", known: true, available: true },
-			{ route: "fireworks/accounts/fireworks/routers/kimi-k3-fast", known: true, available: false },
-			{ route: "anthropic/missing", known: false, available: false },
+			{ route: "openai/gpt-6-astra", known: true, available: true, sessionOnly: false },
+			{ route: "google/gemini-4-neon", known: true, available: true, sessionOnly: true },
+			{
+				route: "fireworks/accounts/fireworks/routers/kimi-k3-fast",
+				known: true,
+				available: false,
+				sessionOnly: false,
+			},
+			{ route: "anthropic/missing", known: false, available: false, sessionOnly: false },
 		],
 	};
 	const statusText = modelStatus.content.at(0);

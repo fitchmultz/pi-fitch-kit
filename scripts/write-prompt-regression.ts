@@ -291,6 +291,7 @@ type SavedDraft = {
 };
 const savedDrafts: Array<SavedDraft> = [];
 const usageRecords: UsageRecord[] = [];
+let usageFailure: Error | undefined;
 
 /* oxlint-disable typescript/no-unsafe-type-assertion -- QX-002: the write-prompt entry
  * demands the complete ExtensionAPI and its handlers demand the complete
@@ -308,6 +309,9 @@ writePrompt({
 		sendOptions = options;
 	},
 	appendUsage: (record: UsageRecord) => {
+		if (usageFailure !== undefined) {
+			throw usageFailure;
+		}
 		usageRecords.push(record);
 	},
 	appendEntry: (customType: string, data: { source: string; draft: string }) => {
@@ -424,6 +428,8 @@ for (const [command, stopReason] of [
 	);
 }
 assert.deepEqual(usageRecords, [
+	{ kind: "write_prompt", provider: "xai", model: "grok-4.6-actual", usage: writerUsage },
+	{ kind: "side_question", provider: "xai", model: "grok-4.6", usage: writerUsage },
 	{ kind: "write_prompt", provider: "xai", model: "grok-4.6-actual", usage: writerUsage },
 	{ kind: "side_question", provider: "xai", model: "grok-4.6", usage: writerUsage },
 ]);
@@ -654,7 +660,13 @@ for (const item of routeCases) {
 						provider: model.provider,
 						model: model.id,
 						errorMessage: "Rate limited",
-						usage: writerUsage,
+						usage:
+							outcome === "signal-error"
+								? {
+										...writerUsage,
+										cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+									}
+								: writerUsage,
 					};
 				},
 			},
@@ -684,7 +696,7 @@ for (const item of routeCases) {
 	);
 	assert.deepEqual(
 		usageRecords.slice(usageStart).map((entry) => entry.provider),
-		item.used === undefined ? [] : [item.used],
+		item.want.filter((provider) => outcomes.get(provider) !== "throw"),
 		item.label,
 	);
 	assert.equal(
@@ -698,6 +710,49 @@ for (const item of routeCases) {
 }
 rmSync(join(agentDir, WRITE_PROMPT_FILE));
 console.log(`PASS ${routeCases.length} writer route and cancellation cases`);
+
+// Zero-usage errors do not add entries, and accounting errors never trigger a retry.
+for (const scenario of ["zero-error", "accounting-error", "accounting-success"] as const) {
+	const failAccounting = scenario !== "zero-error";
+	const start = usageRecords.length;
+	const calls: string[] = [];
+	notices.length = 0;
+	usageFailure = failAccounting ? new Error("Journal full") : undefined;
+	await writerCommand("draft").handler(
+		"accounting",
+		ctx({
+			modelRegistry: {
+				find: (provider: string) =>
+					[googleWriter, claudeWriter].find((model) => model.provider === provider),
+				hasConfiguredAuth: () => true,
+				complete: async (model: { provider: string }) => {
+					calls.push(model.provider);
+					return {
+						...piAi.fauxAssistantMessage("", {
+							stopReason:
+								model.provider === "google" && scenario !== "accounting-success" ? "error" : "stop",
+						}),
+						content:
+							model.provider === "google" && scenario !== "accounting-success"
+								? []
+								: [{ type: "text", text: "ok" }],
+						provider: model.provider,
+						usage: failAccounting ? writerUsage : piAi.fauxAssistantMessage("").usage,
+					};
+				},
+			},
+		}),
+	);
+	usageFailure = undefined;
+	assert.deepEqual(calls, failAccounting ? ["google"] : ["google", "anthropic"]);
+	assert.deepEqual(
+		usageRecords.slice(start).map((entry) => entry.provider),
+		failAccounting ? [] : ["anthropic"],
+	);
+	if (failAccounting) {
+		assert.equal(notices.at(-1), "Could not record writer usage: Journal full");
+	}
+}
 
 notices.length = 0;
 await writerCommand("draft").handler("", ctx());
@@ -1027,6 +1082,7 @@ await writerCommand("unreasonable").handler(
 							stopReason: "stop",
 						}
 					: {
+							...piAi.fauxAssistantMessage("", { stopReason: "error" }),
 							role: "assistant",
 							content: [{ type: "text", text: "partial" }],
 							stopReason: "error",
@@ -1357,6 +1413,7 @@ await writerCommand("draft").handler(
 			},
 			hasConfiguredAuth: () => true,
 			complete: async () => ({
+				...piAi.fauxAssistantMessage("", { stopReason: "error" }),
 				role: "assistant",
 				content: [{ type: "text", text: "partial" }],
 				stopReason: "error",
@@ -1710,71 +1767,97 @@ const bindings = new KeybindingsManager(TUI_KEYBINDINGS, {
 });
 // Interactive Pi shares the injected manager with SelectList and the hint helpers.
 setKeybindings(bindings);
-let releaseCompletion: (value: unknown) => void = () => {
-	throw new Error("completion release before the provider call started");
-};
 let view: WidgetHandle | undefined;
 /** The latest widget a custom callback created, if any, read across a call boundary. */
 const latestView = (): WidgetHandle | undefined => view;
-let apiSignal: AbortSignal | undefined;
-const started = gate();
-const settled = gate();
-let doneCount = 0;
-let cancelledAttempts = 0;
-const cancelledWriter = writerCommand("draft").handler(
-	"cancel pending API",
-	ctx({
-		mode: "tui",
-		modelRegistry: {
-			find: (provider: string) =>
-				[googleWriter, claudeWriter].find((model) => model.provider === provider),
-			hasConfiguredAuth: () => true,
-			complete: (_model: unknown, _context: unknown, options: { signal?: AbortSignal }) => {
-				if (++cancelledAttempts > 1) {
-					throw new Error("Esc must not start another candidate");
-				}
-				apiSignal = options.signal;
-				started.open();
-				return new Promise((resolve) => {
-					releaseCompletion = resolve;
-				});
+for (const failure of [undefined, new Error("Journal full")]) {
+	let releaseCompletion: (value: unknown) => void = () => {
+		throw new Error("completion release before the provider call started");
+	};
+	let apiSignal: AbortSignal | undefined;
+	const started = gate();
+	const cancelledUsageStart = usageRecords.length;
+	let doneCount = 0;
+	let cancelledAttempts = 0;
+	notices.length = 0;
+	const cancelledWriter = writerCommand("draft").handler(
+		"cancel pending API",
+		ctx({
+			mode: "tui",
+			modelRegistry: {
+				find: (provider: string) =>
+					[googleWriter, claudeWriter].find((model) => model.provider === provider),
+				hasConfiguredAuth: () => true,
+				complete: (_model: unknown, _context: unknown, options: { signal?: AbortSignal }) => {
+					if (++cancelledAttempts > 1) {
+						throw new Error("Esc must not start another candidate");
+					}
+					apiSignal = options.signal;
+					started.open();
+					return new Promise((resolve) => {
+						releaseCompletion = resolve;
+					});
+				},
 			},
-		},
-		ui: {
-			...baseUi,
-			custom: (factory: WidgetFactory) =>
-				new Promise((resolve) => {
-					const widget = factory(
-						{
-							requestRender() {
-								return;
+			ui: {
+				...baseUi,
+				custom: (factory: WidgetFactory) =>
+					new Promise((resolve) => {
+						const widget = factory(
+							{
+								requestRender() {
+									return;
+								},
 							},
-						},
-						{ fg: (_color: string, value: string) => value },
-						bindings,
-						(value: unknown) => {
-							widget.dispose();
-							resolve(value);
-							if (++doneCount === 2) {
-								settled.open();
-							}
-						},
-					);
-					view = widget;
-				}),
-		},
-	}),
-);
-await started.promise;
-if (view === undefined) {
-	assert.fail("expected the loader widget to be created");
+							{ fg: (_color: string, value: string) => value },
+							bindings,
+							(value: unknown) => {
+								widget.dispose();
+								resolve(value);
+								doneCount++;
+							},
+						);
+						view = widget;
+					}),
+			},
+		}),
+	);
+	await started.promise;
+	const currentView = latestView();
+	if (currentView === undefined) {
+		assert.fail("expected the loader widget to be created");
+	}
+	currentView.handleInput("q");
+	currentView.handleInput("q");
+	assert.deepEqual(
+		notices,
+		["Cancelling…"],
+		"acknowledge cancellation only once before settlement",
+	);
+	assert.equal(doneCount, 0, "the writer still owns the session while cancellation settles");
+	assert.equal(apiSignal?.aborted, true);
+	usageFailure = failure;
+	releaseCompletion({
+		...piAi.fauxAssistantMessage("", { stopReason: "aborted" }),
+		provider: "google",
+		model: googleWriter.id,
+		usage: writerUsage,
+	});
+	await cancelledWriter;
+	usageFailure = undefined;
+	assert.deepEqual(
+		notices,
+		failure === undefined
+			? ["Cancelling…"]
+			: ["Cancelling…", "Could not record writer usage: Journal full"],
+	);
+	assert.equal(doneCount, 1);
+	assert.equal(cancelledAttempts, 1);
+	assert.deepEqual(
+		usageRecords.slice(cancelledUsageStart).map((entry) => entry.provider),
+		failure === undefined ? ["google"] : [],
+	);
 }
-view.handleInput("q");
-await cancelledWriter;
-assert.equal(apiSignal?.aborted, true);
-releaseCompletion({ role: "assistant", content: [], stopReason: "aborted" });
-await settled.promise;
-assert.equal(cancelledAttempts, 1);
 
 // Cancelled work must not touch a context retired by /reload or /new.
 for (const command of ["draft", "unreasonable", "ste", "side-question"]) {
@@ -1786,7 +1869,6 @@ for (const command of ["draft", "unreasonable", "ste", "side-question"]) {
 			throw new Error("rejection before the provider call started");
 		};
 		const providerStarted = gate();
-		const finished = gate();
 		let doneCalls = 0;
 		const context = ctx({
 			mode: "tui",
@@ -1838,10 +1920,7 @@ for (const command of ["draft", "unreasonable", "ste", "side-question"]) {
 							(value: unknown) => {
 								widget.dispose();
 								resolve(value);
-								// The abort closes the loader first; the completion's own return is the second call.
-								if (++doneCalls === 2) {
-									finished.open();
-								}
+								doneCalls++;
 							},
 						);
 						view = widget;
@@ -1868,19 +1947,19 @@ for (const command of ["draft", "unreasonable", "ste", "side-question"]) {
 		const currentView = latestView();
 		assert.ok(currentView !== undefined, "expected the loader widget to be created");
 		currentView.handleInput("q");
-		await pending;
-		retired = true;
 		if (phase === "provider rejection") {
+			assert.equal(doneCalls, 0);
 			rejectCompletion(new Error("late provider failure"));
-		} else {
-			await finished.promise;
 		}
+		await pending;
+		assert.equal(doneCalls, 1);
+		retired = true;
 		await new Promise<void>((resolve) => {
 			setImmediate(resolve);
 		});
 		assert.equal(staleReads, 0, `${command}: cancelled ${phase} must not read retired context`);
 		assert.equal(calls, phase === "provider rejection" ? 1 : 0);
-		assert.deepEqual(notices, [], "cancelled work must not report late errors");
+		assert.deepEqual(notices, ["Cancelling…"], "cancelled work must not report late errors");
 	}
 }
 

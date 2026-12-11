@@ -511,6 +511,7 @@ async function executeDelegatedVideo(
 		cwd: string;
 		prompt: string;
 		requestedModel: string;
+		nativeError: Error | undefined;
 		options: VideoIngestionOptions | undefined;
 		route: VideoRoute | undefined;
 		uploadedCache: UploadedVideoCache;
@@ -524,6 +525,9 @@ async function executeDelegatedVideo(
 		input.route,
 		ctx.modelRegistry,
 	);
+	if (candidates.length === 0 && input.nativeError !== undefined) {
+		throw input.nativeError;
+	}
 	const delegated = await runDelegatedVideo(pi, ctx, candidates, {
 		path: input.params.path,
 		cwd: input.cwd,
@@ -574,6 +578,7 @@ const createTool = (
 		const requested = params.question?.trim() ?? "";
 		const requestedModel = params.model?.trim() ?? "";
 		const route = resolveVideoRoute(ctx.model);
+		let nativeError: Error | undefined;
 		const nativeModel = resolveNativeModel(toolCallId, requestedModel, ctx.model);
 		if (nativeModel !== undefined) {
 			if (route !== undefined) {
@@ -592,23 +597,25 @@ const createTool = (
 					{ inline: cache, uploaded: uploadedCache },
 				);
 			}
-			const clientRoute = await clientVideo.routeFor(ctx);
-			if (clientRoute !== undefined) {
-				return await clientVideo.attach({
-					path: resolve(resolvedCwd.cwd, params.path.replace(/^~(?=\/|$)/u, homedir())),
-					question: requested,
-					options,
-					thinkingIgnored: params.thinking !== undefined,
-					route: clientRoute,
-					signal,
-				});
+			const attached = await clientVideo.attach({
+				ctx,
+				path: resolve(resolvedCwd.cwd, params.path.replace(/^~(?=\/|$)/u, homedir())),
+				question: requested,
+				options,
+				thinkingIgnored: params.thinking !== undefined,
+				signal,
+			});
+			if (!("delegate" in attached)) {
+				return attached;
 			}
+			nativeError = attached.reason;
 		}
 		return await executeDelegatedVideo(pi, ctx, {
 			params,
 			cwd: resolvedCwd.cwd,
 			prompt: requested === "" ? questionDefault : requested,
 			requestedModel,
+			nativeError,
 			options,
 			route,
 			uploadedCache,

@@ -114,12 +114,17 @@ function prepare(
 		history: [],
 		sessionId: writerSessionId(ctx),
 		recordUsage(response) {
-			pi.appendUsage({
-				kind,
-				provider: response.provider,
-				model: response.responseModel ?? response.model,
-				usage: response.usage,
-			});
+			try {
+				pi.appendUsage({
+					kind,
+					provider: response.provider,
+					model: response.responseModel ?? response.model,
+					usage: response.usage,
+				});
+			} catch (error) {
+				const detail = error instanceof Error ? `: ${error.message}` : "";
+				throw new Error(`Could not record writer usage${detail}`, { cause: error });
+			}
 		},
 	};
 }

@@ -11,7 +11,9 @@ export default function setupModels(pi: ExtensionAPI): void {
 		parameters: Type.Object(
 			{
 				routes: Type.Array(
-					Type.String({ description: "Provider/model routes from setup-manifest.json" }),
+					Type.String({
+						description: "Exact provider/model routes, including user-named alternatives",
+					}),
 				),
 			},
 			{ additionalProperties: false },
@@ -20,14 +22,20 @@ export default function setupModels(pi: ExtensionAPI): void {
 			const known = new Set(
 				ctx.modelRegistry.getAll().map((model) => `${model.provider}/${model.id}`),
 			);
-			const available = new Set(
-				ctx.modelRegistry.getAvailable().map((model) => `${model.provider}/${model.id}`),
+			const available = new Map(
+				ctx.modelRegistry.getAvailable().map(({ provider, id }) => [`${provider}/${id}`, provider]),
 			);
-			const results = routes.map((route) => ({
-				route,
-				known: known.has(route),
-				available: available.has(route),
-			}));
+			const results = routes.map((route) => {
+				const provider = available.get(route);
+				return {
+					route,
+					known: known.has(route),
+					available: provider !== undefined,
+					sessionOnly:
+						provider !== undefined &&
+						ctx.modelRegistry.getProviderAuthStatus(provider).source === "runtime",
+				};
+			});
 			const status = {
 				projectTrusted: ctx.isProjectTrusted(),
 				// Check host capability: a loaded standalone can replace the built-in in tool listings.

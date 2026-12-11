@@ -88,9 +88,9 @@ Skills work the same way. Pi shows the model a one-line description of each skil
 
 ## Models
 
-My default is `gpt-6.3-astra` through a ChatGPT subscription at `high` thinking. The [settings example](../examples/settings.json) cycles through Astra, Sol, Carbon, and Neon on public routes.
+My default is `gpt-6.3-astra` through a ChatGPT subscription at `high` thinking. The [settings example](../examples/settings.json) cycles through Astra, Sol, Carbon, and Neon on public routes. Setup saves the provider and model together. You choose the thinking level separately.
 
-None of these routes is required. The kit's extensions work with any model, and setup offers only the routes your session can use.
+Official Pi 1.10.0 includes Astra on `openai-codex` and `openai`. Other routes can differ between hosts. None is required. Start `pi --no-approve` without `--api-key` or extra extensions to check user-wide routes, including alternatives you name. Setup skips routes that rely on a one-run key or could come from a trusted project.
 
 `openai-codex` and `openai` have separate sign-ins. Cycling to `openai` can incur API charges even if you declined the context overrides. For ChatGPT-only use, select the Codex routes and add direct OpenAI routes only if you also signed into `openai` with ChatGPT.
 
@@ -154,7 +154,8 @@ npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 pi
 # Complete provider login, then:
 pi install git:github.com/fitchmultz/pi-fitch-kit
-# Start a new Pi process, then:
+# Start without project extensions, then run the prompt in the Pi editor:
+pi --no-approve
 /fitch-setup
 ```
 

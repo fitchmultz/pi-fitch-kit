@@ -31,7 +31,7 @@ Apple Silicon macOS and Linux are actively tested, as is native Android/Termux. 
    pi install git:github.com/fitchmultz/pi-fitch-kit
    ```
 
-4. Start a new Pi process. Run this command in the Pi editor.
+4. Start `pi --no-approve` so project extensions cannot add models to the setup check. Run this command in the Pi editor.
 
    ```text
    /fitch-setup
@@ -91,11 +91,11 @@ The [setup manifest](setup-manifest.json) is the source of truth for this list. 
 
 ## Settings
 
-Setup offers each key of the [settings example](examples/settings.json) and each context window as a separate choice. It keeps your existing values unless you select a change.
+Setup offers the startup provider and model as one choice. You can select the other [settings](examples/settings.json) and context windows individually. Setup keeps your existing values unless you select a change.
 
 | Setting               | Choice                                                                                                                     |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| Model routes          | Astra through a ChatGPT subscription defaults to `high` thinking. Setup offers only routes your session can use.           |
+| Model routes          | Astra through a ChatGPT subscription defaults to `high` thinking. Setup offers only routes verified outside project scope. |
 | `images.autoResize`   | `false` sends source images at full detail. The Claude image guard still applies.                                          |
 | `compaction`          | Reserve 64,000 tokens and keep 30,000 recent tokens. With Posthorse, these values set where context rolls over.            |
 | `modelContextWindows` | Review each route's [context budget](docs/pi-setup.md#long-tasks-and-context) and long-context pricing before applying it. |
