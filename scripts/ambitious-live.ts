@@ -479,6 +479,7 @@ Preserve tenant isolation. Do not introduce new dependencies.
 	];
 
 	const runCase = async (fixture: WriterCase, repeat: number): Promise<void> => {
+		await loader.reload();
 		const manager = HostSessionManager.inMemory(cwd);
 		for (const [role, text] of fixture.history) {
 			manager.appendMessage(
