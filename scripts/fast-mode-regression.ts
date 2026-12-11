@@ -833,6 +833,9 @@ for (const model of [
 	{ ...astra, id: "gpt-6-astra-extra" },
 	{ ...astra, id: "gpt-6.2-astra-extra" },
 	{ ...astra, id: "gpt-6.2-sol-extra" },
+	{ ...astra, id: "gpt-6.3-astra" },
+	{ ...rotatingSol, id: "gpt-6.3-astra" },
+	{ ...codexAstra, id: "gpt-6.3-astra" },
 	{ ...astra, api: "openai-completions" as const },
 	{ ...astra, provider: "cloudflare-ai-gateway" },
 	{ ...astra, id: "gpt-6.2-sol", provider: "cloudflare-ai-gateway" },
@@ -1827,6 +1830,53 @@ assert.equal(openStateWatchers.size, 1, "UI session_start must open one FSWatche
 await runHandlers("session_shutdown", {}, uiCtx(gatewayOpus));
 assert.equal(openStateWatchers.size, 0, "session_shutdown must close the active FSWatcher handle");
 assert.equal(statWatchers(), watcherBaseline, "session shutdown must release state-file watchers");
+
+await test("gpt-6.3-astra supports Fast (priority) but not Ultrafast", async () => {
+	const manager = SessionManager.inMemory(agentDir);
+	const routes = [
+		{ ...astra, id: "gpt-6.3-astra" },
+		{ ...codexAstra, id: "gpt-6.3-astra" },
+		{ ...rotatingSol, id: "gpt-6.3-astra" },
+		{ ...astra, id: "gpt-6.3-astra", provider: "cloudflare-ai-gateway" },
+	];
+	try {
+		await commandFor(commands, "fast").handler("on", uiCtx(routes[0], manager));
+		for (const route of routes) {
+			assert.equal(
+				requireRecord(
+					await requestPayload(route, { model: route.id }, manager),
+					`priority payload for ${route.provider}/${route.id}`,
+				).service_tier,
+				"priority",
+				`${route.provider}/${route.id} must receive priority under /fast on`,
+			);
+			await runHandlers("model_select", {}, uiCtx(route, manager));
+			assert.equal(status.get("codex-fast"), "accent:priority enabled");
+		}
+
+		// Refusing /ultrafast on must leave state unchanged on gpt-6.3-astra.
+		const before = readFileSync(statePath, "utf8");
+		for (const route of routes) {
+			await commandFor(commands, "ultrafast").handler("on", uiCtx(route, manager));
+			assert.match(notices.at(-1) ?? "", /No mode was changed/);
+			assert.equal(readFileSync(statePath, "utf8"), before);
+		}
+
+		// Even when shared Ultrafast is already enabled, gpt-6.3-astra must not send ultrafast or fall back to priority.
+		await commandFor(commands, "ultrafast").handler("on", uiCtx(astra, manager));
+		for (const route of routes) {
+			assert.equal(
+				await requestPayload(route, { model: route.id }, manager),
+				undefined,
+				`${route.provider}/${route.id} must not receive ultrafast`,
+			);
+			await runHandlers("model_select", {}, uiCtx(route, manager));
+			assert.equal(status.get("codex-fast"), undefined);
+		}
+	} finally {
+		writeFileSync(statePath, offState);
+	}
+});
 
 await test("fixed-option commands provide accurate argument completions", async () => {
 	const complete = async (name: string, prefix: string) => {

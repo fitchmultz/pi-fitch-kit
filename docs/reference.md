@@ -143,7 +143,7 @@ The footer shows the paused tier, and the status command explains why. A success
 
 The example settings start on `openai-codex`; none of their Codex or gateway routes can request Ultrafast. To try it without changing the defaults, authenticate `openai` with `OPENAI_API_KEY` or `/login openai` using an eligible ChatGPT account. Start `pi --model openai/gpt-6.2-sol`, then run `/ultrafast on --session`. If you installed `chatgpt-rotate` separately, you can select `chatgpt-rotate/gpt-6.2-sol` instead.
 
-Ultrafast uses the four exact IDs in [OpenAI's Ultrafast guide](https://developers.openai.com/api/docs/guides/ultrafast-mode): `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, and `gpt-6.1-sol`.
+Ultrafast uses the four exact IDs in [OpenAI's Ultrafast guide](https://developers.openai.com/api/docs/guides/ultrafast-mode): `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, and `gpt-6.1-sol`. `gpt-6.3-astra` supports Fast (`service_tier: "priority"`) and does not support Ultrafast.
 
 | Selected provider | Eligible route                                                                                                                                                    |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -301,7 +301,7 @@ Optional overrides live in `~/.pi/agent/write-prompt.json` (or `write-prompt.jso
 ```json
 {
 	"provider": "openai-codex",
-	"model": "gpt-6.2-astra",
+	"model": "gpt-6.3-astra",
 	"thinkingLevel": "high"
 }
 ```
@@ -350,7 +350,7 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 
 | Key                                                       | Value                                                | Effect                                                                                                                             |
 | --------------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `defaultProvider`, `defaultModel`, `defaultThinkingLevel` | `openai-codex`, `gpt-6.2-astra`, `xhigh`             | The startup model                                                                                                                  |
+| `defaultProvider`, `defaultModel`, `defaultThinkingLevel` | `openai-codex`, `gpt-6.3-astra`, `xhigh`             | The startup model                                                                                                                  |
 | `enabledModels`                                           | Ten routes                                           | The models used for startup selection and model cycling. Each is a key of `modelContextWindows`.                                   |
 | `defaultTools`                                            | `+codemode`, `+tool_search`, `+grep`, `+find`, `+ls` | Adds these built-in tools to Pi's default selection                                                                                |
 | `extensions`                                              | `-builtin:mcp`                                       | Turns off Pi's built-in MCP support, which `pi-mcp-adapter` replaces. Without it, Pi reports the replacement in a startup warning. |
