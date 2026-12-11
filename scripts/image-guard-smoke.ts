@@ -236,6 +236,10 @@ await context(
 );
 assert.equal(workers - beforeGuard, 4, "the guard decodes each capture once");
 let writerRequest: unknown;
+let writerCompletions = 0;
+loaded.runtime.appendUsage = () => {
+	writerCompletions++;
+};
 const beforeWriter = workers;
 await commandFor(drivenCommands(writer), "draft").handler("reuse guard results", {
 	hasUI: true,
@@ -246,6 +250,7 @@ await commandFor(drivenCommands(writer), "draft").handler("reuse guard results",
 	getSystemPrompt: () => "",
 	sessionManager: writerSession,
 	modelRegistry: {
+		find: () => undefined,
 		streamSimple: (_model: unknown, request: unknown) => {
 			writerRequest = request;
 			return {
@@ -265,6 +270,7 @@ await commandFor(drivenCommands(writer), "draft").handler("reuse guard results",
 	},
 });
 assert.equal(workers - beforeWriter, 0, "the writer reuses the guard's native results");
+assert.equal(writerCompletions, 1, "the guarded writer run completes");
 assert.deepEqual(
 	jsonList(requireRecord(writerRequest, "writer request").messages, "writer request messages")
 		.flatMap((message) =>

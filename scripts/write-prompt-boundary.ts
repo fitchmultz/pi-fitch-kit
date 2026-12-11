@@ -144,6 +144,7 @@ const requests: Array<Record<string, unknown>> = [];
 const identities: unknown[] = [];
 const requestOrigins: string[] = [];
 const replies: string[] = [];
+const failingModelIds = new Set<unknown>();
 let holdNextRequest: HeldRequest | undefined;
 const originalFetch = globalThis.fetch;
 const originalWebSocket = globalThis.WebSocket;
@@ -204,6 +205,9 @@ globalThis.fetch = async (
 		throw new Error("captured request missing");
 	}
 	identities.push(responses ? captured.prompt_cache_key : headers.get("x-session-affinity"));
+	if (failingModelIds.has(captured.model)) {
+		return new Response("Synthetic writer unavailable", { status: 400 });
+	}
 	if (holdNextRequest !== undefined) {
 		const hold = holdNextRequest;
 		holdNextRequest = undefined;
@@ -258,6 +262,7 @@ const inputs: unknown[] = [];
 let editorText = "";
 let expectedDraft = "WRITER_REPLY";
 const sentinel = "CURRENT_WRITER_INSTRUCTIONS";
+const systemInstructions = `${sentinel}\nDefault to 1–3 short sentences in chat.`;
 const forcedPrompt = "FORCED_WRITER_INSTRUCTIONS";
 const foregroundSection =
 	"<model>\nYou are powered by the model writer (provider: writer-boundary).\n</model>";
@@ -444,7 +449,7 @@ try {
 		noPromptTemplates: true,
 		noThemes: true,
 		noContextFiles: true,
-		systemPromptOverride: () => sentinel,
+		systemPromptOverride: () => systemInstructions,
 		appendSystemPromptOverride: () => [appendInstructions],
 		extensionFactories: [
 			(pi) => {
@@ -562,7 +567,9 @@ try {
 		assert.equal(body.model, expectedModel, "writer uses the resolved model on the wire");
 		const prompt = wirePrompt(body);
 		const expectedSection = expectedModel === "writer" ? foregroundSection : overrideSection;
-		assert.ok(prompt.startsWith(`${sentinel}\n\n<addendum>\n${appendInstructions}\n</addendum>`));
+		assert.ok(
+			prompt.startsWith(`${systemInstructions}\n\n<addendum>\n${appendInstructions}\n</addendum>`),
+		);
 		const hostMatches = [...prompt.matchAll(/<model>\n[^\n]+\n<\/model>(?=\n\n<cwd>\n)/g)];
 		assert.equal(
 			hostMatches.at(-1)?.[0],
@@ -708,6 +715,8 @@ try {
 			ste: "an ASD-STE100 Issue 9 Simplified Technical English prompt",
 		};
 		const tweakPatterns: Record<string, RegExp> = {
+			ambitious:
+				/baseline, never the ceiling.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 			unreasonable:
 				/unreasonably demanding.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 			ste: /ASD-STE100 Issue 9.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
@@ -727,6 +736,10 @@ try {
 						`Rewrite the boxed text into ${expectedInstruction}`,
 					),
 					`${label} /${command} instruction`,
+				);
+				assert.match(
+					JSON.stringify(requests[start]),
+					/chat brevity, formatting, and tool rules do not govern the rewrite/,
 				);
 			}
 			const tweakPattern = tweakPatterns[command];
@@ -867,6 +880,7 @@ try {
 	const configCases: Array<
 		[Record<string, unknown> | undefined, string, string, string | undefined]
 	> = [
+		// The named default routes are not authenticated in this isolated registry.
 		[undefined, "writer.invalid", "writer", "high"],
 		[
 			{ provider: "alternate-writer", model: "override", thinkingLevel: "low" },
@@ -953,11 +967,32 @@ try {
 		const configPath = join(agentDir, "write-prompt.json");
 		writeFileSync(configPath, JSON.stringify({ model: "writer-boundary/override" }));
 		try {
-			actions.push("Deny");
-			await freshActive.prompt("/draft FORCED_PROMPT_SOURCE");
-			const request = requireRecord(requests.at(-1), "writer request under forced prompt");
-			assert.equal(request.model, "override");
-			assert.equal(wirePrompt(request), forcedPrompt, "writer preserves a forced prompt verbatim");
+			for (const command of ["draft", "ambitious", "unreasonable", "ste", "side-question"]) {
+				const before = structuredClone(fresh.getEntries());
+				const mainMessages = structuredClone(freshActive.agent.state.messages);
+				const start = requests.length;
+				actions.push(command === "side-question" ? "Dismiss" : "Deny");
+				await freshActive.prompt(`/${command} FORCED_PROMPT_SOURCE`);
+				assert.equal(requests.length, start + 1, `/${command} runs while streaming`);
+				const request = requireRecord(requests.at(-1), "writer request under forced prompt");
+				assert.equal(request.model, "override");
+				assert.equal(
+					wirePrompt(request),
+					forcedPrompt,
+					"writer preserves a forced prompt verbatim",
+				);
+				assert.match(JSON.stringify(request), /BUSY_SENTINEL.*FORCED_PROMPT_SOURCE/);
+				const after = fresh.getEntries();
+				assert.deepEqual(after.slice(0, before.length), before);
+				assert.deepEqual(
+					after.slice(before.length).map((entry) => entry.type),
+					["usage"],
+				);
+				assert.deepEqual(freshActive.agent.state.messages, mainMessages);
+			}
+			console.log(
+				`PASS ${api}: all five writer commands see the in-flight user turn without changing it`,
+			);
 		} finally {
 			rmSync(configPath);
 		}
@@ -1065,6 +1100,20 @@ try {
 		throw new Error("ambitious backup entry missing");
 	}
 	assert.deepEqual(ambitiousBackup.data, { source: "AMBITIOUS_ORIGINAL", draft: "WRITER_REPLY" });
+	await recoveredActive.prompt("AFTER_AMBITIOUS_SENTINEL");
+	const beforeRepeat = requests.length;
+	expectedDraft = "NEW_AMBITIOUS_REWRITE";
+	replies.push(expectedDraft);
+	actions.push("Deny");
+	await recoveredActive.prompt("/ambitious REPEAT_AMBITIOUS_SOURCE");
+	expectedDraft = "WRITER_REPLY";
+	assert.equal(requests.length, beforeRepeat + 1, "explicit args trigger a new /ambitious rewrite");
+	const repeat = JSON.stringify(requests.at(-1));
+	assert.match(repeat, /WRITER_REPLY.*AFTER_AMBITIOUS_SENTINEL.*REPEAT_AMBITIOUS_SOURCE/);
+	assert.match(repeat, /previous \/ambitious prompts, as the baseline, never the ceiling/);
+	assert.match(repeat, /Do not recap settled history/);
+	assert.doesNotMatch(repeat, /Make the prompt standalone|AMBITIOUS_ORIGINAL/);
+	console.log(`PASS ${api}: repeated /ambitious uses the latest branch instead of the saved draft`);
 	// /ste delivers through the same native path, saves under fitch-kit.ste,
 	// and recovers through /ste without a rewrite.
 	actions.push("Accept");
@@ -1149,6 +1198,79 @@ try {
 	}
 	console.log(
 		`PASS ${api}: one writer provider session per session across resume, cwd override and compaction, separate from forks, new or same-ID sessions, and the main agent`,
+	);
+	await close();
+	const neon = "gemini-4-neon";
+	const opus = "claude-opus-5-5";
+	const defaultProviders = new Map([
+		[neon, "google"],
+		[opus, "anthropic"],
+		["writer", "writer-boundary"],
+	]);
+	for (const [provider, id, input] of [
+		["google", neon, ["text"]],
+		["anthropic", opus, ["text", "image"]],
+	] as const) {
+		const template = writerModels[0];
+		assert.ok(template !== undefined);
+		registry.registerProvider(provider, {
+			...providerConfig,
+			models: [{ ...template, id, name: id, input: [...input] }],
+		});
+	}
+	const defaultsActive = await open(manager);
+	const defaultCases = [
+		{ failed: [], expected: [neon] },
+		{ failed: [neon], expected: [neon, opus] },
+		{ failed: [neon, opus], expected: [neon, opus, "writer"] },
+	];
+	for (const { failed, expected } of defaultCases) {
+		failingModelIds.clear();
+		for (const id of failed) {
+			failingModelIds.add(id);
+		}
+		const start = requests.length;
+		const before = manager.getEntries().length;
+		const noticesBefore = notices.length;
+		actions.push("Deny");
+		await defaultsActive.prompt("/draft DEFAULT_CHAIN_SOURCE");
+		const attempts = requests.slice(start);
+		assert.deepEqual(
+			attempts.map((body) => body.model),
+			expected,
+		);
+		for (const body of attempts) {
+			const id = jsonString(body.model, "request model");
+			const provider = defaultProviders.get(id);
+			assert.ok(provider !== undefined);
+			const prompt = wirePrompt(body);
+			assert.match(
+				prompt,
+				new RegExp(
+					`You are powered by the model ${id} \\(provider: ${provider}\\).\\n</model>\\n\\n<cwd>`,
+				),
+			);
+			assert.equal(effortOf(body), "high");
+			const serialized = JSON.stringify(body);
+			assert.match(serialized, /RESULT_SENTINEL.*AFTER_IMAGE.*DEFAULT_CHAIN_SOURCE/);
+			assert.equal(serialized.includes(png), id !== neon, "image handling follows each candidate");
+		}
+		const added = manager.getEntries().slice(before);
+		assert.equal(added.length, 1, "only the successful route appends usage");
+		const [entry] = added;
+		assert.ok(entry?.type === "usage");
+		const winner = expected.at(-1);
+		assert.ok(winner !== undefined);
+		assert.equal(entry.provider, defaultProviders.get(winner));
+		assert.equal(
+			notices
+				.slice(noticesBefore)
+				.filter(({ level, text }) => level === "warning" && text.includes("; trying ")).length,
+			failed.length,
+		);
+	}
+	console.log(
+		`PASS ${api}: three default-chain outcomes with route-specific identity, images, thinking, and usage`,
 	);
 	assert.equal(
 		notices.some((notice) => notice.level === "error"),
