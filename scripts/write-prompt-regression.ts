@@ -1950,6 +1950,20 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		forcedText,
 		"forceSystemPrompt option stays verbatim",
 	);
+	assert.equal(
+		writerSystemPrompt(
+			{
+				model: fg,
+				isIdle: () => false,
+				sessionManager: manager,
+				getSystemPrompt: () => forcedText,
+				getSystemPromptOptions: () => ({ cwd, sections: {} }),
+			},
+			writer,
+		),
+		forcedText,
+		"active run forced prompt stays verbatim even with an ordinary transcript and no base forceSystemPrompt",
+	);
 }
 
 console.log("write-prompt regression ok");

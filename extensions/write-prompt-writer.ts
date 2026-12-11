@@ -86,6 +86,7 @@ function stripTrailingHostAndSections(
 type WriterPromptContext = {
 	readonly getSystemPrompt: () => string;
 	readonly getSystemPromptOptions?: ExtensionCommandContext["getSystemPromptOptions"];
+	readonly isIdle?: () => boolean;
 	readonly model: Pick<WriterRequest["model"], "id" | "name" | "provider"> | undefined;
 	readonly sessionManager: Parameters<typeof getDeferredSystemMessages>[0];
 };
@@ -134,9 +135,14 @@ export function writerSystemPrompt(
 	if (fromTranscript.matched) {
 		return fromTranscript.value;
 	}
-	if (typeof ctx.getSystemPromptOptions !== "function") {
-		const trailing = `\n\n${current}`;
-		return prompt.endsWith(trailing) ? `${prompt.slice(0, -current.length)}${replacement}` : prompt;
+	if (ctx.isIdle?.() === false || typeof ctx.getSystemPromptOptions !== "function") {
+		if (typeof ctx.getSystemPromptOptions !== "function" && ctx.isIdle?.() !== false) {
+			const trailing = `\n\n${current}`;
+			return prompt.endsWith(trailing)
+				? `${prompt.slice(0, -current.length)}${replacement}`
+				: prompt;
+		}
+		return prompt;
 	}
 	const options = ctx.getSystemPromptOptions();
 	if (options.forceSystemPrompt !== undefined) {
