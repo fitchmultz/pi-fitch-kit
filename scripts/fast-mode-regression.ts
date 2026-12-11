@@ -1524,7 +1524,11 @@ await test("compaction_trigger preserves matching host-carried tiers, strips dis
 		);
 		for (const tier of ["priority", "fast", "ultrafast"] as const) {
 			assertStripped(
-				await requestPayload(model, { model: model.id, service_tier: tier, input: baseInput }, manager),
+				await requestPayload(
+					model,
+					{ model: model.id, service_tier: tier, input: baseInput },
+					manager,
+				),
 				`off-mode ${tier} compaction_trigger`,
 			);
 		}

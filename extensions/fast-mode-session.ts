@@ -63,6 +63,16 @@ const isCompactionTrigger = (payload: object): boolean => {
 	return isRecord(last) && last.type === "compaction_trigger";
 };
 
+const readPaidServiceTier = (payload: object): OpenAITier | undefined => {
+	if (!("service_tier" in payload)) {
+		return undefined;
+	}
+	if (payload.service_tier === "priority" || payload.service_tier === "fast") {
+		return "priority";
+	}
+	return payload.service_tier === "ultrafast" ? "ultrafast" : undefined;
+};
+
 const omitServiceTier = (payload: object): Record<string, unknown> => {
 	const copy: Record<string, unknown> = { ...payload };
 	delete copy.service_tier;
@@ -198,9 +208,8 @@ export class FastModeSession {
 		payload: object,
 		ctx: ExtensionContext,
 	): Record<string, unknown> | undefined {
-		const rawTier = "service_tier" in payload ? payload.service_tier : undefined;
-		const replayedTier = rawTier === "fast" ? "priority" : rawTier;
-		if (replayedTier !== "priority" && replayedTier !== "ultrafast") {
+		const replayedTier = readPaidServiceTier(payload);
+		if (replayedTier === undefined) {
 			// Unknown-tier or Standard ("default") replays stay at the host's native default;
 			// never up-tier a prefix that was warmed at Standard.
 			return undefined;
