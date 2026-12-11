@@ -5,6 +5,7 @@ import {
 	prepareClaudeImages,
 	sharedImageCache,
 } from "./anthropic-image-guard.ts";
+import { getDeferredSystemMessages } from "./session-entries.ts";
 import type { ThinkingLevel } from "./write-prompt-config.ts";
 
 /** A cancelled dialog result. */
@@ -58,78 +59,70 @@ function modelSection({
 	return `<model>\nYou are powered by the model ${identity}.\n</model>`;
 }
 
-function advanceLiteral(prompt: string, cursor: number, expected: string): number {
-	return prompt.startsWith(expected, cursor) ? cursor + expected.length : -1;
-}
-
-function skipPreamble(prompt: string, customPrompt: string | undefined): number {
-	if (customPrompt !== undefined && customPrompt !== "") {
-		return advanceLiteral(prompt, 0, customPrompt);
-	}
-	const docsClose = "\n</docs>";
-	const docsEnd = prompt.indexOf(docsClose);
-	return prompt.includes("\n\n<tools>\n") && docsEnd !== -1 ? docsEnd + docsClose.length : -1;
-}
-
-function skipSkillsSection(prompt: string, cursor: number, skillCount: number): number {
-	if (cursor === -1 || skillCount === 0 || !prompt.startsWith("\n\n<skills>\n", cursor)) {
-		return cursor;
-	}
-	const skillsClose = "\n</skills>";
-	const skillsEnd = prompt.indexOf(skillsClose, cursor + 11);
-	return skillsEnd === -1 ? -1 : skillsEnd + skillsClose.length;
-}
-
-function skipOptionalSections(
-	prompt: string,
-	start: number,
-	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]>,
-): number {
-	let cursor = start;
-	if (options.appendSystemPrompt !== undefined && options.appendSystemPrompt !== "") {
-		cursor = advanceLiteral(
-			prompt,
-			cursor,
-			`\n\n<addendum>\n${options.appendSystemPrompt}\n</addendum>`,
-		);
-	}
-	if (cursor !== -1 && options.contextFiles !== undefined && options.contextFiles.length > 0) {
-		const projectContext = [
-			"Project-specific instructions and guidelines:",
-			...options.contextFiles.map(
-				({ path, content }) =>
-					`<project_instructions path="${path}">\n${content}\n</project_instructions>`,
-			),
-		].join("\n\n");
-		cursor = advanceLiteral(
-			prompt,
-			cursor,
-			`\n\n<project_context>\n${projectContext}\n</project_context>`,
-		);
-	}
-	return skipSkillsSection(prompt, cursor, options.skills?.length ?? 0);
-}
-
-/**
- * Locate the exact byte offset where Pi's host-owned `<model>` section begins by walking past
- * the structured preamble, addendum, project context, and skills declared in `getSystemPromptOptions()`.
- * Returns -1 when the active prompt does not match those host options (for example, a forced prompt).
- */
-function hostModelSectionOffset(
+function stripTrailingHostAndSections(
 	prompt: string,
 	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]>,
-): number {
-	if (options.forceSystemPrompt !== undefined) {
-		return -1;
+): string | undefined {
+	let prefix = prompt;
+	for (const [name, content] of Object.entries(options.sections ?? {}).reverse()) {
+		if (content === "") {
+			continue;
+		}
+		const suffix = `\n\n<${name}>\n${content}\n</${name}>`;
+		if (!prefix.endsWith(suffix)) {
+			return undefined;
+		}
+		prefix = prefix.slice(0, -suffix.length);
 	}
-	const afterPreamble = skipPreamble(prompt, options.customPrompt);
-	return afterPreamble === -1 ? -1 : skipOptionalSections(prompt, afterPreamble, options);
+	if (prefix.endsWith("\n</host>")) {
+		const hostOpen = prefix.lastIndexOf("\n\n<host>\n");
+		if (hostOpen !== -1 && prefix.indexOf("\n</host>", hostOpen + 9) === prefix.length - 8) {
+			prefix = prefix.slice(0, hostOpen);
+		}
+	}
+	return prefix;
+}
+
+type WriterPromptContext = {
+	readonly getSystemPrompt: () => string;
+	readonly getSystemPromptOptions?: ExtensionCommandContext["getSystemPromptOptions"];
+	readonly model: Pick<WriterRequest["model"], "id" | "name" | "provider"> | undefined;
+	readonly sessionManager: Parameters<typeof getDeferredSystemMessages>[0];
+};
+
+function retargetFromTranscript(
+	ctx: WriterPromptContext,
+	prompt: string,
+	current: string,
+	replacement: string,
+): { matched: true; value: string } | { matched: false } {
+	const system = piAi.getCurrentSystemMessage(getDeferredSystemMessages(ctx.sessionManager));
+	if (system === undefined) {
+		return { matched: false };
+	}
+	if (system.sections?.model === undefined) {
+		return system.content === prompt ? { matched: true, value: prompt } : { matched: false };
+	}
+	const expected = piAi.getSystemMessageText({
+		...system,
+		sections: { ...system.sections, model: current },
+	});
+	if (expected !== prompt) {
+		return { matched: false };
+	}
+	return {
+		matched: true,
+		value: piAi.getSystemMessageText({
+			...system,
+			sections: { ...system.sections, model: replacement },
+		}),
+	};
 }
 
 /** Retarget Pi's host-owned `<model>` section without touching quoted examples or forced prompts. */
 export function writerSystemPrompt(
-	ctx: ExtensionCommandContext,
-	model: WriterRequest["model"],
+	ctx: WriterPromptContext,
+	model: Pick<WriterRequest["model"], "id" | "name" | "provider">,
 ): string {
 	const prompt = ctx.getSystemPrompt();
 	if (ctx.model === undefined || ctx.model === model) {
@@ -137,24 +130,25 @@ export function writerSystemPrompt(
 	}
 	const current = modelSection(ctx.model);
 	const replacement = modelSection(model);
+	const fromTranscript = retargetFromTranscript(ctx, prompt, current, replacement);
+	if (fromTranscript.matched) {
+		return fromTranscript.value;
+	}
 	if (typeof ctx.getSystemPromptOptions !== "function") {
 		const trailing = `\n\n${current}`;
 		return prompt.endsWith(trailing) ? `${prompt.slice(0, -current.length)}${replacement}` : prompt;
 	}
 	const options = ctx.getSystemPromptOptions();
-	const cursor = hostModelSectionOffset(prompt, options);
-	if (cursor === -1) {
+	if (options.forceSystemPrompt !== undefined) {
 		return prompt;
 	}
-	const expected = `\n\n${current}\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>`;
-	const afterCwd = cursor + expected.length;
-	if (
-		prompt.startsWith(expected, cursor) &&
-		(afterCwd === prompt.length || prompt.startsWith("\n\n<", afterCwd))
-	) {
-		return `${prompt.slice(0, cursor + 2)}${replacement}${prompt.slice(cursor + 2 + current.length)}`;
+	const beforeTail = stripTrailingHostAndSections(prompt, options);
+	const modelAndCwd = `\n\n${current}\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>`;
+	if (beforeTail === undefined || !beforeTail.endsWith(modelAndCwd)) {
+		return prompt;
 	}
-	return prompt;
+	const modelStart = beforeTail.length - modelAndCwd.length + 2;
+	return `${prompt.slice(0, modelStart)}${replacement}${prompt.slice(modelStart + current.length)}`;
 }
 
 /** Flattens one assistant message to plain text, dropping thinking blocks and tool calls. */

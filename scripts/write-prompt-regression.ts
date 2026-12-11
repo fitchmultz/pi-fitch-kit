@@ -1853,4 +1853,103 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	mock.restoreAll();
 }
 
+{
+	const { writerSystemPrompt } = await import("../extensions/write-prompt-writer.ts");
+	const fg = { id: "fg-model", name: "Foreground", provider: "test" };
+	const writer = { id: "writer-model", name: "Writer", provider: "test" };
+	const fgSection =
+		"<model>\nYou are powered by the model Foreground (id: fg-model, provider: test).\n</model>";
+	const writerSection =
+		"<model>\nYou are powered by the model Writer (id: writer-model, provider: test).\n</model>";
+	const cwd = "/repo/work";
+
+	// 1. Persisted transcript sections retarget natively even when tool/guideline text contains </docs>.
+	const manager = SessionManager.inMemory(cwd);
+	const sections = {
+		preamble: "You are pi.",
+		tools: "<tools>\n- doc_tool: prints\n</docs>\non its own line\n</tools>",
+		docs: "<docs>\nReal docs\n</docs>",
+		model: fgSection,
+		cwd: `<cwd>\n${cwd}\n</cwd>`,
+	};
+	manager.appendMessage({ role: "system", content: "", sections, timestamp: 1 });
+	const persistedPrompt = piAi.getSystemMessageText({
+		role: "system",
+		content: "",
+		sections,
+		timestamp: 1,
+	});
+	const persistedRetargeted = writerSystemPrompt(
+		{
+			model: fg,
+			sessionManager: manager,
+			getSystemPrompt: () => persistedPrompt,
+			getSystemPromptOptions: () => ({ cwd, sections: {} }),
+		},
+		writer,
+	);
+	assert.ok(
+		persistedRetargeted.includes(writerSection),
+		"retargets persisted section despite quoted </docs>",
+	);
+	assert.ok(
+		persistedRetargeted.includes("- doc_tool: prints\n</docs>\n"),
+		"preserves tool snippet verbatim",
+	);
+
+	// 2. Fresh unpersisted Turn 0 retargets tail <model>+<cwd> despite quoted </docs> and quoted <model>+<cwd>.
+	const freshManager = SessionManager.inMemory(cwd);
+	const freshPrompt = [
+		"You are pi.",
+		`<tools>\n- doc_tool: prints\n</docs>\n${fgSection}\n\n<cwd>\n${cwd}\n</cwd>\n</tools>`,
+		"<docs>\nReal docs\n</docs>",
+		fgSection,
+		`<cwd>\n${cwd}\n</cwd>`,
+		"<host>\nOS: macOS\n</host>",
+		"<reply_style>\nKeep terse.\n</reply_style>",
+	].join("\n\n");
+	const freshRetargeted = writerSystemPrompt(
+		{
+			model: fg,
+			sessionManager: freshManager,
+			getSystemPrompt: () => freshPrompt,
+			getSystemPromptOptions: () => ({ cwd, sections: { reply_style: "Keep terse." } }),
+		},
+		writer,
+	);
+	assert.equal(freshRetargeted.split(fgSection).length - 1, 1, "quoted example stays verbatim");
+	assert.equal(freshRetargeted.split(writerSection).length - 1, 1, "host model section updates");
+
+	// 3. Forced prompts (both options.forceSystemPrompt and opaque forced transcript system message) stay verbatim.
+	const forcedText = `CUSTOM FORCED PROMPT\n\n${fgSection}\n\n<cwd>\n${cwd}\n</cwd>`;
+	const forcedManager = SessionManager.inMemory(cwd);
+	forcedManager.appendMessage({ role: "system", content: forcedText, timestamp: 1 });
+	assert.equal(
+		writerSystemPrompt(
+			{
+				model: fg,
+				sessionManager: forcedManager,
+				getSystemPrompt: () => forcedText,
+				getSystemPromptOptions: () => ({ cwd, sections: {} }),
+			},
+			writer,
+		),
+		forcedText,
+		"opaque forced transcript prompt stays verbatim even when ending with quoted <model>+<cwd>",
+	);
+	assert.equal(
+		writerSystemPrompt(
+			{
+				model: fg,
+				sessionManager: freshManager,
+				getSystemPrompt: () => forcedText,
+				getSystemPromptOptions: () => ({ cwd, forceSystemPrompt: forcedText, sections: {} }),
+			},
+			writer,
+		),
+		forcedText,
+		"forceSystemPrompt option stays verbatim",
+	);
+}
+
 console.log("write-prompt regression ok");
