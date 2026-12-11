@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { addAbortListener } from "node:events";
 import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -12,8 +11,11 @@ const exec = promisify(execFile);
 const MiB = 1024 * 1024;
 const mediaItemLimit = 50 * MiB;
 export const clientVideoAudioBudget = 64 * MiB;
+// Bound each ffmpeg slice decode to 30 seconds.
 const decodeTimeoutMs = 30_000;
+// DCI 8K frames are at most 8192 pixels wide.
 const maxFrameDimension = 8192;
+// 256 Mi pixels cap raw RGBA decode output at 1 GiB.
 const maxSlicePixels = 256 * MiB;
 const audioRate = 24_000;
 const audioChannels = 2;
@@ -101,24 +103,30 @@ async function decode(
 	signal: AbortSignal | undefined,
 ): Promise<{ stdout: Buffer; stderr: Buffer }> {
 	signal?.throwIfAborted();
-	// Both timeout and cancellation hard-kill the one decoder process. execFile
-	// waits for it to close, and decoding only uses pipes, not temporary files.
 	const decoder = exec(program, args, {
 		encoding: "buffer",
 		maxBuffer,
 		timeout: decodeTimeoutMs,
+		signal,
 		killSignal: "SIGKILL",
 	});
-	using _abort =
-		signal === undefined
-			? undefined
-			: addAbortListener(signal, () => decoder.child.kill("SIGKILL"));
+	// execFile rejects on abort before the child has closed.
+	const closed = new Promise<void>((resolve) => {
+		decoder.child.once("close", () => resolve());
+	});
 	try {
 		const decoded = await decoder;
 		signal?.throwIfAborted();
 		return decoded;
 	} catch (error) {
-		signal?.throwIfAborted();
+		if (signal?.aborted === true) {
+			// execFile uses killSignal for its timeout, but abort may send SIGTERM.
+			if (isRecord(error) && error.code === "ABORT_ERR") {
+				decoder.child.kill("SIGKILL");
+			}
+			await closed;
+			signal.throwIfAborted();
+		}
 		throw decodeError(error);
 	}
 }
