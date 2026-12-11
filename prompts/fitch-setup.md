@@ -33,6 +33,7 @@ Skip this section in `verify` mode. Reuse choices already given and ask only for
 3. **Settings.** Offer the startup route as one choice and each other key in `<package-root>/examples/settings.json` separately. All are optional.
    - Startup route: offer only verified user-wide routes. If the example's default is unavailable, ask which verified route to use. Check any newly named alternative with `fitch_setup_models` before offering it. Preview and write `defaultProvider` and `defaultModel` together from the exact selected route. If declined or unverified, leave both unchanged. `defaultThinkingLevel` is a separate choice.
    - `enabledModels`: offer only verified user-wide routes. When merging the list, keep the startup route enabled. If an existing list excludes the new startup route, include the required addition in the preview and get approval before changing either.
+   - Before adding `openai/*`, explain that signing into `openai-codex` does not sign the user into `openai`. An available `openai` route can charge an API key per token even without a context override. For subscription-only use, leave it out unless the user confirms separate ChatGPT sign-in for `openai`. Do not inspect credentials.
    - `images.autoResize: false` sends source images at full detail. The kit's image guard still resizes images sent to Claude.
    - `compaction` sets the reserve and the recent tail. With Posthorse installed, the same values set where context rolls over.
    - `defaultTools` turns on Pi's built-in `codemode`, `tool_search`, `grep`, `find`, and `ls`.

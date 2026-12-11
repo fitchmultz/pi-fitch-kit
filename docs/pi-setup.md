@@ -56,13 +56,13 @@ For a broad or unfamiliar area, it delegates. `delegate` starts a child session 
 
 ### 4. The parent owns design and integration
 
-The parent makes ordinary reversible decisions and usually implements the change itself. A child implements only when a piece is independent enough for its own worktree. The parent then inspects the real files and diff. A child's success report is a lead, not proof.
+One child can investigate and fix an issue in a single assignment. For follow-ups, the parent continues the same child so it can use what it already learned. A report-only child can resume with editing enabled after it finishes. The parent inspects the actual diff and verifies the result.
 
 ### 5. It verifies the behavior
 
 The narrowest meaningful repository check runs first. Arithmetic goes through the calculator. If the behavior is visible in a browser, Agent Browser exercises the real flow, because unit tests do not prove what the user sees.
 
-### 6. Fresh reviewers challenge the claim
+### 6. When warranted, a fresh reviewer challenges the claim
 
 A reviewer starts without the implementation conversation and reconstructs the claim from the requirements, the current files, the diff, and the validation output. I add a second model family when the risk warrants it, by giving that child a different model.
 
@@ -76,9 +76,9 @@ Small work skips the ceremony. The structure is for changes where being wrong is
 
 ## Long tasks and context
 
-I reserve 64,000 tokens in each context window. On the default ChatGPT subscription route, that leaves about 400,000 tokens before Posthorse starts a fresh window. It keeps a recent tail of about 30,000 tokens and does not ask a model to write a summary. A reminder prompts the session to save task state in notes before the rollover, and the session can search the earlier conversation afterward. The context window is not a deadline for the task.
+I reserve 64,000 tokens. The [setup manifest](../setup-manifest.json) offers 464,000-token windows for ChatGPT sign-in and Gemini, and 320,000 for GPT through Cloudflare AI Gateway. Posthorse rolls over after 400,000 and 256,000 tokens respectively. It keeps a recent tail of about 30,000 tokens without asking a model to write a summary. A reminder prompts the session to save task state in notes before the rollover, and the session can search the earlier conversation afterward.
 
-I use a smaller window for metered GPT calls through Cloudflare AI Gateway so automatic rollover starts below OpenAI's long-context price tier. Setup offers each [route budget](reference.md#settings-example) separately.
+Each window is optional. I use `openai` with ChatGPT sign-in. If you use a metered API key instead, the same override can cross the long-context price tier. Check your pricing before raising the native limit.
 
 ## Tools load when needed
 
@@ -88,9 +88,11 @@ Skills work the same way. Pi shows the model a one-line description of each skil
 
 ## Models
 
-My default is `gpt-6.3-astra` through a ChatGPT subscription at `high` thinking. Setup saves the provider and model together. You choose the thinking level separately. The [settings example](../examples/settings.json) also includes Claude through Anthropic directly or through Cloudflare AI Gateway.
+My default is `gpt-6.3-astra` through a ChatGPT subscription at `high` thinking. The [settings example](../examples/settings.json) cycles through Astra, Sol, Carbon, and Neon on public routes. Setup saves the provider and model together. You choose the thinking level separately.
 
 The example targets Fitch Pi. Official Pi may not list the same models. None is required. Start `pi --no-approve` to check routes without project extensions, including alternatives you name. Otherwise, if a trusted project could supply models, setup skips user-wide model routes and context windows.
+
+`openai-codex` and `openai` have separate sign-ins. Cycling to `openai` can incur API charges even if you declined the context overrides. For ChatGPT-only use, select the Codex routes and add direct OpenAI routes only if you also signed into `openai` with ChatGPT.
 
 A child session inherits the parent's model unless the assignment names another one. That is how a review gets a second model family.
 

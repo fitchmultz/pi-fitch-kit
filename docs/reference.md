@@ -123,9 +123,9 @@ State files live in the Pi agent directory.
 
 Shared settings affect interactive and ordinary headless sessions sharing that directory. Non-interactive children launched by [pi-subagents](https://github.com/fitchmultz/pi-subagents) (`PI_INTERCOM_PARENT_SESSION_ID` with `!ctx.hasUI`) suppress shared OpenAI, xAI, Google, and Anthropic tiers. Interactive child panes (`ctx.hasUI`) still follow shared settings.
 
-Anthropic splits caches by speed. A headless fork can keep Fast (`speed: "fast"`, 2× token rate) while the shared toggle is on and the host routes the request to the inherited `cacheSessionId` with caching enabled. The latest reply (initially the copied parent reply) must record Fast and a cache read or write on the same provider and model within [Anthropic's cache lifetime](https://platform.claude.com/docs/en/build-with-claude/prompt-caching): five minutes from request start, or one hour for a recorded extended write. Compaction, context edits, and branch summaries invalidate earlier evidence. Missing or expired evidence, a fresh request `sessionId`, or `cacheRetention: "none"` keeps the child at standard speed.
+Anthropic splits caches by speed. A headless fork can keep Fast (`speed: "fast"`, 2× token rate) while the shared toggle is on and the host routes the request to the inherited `cacheSessionId` with caching enabled, even if the parent used `--no-session`. The latest reply (initially the copied parent reply) must record Fast and a cache read or write on the same provider and model within [Anthropic's cache lifetime](https://platform.claude.com/docs/en/build-with-claude/prompt-caching): five minutes from request start, or one hour for a recorded extended write. A reply from a fallback model does not qualify. Compaction, context edits, and branch summaries invalidate earlier evidence. Missing or expired evidence, a fresh request `sessionId`, or `cacheRetention: "none"` keeps the child at standard speed.
 
-For OpenAI, an explicit `--session` override takes precedence over both the shared mode and delegated-child suppression; without one, the kit leaves the host's native tier alone. OpenAI, xAI, and Google settings apply to normal agent requests through Pi's payload hook (and delegated `watch_video` requests on direct Google routes reuse the same `/google-tier` policy). Built-in compaction and other bare registry/nested streams bypass that hook on the verified hosts and retain their native policy; Anthropic's provider override also covers eligible internal calls outside headless delegated children. Footers follow changes made in other sessions. Changing a setting does not retier requests already in flight.
+For OpenAI, an explicit `--session` override takes precedence over both the shared mode and delegated-child suppression; without one, the kit leaves the host's native tier alone. OpenAI, xAI, and Google settings apply to normal agent requests through Pi's payload hook (and delegated `watch_video` requests on direct Google routes reuse the same `/google-tier` policy). Built-in compaction and other bare registry/nested streams bypass that hook on the verified hosts and retain their native policy. Anthropic's provider override also covers eligible internal calls outside headless delegated children, but never requests Fast for provider summaries. Footers follow changes made in other sessions. Changing a setting does not retier requests already in flight.
 
 #### OpenAI: priority and explicit Ultrafast
 
@@ -360,7 +360,7 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 | --------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `defaultProvider`, `defaultModel` | [Settings example](../examples/settings.json)        | Setup previews and saves the startup route as a pair or leaves both keys unchanged.                                                |
 | `defaultThinkingLevel`            | [Settings example](../examples/settings.json)        | The initial thinking level, chosen separately from the route.                                                                      |
-| `enabledModels`                   | Ten routes                                           | The models used for startup selection and model cycling. Each is a key of `modelContextWindows`.                                   |
+| `enabledModels`                   | See the [example](../examples/settings.json)         | The models used for startup selection and model cycling. Each is a key of `modelContextWindows`.                                   |
 | `defaultTools`                    | `+codemode`, `+tool_search`, `+grep`, `+find`, `+ls` | Adds these built-in tools to Pi's default selection                                                                                |
 | `extensions`                      | `-builtin:mcp`                                       | Turns off Pi's built-in MCP support, which `pi-mcp-adapter` replaces. Without it, Pi reports the replacement in a startup warning. |
 | `steeringMode`                    | `all`                                                | Delivers every queued steering message at once                                                                                     |
@@ -369,24 +369,16 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 | `terminal.imageWidthCells`        | `120`                                                | Preferred inline image width                                                                                                       |
 | `compaction`                      | Reserve 64,000; keep 30,000 recent                   | Where automatic compaction starts, and how much recent conversation it keeps. Posthorse uses the same values for rollover.         |
 
-The [manifest](../setup-manifest.json) lists each route's budget in `modelContextWindows`. Setup merges a selected window into `models.json` as `providers.<provider>.modelOverrides.<model-id>.contextWindow`, keeping the model's native capabilities and pricing. With the example's 64,000-token reserve:
-
-| Route                                     | Window (tokens) | Automatic rollover above |
-| ----------------------------------------- | --------------: | -----------------------: |
-| ChatGPT subscription (`openai-codex`)     |         464,000 |                  400,000 |
-| Claude (direct or Cloudflare AI Gateway)  |         400,000 |                  336,000 |
-| Metered GPT through Cloudflare AI Gateway |         320,000 |                  256,000 |
-
-The metered GPT budget puts rollover below OpenAI's 272,000-input-token long-context pricing threshold. It is not a hard request limit: a large turn can still cross the threshold. Check the route's pricing before raising its window.
+Setup merges each selected [context budget](pi-setup.md#long-tasks-and-context) into `models.json` as `providers.<provider>.modelOverrides.<model-id>.contextWindow`. This preserves native capabilities and pricing. Check the route's long-context price tier before raising its window.
 
 ### Working agreement
 
 [`templates/working-agreement.md`](../templates/working-agreement.md) has two managed blocks that setup can merge into `AGENTS.md` in the Pi agent directory:
 
 - **Baseline** covers authority, evidence, and delivery through a repository's PR workflow.
-- **Process** adds team habits: an issue tracker, a worktree per task, and a fresh independent review before a shared-team PR is ready.
+- **Process** covers issue tracking, worktrees, child session reuse, and review.
 
-The process block requires an independent review, not a particular tool. A delegated child session with fresh context is one way to get it. If a required review is unavailable, the gate stays unsatisfied; self-review does not satisfy it.
+Independent review is optional unless the user or repository requires it. A fresh child session can review the work when the applicable rules permit it. Self-review does not satisfy an independent review requirement.
 
 A working agreement is model policy. It is not a technical authorization boundary.
 

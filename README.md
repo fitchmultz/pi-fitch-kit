@@ -93,14 +93,14 @@ The [setup manifest](setup-manifest.json) is the source of truth for this list. 
 
 Setup offers the startup provider and model as one choice. You can select the other [settings](examples/settings.json) and context windows individually. Setup keeps your existing values unless you select a change.
 
-| Setting               | Choice                                                                                                                              |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Model routes          | Astra through a ChatGPT subscription is the default, at `high` thinking. Setup offers only routes verified outside project scope.   |
-| `images.autoResize`   | `false` sends source images at full detail. The Claude image guard still applies.                                                   |
-| `compaction`          | Reserve 64,000 tokens and keep 30,000 recent tokens. With Posthorse, these values set where context rolls over.                     |
-| `modelContextWindows` | [Route budgets](docs/reference.md#settings-example): 464,000 tokens for Codex, 400,000 for Claude, 320,000 for metered gateway GPT. |
-| `defaultTools`        | Turns on Pi's built-in `codemode`, `tool_search`, `grep`, `find`, and `ls`.                                                         |
-| `compactView`         | Optional. Needs a Pi runtime that documents compact view; Fitch Pi does.                                                            |
+| Setting               | Choice                                                                                                                     |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Model routes          | Astra through a ChatGPT subscription defaults to `high` thinking. Setup offers only routes verified outside project scope. |
+| `images.autoResize`   | `false` sends source images at full detail. The Claude image guard still applies.                                          |
+| `compaction`          | Reserve 64,000 tokens and keep 30,000 recent tokens. With Posthorse, these values set where context rolls over.            |
+| `modelContextWindows` | Review each route's [context budget](docs/pi-setup.md#long-tasks-and-context) and long-context pricing before applying it. |
+| `defaultTools`        | Turns on Pi's built-in `codemode`, `tool_search`, `grep`, `find`, and `ls`.                                                |
+| `compactView`         | Optional. Needs a Pi runtime that documents compact view; Fitch Pi does.                                                   |
 
 Use `/reload` after a settings change. See the [reference](docs/reference.md#settings-example) for details.
 
