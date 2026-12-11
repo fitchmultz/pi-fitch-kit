@@ -17,6 +17,7 @@ import {
 /** The validator inputs a regression case varies. */
 type ValidatorInput = {
 	manifest: Record<string, unknown>;
+	packageJson: Record<string, unknown>;
 	settings: Record<string, unknown>;
 	agreement: string;
 };
@@ -48,6 +49,10 @@ const agreementPath = jsonString(
 );
 const base: ValidatorInput = {
 	manifest: baseManifest,
+	packageJson: requireRecord(
+		JSON.parse(readFileSync(join(root, "package.json"), "utf8")),
+		"package.json",
+	),
 	settings: baseSettings,
 	agreement: readFileSync(join(root, agreementPath), "utf8"),
 };
@@ -57,6 +62,7 @@ const defaultRoute = `${jsonString(baseSettings.defaultProvider, "settings defau
 const validate = (change: ValidatorChange = (input) => input): SpawnSyncReturns<string> => {
 	const input = change(base);
 	writeFileSync(join(fixture, "setup-manifest.json"), JSON.stringify(input.manifest));
+	writeFileSync(join(fixture, "package.json"), JSON.stringify(input.packageJson));
 	writeFileSync(join(fixture, "examples/settings.json"), JSON.stringify(input.settings));
 	writeFileSync(join(fixture, agreementPath), input.agreement);
 	return spawnSync(process.execPath, [join(fixture, "scripts/validate.ts")], { encoding: "utf8" });
@@ -267,51 +273,68 @@ suite.push(
 
 suite.push(
 	test("prompt globs that match no files are rejected", () => {
-		const packageFile = join(fixture, "package.json");
-		const originalPackage = readFileSync(packageFile, "utf8");
-		try {
-			const pkg = requireRecord(JSON.parse(originalPackage), "package.json");
-			const pi = jsonField(pkg, "pi", "package.json pi");
-			writeFileSync(
-				packageFile,
-				JSON.stringify({
-					...pkg,
-					pi: { ...pi, prompts: ["./prompts/*.md", "./prompts/missing/*.md"] },
-				}),
-			);
-			rejects(
-				(input) => ({
-					...input,
-					manifest: {
-						...input.manifest,
-						kitResources: {
-							...jsonField(input.manifest, "kitResources", "manifest kitResources"),
-							prompts: ["prompts/*.md", "prompts/missing/*.md"],
-						},
+		rejects(
+			(input) => ({
+				...input,
+				packageJson: {
+					...input.packageJson,
+					pi: {
+						...jsonField(input.packageJson, "pi", "package.json pi"),
+						prompts: ["./prompts/*.md", "./prompts/missing/*.md"],
 					},
-				}),
-				"manifest prompt glob matched no files: prompts/missing/*.md",
-			);
-		} finally {
-			writeFileSync(packageFile, originalPackage);
-		}
+				},
+				manifest: {
+					...input.manifest,
+					kitResources: {
+						...jsonField(input.manifest, "kitResources", "manifest kitResources"),
+						prompts: ["prompts/*.md", "prompts/missing/*.md"],
+					},
+				},
+			}),
+			"manifest prompt glob matched no files: prompts/missing/*.md",
+		);
 	}),
 );
 
 suite.push(
-	test("manifest runtime.pi floor cannot be newer than the Pi development version", () => {
-		rejects(
+	test("manifest runtime.pi must be canonical and no newer than the Pi development version", () => {
+		const withFloor =
+			(pi: string): ValidatorChange =>
 			(input) => ({
 				...input,
 				manifest: {
 					...input.manifest,
-					runtime: {
-						...jsonField(input.manifest, "runtime", "manifest runtime"),
-						pi: ">=999.0.0",
-					},
+					runtime: { ...jsonField(input.manifest, "runtime", "manifest runtime"), pi },
 				},
-			}),
+			});
+
+		rejects(withFloor(">=01.9.1"), "runtime.pi must be a >=x.y.z floor");
+		const pins = jsonField(base.packageJson, "devDependencies", "package devDependencies");
+		const devPin = jsonString(pins["@earendil-works/pi-coding-agent"], "Pi development pin");
+		for (const floor of [">=1.9.0", `>=${devPin}`]) {
+			const result = validate(withFloor(floor));
+			assert.equal(result.status, 0, result.stderr);
+		}
+		rejects(
+			withFloor(">=999.0.0"),
 			"manifest runtime.pi floor must not exceed the Pi development version",
 		);
+	}),
+);
+
+suite.push(
+	test("Pi development pins cannot have leading zeros", () => {
+		rejects((input) => {
+			const packageJson = structuredClone(input.packageJson);
+			const pins = jsonField(packageJson, "devDependencies", "package devDependencies");
+			for (const dependency of [
+				"@earendil-works/pi-ai",
+				"@earendil-works/pi-coding-agent",
+				"@earendil-works/pi-tui",
+			]) {
+				pins[dependency] = `0${jsonString(pins[dependency], dependency)}`;
+			}
+			return { ...input, packageJson };
+		}, "@earendil-works/pi-coding-agent must pin an exact Pi development baseline");
 	}),
 );

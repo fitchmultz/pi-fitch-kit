@@ -28,6 +28,26 @@ const assert: (condition: boolean, message: string) => asserts condition = (cond
 	}
 };
 
+type Release = readonly [major: bigint, minor: bigint, patch: bigint];
+const canonicalRelease = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+const parseRelease = (version: string): Release | undefined => {
+	const [, major, minor, patch] = canonicalRelease.exec(version) ?? [];
+	if (major === undefined || minor === undefined || patch === undefined) {
+		return undefined;
+	}
+	return [BigInt(major), BigInt(minor), BigInt(patch)];
+};
+
+const releaseAtMost = (left: Release, right: Release): boolean => {
+	for (const index of [0, 1, 2] as const) {
+		if (left[index] !== right[index]) {
+			return left[index] < right[index];
+		}
+	}
+	return true;
+};
+
 const checkPromptFrontmatter = (promptPath: string): void => {
 	const raw = readFileSync(join(root, promptPath), "utf-8");
 	const match = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(raw);
@@ -55,7 +75,8 @@ assert(packageJson.private === true, "package.json must stay private");
 // Runtime floors and package metadata.
 const runtime = jsonField(manifest, "runtime", "manifest runtime");
 const runtimePi = jsonString(runtime.pi, "runtime.pi");
-assert(/^>=\d+\.\d+\.\d+$/.test(runtimePi), "runtime.pi must be a >=x.y.z floor");
+const piFloor = runtimePi.startsWith(">=") ? parseRelease(runtimePi.slice(2)) : undefined;
+assert(piFloor !== undefined, "runtime.pi must be a >=x.y.z floor without leading zeros");
 assert(
 	jsonField(packageJson, "engines", "package engines").node === runtime.node,
 	"package and manifest Node floors must match",
@@ -88,6 +109,11 @@ const piDevVersion = jsonString(
 	devDependencies["@earendil-works/pi-coding-agent"],
 	"@earendil-works/pi-coding-agent development version",
 );
+const piDevRelease = parseRelease(piDevVersion);
+assert(
+	piDevRelease !== undefined,
+	"@earendil-works/pi-coding-agent must pin an exact Pi development baseline without leading zeros",
+);
 const peerDependencies = jsonField(packageJson, "peerDependencies", "package peerDependencies");
 const peerDependenciesMeta = jsonField(
 	packageJson,
@@ -101,8 +127,8 @@ for (const dependency of [
 ]) {
 	const devVersion = devDependencies[dependency];
 	assert(
-		typeof devVersion === "string" && /^\d+\.\d+\.\d+$/.test(devVersion),
-		`${dependency} must pin an exact Pi development baseline`,
+		typeof devVersion === "string" && canonicalRelease.test(devVersion),
+		`${dependency} must pin an exact Pi development baseline without leading zeros`,
 	);
 	assert(devVersion === piDevVersion, `${dependency} must use the coherent Pi development cohort`);
 	assert(peerDependencies[dependency] === "*", `${dependency} must remain an unversioned Pi peer`);
@@ -113,7 +139,7 @@ for (const dependency of [
 	);
 }
 assert(
-	runtimePi.slice(2).localeCompare(piDevVersion, "en", { numeric: true }) <= 0,
+	releaseAtMost(piFloor, piDevRelease),
 	"manifest runtime.pi floor must not exceed the Pi development version",
 );
 
