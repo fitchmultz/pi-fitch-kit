@@ -3,6 +3,7 @@
 // working-agreement template must agree with each other. Prose is reviewed, not asserted.
 import { globSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import semver from "semver";
 import {
 	isRecord,
 	jsonField,
@@ -27,6 +28,9 @@ const assert: (condition: boolean, message: string) => asserts condition = (cond
 		throw new Error(message);
 	}
 };
+
+const isExactRelease = (version: string): boolean =>
+	semver.valid(version) === version && semver.prerelease(version) === null;
 
 const checkPromptFrontmatter = (promptPath: string): void => {
 	const raw = readFileSync(join(root, promptPath), "utf-8");
@@ -55,7 +59,11 @@ assert(packageJson.private === true, "package.json must stay private");
 // Runtime floors and package metadata.
 const runtime = jsonField(manifest, "runtime", "manifest runtime");
 const runtimePi = jsonString(runtime.pi, "runtime.pi");
-assert(/^>=\d+\.\d+\.\d+$/.test(runtimePi), "runtime.pi must be a >=x.y.z floor");
+const piFloor = runtimePi.startsWith(">=") ? runtimePi.slice(2) : undefined;
+assert(
+	piFloor !== undefined && isExactRelease(piFloor),
+	"runtime.pi must be a >=x.y.z floor without leading zeros",
+);
 assert(
 	jsonField(packageJson, "engines", "package engines").node === runtime.node,
 	"package and manifest Node floors must match",
@@ -88,6 +96,10 @@ const piDevVersion = jsonString(
 	devDependencies["@earendil-works/pi-coding-agent"],
 	"@earendil-works/pi-coding-agent development version",
 );
+assert(
+	isExactRelease(piDevVersion),
+	"@earendil-works/pi-coding-agent must pin an exact Pi development baseline without leading zeros",
+);
 const peerDependencies = jsonField(packageJson, "peerDependencies", "package peerDependencies");
 const peerDependenciesMeta = jsonField(
 	packageJson,
@@ -101,8 +113,8 @@ for (const dependency of [
 ]) {
 	const devVersion = devDependencies[dependency];
 	assert(
-		typeof devVersion === "string" && /^\d+\.\d+\.\d+$/.test(devVersion),
-		`${dependency} must pin an exact Pi development baseline`,
+		typeof devVersion === "string" && isExactRelease(devVersion),
+		`${dependency} must pin an exact Pi development baseline without leading zeros`,
 	);
 	assert(devVersion === piDevVersion, `${dependency} must use the coherent Pi development cohort`);
 	assert(peerDependencies[dependency] === "*", `${dependency} must remain an unversioned Pi peer`);
@@ -113,7 +125,7 @@ for (const dependency of [
 	);
 }
 assert(
-	runtimePi.slice(2).localeCompare(piDevVersion, "en", { numeric: true }) <= 0,
+	semver.lte(piFloor, piDevVersion),
 	"manifest runtime.pi floor must not exceed the Pi development version",
 );
 
