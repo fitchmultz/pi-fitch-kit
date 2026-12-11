@@ -69,10 +69,15 @@ export function writerSystemPrompt(
 	}
 	const current = modelSection(ctx.model);
 	const replacement = modelSection(model);
-	// Fresh Pi 1.9.1 prompts place <model> immediately before <cwd>.
-	const beforeCwd = `${current}\n\n<cwd>\n`;
-	if (prompt.includes(beforeCwd)) {
-		return prompt.replace(beforeCwd, () => `${replacement}\n\n<cwd>\n`);
+	// Fresh Pi 1.9.1 prompts emit <model> immediately before <cwd> after any custom preamble/addendum.
+	// Use lastIndexOf with the exact active cwd so quoted examples earlier in custom instructions stay untouched.
+	const beforeCwd =
+		typeof ctx.cwd === "string" && ctx.cwd.length > 0
+			? `${current}\n\n<cwd>\n${ctx.cwd.replaceAll("\\", "/")}\n</cwd>`
+			: `${current}\n\n<cwd>\n`;
+	const beforeCwdIndex = prompt.lastIndexOf(beforeCwd);
+	if (beforeCwdIndex !== -1) {
+		return `${prompt.slice(0, beforeCwdIndex)}${replacement}${prompt.slice(beforeCwdIndex + current.length)}`;
 	}
 	// Upgraded pre-1.9.1 sessions append <model> as the final top-level section.
 	const trailing = `\n\n${current}`;

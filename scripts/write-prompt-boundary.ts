@@ -263,7 +263,7 @@ const foregroundSection =
 	"<model>\nYou are powered by the model writer (provider: writer-boundary).\n</model>";
 const overrideSection =
 	"<model>\nYou are powered by the model Override Writer (id: override, provider: writer-boundary).\n</model>";
-const appendInstructions = `ADDED_WRITER_INSTRUCTIONS\n\nExample identity:\n${foregroundSection}`;
+const appendInstructions = `ADDED_WRITER_INSTRUCTIONS\n\nExample identity:\n${foregroundSection}\n\n<cwd>\n${cwd.replaceAll("\\", "/")}\n</cwd>`;
 const historicalTool = {
 	name: "historical_tool",
 	description: "OLD_SCHEMA_SENTINEL",
@@ -563,10 +563,16 @@ try {
 		const prompt = wirePrompt(body);
 		const expectedSection = expectedModel === "writer" ? foregroundSection : overrideSection;
 		assert.ok(prompt.startsWith(`${sentinel}\n\n<addendum>\n${appendInstructions}\n</addendum>`));
+		const hostMatches = [...prompt.matchAll(/<model>\n[^\n]+\n<\/model>(?=\n\n<cwd>\n)/g)];
 		assert.equal(
-			/<model>\n[^\n]+\n<\/model>(?=\n\n<cwd>\n)/.exec(prompt)?.[0],
+			hostMatches.at(-1)?.[0],
 			expectedSection,
 			"the host's model identity agrees with the writer route",
+		);
+		assert.equal(
+			hostMatches[0]?.[0],
+			foregroundSection,
+			"a quoted <model>+<cwd> example in custom instructions stays verbatim",
 		);
 		const serialized = JSON.stringify(body);
 		assert.equal(
