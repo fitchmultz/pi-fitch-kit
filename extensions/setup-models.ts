@@ -34,7 +34,6 @@ export default function setupModels(pi: ExtensionAPI): void {
 				supportsBuiltinChangeWorkingDir:
 					typeof Reflect.get(piHost, "createChangeWorkingDirExtension") === "function",
 				routes: results,
-				availableRoutes: [...available],
 			};
 			return {
 				content: [{ type: "text", text: JSON.stringify(status) }],

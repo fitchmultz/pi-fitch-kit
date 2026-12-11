@@ -24,7 +24,7 @@ The footer caches journal-derived name and cache-hit facts incrementally outside
 
 ### Setup model check
 
-[`setup-models`](../extensions/setup-models.ts) provides `fitch_setup_models` for `/fitch-setup` to check requested model routes, list available alternatives in the running session's registry, and check whether the host ships built-in working-directory support. It reads the current snapshot without opening credential files, making network calls, or starting another Pi process; a trusted project's models may be present, so the model results describe this session rather than proving user-global availability.
+[`setup-models`](../extensions/setup-models.ts) provides `fitch_setup_models` for `/fitch-setup` to check requested model routes in the running session's registry and whether the host ships built-in working-directory support. It reads the current snapshot without opening credential files, making network calls, or starting another Pi process; a trusted project's models may be present, so the model results describe this session rather than proving user-global availability.
 
 ### Calculator
 

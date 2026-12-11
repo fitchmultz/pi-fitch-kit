@@ -554,15 +554,6 @@ const resolveNativeModel = (
 ): Model<Api> | undefined =>
 	requestedModel === "" && !toolCallId.includes("/") && hasModelApi(model) ? model : undefined;
 
-async function tryClientVideo(
-	clientVideo: ReturnType<typeof createClientVideo>,
-	ctx: ExtensionContext,
-	input: Omit<Parameters<typeof clientVideo.attach>[0], "route">,
-) {
-	const route = await clientVideo.routeFor(ctx);
-	return route === undefined ? undefined : await clientVideo.attach({ ...input, route });
-}
-
 const createTool = (
 	pi: ExtensionAPI,
 	cache: VideoContextCache,
@@ -601,7 +592,8 @@ const createTool = (
 					{ inline: cache, uploaded: uploadedCache },
 				);
 			}
-			const attached = await tryClientVideo(clientVideo, ctx, {
+			const attached = await clientVideo.attach({
+				ctx,
 				path: resolve(resolvedCwd.cwd, params.path.replace(/^~(?=\/|$)/u, homedir())),
 				question: requested,
 				options,

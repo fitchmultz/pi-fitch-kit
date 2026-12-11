@@ -38,12 +38,11 @@ type AttachClientVideo = {
 	question: string;
 	options: VideoIngestionOptions | undefined;
 	thinkingIgnored: boolean;
-	route: ClientVideoRoute;
+	ctx: ExtensionContext;
 	signal: AbortSignal | undefined;
 };
 type TextResult = { content: piAi.TextContent[]; details: undefined };
 type ClientVideo = {
-	routeFor: (ctx: ExtensionContext) => Promise<ClientVideoRoute | undefined>;
 	attach: (
 		input: AttachClientVideo,
 	) => Promise<(Omit<TextResult, "details"> & { details: ClientVideoDetails }) | undefined>;
@@ -197,8 +196,11 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 	}
 
 	return {
-		routeFor,
-		async attach({ path, question, options, thinkingIgnored, route, signal }) {
+		async attach({ path, question, options, thinkingIgnored, ctx, signal }) {
+			const route = await routeFor(ctx);
+			if (route === undefined) {
+				return;
+			}
 			const source = await probeAvailableClientVideo(path, signal);
 			if (source === undefined) {
 				return;

@@ -95,7 +95,7 @@ Setup offers each key of the [settings example](examples/settings.json) and each
 
 | Setting               | Choice                                                                                                                                 |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Model routes          | Astra through a ChatGPT subscription is the default, at `xhigh` thinking. Setup offers only the routes your session can use.           |
+| Model routes          | Astra through a ChatGPT subscription is the default, at `high` thinking. Setup offers only the routes your session can use.            |
 | `images.autoResize`   | `false` sends source images at full detail. The Claude image guard still applies.                                                      |
 | `compaction`          | Reserve 64,000 tokens and keep 30,000 recent tokens. With Posthorse, these values set where context rolls over.                        |
 | `modelContextWindows` | The manifest offers 400,000 tokens per route. For some routes that is above the native window; check the route's long-context pricing. |

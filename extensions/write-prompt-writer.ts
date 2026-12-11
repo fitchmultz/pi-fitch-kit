@@ -280,66 +280,46 @@ function hasUsage(response: piAi.AssistantMessage): boolean {
 	);
 }
 
-type WriterResult =
-	| { kind: "success"; text: string }
-	| { kind: "cancelled" }
-	| { kind: "failure"; error: Error };
-
-function successfulResponse(response: piAi.AssistantMessage, text: string): boolean {
-	return response.stopReason === "stop" && text !== "";
-}
-
-function evaluateResponse(
-	request: WriterRequest,
-	response: piAi.AssistantMessage,
-	signal?: AbortSignal,
-): WriterResult {
-	const text = piAi.contentText(response.content).trim();
-	const successful = successfulResponse(response, text);
-	// Accounting is outside the retry boundary: a persistence failure must never
-	// spend on another provider, even when the preceding response failed.
-	if ((successful && !isAborted(signal)) || hasUsage(response)) {
-		request.recordUsage(response);
-	}
-	if (isAborted(signal) || response.stopReason === "aborted") {
-		return { kind: "cancelled" };
-	}
-	if (successful) {
-		return { kind: "success", text };
-	}
-	return {
-		kind: "failure",
-		error: new Error(
-			response.stopReason === "stop"
-				? "Writer returned no text"
-				: (response.errorMessage ?? `Writer stopped (${response.stopReason})`),
-		),
-	};
-}
-
 async function runCandidate(
 	ctx: ExtensionCommandContext,
 	request: WriterRequest,
 	route: WriterRoute,
 	pending: piAi.UserMessage,
 	signal?: AbortSignal,
-): Promise<WriterResult> {
+): Promise<string | Error | undefined> {
 	let response: piAi.AssistantMessage | undefined;
 	try {
 		response = await completeCandidate(ctx, request, route, pending, signal);
 	} catch (error) {
-		return isAborted(signal)
-			? { kind: "cancelled" }
-			: { kind: "failure", error: error instanceof Error ? error : new Error(String(error)) };
+		return error instanceof Error ? error : new Error(String(error));
 	}
-	if (response === undefined) {
-		return { kind: "cancelled" };
+	return response === undefined ? undefined : acceptResponse(request, pending, response, signal);
+}
+
+function acceptResponse(
+	request: WriterRequest,
+	pending: piAi.UserMessage,
+	response: piAi.AssistantMessage,
+	signal?: AbortSignal,
+): string | Error | undefined {
+	const wasCancelled = isAborted(signal) || response.stopReason === "aborted";
+	const text = response.stopReason === "stop" ? piAi.contentText(response.content).trim() : "";
+	// Never retry an accounting failure on a second paid provider.
+	if ((!wasCancelled && text !== "") || hasUsage(response)) {
+		request.recordUsage(response);
 	}
-	const result = evaluateResponse(request, response, signal);
-	if (result.kind === "success") {
-		request.history.push(pending, response);
+	if (wasCancelled) {
+		return undefined;
 	}
-	return result;
+	if (text === "") {
+		return new Error(
+			response.stopReason === "stop"
+				? "Writer returned no text"
+				: (response.errorMessage ?? `Writer stopped (${response.stopReason})`),
+		);
+	}
+	request.history.push(pending, response);
+	return text;
 }
 
 /** Loader and failure labels for one writer run. */
@@ -361,15 +341,15 @@ async function completeWriter(
 			return undefined;
 		}
 		const result = await runCandidate(ctx, request, route, pending, signal);
-		if (result.kind === "cancelled") {
+		if (isAborted(signal)) {
 			return undefined;
 		}
-		if (result.kind === "success") {
-			return result.text;
+		if (!(result instanceof Error)) {
+			return result;
 		}
 		const next = request.routes[index + 1];
 		if (next === undefined) {
-			throw result.error;
+			throw result;
 		}
 		ctx.ui.notify(
 			`Writer failed on ${route.model.provider}/${route.model.id}; trying ${next.model.provider}/${next.model.id}`,
