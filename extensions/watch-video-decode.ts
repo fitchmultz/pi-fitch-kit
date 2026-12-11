@@ -83,7 +83,7 @@ export type ClientVideoSource = { path: string; videoId: string; metadata: Metad
 
 class MissingVideoDecoderError extends Error {
 	constructor() {
-		super("Native video requires ffmpeg and ffprobe on PATH.");
+		super("Install ffmpeg and ffprobe on PATH to use native video.");
 	}
 }
 
@@ -135,19 +135,26 @@ async function decode(
 	}
 }
 
-export async function hasClientVideoDecoders(signal: AbortSignal | undefined): Promise<boolean> {
+export async function checkClientVideoDecoders(
+	signal: AbortSignal | undefined,
+): Promise<MissingVideoDecoderError | undefined> {
 	const checks = await Promise.allSettled([
 		decode("ffmpeg", ["-version"], MiB, signal),
 		decode("ffprobe", ["-version"], MiB, signal),
 	]);
 	signal?.throwIfAborted();
 	// A missing executable must not hide a failure in the other decoder.
+	let missing: MissingVideoDecoderError | undefined;
 	for (const check of checks) {
-		if (check.status === "rejected" && !(check.reason instanceof MissingVideoDecoderError)) {
+		if (check.status === "fulfilled") {
+			continue;
+		}
+		if (!(check.reason instanceof MissingVideoDecoderError)) {
 			throw check.reason instanceof Error ? check.reason : decodeError(check.reason);
 		}
+		missing = check.reason;
 	}
-	return checks.every((check) => check.status === "fulfilled");
+	return missing;
 }
 
 async function identifyVideo(path: string): Promise<{ path: string; videoId: string }> {

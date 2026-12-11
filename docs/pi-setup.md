@@ -90,7 +90,7 @@ Skills work the same way. Pi shows the model a one-line description of each skil
 
 My default is `gpt-6.3-astra` through a ChatGPT subscription at `high` thinking. Setup saves the provider and model together. You choose the thinking level separately. The [settings example](../examples/settings.json) also includes Claude through Anthropic directly or through Cloudflare AI Gateway.
 
-The example targets Fitch Pi. Official Pi may not list the same models. None is required: `/fitch-setup` checks each route in your session before offering it, including alternatives you name.
+The example targets Fitch Pi. Official Pi may not list the same models. None is required. Start `pi --no-approve` to check routes without project extensions, including alternatives you name. Otherwise, if a trusted project could supply models, setup skips user-wide model routes and context windows.
 
 A child session inherits the parent's model unless the assignment names another one. That is how a review gets a second model family.
 
@@ -152,7 +152,8 @@ npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 pi
 # Complete provider login, then:
 pi install git:github.com/fitchmultz/pi-fitch-kit
-# Start a new Pi process, then:
+# Start without project extensions, then run the prompt in the Pi editor:
+pi --no-approve
 /fitch-setup
 ```
 

@@ -11,7 +11,9 @@ export default function setupModels(pi: ExtensionAPI): void {
 		parameters: Type.Object(
 			{
 				routes: Type.Array(
-					Type.String({ description: "Provider/model routes from setup-manifest.json" }),
+					Type.String({
+						description: "Exact provider/model routes, including user-named alternatives",
+					}),
 				),
 			},
 			{ additionalProperties: false },

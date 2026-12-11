@@ -9,9 +9,9 @@ import {
 } from "./watch-video-context.ts";
 import {
 	assertSameClientVideo,
+	checkClientVideoDecoders,
 	clientVideoAudioBudget,
 	type ClientVideoSource,
-	hasClientVideoDecoders,
 	metadataParameters,
 	probeClientVideo,
 	readClientVideo,
@@ -41,10 +41,11 @@ type AttachClientVideo = {
 	signal: AbortSignal | undefined;
 };
 type TextResult = { content: piAi.TextContent[]; details: undefined };
+type ClientVideoAttachment =
+	| { content: piAi.TextContent[]; details: ClientVideoDetails }
+	| { delegate: true; reason?: Error };
 type ClientVideo = {
-	attach: (
-		input: AttachClientVideo,
-	) => Promise<(Omit<TextResult, "details"> & { details: ClientVideoDetails }) | undefined>;
+	attach: (input: AttachClientVideo) => Promise<ClientVideoAttachment>;
 	reset: () => void;
 	context: (
 		messages: readonly ContextMessage[],
@@ -185,8 +186,12 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 	return {
 		async attach({ path, question, options, thinkingIgnored, ctx, signal }) {
 			const route = await routeFor(ctx);
-			if (route === undefined || !(await hasClientVideoDecoders(signal))) {
-				return;
+			if (route === undefined) {
+				return { delegate: true };
+			}
+			const missing = await checkClientVideoDecoders(signal);
+			if (missing !== undefined) {
+				return { delegate: true, reason: missing };
 			}
 			if (
 				options?.processing !== "agentic" ||

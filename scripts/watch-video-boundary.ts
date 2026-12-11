@@ -505,7 +505,7 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 	);
 });
 
-await test("Astra delegates when either native video decoder is missing", async (t) => {
+await test("Astra delegates for missing decoders or reports how to restore native video without a fallback", async (t) => {
 	if (
 		process.platform === "win32" ||
 		!Array.isArray(Reflect.get(piAi, "OPENAI_RESPONSES_CLIENT_VIDEO_TOOL_NAMES"))
@@ -540,12 +540,18 @@ await test("Astra delegates when either native video decoder is missing", async 
 	);
 	try {
 		process.env.PATH = folder;
-		const missingFfmpeg = await executeVideo(session);
-		assert.equal(requireRecord(missingFfmpeg.details, "result").mode, "delegated");
-		// Stand in for ffmpeg while ffprobe is absent.
-		await writeFile(join(folder, "ffmpeg"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-		const missingFfprobe = await executeVideo(session);
-		assert.equal(requireRecord(missingFfprobe.details, "result").mode, "delegated");
+		const ctx = session.extensionRunner.createToolContext("no-fallback", AbortSignal.timeout(5000));
+		for (const present of ["ffprobe", "ffmpeg"]) {
+			const executable = join(folder, present);
+			await writeFile(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+			const delegated = await executeVideo(session);
+			assert.equal(requireRecord(delegated.details, "result").mode, "delegated");
+			const onlyAstra = t.mock.method(ctx.modelRegistry, "getAvailable", () => [astra]);
+			await assert.rejects(executeVideo(session), /Install ffmpeg and ffprobe on PATH/u);
+			await assert.rejects(executeDelegatedVideo(session), /no configured video-capable fallback/u);
+			onlyAstra.mock.restore();
+			rmSync(executable);
+		}
 		assert.equal(requests, 2);
 		await writeFile(join(folder, "ffmpeg"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
 		await assert.rejects(executeVideo(session), /Could not decode the local video/u);
