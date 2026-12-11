@@ -92,6 +92,8 @@ My default is `gpt-6.3-astra` through a ChatGPT subscription at `high` thinking.
 
 None of these routes is required. The kit's extensions work with any model, and setup offers only the routes your session can use.
 
+`openai-codex` and `openai` have separate sign-ins. Cycling to `openai` can incur API charges even if you declined the context overrides. For ChatGPT-only use, select the Codex routes and add direct OpenAI routes only if you also signed into `openai` with ChatGPT.
+
 A child session inherits the parent's model unless the assignment names another one. That is how a review gets a second model family.
 
 Fast modes cost more and are off unless you turn them on. The [fast-mode reference](reference.md#fast-modes) has the commands, eligibility rules, and prices.
