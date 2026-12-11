@@ -299,7 +299,7 @@ suite.push(
 );
 
 suite.push(
-	test("manifest runtime.pi floor must match the locked Pi development baseline", () => {
+	test("manifest runtime.pi floor cannot be newer than the Pi development version", () => {
 		rejects(
 			(input) => ({
 				...input,
@@ -307,11 +307,11 @@ suite.push(
 					...input.manifest,
 					runtime: {
 						...jsonField(input.manifest, "runtime", "manifest runtime"),
-						pi: ">=1.5.0",
+						pi: ">=999.0.0",
 					},
 				},
 			}),
-			"manifest runtime.pi floor must match the locked @earendil-works/pi-coding-agent floor",
+			"manifest runtime.pi floor must not exceed the Pi development version",
 		);
 	}),
 );
