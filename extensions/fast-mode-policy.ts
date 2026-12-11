@@ -410,9 +410,13 @@ function hasFastCache(manager: ExtensionContext["sessionManager"], model: Model<
 		return false;
 	}
 	// Initially the copied parent reply, then the fork's own latest turn. Never
-	// look past an uncached or standard-speed reply to revive an older Fast tier.
+	// look past a rewritten prompt or a newer reply to revive an older Fast tier.
 	const latest = getDeferredBranch(manager).findLast(
-		(entry) => entry.type === "message" && entry.message.role === "assistant",
+		(entry) =>
+			entry.type === "compaction" ||
+			entry.type === "context_edit" ||
+			entry.type === "branch_summary" ||
+			(entry.type === "message" && entry.message.role === "assistant"),
 	);
 	return (
 		latest?.type === "message" &&

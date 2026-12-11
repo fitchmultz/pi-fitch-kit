@@ -2190,6 +2190,12 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 			undefined,
 			"cacheRetention: none request inside a qualifying fork must keep Anthropic fast suppressed",
 		);
+		anthropicFork.manager.appendCompaction("new context", null, 4096);
+		assert.equal(
+			(await forkRequest(anthropicFork)).payload?.speed,
+			undefined,
+			"the first regular turn after compaction must not inherit the old prompt's Fast tier",
+		);
 
 		// OpenAI priority/ultrafast, xAI priority, and Google tiers do not split prompt caches:
 		// keep them suppressed even on same-model cache-sharing forks.
