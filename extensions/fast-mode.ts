@@ -455,7 +455,7 @@ export default function fastMode(pi: ExtensionAPI): void {
 		pi.registerProvider(provider, {
 			api: "anthropic-messages",
 			streamSimple: (model, context, options) =>
-				fastStream(model, context, options, session.isDelegated()),
+				fastStream(model, context, options, session.requestContext),
 		});
 	}
 

@@ -135,8 +135,7 @@ export class FastModeSession {
 	private readonly appendEntry: ExtensionAPI["appendEntry"];
 	private sessionId: string | undefined;
 	private localMode: SessionOpenAIMode | undefined;
-	private footerContext: ExtensionContext | undefined;
-	private lastHasUI: boolean | undefined;
+	private lastContext: ExtensionContext | undefined;
 	private lastReply: { model: NonNullable<ExtensionContext["model"]>; status: string } | undefined;
 	private pending: TierRequest | undefined;
 	private rejected = new Set<string>();
@@ -146,7 +145,6 @@ export class FastModeSession {
 	}
 
 	adoptSession(ctx: ExtensionContext): void {
-		this.lastHasUI = ctx.hasUI;
 		this.sessionId = ctx.sessionManager.getSessionId();
 		this.localMode = restoreSessionOpenAIMode(ctx);
 		this.lastReply = undefined;
@@ -154,30 +152,28 @@ export class FastModeSession {
 	}
 
 	adoptBranch(ctx: ExtensionContext): void {
-		this.lastHasUI = ctx.hasUI;
+		this.lastContext = ctx;
 		this.rejected = restoreRejectedTiers(ctx);
 		this.pending = undefined;
 	}
 
 	release(): void {
-		this.footerContext = undefined;
-		this.lastHasUI = undefined;
+		this.lastContext = undefined;
 	}
 
-	isDelegated(): boolean {
-		return isDelegatedSubagent(
-			this.lastHasUI === undefined ? undefined : { hasUI: this.lastHasUI },
-		);
+	get requestContext(): ExtensionContext | undefined {
+		return this.lastContext;
 	}
 
 	policy(ctx: ExtensionContext): OpenAIRequestPolicy {
-		this.lastHasUI = ctx.hasUI;
+		this.lastContext = ctx;
 		if (this.sessionId !== ctx.sessionManager.getSessionId()) {
 			this.adoptSession(ctx);
 		}
 		const shared = openAIMode();
 		const local = this.localMode;
 		// pi-subagents sets this on spawned child actors, which bind in print mode.
+		// OpenAI service_tier does not split prompt caches, so keep all headless children suppressed.
 		const delegated = isDelegatedSubagent(ctx);
 		const mode = local ?? (delegated ? "off" : shared);
 		const model = ctx.model;
@@ -289,13 +285,12 @@ export class FastModeSession {
 	}
 
 	updateFooter(ctx: ExtensionContext, policy = this.policy(ctx)): void {
-		this.lastHasUI = ctx.hasUI;
-		this.footerContext = ctx;
+		this.lastContext = ctx;
 		updateFooterStatus(ctx, policy);
 	}
 
 	refreshFooter(): void {
-		const ctx = this.footerContext;
+		const ctx = this.lastContext;
 		if (ctx !== undefined) {
 			updateFooterStatus(ctx, this.policy(ctx));
 		}

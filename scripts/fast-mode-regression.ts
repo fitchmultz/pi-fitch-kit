@@ -18,6 +18,7 @@ import {
 	fauxAssistantMessage,
 	normalizeContext,
 	type Api,
+	type AssistantMessage,
 	type Model,
 } from "@earendil-works/pi-ai";
 
@@ -168,7 +169,11 @@ async function countToggleReads(
 	};
 }
 
-type FastRequestResult = { payload: Record<string, unknown> | undefined; beta: string[] };
+type FastRequestResult = {
+	payload: Record<string, unknown> | undefined;
+	beta: string[];
+	message: AssistantMessage;
+};
 
 async function fastRequest(
 	provider: string,
@@ -213,13 +218,35 @@ async function fastRequest(
 					const parsed: unknown = JSON.parse(raw);
 					payload = requireRecord(parsed, "captured payload");
 				}
-				throw new Error("payload captured");
+				const events = [
+					{
+						type: "message_start",
+						message: {
+							id: "msg_test",
+							model: id,
+							usage: { input_tokens: 1, cache_creation_input_tokens: 4096 },
+						},
+					},
+					{
+						type: "message_delta",
+						delta: { stop_reason: "end_turn" },
+						usage: { output_tokens: 1 },
+					},
+					{ type: "message_stop" },
+				];
+				return new Response(
+					events
+						.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+						.join(""),
+					{ headers: { "Content-Type": "text/event-stream" } },
+				);
 			},
 		},
 	);
 	for await (const _event of stream) {
-		// Drain the capture abort.
+		// Drain the provider stream as the agent loop does.
 	}
+	const message = await stream.result();
 	// A prebuilt client never reaches the wrapped fetch, which is the point of that case.
 	if (extraOptions.client === undefined) {
 		if (payload === undefined) {
@@ -235,7 +262,7 @@ async function fastRequest(
 			);
 		}
 	}
-	return { payload, beta: (headers.get("anthropic-beta") ?? "").split(",") };
+	return { payload, beta: (headers.get("anthropic-beta") ?? "").split(","), message };
 }
 
 const anthropicOpusCtx = uiCtx({ provider: "anthropic", id: "claude-opus-5" });
@@ -2031,6 +2058,185 @@ await test("headless delegated children suppress Anthropic fast, xAI priority, a
 			{ serviceTier: "priority" },
 		);
 	} finally {
+		writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled: false }));
+		writeFileSync(join(agentDir, "xai-fast.json"), JSON.stringify({ enabled: false }));
+		rmSync(googleStatePath, { force: true });
+		await runHandlers("session_start", { reason: "startup" }, uiCtx(MODELS.openai));
+	}
+});
+
+await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID hosts while keeping official-Pi forks, cross-model forks, and non-Anthropic tiers suppressed", async (t) => {
+	const makeFork = (message: AssistantMessage, exposeCacheSessionId = true) => {
+		const parent = SessionManager.create(agentDir, join(agentDir, "parents"));
+		parent.appendModelChange(message.provider, message.model);
+		parent.appendMessage({ role: "user", content: "warm parent turn", timestamp: Date.now() });
+		parent.appendMessage(message);
+		const parentPath = parent.getSessionFile();
+		assert.ok(parentPath !== undefined);
+		const manager = SessionManager.forkFrom(parentPath, agentDir, join(agentDir, "children"));
+		// Exercise native cache routing on Fitch Pi and simulate just that capability on official Pi.
+		if (!exposeCacheSessionId || !("getCacheSessionId" in manager)) {
+			Object.defineProperty(manager, "getCacheSessionId", {
+				value: exposeCacheSessionId ? () => parent.getSessionId() : undefined,
+			});
+		}
+		return { parent, manager };
+	};
+
+	const fastPath = join(agentDir, "anthropic-fast.json");
+	writeFileSync(fastPath, JSON.stringify({ enabled: false }));
+	const standard = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+		onPayload: () => writeFileSync(fastPath, JSON.stringify({ enabled: true })),
+	});
+	assert.equal(standard.payload?.speed, undefined);
+	assert.equal(standard.message.stopReason, "stop");
+	assert.equal(snapshot.message.stopReason, "stop");
+	const standardFork = makeFork(standard.message);
+	assert.equal(snapshot.message.usage.cacheWrite, 4096);
+	const anthropicFork = makeFork(snapshot.message);
+	const uncachedFork = makeFork({
+		...snapshot.message,
+		usage: { ...snapshot.message.usage, cacheWrite: 0 },
+	});
+	const readOnlyFork = makeFork({
+		...snapshot.message,
+		usage: { ...snapshot.message.usage, cacheWrite: 0, cacheRead: 4096 },
+	});
+	const aged = { ...snapshot.message, timestamp: Date.now() - 6 * 60_000 };
+	const expiredFork = makeFork(aged);
+	const extendedFork = makeFork({ ...aged, usage: { ...aged.usage, cacheWrite1h: 4096 } });
+	const officialAnthropicFork = makeFork(snapshot.message, false);
+	const crossModelFork = makeFork({ ...snapshot.message, model: "claude-opus-4-8" });
+	const otherFork = (model: { id: string; provider: string }) =>
+		makeFork({ ...fauxAssistantMessage("parent"), provider: model.provider, model: model.id });
+	const openaiFork = otherFork(rotatedCodexSol62);
+	const xaiFork = otherFork(MODELS.xai);
+	const googleCarbonFork = otherFork(googleCarbon);
+	const googleNeonFork = otherFork(googleNeon);
+
+	const owner = anthropicFork.parent.getSessionId();
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		PI_INTERCOM_ROOT_SESSION_ID: owner,
+		PI_INTERCOM_PARENT_SESSION_ID: owner,
+	};
+	t.mock.property(process, "env", env);
+	writeFileSync(statePath, JSON.stringify({ enabled: true, tier: "priority" }));
+	writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled: true }));
+	writeFileSync(join(agentDir, "xai-fast.json"), JSON.stringify({ enabled: true }));
+	writeFileSync(googleStatePath, JSON.stringify({ tier: "priority" }));
+	try {
+		const forkRequest = async ({ parent, manager }: typeof anthropicFork) => {
+			await runHandlers(
+				"session_start",
+				{ reason: "startup" },
+				{ ...uiCtx(MODELS.anthropicOpus, manager), hasUI: false },
+			);
+			return fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+				sessionId: parent.getSessionId(),
+			});
+		};
+
+		for (const [reason, fork] of [
+			["host without cache ID support", officialAnthropicFork],
+			["standard parent with Fast enabled mid-request", standardFork],
+			["Fast parent without cache reads or writes", uncachedFork],
+			["Fast parent whose cache expired during the turn", expiredFork],
+			["Fast parent on another Opus model", crossModelFork],
+		] as const) {
+			const result = await forkRequest(fork);
+			assert.equal(result.payload?.speed, undefined, reason);
+			assert.ok(!result.beta.includes("fast-mode-2026-02-01"), reason);
+		}
+
+		assert.equal((await forkRequest(extendedFork)).payload?.speed, "fast");
+		extendedFork.manager.appendMessage(standard.message);
+		assert.equal(
+			(await forkRequest(extendedFork)).payload?.speed,
+			undefined,
+			"a continued fork must not look past its latest standard reply",
+		);
+		assert.equal((await forkRequest(readOnlyFork)).payload?.speed, "fast");
+		const forkedAnthropic = await forkRequest(anthropicFork);
+		assert.equal(
+			forkedAnthropic.payload?.speed,
+			"fast",
+			"same-model cache-sharing fork preserves Anthropic fast speed",
+		);
+		assert.ok(
+			forkedAnthropic.beta.includes("fast-mode-2026-02-01"),
+			"same-model cache-sharing fork preserves Anthropic fast beta header",
+		);
+		const compactionAnthropic = await fastRequest(
+			"anthropic",
+			"claude-opus-5",
+			"pi-existing-beta",
+			{
+				sessionId: "compaction-fresh-session",
+				cacheRetention: "none",
+			},
+		);
+		assert.equal(
+			compactionAnthropic.payload?.speed,
+			undefined,
+			"standalone compaction inside a qualifying fork must keep Anthropic fast suppressed",
+		);
+		const noCacheAnthropic = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+			sessionId: anthropicFork.parent.getSessionId(),
+			cacheRetention: "none",
+		});
+		assert.equal(
+			noCacheAnthropic.payload?.speed,
+			undefined,
+			"cacheRetention: none request inside a qualifying fork must keep Anthropic fast suppressed",
+		);
+		anthropicFork.manager.appendCompaction("new context", null, 4096);
+		assert.equal(
+			(await forkRequest(anthropicFork)).payload?.speed,
+			undefined,
+			"the first regular turn after compaction must not inherit the old prompt's Fast tier",
+		);
+
+		// OpenAI priority/ultrafast, xAI priority, and Google tiers do not split prompt caches:
+		// keep them suppressed even on same-model cache-sharing forks.
+		assert.equal(
+			await requestPayload(
+				rotatedCodexSol62,
+				{ model: rotatedCodexSol62.id },
+				openaiFork.manager,
+				false,
+			),
+			undefined,
+			"OpenAI priority stays suppressed on headless forks",
+		);
+		writeFileSync(statePath, JSON.stringify({ enabled: true, tier: "ultrafast" }));
+		assert.equal(
+			await requestPayload(
+				rotatedCodexSol62,
+				{ model: rotatedCodexSol62.id },
+				openaiFork.manager,
+				false,
+			),
+			undefined,
+			"OpenAI ultrafast stays suppressed on headless forks",
+		);
+		assert.equal(
+			await requestPayload(MODELS.xai, { model: "grok-4.6" }, xaiFork.manager, false),
+			undefined,
+			"xAI priority stays suppressed on headless forks",
+		);
+		assert.equal(
+			await requestPayload(googleCarbon, { config: {} }, googleCarbonFork.manager, false),
+			undefined,
+			"Google Generative AI tier stays suppressed on headless forks",
+		);
+		assert.equal(
+			await requestPayload(googleNeon, interactionPayload, googleNeonFork.manager, false),
+			undefined,
+			"Google Interactions tier stays suppressed on headless forks",
+		);
+	} finally {
+		writeFileSync(statePath, JSON.stringify({ enabled: false, tier: "priority" }));
 		writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled: false }));
 		writeFileSync(join(agentDir, "xai-fast.json"), JSON.stringify({ enabled: false }));
 		rmSync(googleStatePath, { force: true });
