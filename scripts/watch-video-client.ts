@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { probeClientVideo, readClientVideo } from "../extensions/watch-video-decode.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+	checkClientVideoMediaSize,
+	probeClientVideo,
+	readClientVideo,
+} from "../extensions/watch-video-decode.ts";
 import { resolveClientVideoRoute } from "../extensions/watch-video-routes.ts";
 import { injectOpenAIClientVideo } from "../extensions/watch-video-wire-apply.ts";
 
@@ -43,6 +48,10 @@ await test("Astra video_read requires a verified Responses endpoint and API-key 
 		1024,
 	);
 	assert.equal(resolveClientVideoRoute(direct, apiKey, true), undefined);
+	assert.equal(
+		resolveClientVideoRoute({ ...gateway, provider: "azure" }, apiKey, false),
+		undefined,
+	);
 	assert.equal(
 		resolveClientVideoRoute(direct, { ok: true, apiKey: "eyJ.token.oauth" }, false),
 		undefined,
@@ -129,6 +138,51 @@ await test("Responses injection places references after their tool outputs and r
 	assert.equal(injectOpenAIClientVideo(payload, new Map(), reads, 2048, 64), undefined);
 });
 
+await test("Responses reports an omitted attachment when its reference and tool exceed the cap", () => {
+	const attach = {
+		type: "function_call_output",
+		call_id: "watch",
+		output: "Attached video video_opaque for native video inspection.",
+	};
+	const unrelated = { ...attach, call_id: "other", output: "Other result." };
+	const ordinary = { type: "function", name: "watch_video" };
+	const payload = { input: [unrelated, attach], tools: [ordinary] };
+	const budget = Buffer.byteLength(JSON.stringify(payload));
+	const rewritten = injectOpenAIClientVideo(
+		payload,
+		new Map([["watch", "video_opaque"]]),
+		new Map(),
+		budget,
+		64,
+	);
+	assert.deepEqual(rewritten, {
+		tools: [ordinary],
+		input: [unrelated, { ...attach, output: "[Video attachment omitted: request cap exceeded.]" }],
+	});
+	assert.ok(Buffer.byteLength(JSON.stringify(rewritten)) <= budget);
+	assert.deepEqual(payload.input, [unrelated, attach]);
+});
+
+await test("Astra measures images in raw bytes and audio in data-URL bytes within the request budget", () => {
+	const limit = 50 * MiB;
+	const imageBytes = "data:image/png;base64,".length + 4 * Math.ceil(limit / 3);
+	assert.doesNotThrow(() => checkClientVideoMediaSize("image", limit, imageBytes));
+	assert.throws(
+		() => checkClientVideoMediaSize("image", limit, imageBytes - 1),
+		/shorter interval/u,
+	);
+	assert.throws(
+		() => checkClientVideoMediaSize("image", limit + 1, imageBytes + 4),
+		/shorter interval/u,
+	);
+	const maxAudio = Math.floor((limit - "data:audio/wav;base64,".length) / 4) * 3;
+	assert.doesNotThrow(() => checkClientVideoMediaSize("audio", maxAudio, 511 * MiB));
+	assert.throws(
+		() => checkClientVideoMediaSize("audio", maxAudio + 1, 511 * MiB),
+		/shorter interval/u,
+	);
+});
+
 const hasFFmpeg = ["ffmpeg", "ffprobe"].every(
 	(program) => spawnSync(program, ["-version"]).status === 0,
 );
@@ -175,20 +229,22 @@ await test(
 				end_seconds: 0.75,
 				modalities: ["frames", "audio"] as const,
 			};
-			const { output, bytes, audioBytes } = await readClientVideo(
-				source,
-				{
-					...params,
-					modalities: [...params.modalities],
-					frames: {
-						fps: 4,
-						crop: { x: 80, y: 0, width: 80, height: 96 },
-						size: { width: 40, height: 30 },
-					},
-					compression: 0.05,
+			const slice = {
+				...params,
+				modalities: [...params.modalities],
+				frames: {
+					fps: 4,
+					crop: { x: 80, y: 0, width: 80, height: 96 },
+					size: { width: 40, height: 30 },
 				},
-				MiB,
-				undefined,
+				compression: 0.05,
+			};
+			const read = await readClientVideo(source, slice, MiB, undefined);
+			assert.ok(read);
+			const { output, bytes, audioBytes } = read;
+			assert.deepEqual(
+				await readClientVideo(source, { ...slice, compression: 1 }, MiB, undefined),
+				read,
 			);
 			assert.deepEqual(
 				output.frames.map((frame) => frame.timestamp_seconds),
@@ -196,6 +252,7 @@ await test(
 			);
 			for (const frame of output.frames) {
 				const png = Buffer.from(frame.image_url.replace("data:image/png;base64,", ""), "base64");
+				assert.ok(png.length < 512, "solid-color PNG must use normal compression");
 				assert.equal(png.readUInt32BE(16), 40);
 				assert.equal(png.readUInt32BE(20), 30);
 				const rgb = execFileSync(
@@ -235,7 +292,18 @@ await test(
 				MiB,
 				undefined,
 			);
+			assert.ok(short?.output.audio);
 			assert.equal(short.audioBytes, 1200);
+			const shortPcm = Buffer.from(
+				short.output.audio.audio_url.split(",")[1] ?? "",
+				"base64",
+			).subarray(44);
+			const end = 24 * 4; // 1 ms at 24 kHz, two 16-bit channels.
+			assert.ok(shortPcm.subarray(0, end).some((byte) => byte !== 0));
+			assert.ok(
+				shortPcm.subarray(end).every((byte) => byte === 0),
+				"only silence after end_seconds",
+			);
 			const silent = await probeClientVideo(silentPath, undefined);
 			const silentRead = await readClientVideo(
 				silent,
@@ -243,9 +311,28 @@ await test(
 				MiB,
 				undefined,
 			);
+			assert.ok(silentRead);
 			assert.equal(silentRead.output.audio, undefined);
 			assert.ok(silentRead.output.frames.length > 0);
 			assert.ok(silentRead.output.frames.every((frame) => frame.timestamp_seconds < 1));
+			assert.equal(
+				await readClientVideo(silent, { ...params, modalities: ["audio"] }, MiB, undefined),
+				undefined,
+			);
+			for (const size of [
+				{ width: 1_000_000, height: 1 },
+				{ width: 8192, height: 8192 },
+			]) {
+				await assert.rejects(
+					readClientVideo(
+						source,
+						{ ...params, modalities: ["audio", "frames"], frames: { size } },
+						MiB,
+						undefined,
+					),
+					/shorter interval/u,
+				);
+			}
 			await assert.rejects(
 				readClientVideo(source, { ...params, modalities: ["frames", "audio"] }, 4096, undefined),
 				/shorter interval/u,
@@ -273,6 +360,62 @@ await test(
 				(error: Error) => !error.message.includes(folder),
 			);
 		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+);
+
+await test(
+	"Astra hard-kills decoders that ignore SIGTERM on cancellation and at the deadline",
+	{ skip: process.platform === "win32", timeout: 36_000 },
+	async () => {
+		const folder = await mkdtemp(join(tmpdir(), "pi-video-deadline-"));
+		const originalPath = process.env.PATH;
+		try {
+			await writeFile(
+				join(folder, "ffprobe"),
+				`#!${process.execPath}
+process.on("SIGTERM", () => {});
+require("node:fs").writeFileSync(process.argv.at(-1) + ".pid", String(process.pid));
+setInterval(() => {}, 60_000);
+`,
+				{ mode: 0o755 },
+			);
+			process.env.PATH = `${folder}:${originalPath ?? ""}`;
+			const deadline = join(folder, "deadline.mp4");
+			const canceled = join(folder, "canceled.mp4");
+			await Promise.all([writeFile(deadline, ""), writeFile(canceled, "")]);
+			const controller = new AbortController();
+			const deadlineFailure = assert.rejects(probeClientVideo(deadline, undefined), {
+				message: /^Video decoding timed out\./u,
+			});
+			const canceledFailure = assert.rejects(probeClientVideo(canceled, controller.signal), {
+				name: "AbortError",
+			});
+			for (let attempt = 0; attempt < 100; attempt++) {
+				try {
+					await readFile(`${canceled}.pid`);
+					break;
+				} catch {
+					await delay(20);
+				}
+			}
+			controller.abort();
+			await canceledFailure;
+			const assertKilled = async (path: string) => {
+				const pid = Number(await readFile(`${path}.pid`, "utf8"));
+				assert.ok(Number.isInteger(pid) && pid > 0);
+				assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+			};
+			await assertKilled(canceled);
+			await deadlineFailure;
+			await assertKilled(deadline);
+		} finally {
+			if (originalPath === undefined) {
+				delete process.env.PATH;
+			} else {
+				process.env.PATH = originalPath;
+			}
 			await rm(folder, { recursive: true, force: true });
 		}
 	},

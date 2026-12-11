@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -11,9 +12,14 @@ const exec = promisify(execFile);
 const MiB = 1024 * 1024;
 const mediaItemLimit = 50 * MiB;
 export const clientVideoAudioBudget = 64 * MiB;
+const decodeTimeoutMs = 30_000;
+const maxFrameDimension = 8192;
+const maxSlicePixels = 256 * MiB;
 const audioRate = 24_000;
 const audioChannels = 2;
 const pcmBytesPerSecond = audioRate * audioChannels * 2;
+const minAudioSamples = audioRate / 80;
+const wavHeaderBytes = 44;
 const shortSlice =
 	"The video slice is too large. Request a shorter interval, fewer frames, or smaller frames.";
 // Do not let a playlist or manifest disguised as a video open other resources.
@@ -72,6 +78,22 @@ type Metadata = {
 };
 export type ClientVideoSource = { path: string; videoId: string; metadata: Metadata };
 
+function decodeError(error: unknown): Error {
+	// Child-process errors embed the local path and command.
+	if (isRecord(error)) {
+		if (error.code === "ENOENT") {
+			return new Error("Native video requires ffmpeg and ffprobe on PATH.");
+		}
+		if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+			return new Error(shortSlice);
+		}
+		if (error.killed === true && error.signal === "SIGKILL") {
+			return new Error("Video decoding timed out. Try a shorter interval or smaller frames.");
+		}
+	}
+	return new Error("Could not decode the local video. Check the file or export it again.");
+}
+
 async function decode(
 	program: "ffprobe" | "ffmpeg",
 	args: string[],
@@ -79,21 +101,26 @@ async function decode(
 	signal: AbortSignal | undefined,
 ): Promise<{ stdout: Buffer; stderr: Buffer }> {
 	signal?.throwIfAborted();
-	let code: unknown;
+	// Both timeout and cancellation hard-kill the one decoder process. execFile
+	// waits for it to close, and decoding only uses pipes, not temporary files.
+	const decoder = exec(program, args, {
+		encoding: "buffer",
+		maxBuffer,
+		timeout: decodeTimeoutMs,
+		killSignal: "SIGKILL",
+	});
+	using _abort =
+		signal === undefined
+			? undefined
+			: addAbortListener(signal, () => decoder.child.kill("SIGKILL"));
 	try {
-		return await exec(program, args, { encoding: "buffer", maxBuffer, signal });
+		const decoded = await decoder;
+		signal?.throwIfAborted();
+		return decoded;
 	} catch (error) {
 		signal?.throwIfAborted();
-		code = isRecord(error) ? error.code : undefined;
+		throw decodeError(error);
 	}
-	// Child-process errors embed the local path and command.
-	if (code === "ENOENT") {
-		throw new Error("Native video requires ffmpeg and ffprobe on PATH.");
-	}
-	if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
-		throw new Error(shortSlice);
-	}
-	throw new Error("Could not decode the local video. Check the file or export it again.");
 }
 
 async function identifyVideo(path: string): Promise<{ path: string; videoId: string }> {
@@ -187,13 +214,22 @@ function readVideoMetadata(
 }
 
 const base64Size = (bytes: number): number => 4 * Math.ceil(bytes / 3);
-const dataUrl = (mime: string, data: Buffer, budget: number): string => {
-	const prefix = `data:${mime};base64,`;
-	const bytes = prefix.length + base64Size(data.length);
-	if (bytes >= mediaItemLimit || bytes > budget) {
+const mediaPrefixes = { image: "data:image/png;base64,", audio: "data:audio/wav;base64," };
+
+export function checkClientVideoMediaSize(
+	kind: keyof typeof mediaPrefixes,
+	rawBytes: number,
+	budget: number,
+): void {
+	const bytes = mediaPrefixes[kind].length + base64Size(rawBytes);
+	if (bytes > budget || (kind === "image" ? rawBytes > mediaItemLimit : bytes > mediaItemLimit)) {
 		throw new Error(shortSlice);
 	}
-	return prefix + data.toString("base64");
+}
+
+const dataUrl = (kind: keyof typeof mediaPrefixes, data: Buffer, budget: number): string => {
+	checkClientVideoMediaSize(kind, data.length, budget);
+	return mediaPrefixes[kind] + data.toString("base64");
 };
 
 function* pngFrames(data: Buffer): Generator<Buffer> {
@@ -224,7 +260,7 @@ function* pngFrames(data: Buffer): Generator<Buffer> {
 }
 
 const wav = (pcm: Buffer): Buffer => {
-	const header = Buffer.alloc(44);
+	const header = Buffer.alloc(wavHeaderBytes);
 	header.write("RIFF", 0);
 	header.writeUInt32LE(36 + pcm.length, 4);
 	header.write("WAVEfmt ", 8);
@@ -240,17 +276,32 @@ const wav = (pcm: Buffer): Buffer => {
 	return Buffer.concat([header, pcm]);
 };
 
+function checkFramePixels(width: number, height: number, frames: number): void {
+	if (
+		width > maxFrameDimension ||
+		height > maxFrameDimension ||
+		width * height * frames > maxSlicePixels
+	) {
+		throw new Error(shortSlice);
+	}
+}
+
 function frameFilters(
 	params: ReadParameters,
 	{ metadata }: ClientVideoSource,
 	duration: number,
 ): string {
 	const fps = Math.min(params.frames?.fps ?? metadata.source_fps, metadata.source_fps);
+	const { crop, size } = params.frames ?? {};
+	const output = size ?? crop ?? metadata;
+	// The selected frames span at most this many timestamp buckets. Also bound
+	// source decode work, even when the caller asks for a small crop or low FPS.
+	checkFramePixels(metadata.width, metadata.height, Math.ceil(duration * metadata.source_fps) + 1);
+	checkFramePixels(output.width, output.height, Math.ceil(duration * fps) + 1);
 	const filters = [
 		`trim=duration=${duration.toFixed(6)}`,
 		`select='isnan(prev_selected_t)+gt(floor(t*${fps}+1e-9),floor(prev_selected_t*${fps}+1e-9))'`,
 	];
-	const { crop, size } = params.frames ?? {};
 	if (crop !== undefined) {
 		if (crop.x + crop.width > metadata.width || crop.y + crop.height > metadata.height) {
 			throw new Error(
@@ -270,6 +321,7 @@ type DecodeSlice = {
 	start: number;
 	end: number;
 	budget: number;
+	filters: string;
 	signal: AbortSignal | undefined;
 };
 
@@ -279,15 +331,12 @@ async function readAudio(
 	remaining: number,
 	signal: AbortSignal | undefined,
 ): Promise<Buffer> {
-	const duration = Math.max(0.0125, seconds);
-	const estimated = Math.ceil(duration * audioRate) * audioChannels * 2 + 44;
-	if (
-		estimated > clientVideoAudioBudget ||
-		base64Size(estimated) >= mediaItemLimit ||
-		base64Size(estimated) > remaining
-	) {
+	const samples = Math.ceil(seconds * audioRate);
+	const estimated = Math.max(minAudioSamples, samples) * audioChannels * 2;
+	if (estimated > clientVideoAudioBudget) {
 		throw new Error(shortSlice);
 	}
+	checkClientVideoMediaSize("audio", estimated + wavHeaderBytes, remaining);
 	const { stdout } = await decode(
 		"ffmpeg",
 		[
@@ -297,10 +346,8 @@ async function readAudio(
 			"-map",
 			"0:a:0",
 			"-vn",
-			"-t",
-			duration.toFixed(6),
 			"-af",
-			`aresample=${audioRate},apad=whole_len=${audioRate / 80}`,
+			`atrim=start=0:end=${seconds.toFixed(9)},aresample=${audioRate},atrim=end_sample=${samples},apad=whole_len=${minAudioSamples}`,
 			"-ac",
 			String(audioChannels),
 			"-f",
@@ -313,12 +360,8 @@ async function readAudio(
 	return stdout;
 }
 
-async function readFrames(
-	source: ClientVideoSource,
-	params: ReadParameters,
-	slice: DecodeSlice,
-): Promise<ClientVideoRead["output"]["frames"]> {
-	const { input, start, end, signal } = slice;
+async function readFrames(slice: DecodeSlice): Promise<ClientVideoRead["output"]["frames"]> {
+	const { input, start, end, filters, signal } = slice;
 	let remaining = slice.budget;
 	if (remaining < 1024) {
 		throw new Error(shortSlice);
@@ -334,7 +377,7 @@ async function readFrames(
 			"0:V:0",
 			"-an",
 			"-vf",
-			frameFilters(params, source, end - start),
+			filters,
 			"-fps_mode",
 			"passthrough",
 			"-threads",
@@ -342,7 +385,7 @@ async function readFrames(
 			"-c:v",
 			"png",
 			"-compression_level",
-			String(Math.round((params.compression ?? 0.67) * 9)),
+			"6",
 			"-f",
 			"image2pipe",
 			"pipe:1",
@@ -363,7 +406,7 @@ async function readFrames(
 		if (timestamp_seconds < start || timestamp_seconds >= end || timestamp_seconds <= previous) {
 			continue;
 		}
-		const frame = { timestamp_seconds, image_url: dataUrl("image/png", png, remaining) };
+		const frame = { timestamp_seconds, image_url: dataUrl("image", png, remaining) };
 		remaining -= Buffer.byteLength(JSON.stringify(frame)) + 1;
 		if (remaining < 0) {
 			throw new Error(shortSlice);
@@ -379,7 +422,7 @@ export async function readClientVideo(
 	params: ReadParameters,
 	budget: number,
 	signal: AbortSignal | undefined,
-): Promise<ClientVideoRead> {
+): Promise<ClientVideoRead | undefined> {
 	await assertSameClientVideo(source);
 	const start = params.start_seconds;
 	const end = Math.min(params.end_seconds, source.metadata.duration_seconds);
@@ -391,12 +434,17 @@ export async function readClientVideo(
 	if (budget < 1024) {
 		throw new Error(shortSlice);
 	}
+	const filters = params.modalities.includes("frames")
+		? frameFilters(params, source, end - start)
+		: undefined;
 	const input = [
 		"-nostdin",
 		...demuxerOptions,
 		"-ss",
 		start.toFixed(6),
 		"-noautorotate",
+		"-max_pixels",
+		String(maxFrameDimension ** 2),
 		"-i",
 		source.path,
 	];
@@ -407,20 +455,24 @@ export async function readClientVideo(
 		const pcm = await readAudio(input, end - start, remaining, signal);
 		if (pcm.length >= pcmBytesPerSecond / 80) {
 			audioBytes = pcm.length;
-			const audio_url = dataUrl("audio/wav", wav(pcm), remaining);
+			const audio_url = dataUrl("audio", wav(pcm), remaining);
 			output.audio = { start_seconds: start, audio_url };
 			remaining -= Buffer.byteLength(JSON.stringify(output.audio)) + 10;
 		}
 	}
-	if (params.modalities.includes("frames")) {
-		output.frames = await readFrames(source, params, {
+	if (filters !== undefined) {
+		output.frames = await readFrames({
 			input,
 			start,
 			end,
 			budget: remaining,
+			filters,
 			signal,
 		});
 	}
 	await assertSameClientVideo(source);
+	if (output.frames.length === 0 && output.audio === undefined) {
+		return undefined;
+	}
 	return { output, audioBytes, bytes: Buffer.byteLength(JSON.stringify(output)) };
 }

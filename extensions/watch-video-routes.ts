@@ -109,6 +109,7 @@ export const isClientVideoModel = (model: VideoModel): boolean =>
 	/^(?:openai\/)?gpt-6\.3-astra$/u.test(model.id) &&
 	model.provider !== "openai-codex" &&
 	model.provider !== "chatgpt-rotate" &&
+	model.provider !== "azure" &&
 	model.provider !== "azure-openai-responses" &&
 	model.provider !== "azure-openai";
 

@@ -124,7 +124,18 @@ export function injectOpenAIClientVideo(
 	};
 	const bytes = maxRequestBytes - Buffer.byteLength(JSON.stringify(result));
 	if (bytes < 0) {
-		return undefined;
+		return {
+			...payload,
+			input: payload.input.map((item) =>
+				isRecord(item) &&
+				item.type === "function_call_output" &&
+				typeof item.call_id === "string" &&
+				references.has(item.call_id)
+					? { ...item, output: "[Video attachment omitted: request cap exceeded.]" }
+					: item,
+			),
+			...(isUnknownArray(payload.tools) ? { tools } : {}),
+		};
 	}
 	return {
 		...result,

@@ -17,6 +17,7 @@ import {
 	type ContextVideoLoadResult,
 	formatAttachmentNotice,
 	type NativeVideoDetails,
+	omitClientVideoDeclarations,
 	recordWatchVideoUsage,
 	resolveExplicitModelCandidates,
 	VideoContextCache,
@@ -768,6 +769,10 @@ export default function watchVideo(pi: ExtensionAPI): void {
 		);
 		requestVideos = collected.videos;
 		const messages = collected.messages ?? clientMessages;
+		return messages === undefined ? undefined : { messages };
+	});
+	pi.on("context_with_system", (event) => {
+		const messages = omitClientVideoDeclarations(event.messages);
 		return messages === undefined ? undefined : { messages };
 	});
 	pi.on("before_provider_request", (event, ctx) => {

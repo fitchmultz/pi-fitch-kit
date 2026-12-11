@@ -75,8 +75,43 @@ export function collectClientVideoReferences(
 	return attached;
 }
 
+export const clientVideoCompanionNames = ["video_metadata_call", "video_read_call"] as const;
+
 const isClientVideoCompanion = (name: string): boolean =>
-	name === "video_metadata_call" || name === "video_read_call";
+	clientVideoCompanionNames.some((companion) => companion === name);
+
+function withoutClientVideoCompanions<T extends { name: string }>(
+	tools: T[] | undefined,
+): T[] | undefined {
+	return tools?.some(({ name }) => isClientVideoCompanion(name)) === true
+		? tools.filter(({ name }) => !isClientVideoCompanion(name))
+		: tools;
+}
+
+/** Replay never declares the companions as functions; Astra gets the native video_read tool. */
+export function omitClientVideoDeclarations(
+	messages: readonly ContextMessage[],
+): ContextMessage[] | undefined {
+	let changed = false;
+	const rewritten: ContextMessage[] = [];
+	for (const message of messages) {
+		if (message.role === "system") {
+			const toolsAdded = withoutClientVideoCompanions(message.toolsAdded);
+			const toolsRemoved = withoutClientVideoCompanions(message.toolsRemoved);
+			if (toolsAdded !== message.toolsAdded || toolsRemoved !== message.toolsRemoved) {
+				changed = true;
+				rewritten.push({
+					...message,
+					toolsAdded: toolsAdded ?? [],
+					toolsRemoved: toolsRemoved ?? [],
+				});
+				continue;
+			}
+		}
+		rewritten.push(message);
+	}
+	return changed ? rewritten : undefined;
+}
 
 function omitCompanionCalls(message: AssistantMessage): AssistantMessage | undefined {
 	const content = message.content.filter(

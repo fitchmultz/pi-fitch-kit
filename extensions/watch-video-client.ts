@@ -1,6 +1,7 @@
 import * as piAi from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+	clientVideoCompanionNames,
 	type ClientVideoDetails,
 	collectClientVideoReferences,
 	type ContextMessage,
@@ -54,12 +55,6 @@ type ClientVideo = {
 
 const readNotice =
 	"Video slice decoded. If its media is unavailable in context, request a shorter or smaller slice.";
-type ClientVideoToolNames = readonly ["video_metadata_call", "video_read_call"];
-const isClientVideoToolNames = (value: unknown): value is ClientVideoToolNames =>
-	Array.isArray(value) &&
-	value[0] === "video_metadata_call" &&
-	value[1] === "video_read_call" &&
-	value.length === 2;
 const result = (text: string): TextResult => ({
 	content: [{ type: "text" as const, text }],
 	details: undefined,
@@ -71,8 +66,12 @@ const errorResult = (error: unknown) => ({
 
 export function createClientVideo(pi: ExtensionAPI, watchToolName: string): ClientVideo {
 	// Official Pi and older Fitch Pi do not surface client video items as tool calls.
-	const names: unknown = Reflect.get(piAi, "OPENAI_RESPONSES_CLIENT_VIDEO_TOOL_NAMES");
-	const supported = isClientVideoToolNames(names);
+	const hostNames: unknown = Reflect.get(piAi, "OPENAI_RESPONSES_CLIENT_VIDEO_TOOL_NAMES");
+	const names = clientVideoCompanionNames;
+	const supported =
+		Array.isArray(hostNames) &&
+		hostNames.length === names.length &&
+		names.every((name, index) => hostNames[index] === name);
 	const references = new Map<string, string>();
 	const visible = new Map<string, ClientVideoDetails>();
 	const sources = new Map<string, ClientVideoSource>();
@@ -170,6 +169,9 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 					}
 					const source = await sourceFor(params.video_id, signal);
 					const read = await readClientVideo(source, params, route.maxRequestBytes, signal);
+					if (read === undefined) {
+						return result("No requested video media is available in this interval.");
+					}
 					remember(clientVideoCallId(id), read, route.maxRequestBytes);
 					return result(readNotice);
 				} catch (error) {

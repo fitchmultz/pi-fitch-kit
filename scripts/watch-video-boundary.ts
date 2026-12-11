@@ -22,6 +22,7 @@ import {
 	type AgentSession,
 } from "@earendil-works/pi-coding-agent";
 import { injectVideo, resolveVideoRoute } from "../extensions/watch-video.ts";
+import { clientVideoCompanionNames } from "../extensions/watch-video-context.ts";
 import { jsonList, requireRecord } from "./test-harness.ts";
 
 const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-"));
@@ -147,9 +148,9 @@ const minimax = registerModel({
 
 async function createSession(
 	model: Model<Api>,
+	journal = SessionManager.inMemory(cwd),
 ): Promise<{ session: AgentSession; journal: SessionManager }> {
 	const settingsManager = SettingsManager.inMemory();
-	const journal = SessionManager.inMemory(cwd);
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir: cwd,
@@ -242,6 +243,70 @@ function responsesOutput(item: Record<string, unknown>): Response {
 		},
 	]);
 }
+
+await test("replayed tool patches hide inactive video companions on another Responses model", async (t) => {
+	const plain = registerModel({
+		provider: "video-replay-responses-test",
+		api: "openai-responses",
+		baseUrl: "https://api.openai.com/v1",
+		id: "gpt-5.6-luna",
+	});
+	const journal = SessionManager.inMemory(cwd);
+	const tool = (name: string) => ({
+		name,
+		description: `Fixture ${name}`,
+		parameters: { type: "object", properties: {} },
+	});
+	const timestamp = Date.now();
+	journal.appendMessage({ role: "system", content: "Replay fixture.", timestamp });
+	journal.appendMessage({ role: "user", content: "First turn.", timestamp });
+	journal.appendMessage({
+		role: "system",
+		content: "Historical tool additions.",
+		toolsAdded: [...clientVideoCompanionNames.map(tool), tool("ordinary_fixture")],
+		timestamp,
+	});
+	journal.appendMessage({ role: "user", content: "Second turn.", timestamp });
+	journal.appendMessage({
+		role: "system",
+		content: "Historical tool removals.",
+		toolsRemoved: clientVideoCompanionNames.map((name) => ({ name })),
+		timestamp,
+	});
+	const model: Model<"openai-responses"> = {
+		...plain,
+		api: "openai-responses",
+		compat: { supportsAdditionalTools: true, supportsMidConvoSystemMessages: true },
+	};
+	const { session } = await createSession(model, journal);
+	t.after(() => session.dispose());
+	session.setActiveToolsByName(
+		session
+			.getActiveToolNames()
+			.filter((name) => !clientVideoCompanionNames.some((companion) => companion === name)),
+	);
+	let body: Record<string, unknown> | undefined;
+	t.mock.method(
+		globalThis,
+		"fetch",
+		captureFetch((request) => {
+			body = request.body;
+			return responsesOutput({
+				type: "message",
+				id: "msg_replay",
+				status: "completed",
+				role: "assistant",
+				content: [{ type: "output_text", text: "Done.", annotations: [] }],
+			});
+		}),
+	);
+	await session.prompt("Continue the replay.");
+	const serialized = JSON.stringify(body);
+	assert.match(serialized, /"type":"additional_tools"/u);
+	assert.match(serialized, /"name":"ordinary_fixture"/u);
+	assert.doesNotMatch(serialized, /video_metadata_call|video_read_call/u);
+	assert.match(JSON.stringify(journal.getEntries()), /"name":"video_read_call"/u);
+});
 
 await test("Astra runs client video end to end on Fitch Pi and delegates on hosts without the protocol", async (t) => {
 	const astra = registerModel({
@@ -376,10 +441,12 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 						start_seconds: 0,
 						end_seconds: 1,
 						modalities: ["frames", "audio"],
+						compression: 0.05,
 					});
 				}
 				case 4:
-				case 5: {
+				case 5:
+				case 6: {
 					const input = jsonList(request.body.input, "Astra input").map((item) =>
 						requireRecord(item, "Astra item"),
 					);
@@ -390,9 +457,30 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 					assert.match(JSON.stringify(output), /data:image\/png;base64,/u);
 					assert.equal(jsonList(output.frames, "read frames").length, 4);
 					assert.equal(output.audio, undefined);
+					assert.equal(input.find((item) => item.type === "video_read_call")?.compression, 0.05);
+					if (requests.length === 4) {
+						return responsesOutput({
+							type: "video_read_call",
+							id: "vrc_silent",
+							call_id: "call_silent",
+							execution: "client",
+							video_id: videoId,
+							start_seconds: 0,
+							end_seconds: 1,
+							modalities: ["audio"],
+						});
+					}
+					assert.match(
+						JSON.stringify(
+							input.find(
+								(item) => item.call_id === "call_silent" && item.type === "video_read_call_output",
+							)?.output,
+						),
+						/No requested video media is available in this interval\./u,
+					);
 					return finish();
 				}
-				case 6:
+				case 7:
 					assert.doesNotMatch(
 						JSON.stringify(request.body),
 						/input_video_reference|video_metadata_call|video_read_call|data:image\/png;base64,/u,
@@ -405,12 +493,12 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 	);
 	await session.prompt("Watch this clip.");
 	if (native) {
-		assert.equal(requests.length, 4);
+		assert.equal(requests.length, 5);
 		await session.prompt("What color was it?");
 		await session.setModel(stillImage);
 		await session.prompt("Follow up without native video.");
 	}
-	assert.equal(requests.length, native ? 6 : 3);
+	assert.equal(requests.length, native ? 7 : 3);
 	assert.doesNotMatch(
 		JSON.stringify(journal.getEntries()),
 		/data:image\/png;base64,|data:audio\/wav;base64,/u,
