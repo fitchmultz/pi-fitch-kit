@@ -1472,18 +1472,25 @@ await test("a successful Fitch fallback pauses its tier durably on the active br
 	}
 });
 
-await test("compaction_trigger payloads inherit active tier without clobbering pending rejection tracking", async () => {
+await test("compaction_trigger preserves matching host-carried tiers, strips disallowed ones, and never up-tiers Standard or clobbers pending tracking", async () => {
 	const manager = SessionManager.inMemory(agentDir);
 	const model = rotatedCodexSol62;
 	const ctx = uiCtx(model, manager);
-	const compactionPayload = {
+	const baseInput = [{ role: "user", content: "earlier turn" }, { type: "compaction_trigger" }];
+	const unknownCompactionPayload = {
 		model: model.id,
-		input: [{ role: "user", content: "earlier turn" }, { type: "compaction_trigger" }],
+		input: baseInput,
 	};
-	const mismatchedCompactionPayload = {
-		model: "gpt-6-mini",
-		input: [{ role: "user", content: "earlier turn" }, { type: "compaction_trigger" }],
+	const standardCompactionPayload = {
+		model: model.id,
+		service_tier: "default",
+		input: baseInput,
 	};
+	const tieredCompactionPayload = (tier: "priority" | "ultrafast", payloadModel = model.id) => ({
+		model: payloadModel,
+		service_tier: tier,
+		input: baseInput,
+	});
 	const normalPayload = {
 		model: model.id,
 		input: [{ role: "user", content: "normal turn" }],
@@ -1496,22 +1503,60 @@ await test("compaction_trigger payloads inherit active tier without clobbering p
 		stopReason: "error" as const,
 		errorMessage: "service_tier_not_allowed",
 	};
+	const assertStripped = (result: unknown, label: string, expectedModel = model.id) => {
+		const record = requireRecord(result, label);
+		assert.equal("service_tier" in record, false, `${label} must strip service_tier`);
+		assert.equal(record.model, expectedModel);
+		assert.deepEqual(record.input, baseInput);
+	};
 	try {
+		// Mode off: unknown/default pass through; host-carried paid tiers are stripped.
 		await commandFor(commands, "codex-fast").handler("off", ctx);
 		assert.equal(
-			await requestPayload(model, compactionPayload, manager),
+			await requestPayload(model, unknownCompactionPayload, manager),
 			undefined,
-			"compaction_trigger must omit service_tier when mode is off",
+			"unknown-tier compaction_trigger stays untouched when mode is off",
 		);
+		assert.equal(
+			await requestPayload(model, standardCompactionPayload, manager),
+			undefined,
+			"Standard compaction_trigger stays untouched when mode is off",
+		);
+		for (const tier of ["priority", "fast", "ultrafast"] as const) {
+			assertStripped(
+				await requestPayload(model, { model: model.id, service_tier: tier, input: baseInput }, manager),
+				`off-mode ${tier} compaction_trigger`,
+			);
+		}
 
 		for (const commandArg of ["on", "ultrafast"] as const) {
 			const expectedTier = commandArg === "on" ? "priority" : "ultrafast";
+			const otherTier = expectedTier === "priority" ? "ultrafast" : "priority";
 			await commandFor(commands, "codex-fast").handler(commandArg, ctx);
+
+			// Never up-tier unknown or Standard ("default") replays.
 			assert.equal(
-				requireRecord(await requestPayload(model, compactionPayload, manager), "compaction payload")
-					.service_tier,
-				expectedTier,
-				`compaction_trigger must inherit ${expectedTier} to stay in the same prompt-cache tier pool`,
+				await requestPayload(model, unknownCompactionPayload, manager),
+				undefined,
+				`unknown-tier compaction_trigger must not be up-tiered to ${expectedTier}`,
+			);
+			assert.equal(
+				await requestPayload(model, standardCompactionPayload, manager),
+				undefined,
+				`Standard compaction_trigger must not be up-tiered to ${expectedTier}`,
+			);
+
+			// Host-carried mismatched paid tier must be stripped.
+			assertStripped(
+				await requestPayload(model, tieredCompactionPayload(otherTier), manager),
+				`mismatched ${otherTier} compaction_trigger under ${expectedTier}`,
+			);
+
+			// Host-carried matching paid tier passes through unchanged (service_tier intact).
+			assert.equal(
+				await requestPayload(model, tieredCompactionPayload(expectedTier), manager),
+				undefined,
+				`matching host-carried ${expectedTier} compaction_trigger must pass through intact`,
 			);
 			// A compaction_trigger with no prior pending request must not arm rejection tracking.
 			await runHandlers("message_end", { message: rejectedMessage }, ctx);
@@ -1521,40 +1566,40 @@ await test("compaction_trigger payloads inherit active tier without clobbering p
 				expectedTier,
 				`normal request must still receive ${expectedTier} after an un-pending compaction_trigger`,
 			);
-			// Now this.pending holds expectedTier from normalPayload. An interleaved compaction_trigger
-			// must still inherit service_tier and leave this.pending intact for the upcoming message_end.
+			// Now this.pending holds expectedTier from normalPayload. Interleaved compaction_trigger
+			// requests (both allowed passthrough and stripped) must leave this.pending intact.
 			assert.equal(
-				requireRecord(
-					await requestPayload(model, compactionPayload, manager),
-					"interleaved compaction payload",
-				).service_tier,
-				expectedTier,
-				`interleaved compaction_trigger must inherit ${expectedTier}`,
+				await requestPayload(model, tieredCompactionPayload(expectedTier), manager),
+				undefined,
+				`interleaved matching ${expectedTier} compaction_trigger must pass through intact`,
+			);
+			assertStripped(
+				await requestPayload(model, tieredCompactionPayload(otherTier), manager),
+				`interleaved mismatched ${otherTier} compaction_trigger`,
 			);
 			await runHandlers("message_end", { message: rejectedMessage }, ctx);
 			assert.equal(
 				await requestPayload(model, normalPayload, manager),
 				undefined,
-				`${expectedTier} rejection must still pause after an interleaved compaction_trigger`,
+				`${expectedTier} rejection must still pause after interleaved compaction_trigger requests`,
 			);
-			assert.equal(
-				await requestPayload(model, compactionPayload, manager),
-				undefined,
-				`compaction_trigger must omit ${expectedTier} once that tier is rejected on this branch`,
+			// Once rejected on this branch, host-carried matching tier must be stripped.
+			assertStripped(
+				await requestPayload(model, tieredCompactionPayload(expectedTier), manager),
+				`rejected-branch ${expectedTier} compaction_trigger`,
 			);
 		}
 
-		// Ultrafast eligibility checks still apply to compaction_trigger payloads.
+		// Ultrafast eligibility checks strip host-carried ultrafast when model mismatches or route is ineligible.
 		await commandFor(commands, "codex-fast").handler("ultrafast", ctx);
-		assert.equal(
-			await requestPayload(model, mismatchedCompactionPayload, manager),
-			undefined,
-			"compaction_trigger must omit ultrafast when payload model mismatches selected model",
+		assertStripped(
+			await requestPayload(model, tieredCompactionPayload("ultrafast", "gpt-6-mini"), manager),
+			"mismatched-model ultrafast compaction_trigger",
+			"gpt-6-mini",
 		);
-		assert.equal(
-			await requestPayload(codexSol62, compactionPayload, manager),
-			undefined,
-			"compaction_trigger must omit ultrafast on an ineligible route",
+		assertStripped(
+			await requestPayload(codexSol62, tieredCompactionPayload("ultrafast"), manager),
+			"ineligible-route ultrafast compaction_trigger",
 		);
 	} finally {
 		writeFileSync(statePath, offState);

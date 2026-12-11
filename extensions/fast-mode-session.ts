@@ -63,6 +63,12 @@ const isCompactionTrigger = (payload: object): boolean => {
 	return isRecord(last) && last.type === "compaction_trigger";
 };
 
+const omitServiceTier = (payload: object): Record<string, unknown> => {
+	const copy: Record<string, unknown> = { ...payload };
+	delete copy.service_tier;
+	return copy;
+};
+
 function readPauseAction(data: unknown, sessionId: string): PauseAction | undefined {
 	// Forks can copy the entries but have a different native session ID.
 	if (!isRecord(data) || data.sessionId !== sessionId) {
@@ -188,15 +194,36 @@ export class FastModeSession {
 		return { shared, local, delegated, mode, rejected };
 	}
 
-	applyTier(payload: object, ctx: ExtensionContext): Record<string, unknown> | undefined {
-		const compaction = isCompactionTrigger(payload);
-		const { mode, rejected } = this.policy(ctx);
-		// OpenAI partitions prompt caches by service_tier, so compaction_trigger
-		// inherits the active session tier; it never emits message_end, so leave
-		// pending rejection tracking untouched.
-		if (!compaction) {
-			this.pending = undefined;
+	private applyCompactionTier(
+		payload: object,
+		ctx: ExtensionContext,
+	): Record<string, unknown> | undefined {
+		const rawTier = "service_tier" in payload ? payload.service_tier : undefined;
+		const replayedTier = rawTier === "fast" ? "priority" : rawTier;
+		if (replayedTier !== "priority" && replayedTier !== "ultrafast") {
+			// Unknown-tier or Standard ("default") replays stay at the host's native default;
+			// never up-tier a prefix that was warmed at Standard.
+			return undefined;
 		}
+		const { mode, rejected } = this.policy(ctx);
+		const model = ctx.model;
+		const payloadModel = "model" in payload ? payload.model : undefined;
+		const allowed =
+			model !== undefined &&
+			!rejected &&
+			mode === replayedTier &&
+			(mode !== "ultrafast" || ultrafastRequest(model, payloadModel));
+		return allowed ? undefined : omitServiceTier(payload);
+	}
+
+	applyTier(payload: object, ctx: ExtensionContext): Record<string, unknown> | undefined {
+		// Background provider-summary compaction requests never emit message_end,
+		// so leave pending rejection tracking untouched.
+		if (isCompactionTrigger(payload)) {
+			return this.applyCompactionTier(payload, ctx);
+		}
+		const { mode, rejected } = this.policy(ctx);
+		this.pending = undefined;
 		const model = ctx.model;
 		if (model === undefined || mode === "off" || rejected) {
 			return undefined;
@@ -205,9 +232,7 @@ export class FastModeSession {
 		if (mode === "ultrafast" && !ultrafastRequest(model, payloadModel)) {
 			return undefined;
 		}
-		if (!compaction) {
-			this.pending = { provider: model.provider, model: model.id, tier: mode };
-		}
+		this.pending = { provider: model.provider, model: model.id, tier: mode };
 		return { ...payload, service_tier: mode };
 	}
 
