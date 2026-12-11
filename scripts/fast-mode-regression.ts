@@ -2038,6 +2038,122 @@ await test("headless delegated children suppress Anthropic fast, xAI priority, a
 	}
 });
 
+await test("cache-sharing delegated forks preserve shared fast/priority/ultrafast/Google tiers while fresh children suppress them", async (t) => {
+	const parentDir = join(agentDir, "fork-parent");
+	const forkDir = join(agentDir, "fork-child");
+	const parent = SessionManager.create(agentDir, parentDir);
+	parent.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "warm parent turn" }],
+		timestamp: Date.now(),
+	});
+	const parentPath = parent.getSessionFile();
+	assert.notEqual(parentPath, undefined);
+	const parentHeader = parent.getHeader();
+	assert.notEqual(parentHeader, null);
+	const forkId = "00000000-0000-4000-8000-000000000f01";
+	const forkPath = join(forkDir, `${forkId}.jsonl`);
+	fs.mkdirSync(forkDir, { recursive: true });
+	writeFileSync(
+		forkPath,
+		`${[
+			{
+				...parentHeader,
+				id: forkId,
+				parentSession: parentPath,
+				cacheSessionId: parent.getSessionId(),
+			},
+			...parent.getBranch(),
+		]
+			.map((entry) => JSON.stringify(entry))
+			.join("\n")}\n`,
+	);
+	const forkedChild = SessionManager.open(forkPath);
+	const owner = parent.getSessionId();
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		PI_INTERCOM_ROOT_SESSION_ID: owner,
+		PI_INTERCOM_PARENT_SESSION_ID: owner,
+	};
+	t.mock.property(process, "env", env);
+	writeFileSync(statePath, JSON.stringify({ enabled: true, tier: "priority" }));
+	writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled: true }));
+	writeFileSync(join(agentDir, "xai-fast.json"), JSON.stringify({ enabled: true }));
+	writeFileSync(googleStatePath, JSON.stringify({ tier: "priority" }));
+	try {
+		assert.equal(
+			requireRecord(
+				await requestPayload(
+					rotatedCodexSol62,
+					{ model: rotatedCodexSol62.id },
+					forkedChild,
+					false,
+				),
+				"forked OpenAI priority",
+			).service_tier,
+			"priority",
+		);
+		writeFileSync(statePath, JSON.stringify({ enabled: true, tier: "ultrafast" }));
+		assert.equal(
+			requireRecord(
+				await requestPayload(
+					rotatedCodexSol62,
+					{ model: rotatedCodexSol62.id },
+					forkedChild,
+					false,
+				),
+				"forked OpenAI ultrafast",
+			).service_tier,
+			"ultrafast",
+		);
+		await runHandlers(
+			"session_start",
+			{ reason: "startup" },
+			{
+				...uiCtx(MODELS.anthropicOpus, forkedChild),
+				hasUI: false,
+			},
+		);
+		const forkedAnthropic = await fastRequest("anthropic", "claude-opus-5");
+		assert.equal(
+			forkedAnthropic.payload?.speed,
+			"fast",
+			"cache-sharing fork preserves Anthropic fast speed",
+		);
+		assert.ok(
+			forkedAnthropic.beta.includes("fast-mode-2026-02-01"),
+			"cache-sharing fork preserves Anthropic fast beta header",
+		);
+		assert.equal(
+			requireRecord(
+				await requestPayload(MODELS.xai, { model: "grok-4.6" }, forkedChild, false),
+				"forked xAI priority",
+			).service_tier,
+			"priority",
+		);
+		assert.deepEqual(
+			requireRecord(
+				await requestPayload(googleCarbon, { config: {} }, forkedChild, false),
+				"forked Google Generative AI",
+			).config,
+			{ serviceTier: "priority" },
+		);
+		assert.equal(
+			requireRecord(
+				await requestPayload(googleNeon, interactionPayload, forkedChild, false),
+				"forked Google Interactions",
+			).service_tier,
+			"priority",
+		);
+	} finally {
+		writeFileSync(statePath, JSON.stringify({ enabled: false, tier: "priority" }));
+		writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled: false }));
+		writeFileSync(join(agentDir, "xai-fast.json"), JSON.stringify({ enabled: false }));
+		rmSync(googleStatePath, { force: true });
+		await runHandlers("session_start", { reason: "startup" }, uiCtx(MODELS.openai));
+	}
+});
+
 console.log(
 	JSON.stringify({
 		ok: true,
