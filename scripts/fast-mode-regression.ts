@@ -2102,6 +2102,9 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 		...snapshot.message,
 		usage: { ...snapshot.message.usage, cacheWrite: 0, cacheRead: 4096 },
 	});
+	const aged = { ...snapshot.message, timestamp: Date.now() - 6 * 60_000 };
+	const expiredFork = makeFork(aged);
+	const extendedFork = makeFork({ ...aged, usage: { ...aged.usage, cacheWrite1h: 4096 } });
 	const officialAnthropicFork = makeFork(snapshot.message, false);
 	const crossModelFork = makeFork({ ...snapshot.message, model: "claude-opus-4-8" });
 	const otherFork = (model: { id: string; provider: string }) =>
@@ -2138,6 +2141,7 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 			["host without cache ID support", officialAnthropicFork],
 			["standard parent with Fast enabled mid-request", standardFork],
 			["Fast parent without cache reads or writes", uncachedFork],
+			["Fast parent whose cache expired during the turn", expiredFork],
 			["Fast parent on another Opus model", crossModelFork],
 		] as const) {
 			const result = await forkRequest(fork);
@@ -2145,6 +2149,13 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 			assert.ok(!result.beta.includes("fast-mode-2026-02-01"), reason);
 		}
 
+		assert.equal((await forkRequest(extendedFork)).payload?.speed, "fast");
+		extendedFork.manager.appendMessage(standard.message);
+		assert.equal(
+			(await forkRequest(extendedFork)).payload?.speed,
+			undefined,
+			"a continued fork must not look past its latest standard reply",
+		);
 		assert.equal((await forkRequest(readOnlyFork)).payload?.speed, "fast");
 		const forkedAnthropic = await forkRequest(anthropicFork);
 		assert.equal(

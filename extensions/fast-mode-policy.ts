@@ -1,6 +1,6 @@
 import { type FSWatcher, mkdirSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { Api, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 // ponytail: Pi's Jiti root alias maps @earendil-works/pi-ai to its extension view and breaks api/* subpaths. Use the supported compat factory.
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/compat";
 import {
@@ -397,28 +397,31 @@ function usesInheritedCache(
 	);
 }
 
-// Anthropic splits the cache by speed. Only a cached Fast reply on the copied
-// branch justifies the premium; the current setting cannot tell us what ran.
-function parentUsedFast(manager: ExtensionContext["sessionManager"], model: Model<Api>): boolean {
-	const header = manager.getHeader();
-	if (header?.parentSession === undefined) {
+// Anthropic measures cache lifetime from request start, not reply completion.
+// https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+function hasRecentCacheActivity({ timestamp, usage }: AssistantMessage): boolean {
+	const ttl = (usage.cacheWrite1h ?? 0) > 0 ? 60 * 60_000 : 5 * 60_000;
+	const age = Date.now() - timestamp;
+	return usage.cacheRead + usage.cacheWrite > 0 && age >= 0 && age < ttl;
+}
+
+function hasFastCache(manager: ExtensionContext["sessionManager"], model: Model<Api>): boolean {
+	if (manager.getHeader()?.parentSession === undefined) {
 		return false;
 	}
-	const forkTime = Date.parse(header.timestamp);
-	const parent = getDeferredBranch(manager).findLast(
-		(entry) =>
-			(entry.type === "model_change" ||
-				(entry.type === "message" && entry.message.role === "assistant")) &&
-			Date.parse(entry.timestamp) <= forkTime,
+	// Initially the copied parent reply, then the fork's own latest turn. Never
+	// look past an uncached or standard-speed reply to revive an older Fast tier.
+	const latest = getDeferredBranch(manager).findLast(
+		(entry) => entry.type === "message" && entry.message.role === "assistant",
 	);
 	return (
-		parent?.type === "message" &&
-		parent.message.role === "assistant" &&
-		parent.message.provider === model.provider &&
-		parent.message.model === model.id &&
-		"serviceTier" in parent.message &&
-		parent.message.serviceTier === "fast" &&
-		parent.message.usage.cacheRead + parent.message.usage.cacheWrite > 0
+		latest?.type === "message" &&
+		latest.message.role === "assistant" &&
+		latest.message.provider === model.provider &&
+		latest.message.model === model.id &&
+		"serviceTier" in latest.message &&
+		latest.message.serviceTier === "fast" &&
+		hasRecentCacheActivity(latest.message)
 	);
 }
 
@@ -433,7 +436,7 @@ const anthropicFastEnabled = (
 	(!isDelegatedSubagent(ctx) ||
 		(ctx !== undefined &&
 			usesInheritedCache(ctx.sessionManager, options) &&
-			parentUsedFast(ctx.sessionManager, model)));
+			hasFastCache(ctx.sessionManager, model)));
 
 export function fastStream(
 	model: Model<Api>,
