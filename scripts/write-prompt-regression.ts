@@ -291,6 +291,7 @@ type SavedDraft = {
 };
 const savedDrafts: Array<SavedDraft> = [];
 const usageRecords: UsageRecord[] = [];
+let usageFailure: Error | undefined;
 
 /* oxlint-disable typescript/no-unsafe-type-assertion -- QX-002: the write-prompt entry
  * demands the complete ExtensionAPI and its handlers demand the complete
@@ -308,6 +309,9 @@ writePrompt({
 		sendOptions = options;
 	},
 	appendUsage: (record: UsageRecord) => {
+		if (usageFailure !== undefined) {
+			throw usageFailure;
+		}
 		usageRecords.push(record);
 	},
 	appendEntry: (customType: string, data: { source: string; draft: string }) => {
@@ -424,6 +428,8 @@ for (const [command, stopReason] of [
 	);
 }
 assert.deepEqual(usageRecords, [
+	{ kind: "write_prompt", provider: "xai", model: "grok-4.6-actual", usage: writerUsage },
+	{ kind: "side_question", provider: "xai", model: "grok-4.6", usage: writerUsage },
 	{ kind: "write_prompt", provider: "xai", model: "grok-4.6-actual", usage: writerUsage },
 	{ kind: "side_question", provider: "xai", model: "grok-4.6", usage: writerUsage },
 ]);
@@ -654,7 +660,13 @@ for (const item of routeCases) {
 						provider: model.provider,
 						model: model.id,
 						errorMessage: "Rate limited",
-						usage: writerUsage,
+						usage:
+							outcome === "signal-error"
+								? {
+										...writerUsage,
+										cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+									}
+								: writerUsage,
 					};
 				},
 			},
@@ -684,7 +696,7 @@ for (const item of routeCases) {
 	);
 	assert.deepEqual(
 		usageRecords.slice(usageStart).map((entry) => entry.provider),
-		item.used === undefined ? [] : [item.used],
+		item.want.filter((provider) => outcomes.get(provider) !== "throw"),
 		item.label,
 	);
 	assert.equal(
@@ -698,6 +710,49 @@ for (const item of routeCases) {
 }
 rmSync(join(agentDir, WRITE_PROMPT_FILE));
 console.log(`PASS ${routeCases.length} writer route and cancellation cases`);
+
+// Zero-usage errors do not add entries, and accounting errors never trigger a retry.
+for (const scenario of ["zero-error", "accounting-error", "accounting-success"] as const) {
+	const failAccounting = scenario !== "zero-error";
+	const start = usageRecords.length;
+	const calls: string[] = [];
+	notices.length = 0;
+	usageFailure = failAccounting ? new Error("Accounting failed") : undefined;
+	await writerCommand("draft").handler(
+		"accounting",
+		ctx({
+			modelRegistry: {
+				find: (provider: string) =>
+					[googleWriter, claudeWriter].find((model) => model.provider === provider),
+				hasConfiguredAuth: () => true,
+				complete: async (model: { provider: string }) => {
+					calls.push(model.provider);
+					return {
+						...piAi.fauxAssistantMessage("", {
+							stopReason:
+								model.provider === "google" && scenario !== "accounting-success" ? "error" : "stop",
+						}),
+						content:
+							model.provider === "google" && scenario !== "accounting-success"
+								? []
+								: [{ type: "text", text: "ok" }],
+						provider: model.provider,
+						usage: failAccounting ? writerUsage : piAi.fauxAssistantMessage("").usage,
+					};
+				},
+			},
+		}),
+	);
+	usageFailure = undefined;
+	assert.deepEqual(calls, failAccounting ? ["google"] : ["google", "anthropic"]);
+	assert.deepEqual(
+		usageRecords.slice(start).map((entry) => entry.provider),
+		failAccounting ? [] : ["anthropic"],
+	);
+	if (failAccounting) {
+		assert.equal(notices.at(-1), "Accounting failed");
+	}
+}
 
 notices.length = 0;
 await writerCommand("draft").handler("", ctx());
@@ -1027,6 +1082,7 @@ await writerCommand("unreasonable").handler(
 							stopReason: "stop",
 						}
 					: {
+							...piAi.fauxAssistantMessage("", { stopReason: "error" }),
 							role: "assistant",
 							content: [{ type: "text", text: "partial" }],
 							stopReason: "error",
@@ -1357,6 +1413,7 @@ await writerCommand("draft").handler(
 			},
 			hasConfiguredAuth: () => true,
 			complete: async () => ({
+				...piAi.fauxAssistantMessage("", { stopReason: "error" }),
 				role: "assistant",
 				content: [{ type: "text", text: "partial" }],
 				stopReason: "error",
@@ -1719,6 +1776,7 @@ const latestView = (): WidgetHandle | undefined => view;
 let apiSignal: AbortSignal | undefined;
 const started = gate();
 const settled = gate();
+const cancelledUsageStart = usageRecords.length;
 let doneCount = 0;
 let cancelledAttempts = 0;
 const cancelledWriter = writerCommand("draft").handler(
@@ -1772,9 +1830,18 @@ if (view === undefined) {
 view.handleInput("q");
 await cancelledWriter;
 assert.equal(apiSignal?.aborted, true);
-releaseCompletion({ role: "assistant", content: [], stopReason: "aborted" });
+releaseCompletion({
+	...piAi.fauxAssistantMessage("", { stopReason: "aborted" }),
+	provider: "google",
+	model: googleWriter.id,
+	usage: writerUsage,
+});
 await settled.promise;
 assert.equal(cancelledAttempts, 1);
+assert.deepEqual(
+	usageRecords.slice(cancelledUsageStart).map((entry) => entry.provider),
+	["google"],
+);
 
 // Cancelled work must not touch a context retired by /reload or /new.
 for (const command of ["draft", "unreasonable", "ste", "side-question"]) {

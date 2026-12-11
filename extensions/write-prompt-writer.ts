@@ -248,7 +248,7 @@ async function completeCandidate(
 	route: WriterRoute,
 	pending: piAi.UserMessage,
 	signal?: AbortSignal,
-): Promise<{ response: piAi.AssistantMessage; text: string } | undefined> {
+): Promise<piAi.AssistantMessage | undefined> {
 	const thinkingLevel = writerThinking(ctx, route);
 	const outgoing = flattenToolHistory([...route.prefix, ...request.history, pending]);
 	await prepareClaudeImages(route.model, outgoing, sharedImageCache());
@@ -264,18 +264,82 @@ async function completeCandidate(
 		...(signal !== undefined ? { signal } : {}),
 		...(thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {}),
 	};
-	const response = await ctx.modelRegistry.streamSimple(route.model, context, options).result();
-	if (isAborted(signal) || response.stopReason === "aborted") {
-		return undefined;
-	}
-	if (response.stopReason !== "stop") {
-		throw new Error(response.errorMessage ?? `Writer stopped (${response.stopReason})`);
-	}
+	return await ctx.modelRegistry.streamSimple(route.model, context, options).result();
+}
+
+/** Failed or cancelled responses may still report tokens even for zero-priced subscriptions. */
+function hasUsage(response: piAi.AssistantMessage): boolean {
+	const usage = response.usage;
+	return (
+		usage.input > 0 ||
+		usage.output > 0 ||
+		usage.cacheRead > 0 ||
+		usage.cacheWrite > 0 ||
+		usage.totalTokens > 0 ||
+		usage.cost.total > 0
+	);
+}
+
+type WriterResult =
+	| { kind: "success"; text: string }
+	| { kind: "cancelled" }
+	| { kind: "failure"; error: Error };
+
+function successfulResponse(response: piAi.AssistantMessage, text: string): boolean {
+	return response.stopReason === "stop" && text !== "";
+}
+
+function evaluateResponse(
+	request: WriterRequest,
+	response: piAi.AssistantMessage,
+	signal?: AbortSignal,
+): WriterResult {
 	const text = piAi.contentText(response.content).trim();
-	if (text === "") {
-		throw new Error("Writer returned no text");
+	const successful = successfulResponse(response, text);
+	// Accounting is outside the retry boundary: a persistence failure must never
+	// spend on another provider, even when the preceding response failed.
+	if ((successful && !isAborted(signal)) || hasUsage(response)) {
+		request.recordUsage(response);
 	}
-	return { response, text };
+	if (isAborted(signal) || response.stopReason === "aborted") {
+		return { kind: "cancelled" };
+	}
+	if (successful) {
+		return { kind: "success", text };
+	}
+	return {
+		kind: "failure",
+		error: new Error(
+			response.stopReason === "stop"
+				? "Writer returned no text"
+				: (response.errorMessage ?? `Writer stopped (${response.stopReason})`),
+		),
+	};
+}
+
+async function runCandidate(
+	ctx: ExtensionCommandContext,
+	request: WriterRequest,
+	route: WriterRoute,
+	pending: piAi.UserMessage,
+	signal?: AbortSignal,
+): Promise<WriterResult> {
+	let response: piAi.AssistantMessage | undefined;
+	try {
+		response = await completeCandidate(ctx, request, route, pending, signal);
+	} catch (error) {
+		return isAborted(signal)
+			? { kind: "cancelled" }
+			: { kind: "failure", error: error instanceof Error ? error : new Error(String(error)) };
+	}
+	if (response === undefined) {
+		return { kind: "cancelled" };
+	}
+	const result = evaluateResponse(request, response, signal);
+	if (result.kind === "success") {
+		request.history.push(pending, response);
+	}
+	return result;
 }
 
 /** Loader and failure labels for one writer run. */
@@ -296,29 +360,21 @@ async function completeWriter(
 		if (isAborted(signal)) {
 			return undefined;
 		}
-		let result: Awaited<ReturnType<typeof completeCandidate>>;
-		try {
-			result = await completeCandidate(ctx, request, route, pending, signal);
-		} catch (error) {
-			if (isAborted(signal)) {
-				return undefined;
-			}
-			const next = request.routes[index + 1];
-			if (next === undefined) {
-				throw error;
-			}
-			ctx.ui.notify(
-				`Writer failed on ${route.model.provider}/${route.model.id}; trying ${next.model.provider}/${next.model.id}`,
-				"warning",
-			);
-			continue;
+		const result = await runCandidate(ctx, request, route, pending, signal);
+		if (result.kind === "cancelled") {
+			return undefined;
 		}
-		if (result !== undefined && !isAborted(signal)) {
-			request.recordUsage(result.response);
-			request.history.push(pending, result.response);
+		if (result.kind === "success") {
 			return result.text;
 		}
-		return undefined;
+		const next = request.routes[index + 1];
+		if (next === undefined) {
+			throw result.error;
+		}
+		ctx.ui.notify(
+			`Writer failed on ${route.model.provider}/${route.model.id}; trying ${next.model.provider}/${next.model.id}`,
+			"warning",
+		);
 	}
 	return undefined;
 }
