@@ -1,10 +1,10 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { type DeferredBranchManager, getDeferredBranch } from "./session-entries.ts";
 
-type SessionManagerLike = {
+type SessionManagerLike = Partial<DeferredBranchManager> & {
 	readonly getHeader: () => unknown;
 	readonly getSessionId: () => string;
 	readonly getCacheSessionId?: () => string;
-	readonly getBranch?: () => readonly SessionEntry[];
 };
 
 type ModelRef = {
@@ -16,6 +16,12 @@ type DelegatedContext = {
 	readonly hasUI?: boolean | undefined;
 	readonly model?: ModelRef | undefined;
 	readonly sessionManager?: SessionManagerLike | undefined;
+};
+
+export type ForkStreamRequest = {
+	readonly model?: ModelRef | undefined;
+	readonly sessionId?: string | undefined;
+	readonly cacheRetention?: string | undefined;
 };
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -58,7 +64,7 @@ function parentModelAtFork(
 	if (typeof manager.getBranch !== "function") {
 		return undefined;
 	}
-	const branch = manager.getBranch();
+	const branch = getDeferredBranch({ getBranch: manager.getBranch.bind(manager) });
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const entry = branch[i];
 		if (entry === undefined || !entryAtOrBefore(nonEmptyString(entry.timestamp), forkTimestamp)) {
@@ -72,20 +78,14 @@ function parentModelAtFork(
 	return undefined;
 }
 
-/**
- * True when running inside a headless delegated child session spawned by `pi-subagents`.
- * Interactive child panes (`hasUI === true`) remain user-visible and inherit shared toggles.
- */
-export function isDelegatedSubagent(ctx: DelegatedContext | undefined): boolean {
-	return ctx?.hasUI !== true && Boolean(process.env.PI_INTERCOM_PARENT_SESSION_ID);
-}
-
-function inheritedForkHeader(manager: SessionManagerLike): { timestamp?: string } | undefined {
+function inheritedForkHeader(
+	manager: SessionManagerLike,
+): { readonly cacheSessionId: string; readonly timestamp?: string } | undefined {
 	if (typeof manager.getCacheSessionId !== "function") {
 		return undefined;
 	}
-	const effectiveCacheId = nonEmptyString(manager.getCacheSessionId());
-	if (effectiveCacheId === undefined || effectiveCacheId === manager.getSessionId()) {
+	const cacheSessionId = nonEmptyString(manager.getCacheSessionId());
+	if (cacheSessionId === undefined || cacheSessionId === manager.getSessionId()) {
 		return undefined;
 	}
 	const header = manager.getHeader();
@@ -98,37 +98,61 @@ function inheritedForkHeader(manager: SessionManagerLike): { timestamp?: string 
 		return undefined;
 	}
 	const timestamp = "timestamp" in header ? nonEmptyString(header.timestamp) : undefined;
-	return timestamp === undefined ? {} : { timestamp };
+	return timestamp === undefined ? { cacheSessionId } : { cacheSessionId, timestamp };
 }
 
 /**
- * True when the host actually uses an inherited `cacheSessionId` for this forked session AND the
- * child is running on the same provider/model that built the parent's forked branch.
+ * True when running inside a headless delegated child session spawned by `pi-subagents`.
+ * Interactive child panes (`hasUI === true`) remain user-visible and inherit shared toggles.
  */
-export function isCacheSharingFork(ctx: DelegatedContext | undefined): boolean {
+export function isDelegatedSubagent(ctx: DelegatedContext | undefined): boolean {
+	return ctx?.hasUI !== true && Boolean(process.env.PI_INTERCOM_PARENT_SESSION_ID);
+}
+
+function matchesForkRequest(
+	request: ForkStreamRequest | undefined,
+	cacheSessionId: string,
+): boolean {
+	if (request === undefined) {
+		return true;
+	}
+	return request.cacheRetention !== "none" && nonEmptyString(request.sessionId) === cacheSessionId;
+}
+
+function sameModel(a: ModelRef | undefined, b: ModelRef): boolean {
+	return a !== undefined && a.provider === b.provider && a.id === b.id;
+}
+
+/**
+ * True when the host actually uses an inherited `cacheSessionId` for this forked session, the
+ * outgoing stream request targets that inherited cache session with caching enabled, and the
+ * requested model matches the parent's forked branch model.
+ */
+export function isCacheSharingFork(
+	ctx: DelegatedContext | undefined,
+	request?: ForkStreamRequest,
+): boolean {
 	const manager = ctx?.sessionManager;
-	const model = ctx?.model;
+	const model = request?.model ?? ctx?.model;
 	if (manager === undefined || model === undefined) {
 		return false;
 	}
 	const forkHeader = inheritedForkHeader(manager);
-	if (forkHeader === undefined) {
+	if (forkHeader === undefined || !matchesForkRequest(request, forkHeader.cacheSessionId)) {
 		return false;
 	}
-	const parentModel = parentModelAtFork(manager, forkHeader.timestamp);
-	return (
-		parentModel !== undefined &&
-		parentModel.provider === model.provider &&
-		parentModel.id === model.id
-	);
+	return sameModel(parentModelAtFork(manager, forkHeader.timestamp), model);
 }
 
 /**
- * True when a headless delegated child should suppress shared speed/tier toggles.
- * Same-model cache-sharing forks on hosts with `getCacheSessionId()` preserve the parent's active
- * shared tier so provider prompt caches stay warm; fresh children, official-Pi forks without
- * cache-ID support, and cross-model forks keep shared fast/priority/ultrafast toggles suppressed.
+ * True when a headless delegated child should suppress Anthropic `speed: "fast"`.
+ * Same-model cache-sharing fork turns on hosts with `getCacheSessionId()` preserve Anthropic fast
+ * so prompt caches stay warm; fresh children, standalone calls with `cacheRetention: "none"` or a
+ * fresh `sessionId` (such as compaction), official-Pi forks, and cross-model forks stay suppressed.
  */
-export function isFreshDelegatedSubagent(ctx: DelegatedContext | undefined): boolean {
-	return isDelegatedSubagent(ctx) && !isCacheSharingFork(ctx);
+export function isFreshDelegatedSubagent(
+	ctx: DelegatedContext | undefined,
+	request?: ForkStreamRequest,
+): boolean {
+	return isDelegatedSubagent(ctx) && !isCacheSharingFork(ctx, request);
 }

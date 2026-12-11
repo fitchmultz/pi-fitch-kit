@@ -2126,7 +2126,9 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 			"fork without host getCacheSessionId() capability must keep Anthropic fast suppressed",
 		);
 
-		// 2. Same-model cache-sharing fork on a cache-ID host: preserves Anthropic speed: "fast".
+		// 2. Same-model cache-sharing fork on a cache-ID host: preserves Anthropic speed: "fast"
+		//    on regular fork turns (matching inherited sessionId with caching enabled), while
+		//    keeping standalone compaction calls (fresh sessionId / cacheRetention: "none") suppressed.
 		await runHandlers(
 			"session_start",
 			{ reason: "startup" },
@@ -2135,7 +2137,9 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 				hasUI: false,
 			},
 		);
-		const forkedAnthropic = await fastRequest("anthropic", "claude-opus-5");
+		const forkedAnthropic = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+			sessionId: anthropicFork.parent.getSessionId(),
+		});
 		assert.equal(
 			forkedAnthropic.payload?.speed,
 			"fast",
@@ -2144,6 +2148,29 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 		assert.ok(
 			forkedAnthropic.beta.includes("fast-mode-2026-02-01"),
 			"same-model cache-sharing fork preserves Anthropic fast beta header",
+		);
+		const compactionAnthropic = await fastRequest(
+			"anthropic",
+			"claude-opus-5",
+			"pi-existing-beta",
+			{
+				sessionId: "compaction-fresh-session",
+				cacheRetention: "none",
+			},
+		);
+		assert.equal(
+			compactionAnthropic.payload?.speed,
+			undefined,
+			"standalone compaction inside a qualifying fork must keep Anthropic fast suppressed",
+		);
+		const noCacheAnthropic = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+			sessionId: anthropicFork.parent.getSessionId(),
+			cacheRetention: "none",
+		});
+		assert.equal(
+			noCacheAnthropic.payload?.speed,
+			undefined,
+			"cacheRetention: none request inside a qualifying fork must keep Anthropic fast suppressed",
 		);
 
 		// 3. Cross-model fork (parent was google/gemini-4-neon, child runs anthropic/claude-opus-5): suppressed.
@@ -2155,7 +2182,9 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 				hasUI: false,
 			},
 		);
-		const crossAnthropic = await fastRequest("anthropic", "claude-opus-5");
+		const crossAnthropic = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+			sessionId: crossModelFork.parent.getSessionId(),
+		});
 		assert.equal(
 			crossAnthropic.payload?.speed,
 			undefined,

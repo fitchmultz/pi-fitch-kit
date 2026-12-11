@@ -14,7 +14,11 @@ import {
 	type OpenAIRequestPolicy,
 	type SessionOpenAIMode,
 } from "./fast-mode-policy.ts";
-import { isDelegatedSubagent, isFreshDelegatedSubagent } from "./delegated-subagent.ts";
+import {
+	type ForkStreamRequest,
+	isDelegatedSubagent,
+	isFreshDelegatedSubagent,
+} from "./delegated-subagent.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 
 const TERMINAL_RESPONSES = new Set<unknown>([
@@ -164,10 +168,10 @@ export class FastModeSession {
 		this.lastContext = undefined;
 	}
 
-	isDelegated(): boolean {
+	isDelegated(request?: ForkStreamRequest): boolean {
 		// Anthropic speed: "fast" splits prompt caches by speed tier, so preserve it on
-		// same-model cache-sharing forks while suppressing it on fresh delegated children.
-		return isFreshDelegatedSubagent(this.lastContext);
+		// same-model cache-sharing fork turns while suppressing fresh children and standalone calls.
+		return isFreshDelegatedSubagent(this.lastContext, request);
 	}
 
 	policy(ctx: ExtensionContext): OpenAIRequestPolicy {
