@@ -189,13 +189,14 @@ export class FastModeSession {
 	}
 
 	applyTier(payload: object, ctx: ExtensionContext): Record<string, unknown> | undefined {
-		// Background provider-summary compaction requests never emit message_end
-		// and should stay on standard billing without disturbing pending tracking.
-		if (isCompactionTrigger(payload)) {
-			return undefined;
-		}
+		const compaction = isCompactionTrigger(payload);
 		const { mode, rejected } = this.policy(ctx);
-		this.pending = undefined;
+		// OpenAI partitions prompt caches by service_tier, so compaction_trigger
+		// inherits the active session tier; it never emits message_end, so leave
+		// pending rejection tracking untouched.
+		if (!compaction) {
+			this.pending = undefined;
+		}
 		const model = ctx.model;
 		if (model === undefined || mode === "off" || rejected) {
 			return undefined;
@@ -204,7 +205,9 @@ export class FastModeSession {
 		if (mode === "ultrafast" && !ultrafastRequest(model, payloadModel)) {
 			return undefined;
 		}
-		this.pending = { provider: model.provider, model: model.id, tier: mode };
+		if (!compaction) {
+			this.pending = { provider: model.provider, model: model.id, tier: mode };
+		}
 		return { ...payload, service_tier: mode };
 	}
 

@@ -1472,12 +1472,16 @@ await test("a successful Fitch fallback pauses its tier durably on the active br
 	}
 });
 
-await test("compaction_trigger payloads skip tier injection without clobbering pending rejection tracking", async () => {
+await test("compaction_trigger payloads inherit active tier without clobbering pending rejection tracking", async () => {
 	const manager = SessionManager.inMemory(agentDir);
 	const model = rotatedCodexSol62;
 	const ctx = uiCtx(model, manager);
 	const compactionPayload = {
 		model: model.id,
+		input: [{ role: "user", content: "earlier turn" }, { type: "compaction_trigger" }],
+	};
+	const mismatchedCompactionPayload = {
+		model: "gpt-6-mini",
 		input: [{ role: "user", content: "earlier turn" }, { type: "compaction_trigger" }],
 	};
 	const normalPayload = {
@@ -1493,13 +1497,21 @@ await test("compaction_trigger payloads skip tier injection without clobbering p
 		errorMessage: "service_tier_not_allowed",
 	};
 	try {
+		await commandFor(commands, "codex-fast").handler("off", ctx);
+		assert.equal(
+			await requestPayload(model, compactionPayload, manager),
+			undefined,
+			"compaction_trigger must omit service_tier when mode is off",
+		);
+
 		for (const commandArg of ["on", "ultrafast"] as const) {
 			const expectedTier = commandArg === "on" ? "priority" : "ultrafast";
 			await commandFor(commands, "codex-fast").handler(commandArg, ctx);
 			assert.equal(
-				await requestPayload(model, compactionPayload, manager),
-				undefined,
-				`compaction_trigger must skip ${expectedTier} injection`,
+				requireRecord(await requestPayload(model, compactionPayload, manager), "compaction payload")
+					.service_tier,
+				expectedTier,
+				`compaction_trigger must inherit ${expectedTier} to stay in the same prompt-cache tier pool`,
 			);
 			// A compaction_trigger with no prior pending request must not arm rejection tracking.
 			await runHandlers("message_end", { message: rejectedMessage }, ctx);
@@ -1510,11 +1522,14 @@ await test("compaction_trigger payloads skip tier injection without clobbering p
 				`normal request must still receive ${expectedTier} after an un-pending compaction_trigger`,
 			);
 			// Now this.pending holds expectedTier from normalPayload. An interleaved compaction_trigger
-			// must not inject service_tier and must leave this.pending intact for the upcoming message_end.
+			// must still inherit service_tier and leave this.pending intact for the upcoming message_end.
 			assert.equal(
-				await requestPayload(model, compactionPayload, manager),
-				undefined,
-				`interleaved compaction_trigger must skip ${expectedTier} injection`,
+				requireRecord(
+					await requestPayload(model, compactionPayload, manager),
+					"interleaved compaction payload",
+				).service_tier,
+				expectedTier,
+				`interleaved compaction_trigger must inherit ${expectedTier}`,
 			);
 			await runHandlers("message_end", { message: rejectedMessage }, ctx);
 			assert.equal(
@@ -1522,7 +1537,25 @@ await test("compaction_trigger payloads skip tier injection without clobbering p
 				undefined,
 				`${expectedTier} rejection must still pause after an interleaved compaction_trigger`,
 			);
+			assert.equal(
+				await requestPayload(model, compactionPayload, manager),
+				undefined,
+				`compaction_trigger must omit ${expectedTier} once that tier is rejected on this branch`,
+			);
 		}
+
+		// Ultrafast eligibility checks still apply to compaction_trigger payloads.
+		await commandFor(commands, "codex-fast").handler("ultrafast", ctx);
+		assert.equal(
+			await requestPayload(model, mismatchedCompactionPayload, manager),
+			undefined,
+			"compaction_trigger must omit ultrafast when payload model mismatches selected model",
+		);
+		assert.equal(
+			await requestPayload(codexSol62, compactionPayload, manager),
+			undefined,
+			"compaction_trigger must omit ultrafast on an ineligible route",
+		);
 	} finally {
 		writeFileSync(statePath, offState);
 	}
