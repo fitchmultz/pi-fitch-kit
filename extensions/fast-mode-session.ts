@@ -14,7 +14,7 @@ import {
 	type OpenAIRequestPolicy,
 	type SessionOpenAIMode,
 } from "./fast-mode-policy.ts";
-import { isFreshDelegatedSubagent } from "./delegated-subagent.ts";
+import { isDelegatedSubagent, isFreshDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 
 const TERMINAL_RESPONSES = new Set<unknown>([
@@ -136,7 +136,7 @@ export class FastModeSession {
 	private sessionId: string | undefined;
 	private localMode: SessionOpenAIMode | undefined;
 	private footerContext: ExtensionContext | undefined;
-	private lastContext: Pick<ExtensionContext, "hasUI" | "sessionManager"> | undefined;
+	private lastContext: Pick<ExtensionContext, "hasUI" | "model" | "sessionManager"> | undefined;
 	private lastReply: { model: NonNullable<ExtensionContext["model"]>; status: string } | undefined;
 	private pending: TierRequest | undefined;
 	private rejected = new Set<string>();
@@ -165,6 +165,8 @@ export class FastModeSession {
 	}
 
 	isDelegated(): boolean {
+		// Anthropic speed: "fast" splits prompt caches by speed tier, so preserve it on
+		// same-model cache-sharing forks while suppressing it on fresh delegated children.
 		return isFreshDelegatedSubagent(this.lastContext);
 	}
 
@@ -175,8 +177,9 @@ export class FastModeSession {
 		}
 		const shared = openAIMode();
 		const local = this.localMode;
-		// Fresh delegated children suppress shared fast/priority toggles; cache-sharing forks preserve them.
-		const delegated = isFreshDelegatedSubagent(ctx);
+		// pi-subagents sets this on spawned child actors, which bind in print mode.
+		// OpenAI service_tier does not split prompt caches, so keep all headless children suppressed.
+		const delegated = isDelegatedSubagent(ctx);
 		const mode = local ?? (delegated ? "off" : shared);
 		const model = ctx.model;
 		const rejected =

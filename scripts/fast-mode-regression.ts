@@ -2038,38 +2038,67 @@ await test("headless delegated children suppress Anthropic fast, xAI priority, a
 	}
 });
 
-await test("cache-sharing delegated forks preserve shared fast/priority/ultrafast/Google tiers while fresh children suppress them", async (t) => {
-	const parentDir = join(agentDir, "fork-parent");
-	const forkDir = join(agentDir, "fork-child");
-	const parent = SessionManager.create(agentDir, parentDir);
-	parent.appendMessage({
-		role: "user",
-		content: [{ type: "text", text: "warm parent turn" }],
-		timestamp: Date.now(),
-	});
-	const parentPath = parent.getSessionFile();
-	assert.notEqual(parentPath, undefined);
-	const parentHeader = parent.getHeader();
-	assert.notEqual(parentHeader, null);
-	const forkId = "00000000-0000-4000-8000-000000000f01";
-	const forkPath = join(forkDir, `${forkId}.jsonl`);
-	fs.mkdirSync(forkDir, { recursive: true });
-	writeFileSync(
-		forkPath,
-		`${[
-			{
-				...parentHeader,
-				id: forkId,
-				parentSession: parentPath,
-				cacheSessionId: parent.getSessionId(),
+await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID hosts while keeping official-Pi forks, cross-model forks, and non-Anthropic tiers suppressed", async (t) => {
+	const makeFork = (
+		name: string,
+		parentModel: { provider: string; id: string },
+		exposeCacheSessionId: boolean,
+	) => {
+		const parentDir = join(agentDir, `${name}-parent`);
+		const forkDir = join(agentDir, `${name}-child`);
+		const parent = SessionManager.create(agentDir, parentDir);
+		parent.appendModelChange(parentModel.provider, parentModel.id);
+		parent.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "warm parent turn" }],
+			timestamp: Date.now(),
+		});
+		const parentPath = parent.getSessionFile();
+		assert.notEqual(parentPath, undefined);
+		const parentHeader = parent.getHeader();
+		assert.notEqual(parentHeader, null);
+		const forkId = `00000000-0000-4000-8000-00000000${name.slice(-4).padStart(4, "0")}`;
+		const forkPath = join(forkDir, `${forkId}.jsonl`);
+		mkdirSync(forkDir, { recursive: true });
+		writeFileSync(
+			forkPath,
+			`${[
+				{
+					...parentHeader,
+					id: forkId,
+					timestamp: new Date(Date.now() + 60_000).toISOString(),
+					parentSession: parentPath,
+					cacheSessionId: parent.getSessionId(),
+				},
+				...parent.getBranch(),
+			]
+				.map((entry) => JSON.stringify(entry))
+				.join("\n")}\n`,
+		);
+		const opened = SessionManager.open(forkPath);
+		const cacheProxy = new Proxy(opened, {
+			get(target, prop, receiver) {
+				if (prop === "getCacheSessionId") {
+					return exposeCacheSessionId ? () => parent.getSessionId() : undefined;
+				}
+				const value: unknown = Reflect.get(target, prop, receiver);
+				return typeof value === "function"
+					? (...args: unknown[]): unknown => Reflect.apply(value, target, args)
+					: value;
 			},
-			...parent.getBranch(),
-		]
-			.map((entry) => JSON.stringify(entry))
-			.join("\n")}\n`,
-	);
-	const forkedChild = SessionManager.open(forkPath);
-	const owner = parent.getSessionId();
+		});
+		return { parent, manager: cacheProxy };
+	};
+
+	const anthropicFork = makeFork("f101", MODELS.anthropicOpus, true);
+	const officialAnthropicFork = makeFork("f102", MODELS.anthropicOpus, false);
+	const crossModelFork = makeFork("f103", googleNeon, true);
+	const openaiFork = makeFork("f104", rotatedCodexSol62, true);
+	const xaiFork = makeFork("f105", MODELS.xai, true);
+	const googleCarbonFork = makeFork("f106", googleCarbon, true);
+	const googleNeonFork = makeFork("f107", googleNeon, true);
+
+	const owner = anthropicFork.parent.getSessionId();
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
 		PI_INTERCOM_ROOT_SESSION_ID: owner,
@@ -2081,36 +2110,28 @@ await test("cache-sharing delegated forks preserve shared fast/priority/ultrafas
 	writeFileSync(join(agentDir, "xai-fast.json"), JSON.stringify({ enabled: true }));
 	writeFileSync(googleStatePath, JSON.stringify({ tier: "priority" }));
 	try {
-		assert.equal(
-			requireRecord(
-				await requestPayload(
-					rotatedCodexSol62,
-					{ model: rotatedCodexSol62.id },
-					forkedChild,
-					false,
-				),
-				"forked OpenAI priority",
-			).service_tier,
-			"priority",
-		);
-		writeFileSync(statePath, JSON.stringify({ enabled: true, tier: "ultrafast" }));
-		assert.equal(
-			requireRecord(
-				await requestPayload(
-					rotatedCodexSol62,
-					{ model: rotatedCodexSol62.id },
-					forkedChild,
-					false,
-				),
-				"forked OpenAI ultrafast",
-			).service_tier,
-			"ultrafast",
-		);
+		// 1. Official Pi fork (no getCacheSessionId() capability): Anthropic fast stays suppressed.
 		await runHandlers(
 			"session_start",
 			{ reason: "startup" },
 			{
-				...uiCtx(MODELS.anthropicOpus, forkedChild),
+				...uiCtx(MODELS.anthropicOpus, officialAnthropicFork.manager),
+				hasUI: false,
+			},
+		);
+		const officialAnthropic = await fastRequest("anthropic", "claude-opus-5");
+		assert.equal(
+			officialAnthropic.payload?.speed,
+			undefined,
+			"fork without host getCacheSessionId() capability must keep Anthropic fast suppressed",
+		);
+
+		// 2. Same-model cache-sharing fork on a cache-ID host: preserves Anthropic speed: "fast".
+		await runHandlers(
+			"session_start",
+			{ reason: "startup" },
+			{
+				...uiCtx(MODELS.anthropicOpus, anthropicFork.manager),
 				hasUI: false,
 			},
 		);
@@ -2118,32 +2139,66 @@ await test("cache-sharing delegated forks preserve shared fast/priority/ultrafas
 		assert.equal(
 			forkedAnthropic.payload?.speed,
 			"fast",
-			"cache-sharing fork preserves Anthropic fast speed",
+			"same-model cache-sharing fork preserves Anthropic fast speed",
 		);
 		assert.ok(
 			forkedAnthropic.beta.includes("fast-mode-2026-02-01"),
-			"cache-sharing fork preserves Anthropic fast beta header",
+			"same-model cache-sharing fork preserves Anthropic fast beta header",
+		);
+
+		// 3. Cross-model fork (parent was google/gemini-4-neon, child runs anthropic/claude-opus-5): suppressed.
+		await runHandlers(
+			"session_start",
+			{ reason: "startup" },
+			{
+				...uiCtx(MODELS.anthropicOpus, crossModelFork.manager),
+				hasUI: false,
+			},
+		);
+		const crossAnthropic = await fastRequest("anthropic", "claude-opus-5");
+		assert.equal(
+			crossAnthropic.payload?.speed,
+			undefined,
+			"cross-model fork must keep Anthropic fast speed suppressed",
+		);
+
+		// 4. OpenAI priority/ultrafast, xAI priority, and Google tiers do not split prompt caches:
+		// keep them suppressed even on same-model cache-sharing forks.
+		assert.equal(
+			await requestPayload(
+				rotatedCodexSol62,
+				{ model: rotatedCodexSol62.id },
+				openaiFork.manager,
+				false,
+			),
+			undefined,
+			"OpenAI priority stays suppressed on headless forks",
+		);
+		writeFileSync(statePath, JSON.stringify({ enabled: true, tier: "ultrafast" }));
+		assert.equal(
+			await requestPayload(
+				rotatedCodexSol62,
+				{ model: rotatedCodexSol62.id },
+				openaiFork.manager,
+				false,
+			),
+			undefined,
+			"OpenAI ultrafast stays suppressed on headless forks",
 		);
 		assert.equal(
-			requireRecord(
-				await requestPayload(MODELS.xai, { model: "grok-4.6" }, forkedChild, false),
-				"forked xAI priority",
-			).service_tier,
-			"priority",
-		);
-		assert.deepEqual(
-			requireRecord(
-				await requestPayload(googleCarbon, { config: {} }, forkedChild, false),
-				"forked Google Generative AI",
-			).config,
-			{ serviceTier: "priority" },
+			await requestPayload(MODELS.xai, { model: "grok-4.6" }, xaiFork.manager, false),
+			undefined,
+			"xAI priority stays suppressed on headless forks",
 		);
 		assert.equal(
-			requireRecord(
-				await requestPayload(googleNeon, interactionPayload, forkedChild, false),
-				"forked Google Interactions",
-			).service_tier,
-			"priority",
+			await requestPayload(googleCarbon, { config: {} }, googleCarbonFork.manager, false),
+			undefined,
+			"Google Generative AI tier stays suppressed on headless forks",
+		);
+		assert.equal(
+			await requestPayload(googleNeon, interactionPayload, googleNeonFork.manager, false),
+			undefined,
+			"Google Interactions tier stays suppressed on headless forks",
 		);
 	} finally {
 		writeFileSync(statePath, JSON.stringify({ enabled: false, tier: "priority" }));

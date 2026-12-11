@@ -67,11 +67,6 @@
       "id": "agent-skills",
       "source": "git:github.com/fitchmultz/pi-agent-skills",
       "provides": "Review, QA, diagram, handoff, and Pi development skills"
-    },
-    {
-      "id": "pstack",
-      "source": "git:github.com/fitchmultz/pi-pstack",
-      "provides": "Engineering workflow skills adapted from Cursor's pstack"
     }
   ],
   "optionalPackages": [
@@ -104,7 +99,8 @@
     "npm:pi-ctx-info",
     "git:github.com/fitchmultz/pi-followups",
     "npm:@fitchmultz/pi-followups",
-    "npm:pi-followups"
+    "npm:pi-followups",
+    "git:github.com/fitchmultz/pi-pstack"
   ],
   "retiredPackageSourcesWithBuiltinChangeWorkingDir": [
     "git:github.com/fitchmultz/pi-change-working-dir",

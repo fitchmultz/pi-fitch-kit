@@ -25,7 +25,7 @@ import {
 	type OpenAIMode,
 	type Toggle,
 } from "./fast-mode-policy.ts";
-import { isFreshDelegatedSubagent } from "./delegated-subagent.ts";
+import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { FastModeSession } from "./fast-mode-session.ts";
 import { GOOGLE_TIER_STATE_PATH, registerGoogleTier } from "./google-tier.ts";
 
@@ -132,7 +132,7 @@ const applyPriorityTier = (
 	if (toggle === OPENAI_TOGGLE) {
 		return session.applyTier(payload, ctx);
 	}
-	if (isFreshDelegatedSubagent(ctx)) {
+	if (isDelegatedSubagent(ctx)) {
 		return undefined;
 	}
 	return enabled(toggle.statePath) ? { ...payload, service_tier: "priority" } : undefined;

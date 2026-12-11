@@ -84,7 +84,6 @@ Complete core is the set of public packages I run on every device. Each one is a
 | [`pi-agent-browser-native`](https://github.com/fitchmultz/pi-agent-browser-native) | Browser automation and web search. Needs the separate `agent-browser` command-line tool. |
 | [`pi-mcp-adapter`](https://github.com/fitchmultz/pi-mcp-adapter)                   | MCP servers as searchable Pi tools that load only when a task needs them                 |
 | [`pi-agent-skills`](https://github.com/fitchmultz/pi-agent-skills)                 | Skills for review, QA, diagrams, handoffs, and Pi development                            |
-| [`pi-pstack`](https://github.com/fitchmultz/pi-pstack)                             | Engineering workflow skills adapted from Cursor's `pstack`                               |
 
 [`macuse`](https://github.com/fitchmultz/macuse) is an optional macOS package. Its signed Swift helper, `MacuseHelper.app`, controls native apps through macOS Accessibility and captures windows through ScreenCaptureKit. See the [installation and permissions guide](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) before you install it.
 
