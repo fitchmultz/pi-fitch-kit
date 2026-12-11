@@ -319,6 +319,35 @@ suite.push(
 			withFloor(">=999.0.0"),
 			"manifest runtime.pi floor must not exceed the Pi development version",
 		);
+
+		// Cover cases where numeric semver ordering and plain lexicographic ordering disagree (1.10.0 > 1.9.1).
+		const withPiCohort =
+			(devVersion: string, floor: string): ValidatorChange =>
+			(input) => {
+				const packageJson = structuredClone(input.packageJson);
+				const devPins = jsonField(packageJson, "devDependencies", "package devDependencies");
+				for (const dependency of [
+					"@earendil-works/pi-ai",
+					"@earendil-works/pi-coding-agent",
+					"@earendil-works/pi-tui",
+				]) {
+					devPins[dependency] = devVersion;
+				}
+				return {
+					...input,
+					packageJson,
+					manifest: {
+						...input.manifest,
+						runtime: { ...jsonField(input.manifest, "runtime", "manifest runtime"), pi: floor },
+					},
+				};
+			};
+		rejects(
+			withPiCohort("1.9.1", ">=1.10.0"),
+			"manifest runtime.pi floor must not exceed the Pi development version",
+		);
+		const multiDigitAccepted = validate(withPiCohort("1.10.0", ">=1.9.1"));
+		assert.equal(multiDigitAccepted.status, 0, multiDigitAccepted.stderr);
 	}),
 );
 
