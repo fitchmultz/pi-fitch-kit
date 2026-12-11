@@ -1,5 +1,10 @@
 import type { VideoIngestionOptions } from "./watch-video-options.ts";
-import { buildGenerateContentVideoPart, buildInteractionsVideoPart } from "./watch-video-parts.ts";
+import {
+	buildGenerateContentVideoPart,
+	buildInteractionsVideoPart,
+	buildOpenAIClientVideoReference,
+	type ClientVideoRead,
+} from "./watch-video-parts.ts";
 import { isGemini2Model, type VideoFormat, type VideoRoute } from "./watch-video-routes.ts";
 
 export type OmittedToolVideo = {
@@ -29,6 +34,103 @@ export const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 
 export const isUnknownArray = (value: unknown): value is unknown[] => Array.isArray(value);
+
+export const clientVideoCallId = (id: string): string => id.split("|", 1)[0] ?? id;
+
+const appendClientVideoReferences = (
+	items: readonly unknown[],
+	references: ReadonlyMap<string, string>,
+) => {
+	const input: unknown[] = [];
+	const seen = new Set<string>();
+	for (const item of items) {
+		input.push(item);
+		if (
+			!isRecord(item) ||
+			item.type !== "function_call_output" ||
+			typeof item.call_id !== "string"
+		) {
+			continue;
+		}
+		const reference = references.get(item.call_id);
+		if (reference === undefined || seen.has(reference)) {
+			continue;
+		}
+		seen.add(reference);
+		input.push({
+			role: "user",
+			content: [
+				{ type: "input_text", text: `Attached video ${reference}` },
+				buildOpenAIClientVideoReference(reference),
+			],
+		});
+	}
+	return { input, attached: seen.size > 0 };
+};
+
+function hydrateClientVideoReads(
+	items: unknown[],
+	reads: ReadonlyMap<string, ClientVideoRead>,
+	budgets: { bytes: number; audio: number },
+): unknown[] {
+	let { bytes, audio } = budgets;
+	const input = [...items];
+	// Prefer the newest reads. Older results keep their compact, actionable journal text.
+	for (let index = input.length - 1; index >= 0; index--) {
+		const item = input[index];
+		if (
+			!isRecord(item) ||
+			item.type !== "video_read_call_output" ||
+			typeof item.call_id !== "string"
+		) {
+			continue;
+		}
+		const read = reads.get(item.call_id);
+		if (read === undefined || read.audioBytes > audio) {
+			continue;
+		}
+		const delta = read.bytes - Buffer.byteLength(JSON.stringify(item.output ?? null));
+		if (delta > bytes) {
+			continue;
+		}
+		bytes -= delta;
+		audio -= read.audioBytes;
+		input[index] = { ...item, output: read.output };
+	}
+	return input;
+}
+
+export function injectOpenAIClientVideo(
+	payload: unknown,
+	references: ReadonlyMap<string, string>,
+	reads: ReadonlyMap<string, ClientVideoRead>,
+	maxRequestBytes: number,
+	maxAudioBytes: number,
+): Record<string, unknown> | undefined {
+	if (!isRecord(payload) || !isUnknownArray(payload.input) || references.size === 0) {
+		return undefined;
+	}
+	const { input, attached } = appendClientVideoReferences(payload.input, references);
+	if (!attached && typeof payload.previous_response_id !== "string") {
+		return undefined;
+	}
+	const tools = (isUnknownArray(payload.tools) ? payload.tools : []).filter(
+		(tool) => !isRecord(tool) || tool.type !== "video_read",
+	);
+	const result = {
+		...payload,
+		input,
+		tools: [...tools, { type: "video_read", execution: "client" }],
+	};
+	const bytes = maxRequestBytes - Buffer.byteLength(JSON.stringify(result));
+	if (bytes < 0) {
+		return undefined;
+	}
+	return {
+		...result,
+		input: hydrateClientVideoReads(input, reads, { bytes, audio: maxAudioBytes }),
+	};
+}
 
 export const matchesCallId = (wireId: unknown, toolCallId: string): boolean => {
 	if (typeof wireId !== "string" || wireId.length === 0) {

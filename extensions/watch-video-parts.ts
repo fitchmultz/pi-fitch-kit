@@ -11,6 +11,23 @@ export type VideoMediaSource =
 	| { kind: "inline"; video: VideoFile }
 	| { kind: "file_uri"; uri: string; format: VideoFormat; mimeType: string; bytes: number };
 
+export type ClientVideoRead = {
+	output: {
+		frames: Array<{ timestamp_seconds: number; image_url: string }>;
+		audio?: { start_seconds: number; audio_url: string };
+	};
+	bytes: number;
+	audioBytes: number;
+};
+
+export const buildOpenAIClientVideoReference = (
+	videoId: string,
+): { type: "input_video_reference"; execution: "client"; video_id: string } => ({
+	type: "input_video_reference",
+	execution: "client",
+	video_id: videoId,
+});
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 

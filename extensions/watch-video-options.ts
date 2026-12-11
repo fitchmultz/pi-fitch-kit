@@ -1,6 +1,7 @@
 import {
 	isGemini2Model,
 	supportsGeminiAgenticVideo,
+	type ClientVideoRoute,
 	type VideoRoute,
 } from "./watch-video-routes.ts";
 
@@ -273,7 +274,7 @@ const assertGeminiModelSupportsOptions = (
 };
 
 export function assertRouteSupportsVideoOptions(
-	route: VideoRoute,
+	route: VideoRoute | ClientVideoRoute,
 	modelId: string,
 	options: VideoIngestionOptions | undefined,
 	context: "native" | "delegated",

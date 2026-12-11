@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { rmSync } from "node:fs";
 import { mkdir, mkdtemp, truncate, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -7,6 +8,7 @@ import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { test } from "node:test";
 import { zstdDecompressSync } from "node:zlib";
+import * as piAi from "@earendil-works/pi-ai";
 import { InMemoryCredentialStore, type Api, type Model } from "@earendil-works/pi-ai";
 import { getApiProvider } from "@earendil-works/pi-ai/compat";
 import {
@@ -220,6 +222,191 @@ function sse(events: unknown[]): Response {
 		headers: { "content-type": "text/event-stream" },
 	});
 }
+
+function responsesOutput(item: Record<string, unknown>): Response {
+	return sse([
+		{ type: "response.output_item.added", output_index: 0, item },
+		{ type: "response.output_item.done", output_index: 0, item },
+		{
+			type: "response.completed",
+			response: { id: "resp_test", status: "completed", output: [item] },
+		},
+	]);
+}
+
+await test("Astra runs client video end to end on Fitch Pi and delegates on hosts without the protocol", async (t) => {
+	const astra = registerModel({
+		provider: "video-astra-gateway-test",
+		api: "openai-responses",
+		baseUrl: "https://gateway.ai.cloudflare.com/v1/account/gateway/openai",
+		id: "gpt-6.3-astra",
+	});
+	const { session, journal } = await createSession(astra);
+	t.after(() => session.dispose());
+	const native = Array.isArray(Reflect.get(piAi, "OPENAI_RESPONSES_CLIENT_VIDEO_TOOL_NAMES"));
+	const makeClip = () =>
+		spawnSync("ffmpeg", [
+			"-v",
+			"error",
+			"-nostdin",
+			"-f",
+			"lavfi",
+			"-i",
+			"color=blue:s=80x48:r=4:d=1",
+			"-c:v",
+			"mpeg4",
+			join(cwd, "astra.mp4"),
+		]);
+	if (native) {
+		const generated = makeClip();
+		if (generated.error !== undefined || spawnSync("ffprobe", ["-version"]).status !== 0) {
+			t.skip("ffmpeg and ffprobe are required for the native video fixture");
+			return;
+		}
+		assert.equal(generated.status, 0, generated.stderr.toString());
+	}
+	const requests: Wire[] = [];
+	let videoId: unknown;
+	const finish = () =>
+		responsesOutput({
+			type: "message",
+			id: "msg_done",
+			status: "completed",
+			role: "assistant",
+			content: [{ type: "output_text", text: "Blue.", annotations: [] }],
+		});
+	t.mock.method(
+		globalThis,
+		"fetch",
+		captureFetch((request) => {
+			requests.push(request);
+			switch (requests.length) {
+				case 1:
+					assert.doesNotMatch(
+						JSON.stringify(request.body.tools),
+						/video_metadata_call|video_read_call|"type":"video_read"/u,
+					);
+					return responsesOutput({
+						type: "function_call",
+						name: "watch_video",
+						call_id: "call_watch",
+						id: "fc_watch",
+						status: "completed",
+						arguments: JSON.stringify({ path: native ? "astra.mp4" : filename }),
+					});
+				case 2: {
+					if (!native) {
+						return sse([
+							{
+								candidates: [
+									{ content: { role: "model", parts: [{ text: answer }] }, finishReason: "STOP" },
+								],
+							},
+						]);
+					}
+					const input = jsonList(request.body.input, "Astra input").map((item) =>
+						requireRecord(item, "Astra item"),
+					);
+					const watch = input.findIndex(
+						(item) => item.type === "function_call_output" && item.call_id === "call_watch",
+					);
+					assert.ok(watch >= 0);
+					const content = jsonList(
+						input[watch + 1]?.content,
+						"attached video reference user message",
+					);
+					const reference = requireRecord(content.at(-1), "attached video reference");
+					videoId = reference.video_id;
+					assert.match(String(videoId), /^video_[a-f0-9]{32}$/u);
+					assert.deepEqual(reference, {
+						type: "input_video_reference",
+						execution: "client",
+						video_id: videoId,
+					});
+					assert.match(
+						JSON.stringify(request.body.tools),
+						/"type":"video_read","execution":"client"/u,
+					);
+					return responsesOutput({
+						type: "video_metadata_call",
+						id: "vmc_clip",
+						call_id: "call_metadata",
+						execution: "client",
+						video_id: videoId,
+					});
+				}
+				case 3: {
+					if (!native) {
+						assert.match(JSON.stringify(request.body.input), /Video analysis text/u);
+						assert.doesNotMatch(
+							JSON.stringify(request.body),
+							/input_video_reference|video_read_call/u,
+						);
+						return finish();
+					}
+					const input = jsonList(request.body.input, "Astra input").map((item) =>
+						requireRecord(item, "Astra item"),
+					);
+					assert.deepEqual(
+						input.find((item) => item.type === "video_metadata_call_output")?.output,
+						{
+							duration_seconds: 1,
+							width: 80,
+							height: 48,
+							source_fps: 4,
+							has_audio: false,
+						},
+					);
+					return responsesOutput({
+						type: "video_read_call",
+						id: "vrc_clip",
+						call_id: "call_read",
+						status: "completed",
+						execution: "client",
+						video_id: videoId,
+						start_seconds: 0,
+						end_seconds: 1,
+						modalities: ["frames", "audio"],
+					});
+				}
+				case 4:
+				case 5: {
+					const input = jsonList(request.body.input, "Astra input").map((item) =>
+						requireRecord(item, "Astra item"),
+					);
+					const output = requireRecord(
+						input.find((item) => item.type === "video_read_call_output")?.output,
+						"read media",
+					);
+					assert.match(JSON.stringify(output), /data:image\/png;base64,/u);
+					assert.equal(jsonList(output.frames, "read frames").length, 4);
+					assert.equal(output.audio, undefined);
+					return finish();
+				}
+				case 6:
+					assert.doesNotMatch(
+						JSON.stringify(request.body),
+						/input_video_reference|video_metadata_call|video_read_call|data:image\/png;base64,/u,
+					);
+					return completion({ content: "Done." });
+				default:
+					return assert.fail(`Unexpected video request ${requests.length}`);
+			}
+		}),
+	);
+	await session.prompt("Watch this clip.");
+	if (native) {
+		assert.equal(requests.length, 4);
+		await session.prompt("What color was it?");
+		await session.setModel(stillImage);
+		await session.prompt("Follow up without native video.");
+	}
+	assert.equal(requests.length, native ? 6 : 3);
+	assert.doesNotMatch(
+		JSON.stringify(journal.getEntries()),
+		/data:image\/png;base64,|data:audio\/wav;base64,/u,
+	);
+});
 
 function completion(delta: Record<string, unknown>, finishReason = "stop"): Response {
 	return sse([

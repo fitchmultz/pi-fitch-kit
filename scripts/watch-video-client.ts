@@ -1,0 +1,279 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { probeClientVideo, readClientVideo } from "../extensions/watch-video-decode.ts";
+import { resolveClientVideoRoute } from "../extensions/watch-video-routes.ts";
+import { injectOpenAIClientVideo } from "../extensions/watch-video-wire-apply.ts";
+
+const direct = {
+	api: "openai-responses",
+	provider: "openai",
+	id: "gpt-6.3-astra",
+	baseUrl: "https://api.openai.com/v1",
+};
+const gateway = {
+	...direct,
+	provider: "cloudflare-ai-gateway",
+	id: "openai/gpt-6.3-astra",
+	baseUrl: "https://gateway.ai.cloudflare.com/v1/acct/gateway/openai",
+};
+const apiKey = { ok: true as const, apiKey: "sk-test" };
+const MiB = 1024 * 1024;
+
+await test("Astra video_read requires a verified Responses endpoint and API-key auth", () => {
+	assert.equal(resolveClientVideoRoute(direct, apiKey, false)?.wire, "openai-responses-video-read");
+	assert.equal(resolveClientVideoRoute(gateway, apiKey, false)?.maxRequestBytes, 32 * MiB);
+	assert.equal(
+		resolveClientVideoRoute(
+			gateway,
+			{
+				ok: true,
+				headers: { "CF-AIG-Authorization": "Bearer gateway-token", Authorization: null },
+			},
+			false,
+		)?.wire,
+		"openai-responses-video-read",
+	);
+	assert.equal(
+		resolveClientVideoRoute({ ...gateway, inputLimits: { maxRequestBytes: 1024 } }, apiKey, false)
+			?.maxRequestBytes,
+		1024,
+	);
+	assert.equal(resolveClientVideoRoute(direct, apiKey, true), undefined);
+	assert.equal(
+		resolveClientVideoRoute(direct, { ok: true, apiKey: "eyJ.token.oauth" }, false),
+		undefined,
+	);
+	assert.equal(
+		resolveClientVideoRoute(gateway, { ok: true, apiKey: "eyJ.token.oauth" }, false),
+		undefined,
+	);
+	assert.equal(
+		resolveClientVideoRoute(
+			direct,
+			{ ok: true, headers: { Authorization: "Bearer eyJ.token.oauth" }, apiKey: "sk-test" },
+			false,
+		),
+		undefined,
+	);
+	assert.equal(
+		resolveClientVideoRoute(direct, { ok: false, error: "unavailable" }, false),
+		undefined,
+	);
+	assert.equal(resolveClientVideoRoute(direct, { ok: true }, false), undefined);
+	assert.equal(
+		resolveClientVideoRoute(
+			direct,
+			{ ...apiKey, baseUrl: "https://chatgpt.com/backend-api" },
+			false,
+		),
+		undefined,
+	);
+	for (const override of [
+		{ provider: "openai-codex" },
+		{ provider: "chatgpt-rotate" },
+		{ provider: "azure-openai-responses" },
+		{ api: "openai-codex-responses" },
+		{ api: "openai-completions" },
+		{ id: "gpt-6.2-astra" },
+		{ baseUrl: "https://tenant.openai.azure.com/openai/v1" },
+		{ baseUrl: "https://api.openai.com:123/v1" },
+		{ baseUrl: `${gateway.baseUrl}/anthropic` },
+		{ baseUrl: "https://api.openai.com.evil.test/v1" },
+	]) {
+		assert.equal(resolveClientVideoRoute({ ...direct, ...override }, apiKey, false), undefined);
+	}
+});
+
+await test("Responses injection places references after their tool outputs and rehydrates bounded read results", () => {
+	const attach = { type: "function_call_output", call_id: "watch", output: "Attached" };
+	const read = {
+		type: "video_read_call_output",
+		call_id: "read",
+		status: "completed",
+		output: "Shorter, please.",
+	};
+	const ordinary = { type: "function", name: "watch_video" };
+	const tool = { type: "video_read", execution: "client" };
+	const payload = { input: [attach, read], tools: [ordinary, tool, tool] };
+	const output = {
+		frames: [{ timestamp_seconds: 0, image_url: `data:image/png;base64,${"x".repeat(512)}` }],
+	};
+	const references = new Map([["watch", "video_opaque"]]);
+	const reads = new Map([
+		["read", { output, bytes: Buffer.byteLength(JSON.stringify(output)), audioBytes: 30 }],
+	]);
+	const injected = injectOpenAIClientVideo(payload, references, reads, 2048, 64);
+	assert.deepEqual(injected?.tools, [ordinary, tool]);
+	assert.deepEqual(injected.input, [
+		attach,
+		{
+			role: "user",
+			content: [
+				{ type: "input_text", text: "Attached video video_opaque" },
+				{ type: "input_video_reference", execution: "client", video_id: "video_opaque" },
+			],
+		},
+		{ ...read, output },
+	]);
+	assert.deepEqual(payload.input, [attach, read]);
+	const limited = injectOpenAIClientVideo(payload, references, reads, 500, 64);
+	assert.ok(Array.isArray(limited?.input));
+	assert.deepEqual(limited.input.at(-1), read);
+	const audioLimited = injectOpenAIClientVideo(payload, references, reads, 2048, 29);
+	assert.ok(Array.isArray(audioLimited?.input));
+	assert.deepEqual(audioLimited.input.at(-1), read);
+	assert.equal(injectOpenAIClientVideo(payload, new Map(), reads, 2048, 64), undefined);
+});
+
+const hasFFmpeg = ["ffmpeg", "ffprobe"].every(
+	(program) => spawnSync(program, ["-version"]).status === 0,
+);
+await test(
+	"Astra probes real local video and decodes cropped timestamped PNG frames and WAV",
+	{ skip: !hasFFmpeg },
+	async () => {
+		const folder = await mkdtemp(join(tmpdir(), "pi-video-decode-"));
+		try {
+			const path = join(folder, "with-audio.mp4");
+			const silentPath = join(folder, "silent.mkv");
+			const run = (...args: string[]) =>
+				execFileSync("ffmpeg", ["-v", "error", "-nostdin", ...args]);
+			run(
+				"-f",
+				"lavfi",
+				"-i",
+				"color=red:s=160x96:r=8:d=1,drawbox=x=80:y=0:w=80:h=96:color=blue:t=fill",
+				"-f",
+				"lavfi",
+				"-i",
+				"sine=f=440:d=1",
+				"-c:v",
+				"mpeg4",
+				"-c:a",
+				"aac",
+				"-shortest",
+				path,
+			);
+			run("-i", path, "-c:v", "copy", "-an", silentPath);
+			const source = await probeClientVideo(path, undefined);
+			assert.match(source.videoId, /^video_[a-f0-9]{32}$/u);
+			assert.equal((await probeClientVideo(path, undefined)).videoId, source.videoId);
+			assert.deepEqual(source.metadata, {
+				duration_seconds: 1,
+				width: 160,
+				height: 96,
+				source_fps: 8,
+				has_audio: true,
+			});
+			const params = {
+				video_id: source.videoId,
+				start_seconds: 0.25,
+				end_seconds: 0.75,
+				modalities: ["frames", "audio"] as const,
+			};
+			const { output, bytes, audioBytes } = await readClientVideo(
+				source,
+				{
+					...params,
+					modalities: [...params.modalities],
+					frames: {
+						fps: 4,
+						crop: { x: 80, y: 0, width: 80, height: 96 },
+						size: { width: 40, height: 30 },
+					},
+					compression: 0.05,
+				},
+				MiB,
+				undefined,
+			);
+			assert.deepEqual(
+				output.frames.map((frame) => frame.timestamp_seconds),
+				[0.25, 0.5],
+			);
+			for (const frame of output.frames) {
+				const png = Buffer.from(frame.image_url.replace("data:image/png;base64,", ""), "base64");
+				assert.equal(png.readUInt32BE(16), 40);
+				assert.equal(png.readUInt32BE(20), 30);
+				const rgb = execFileSync(
+					"ffmpeg",
+					[
+						"-v",
+						"error",
+						"-i",
+						"pipe:0",
+						"-f",
+						"rawvideo",
+						"-pix_fmt",
+						"rgb24",
+						"-threads",
+						"1",
+						"pipe:1",
+					],
+					{ input: png },
+				);
+				assert.ok(
+					(rgb[2] ?? 0) > 200 && (rgb[0] ?? 0) < 30,
+					"crop must select blue pixels before resizing",
+				);
+			}
+			assert.equal(output.audio?.start_seconds, 0.25);
+			const audio = Buffer.from(
+				output.audio.audio_url.replace("data:audio/wav;base64,", ""),
+				"base64",
+			);
+			assert.equal(audio.toString("ascii", 0, 4), "RIFF");
+			assert.equal(audio.readUInt32LE(40), audioBytes);
+			assert.ok(audioBytes >= 1200);
+			assert.equal(bytes, Buffer.byteLength(JSON.stringify(output)));
+			const short = await readClientVideo(
+				source,
+				{ ...params, end_seconds: 0.251, modalities: ["audio"] },
+				MiB,
+				undefined,
+			);
+			assert.equal(short.audioBytes, 1200);
+			const silent = await probeClientVideo(silentPath, undefined);
+			const silentRead = await readClientVideo(
+				silent,
+				{ ...params, end_seconds: 3, modalities: ["frames", "audio"] },
+				MiB,
+				undefined,
+			);
+			assert.equal(silentRead.output.audio, undefined);
+			assert.ok(silentRead.output.frames.length > 0);
+			assert.ok(silentRead.output.frames.every((frame) => frame.timestamp_seconds < 1));
+			await assert.rejects(
+				readClientVideo(source, { ...params, modalities: ["frames", "audio"] }, 4096, undefined),
+				/shorter interval/u,
+			);
+			await assert.rejects(
+				readClientVideo(
+					source,
+					{
+						...params,
+						modalities: ["frames"],
+						frames: { crop: { x: 159, y: 0, width: 10, height: 10 } },
+					},
+					MiB,
+					undefined,
+				),
+				/outside the source/u,
+			);
+			await writeFile(path, "broken");
+			await assert.rejects(
+				readClientVideo(source, { ...params, modalities: ["frames"] }, MiB, undefined),
+				/local video changed/u,
+			);
+			await assert.rejects(
+				probeClientVideo(path, undefined),
+				(error: Error) => !error.message.includes(folder),
+			);
+		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+);

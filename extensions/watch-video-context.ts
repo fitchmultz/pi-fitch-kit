@@ -42,6 +42,92 @@ export {
 
 export type ContextMessage = ContextEvent["messages"][number];
 
+export type ClientVideoDetails = {
+	mode: "native";
+	transport: "client_video";
+	path: string;
+	videoId: string;
+};
+
+const isClientVideoDetails = (value: unknown): value is ClientVideoDetails =>
+	isRecord(value) &&
+	value.mode === "native" &&
+	value.transport === "client_video" &&
+	typeof value.path === "string" &&
+	typeof value.videoId === "string" &&
+	/^video_[a-f0-9]{32}$/u.test(value.videoId);
+
+export function collectClientVideoReferences(
+	messages: readonly ContextMessage[],
+	watchToolName: string,
+): Map<string, ClientVideoDetails> {
+	const attached = new Map<string, ClientVideoDetails>();
+	for (const message of messages) {
+		if (
+			message.role === "toolResult" &&
+			message.toolName === watchToolName &&
+			!message.isError &&
+			isClientVideoDetails(message.details)
+		) {
+			attached.set(message.toolCallId, message.details);
+		}
+	}
+	return attached;
+}
+
+const isClientVideoCompanion = (name: string): boolean =>
+	name === "video_metadata_call" || name === "video_read_call";
+
+function omitCompanionCalls(message: AssistantMessage): AssistantMessage | undefined {
+	const content = message.content.filter(
+		(block) => block.type !== "toolCall" || !isClientVideoCompanion(block.name),
+	);
+	if (content.length === message.content.length) {
+		return message;
+	}
+	return content.length > 0 ? { ...message, content } : undefined;
+}
+
+/** Remove both halves of the client-video protocol when the current request cannot use it. */
+export function omitClientVideo(
+	messages: readonly ContextMessage[],
+	attached: ReadonlyMap<string, ClientVideoDetails>,
+): ContextMessage[] | undefined {
+	const rewritten: ContextMessage[] = [];
+	let changed = false;
+	for (const message of messages) {
+		if (message.role === "assistant") {
+			const assistant = omitCompanionCalls(message);
+			if (assistant !== message) {
+				changed = true;
+			}
+			if (assistant !== undefined) {
+				rewritten.push(assistant);
+			}
+			continue;
+		}
+		if (message.role === "toolResult" && isClientVideoCompanion(message.toolName)) {
+			changed = true;
+			continue;
+		}
+		if (message.role === "toolResult" && attached.has(message.toolCallId)) {
+			changed = true;
+			rewritten.push({
+				...message,
+				content: [
+					{
+						type: "text",
+						text: "Video is not attached on this route. Call watch_video again for delegated analysis.",
+					},
+				],
+			});
+		} else {
+			rewritten.push(message);
+		}
+	}
+	return changed ? rewritten : undefined;
+}
+
 // Cap in-memory raw video retention at Google Vertex AI GenerateContent's documented 256 MB
 // inline-part limit (https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/2-5-pro),
 // the largest per-request inline video limit among our verified native-video routes (Z.ai is 200 MB,

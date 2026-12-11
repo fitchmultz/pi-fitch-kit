@@ -1,0 +1,426 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { realpath, stat } from "node:fs/promises";
+import { promisify } from "node:util";
+import { StringEnum } from "@earendil-works/pi-ai";
+import { type Static, Type } from "typebox";
+import type { ClientVideoRead } from "./watch-video-parts.ts";
+import { isRecord } from "./watch-video-wire-apply.ts";
+
+const exec = promisify(execFile);
+const MiB = 1024 * 1024;
+const mediaItemLimit = 50 * MiB;
+export const clientVideoAudioBudget = 64 * MiB;
+const audioRate = 24_000;
+const audioChannels = 2;
+const pcmBytesPerSecond = audioRate * audioChannels * 2;
+const shortSlice =
+	"The video slice is too large. Request a shorter interval, fewer frames, or smaller frames.";
+// Do not let a playlist or manifest disguised as a video open other resources.
+const demuxerOptions = [
+	"-protocol_whitelist",
+	"file",
+	"-format_whitelist",
+	"mov,matroska,webm,mpeg,mpegts,avi,asf,flv",
+];
+
+export const metadataParameters = Type.Object(
+	{ video_id: Type.String() },
+	{ additionalProperties: false },
+);
+const dimension = Type.Integer({ minimum: 1 });
+export const readParameters = Type.Object(
+	{
+		video_id: Type.String(),
+		start_seconds: Type.Number({ minimum: 0 }),
+		end_seconds: Type.Number({ exclusiveMinimum: 0 }),
+		modalities: Type.Array(StringEnum(["frames", "audio"]), { minItems: 1 }),
+		frames: Type.Optional(
+			Type.Object(
+				{
+					fps: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
+					size: Type.Optional(
+						Type.Object({ width: dimension, height: dimension }, { additionalProperties: false }),
+					),
+					crop: Type.Optional(
+						Type.Object(
+							{
+								x: Type.Integer({ minimum: 0 }),
+								y: Type.Integer({ minimum: 0 }),
+								width: dimension,
+								height: dimension,
+							},
+							{ additionalProperties: false },
+						),
+					),
+				},
+				{ additionalProperties: false },
+			),
+		),
+		compression: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
+	},
+	{ additionalProperties: false },
+);
+
+type ReadParameters = Static<typeof readParameters>;
+type Metadata = {
+	duration_seconds: number;
+	width: number;
+	height: number;
+	source_fps: number;
+	has_audio: boolean;
+};
+export type ClientVideoSource = { path: string; videoId: string; metadata: Metadata };
+
+async function decode(
+	program: "ffprobe" | "ffmpeg",
+	args: string[],
+	maxBuffer: number,
+	signal: AbortSignal | undefined,
+): Promise<{ stdout: Buffer; stderr: Buffer }> {
+	signal?.throwIfAborted();
+	let code: unknown;
+	try {
+		return await exec(program, args, { encoding: "buffer", maxBuffer, signal });
+	} catch (error) {
+		signal?.throwIfAborted();
+		code = isRecord(error) ? error.code : undefined;
+	}
+	// Child-process errors embed the local path and command.
+	if (code === "ENOENT") {
+		throw new Error("Native video requires ffmpeg and ffprobe on PATH.");
+	}
+	if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+		throw new Error(shortSlice);
+	}
+	throw new Error("Could not decode the local video. Check the file or export it again.");
+}
+
+async function identifyVideo(path: string): Promise<{ path: string; videoId: string }> {
+	try {
+		const canonical = await realpath(path);
+		const info = await stat(canonical, { bigint: true });
+		if (info.isFile()) {
+			const digest = createHash("sha256")
+				.update(JSON.stringify([canonical, String(info.size), String(info.mtimeNs)]))
+				.digest("hex")
+				.slice(0, 32);
+			return { path: canonical, videoId: `video_${digest}` };
+		}
+	} catch {
+		// Never pass a filesystem or decoder error (which contains a path) to the provider.
+	}
+	throw new Error("Local video is unavailable. Call watch_video with a readable video file.");
+}
+
+export async function assertSameClientVideo(
+	source: Pick<ClientVideoSource, "path" | "videoId">,
+): Promise<void> {
+	if ((await identifyVideo(source.path)).videoId !== source.videoId) {
+		throw new Error("The local video changed. Call watch_video again.");
+	}
+}
+
+const positive = (value: unknown): number | undefined => {
+	const n = typeof value === "string" || typeof value === "number" ? Number(value) : NaN;
+	return Number.isFinite(n) && n > 0 ? n : undefined;
+};
+const rate = (value: unknown): number | undefined => {
+	const [num, den] = typeof value === "string" ? value.split("/") : [];
+	return positive(Number(num) / Number(den));
+};
+
+export async function probeClientVideo(
+	path: string,
+	signal: AbortSignal | undefined,
+): Promise<ClientVideoSource> {
+	const source = await identifyVideo(path);
+	const { stdout } = await decode(
+		"ffprobe",
+		[
+			"-v",
+			"error",
+			...demuxerOptions,
+			"-show_entries",
+			"format=duration:stream=codec_type,width,height,duration,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic",
+			"-of",
+			"json",
+			"-i",
+			source.path,
+		],
+		MiB,
+		signal,
+	);
+	const metadata = readProbe(JSON.parse(stdout.toString()));
+	await assertSameClientVideo(source);
+	return { ...source, metadata };
+}
+
+const isVideoStream = (stream: Record<string, unknown>): boolean =>
+	stream.codec_type === "video" &&
+	(!isRecord(stream.disposition) || stream.disposition.attached_pic !== 1);
+
+function readProbe(result: unknown): Metadata {
+	const streams =
+		isRecord(result) && Array.isArray(result.streams) ? result.streams.filter(isRecord) : [];
+	const video = streams.find(isVideoStream) ?? {};
+	return readVideoMetadata(
+		video,
+		isRecord(result) && isRecord(result.format) ? result.format.duration : undefined,
+		streams.some((stream) => stream.codec_type === "audio"),
+	);
+}
+
+function readVideoMetadata(
+	video: Record<string, unknown>,
+	containerDuration: unknown,
+	hasAudio: boolean,
+): Metadata {
+	const width = positive(video.width);
+	const height = positive(video.height);
+	const fps = rate(video.avg_frame_rate) ?? rate(video.r_frame_rate);
+	const duration = positive(video.duration) ?? positive(containerDuration);
+	if (width === undefined || height === undefined || fps === undefined || duration === undefined) {
+		throw new Error("The file has no readable video stream with a known duration and frame rate.");
+	}
+	return { duration_seconds: duration, width, height, source_fps: fps, has_audio: hasAudio };
+}
+
+const base64Size = (bytes: number): number => 4 * Math.ceil(bytes / 3);
+const dataUrl = (mime: string, data: Buffer, budget: number): string => {
+	const prefix = `data:${mime};base64,`;
+	const bytes = prefix.length + base64Size(data.length);
+	if (bytes >= mediaItemLimit || bytes > budget) {
+		throw new Error(shortSlice);
+	}
+	return prefix + data.toString("base64");
+};
+
+function* pngFrames(data: Buffer): Generator<Buffer> {
+	let start = 0;
+	while (start < data.length) {
+		let offset = start + 8; // PNG signature; FFmpeg is the only producer.
+		while (offset + 12 <= data.length) {
+			const end = offset + 12 + data.readUInt32BE(offset);
+			if (end > data.length) {
+				break;
+			}
+			const done = data.toString("ascii", offset + 4, offset + 8) === "IEND";
+			offset = end;
+			if (done) {
+				break;
+			}
+		}
+		if (
+			offset > data.length ||
+			offset <= start + 8 ||
+			data.toString("ascii", offset - 8, offset - 4) !== "IEND"
+		) {
+			throw new Error("The video decoder returned an incomplete frame. Try a shorter interval.");
+		}
+		yield data.subarray(start, offset);
+		start = offset;
+	}
+}
+
+const wav = (pcm: Buffer): Buffer => {
+	const header = Buffer.alloc(44);
+	header.write("RIFF", 0);
+	header.writeUInt32LE(36 + pcm.length, 4);
+	header.write("WAVEfmt ", 8);
+	header.writeUInt32LE(16, 16);
+	header.writeUInt16LE(1, 20); // PCM
+	header.writeUInt16LE(audioChannels, 22);
+	header.writeUInt32LE(audioRate, 24);
+	header.writeUInt32LE(pcmBytesPerSecond, 28);
+	header.writeUInt16LE(audioChannels * 2, 32);
+	header.writeUInt16LE(16, 34);
+	header.write("data", 36);
+	header.writeUInt32LE(pcm.length, 40);
+	return Buffer.concat([header, pcm]);
+};
+
+function frameFilters(
+	params: ReadParameters,
+	{ metadata }: ClientVideoSource,
+	duration: number,
+): string {
+	const fps = Math.min(params.frames?.fps ?? metadata.source_fps, metadata.source_fps);
+	const filters = [
+		`trim=duration=${duration.toFixed(6)}`,
+		`select='isnan(prev_selected_t)+gt(floor(t*${fps}+1e-9),floor(prev_selected_t*${fps}+1e-9))'`,
+	];
+	const { crop, size } = params.frames ?? {};
+	if (crop !== undefined) {
+		if (crop.x + crop.width > metadata.width || crop.y + crop.height > metadata.height) {
+			throw new Error(
+				"The requested crop is outside the source frame. Use source pixel coordinates.",
+			);
+		}
+		filters.push(`crop=${crop.width}:${crop.height}:${crop.x}:${crop.y}:exact=1`);
+	}
+	if (size !== undefined) {
+		filters.push(`scale=${size.width}:${size.height}`);
+	}
+	return [...filters, "settb=AVTB", "showinfo=checksum=0"].join(",");
+}
+
+type DecodeSlice = {
+	input: string[];
+	start: number;
+	end: number;
+	budget: number;
+	signal: AbortSignal | undefined;
+};
+
+async function readAudio(
+	input: string[],
+	seconds: number,
+	remaining: number,
+	signal: AbortSignal | undefined,
+): Promise<Buffer> {
+	const duration = Math.max(0.0125, seconds);
+	const estimated = Math.ceil(duration * audioRate) * audioChannels * 2 + 44;
+	if (
+		estimated > clientVideoAudioBudget ||
+		base64Size(estimated) >= mediaItemLimit ||
+		base64Size(estimated) > remaining
+	) {
+		throw new Error(shortSlice);
+	}
+	const { stdout } = await decode(
+		"ffmpeg",
+		[
+			"-v",
+			"error",
+			...input,
+			"-map",
+			"0:a:0",
+			"-vn",
+			"-t",
+			duration.toFixed(6),
+			"-af",
+			`aresample=${audioRate},apad=whole_len=${audioRate / 80}`,
+			"-ac",
+			String(audioChannels),
+			"-f",
+			"s16le",
+			"pipe:1",
+		],
+		estimated,
+		signal,
+	);
+	return stdout;
+}
+
+async function readFrames(
+	source: ClientVideoSource,
+	params: ReadParameters,
+	slice: DecodeSlice,
+): Promise<ClientVideoRead["output"]["frames"]> {
+	const { input, start, end, signal } = slice;
+	let remaining = slice.budget;
+	if (remaining < 1024) {
+		throw new Error(shortSlice);
+	}
+	const frames: ClientVideoRead["output"]["frames"] = [];
+	const { stdout, stderr } = await decode(
+		"ffmpeg",
+		[
+			"-v",
+			"info",
+			...input,
+			"-map",
+			"0:V:0",
+			"-an",
+			"-vf",
+			frameFilters(params, source, end - start),
+			"-fps_mode",
+			"passthrough",
+			"-threads",
+			"1",
+			"-c:v",
+			"png",
+			"-compression_level",
+			String(Math.round((params.compression ?? 0.67) * 9)),
+			"-f",
+			"image2pipe",
+			"pipe:1",
+		],
+		Math.floor((remaining * 3) / 4),
+		signal,
+	);
+	const timestamps = stderr
+		.toString()
+		.matchAll(/Parsed_showinfo[^\n]*?\bn:\s*\d+\s+pts:\s*(-?\d+)/gu);
+	let previous = -1;
+	for (const png of pngFrames(stdout)) {
+		const pts = timestamps.next().value?.[1];
+		if (pts === undefined) {
+			throw new Error("The video decoder did not report frame timestamps.");
+		}
+		const timestamp_seconds = Number((start + Number(pts) / 1e6).toFixed(6));
+		if (timestamp_seconds < start || timestamp_seconds >= end || timestamp_seconds <= previous) {
+			continue;
+		}
+		const frame = { timestamp_seconds, image_url: dataUrl("image/png", png, remaining) };
+		remaining -= Buffer.byteLength(JSON.stringify(frame)) + 1;
+		if (remaining < 0) {
+			throw new Error(shortSlice);
+		}
+		frames.push(frame);
+		previous = timestamp_seconds;
+	}
+	return frames;
+}
+
+export async function readClientVideo(
+	source: ClientVideoSource,
+	params: ReadParameters,
+	budget: number,
+	signal: AbortSignal | undefined,
+): Promise<ClientVideoRead> {
+	await assertSameClientVideo(source);
+	const start = params.start_seconds;
+	const end = Math.min(params.end_seconds, source.metadata.duration_seconds);
+	if (end <= start) {
+		throw new Error(
+			"The video interval is empty. Request start_seconds < end_seconds within the video.",
+		);
+	}
+	if (budget < 1024) {
+		throw new Error(shortSlice);
+	}
+	const input = [
+		"-nostdin",
+		...demuxerOptions,
+		"-ss",
+		start.toFixed(6),
+		"-noautorotate",
+		"-i",
+		source.path,
+	];
+	const output: ClientVideoRead["output"] = { frames: [] };
+	let audioBytes = 0;
+	let remaining = budget - 128;
+	if (params.modalities.includes("audio") && source.metadata.has_audio) {
+		const pcm = await readAudio(input, end - start, remaining, signal);
+		if (pcm.length >= pcmBytesPerSecond / 80) {
+			audioBytes = pcm.length;
+			const audio_url = dataUrl("audio/wav", wav(pcm), remaining);
+			output.audio = { start_seconds: start, audio_url };
+			remaining -= Buffer.byteLength(JSON.stringify(output.audio)) + 10;
+		}
+	}
+	if (params.modalities.includes("frames")) {
+		output.frames = await readFrames(source, params, {
+			input,
+			start,
+			end,
+			budget: remaining,
+			signal,
+		});
+	}
+	await assertSameClientVideo(source);
+	return { output, audioBytes, bytes: Buffer.byteLength(JSON.stringify(output)) };
+}

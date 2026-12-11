@@ -10,6 +10,7 @@ import type {
 import { type Static, Type } from "typebox";
 import { resolveExecutionCwd } from "./execution-cwd.ts";
 import { applyGoogleTierToPayload } from "./google-tier.ts";
+import { createClientVideo } from "./watch-video-client.ts";
 import {
 	collectContextVideos,
 	compareVideoCandidates,
@@ -45,6 +46,7 @@ import {
 } from "./watch-video-options.ts";
 import { checkVideoBudget, injectVideo, type VideoMediaSource } from "./watch-video-parts.ts";
 import {
+	hasModelApi,
 	resolveVideoRoute,
 	type VideoFile,
 	type VideoFormat,
@@ -137,10 +139,6 @@ const parameters = Type.Object(
 );
 
 type WatchVideoParams = Static<typeof parameters>;
-
-// ExtensionContext provides Pi's registry model with an untyped API parameter.
-const hasModelApi = (model: ExtensionContext["model"]): model is Model<Api> =>
-	typeof model?.api === "string";
 
 type VideoCompletion = {
 	pi: ExtensionAPI;
@@ -548,27 +546,23 @@ async function executeDelegatedVideo(
 	};
 }
 
-const resolveNativeTarget = (
+const resolveNativeModel = (
 	toolCallId: string,
 	requestedModel: string,
 	model: ExtensionContext["model"],
-	route: VideoRoute | undefined,
-): { model: Model<Api>; route: VideoRoute } | undefined => {
-	if (requestedModel !== "" || toolCallId.includes("/") || route === undefined) {
-		return undefined;
-	}
-	return hasModelApi(model) ? { model, route } : undefined;
-};
+): Model<Api> | undefined =>
+	requestedModel === "" && !toolCallId.includes("/") && hasModelApi(model) ? model : undefined;
 
 const createTool = (
 	pi: ExtensionAPI,
 	cache: VideoContextCache,
 	uploadedCache: UploadedVideoCache,
+	clientVideo: ReturnType<typeof createClientVideo>,
 ): ToolDefinition<typeof parameters> => ({
 	name,
 	label: "Watch video",
 	description:
-		"Inspect a local video natively when the active model supports video, or delegate to Gemini 4 (default google/gemini-4-hydrogen, thinking 'medium'). Supports static clipping (start/end/fps/layers), resolution ('low'/'high'), agentic processing, Files API uploads up to 2 GB on direct Google routes, and delegated thinking/model overrides.",
+		"Inspect a local video in-session on supported routes, including GPT-6.3 Astra over OpenAI API-key or Cloudflare AI Gateway (automatic frame/audio reads). Otherwise delegates to Gemini 4 (default google/gemini-4-hydrogen, thinking 'medium'), including on ChatGPT sign-in and Codex. Gemini supports static clipping (start/end/fps/layers), resolution, agentic processing, and Files API uploads up to 2 GB on direct Google routes. Pass model to delegate explicitly.",
 	parameters,
 	async execute(toolCallId, params, signal, _onUpdate, ctx) {
 		const resolvedCwd = resolveExecutionCwd(pi, ctx);
@@ -579,22 +573,35 @@ const createTool = (
 		const requested = params.question?.trim() ?? "";
 		const requestedModel = params.model?.trim() ?? "";
 		const route = resolveVideoRoute(ctx.model);
-		const nativeTarget = resolveNativeTarget(toolCallId, requestedModel, ctx.model, route);
-		if (nativeTarget !== undefined) {
-			return await executeNativeVideo(
-				{
-					toolCallId,
-					params,
-					cwd: resolvedCwd.cwd,
-					requested,
+		const nativeModel = resolveNativeModel(toolCallId, requestedModel, ctx.model);
+		if (nativeModel !== undefined) {
+			if (route !== undefined) {
+				return await executeNativeVideo(
+					{
+						toolCallId,
+						params,
+						cwd: resolvedCwd.cwd,
+						requested,
+						options,
+						model: nativeModel,
+						route,
+						signal,
+						ctx,
+					},
+					{ inline: cache, uploaded: uploadedCache },
+				);
+			}
+			const clientRoute = await clientVideo.routeFor(ctx);
+			if (clientRoute !== undefined) {
+				return await clientVideo.attach({
+					path: resolve(resolvedCwd.cwd, params.path.replace(/^~(?=\/|$)/u, homedir())),
+					question: requested,
 					options,
-					model: nativeTarget.model,
-					route: nativeTarget.route,
+					thinkingIgnored: params.thinking !== undefined,
+					route: clientRoute,
 					signal,
-					ctx,
-				},
-				{ inline: cache, uploaded: uploadedCache },
-			);
+				});
+			}
 		}
 		return await executeDelegatedVideo(pi, ctx, {
 			params,
@@ -723,12 +730,14 @@ const loadContextVideo = async (
 export default function watchVideo(pi: ExtensionAPI): void {
 	const cache = new VideoContextCache();
 	const uploadedCache = new UploadedVideoCache();
+	const clientVideo = createClientVideo(pi, name);
 	let requestVideos: PreparedToolVideo[] = [];
 	const resetInlineState = (): void => {
 		cache.clear();
+		clientVideo.reset();
 		requestVideos = [];
 	};
-	pi.registerTool({ ...createTool(pi, cache, uploadedCache), exposure: "direct" });
+	pi.registerTool({ ...createTool(pi, cache, uploadedCache, clientVideo), exposure: "direct" });
 	pi.on("session_start", () => {
 		resetInlineState();
 		uploadedCache.clear();
@@ -743,8 +752,9 @@ export default function watchVideo(pi: ExtensionAPI): void {
 		const route = resolveVideoRoute(ctx.model);
 		const activeModel = hasModelApi(ctx.model) ? ctx.model : undefined;
 		const activeRoute = activeModel !== undefined ? route : undefined;
+		const clientMessages = await clientVideo.context(event.messages, ctx);
 		const collected = await collectContextVideos(
-			event.messages,
+			clientMessages ?? event.messages,
 			name,
 			isVideoFormat,
 			activeRoute,
@@ -757,12 +767,13 @@ export default function watchVideo(pi: ExtensionAPI): void {
 						}),
 		);
 		requestVideos = collected.videos;
-		return collected.messages === undefined ? undefined : { messages: collected.messages };
+		const messages = collected.messages ?? clientMessages;
+		return messages === undefined ? undefined : { messages };
 	});
 	pi.on("before_provider_request", (event, ctx) => {
 		const route = resolveVideoRoute(ctx.model);
 		if (!hasModelApi(ctx.model) || route === undefined || requestVideos.length === 0) {
-			return;
+			return clientVideo.inject(event.payload);
 		}
 		return injectToolResultVideos(event.payload, route, ctx.model.id, requestVideos);
 	});

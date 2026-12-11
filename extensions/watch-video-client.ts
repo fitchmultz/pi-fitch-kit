@@ -1,0 +1,253 @@
+import * as piAi from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	type ClientVideoDetails,
+	collectClientVideoReferences,
+	type ContextMessage,
+	omitClientVideo,
+} from "./watch-video-context.ts";
+import {
+	assertSameClientVideo,
+	clientVideoAudioBudget,
+	type ClientVideoSource,
+	metadataParameters,
+	probeClientVideo,
+	readClientVideo,
+	readParameters,
+} from "./watch-video-decode.ts";
+import { videoFormatForPath } from "./watch-video-media.ts";
+import {
+	assertRouteSupportsVideoOptions,
+	hasStaticVideoMetadata,
+	type VideoIngestionOptions,
+} from "./watch-video-options.ts";
+import type { ClientVideoRead } from "./watch-video-parts.ts";
+import {
+	type ClientVideoRoute,
+	hasModelApi,
+	isClientVideoModel,
+	resolveClientVideoRoute,
+} from "./watch-video-routes.ts";
+import { clientVideoCallId, injectOpenAIClientVideo } from "./watch-video-wire-apply.ts";
+
+type AttachClientVideo = {
+	path: string;
+	question: string;
+	options: VideoIngestionOptions | undefined;
+	thinkingIgnored: boolean;
+	route: ClientVideoRoute;
+	signal: AbortSignal | undefined;
+};
+type TextResult = { content: piAi.TextContent[]; details: undefined };
+type ClientVideo = {
+	routeFor: (ctx: ExtensionContext) => Promise<ClientVideoRoute | undefined>;
+	attach: (
+		input: AttachClientVideo,
+	) => Promise<Omit<TextResult, "details"> & { details: ClientVideoDetails }>;
+	reset: () => void;
+	context: (
+		messages: readonly ContextMessage[],
+		ctx: ExtensionContext,
+	) => Promise<ContextMessage[] | undefined>;
+	inject: (payload: unknown) => Record<string, unknown> | undefined;
+};
+
+const readNotice =
+	"Video slice decoded. If its media is unavailable in context, request a shorter or smaller slice.";
+type ClientVideoToolNames = readonly ["video_metadata_call", "video_read_call"];
+const isClientVideoToolNames = (value: unknown): value is ClientVideoToolNames =>
+	Array.isArray(value) &&
+	value[0] === "video_metadata_call" &&
+	value[1] === "video_read_call" &&
+	value.length === 2;
+const result = (text: string): TextResult => ({
+	content: [{ type: "text" as const, text }],
+	details: undefined,
+});
+const errorResult = (error: unknown) => ({
+	...result(error instanceof Error ? error.message : "Could not read the local video."),
+	isError: true,
+});
+
+export function createClientVideo(pi: ExtensionAPI, watchToolName: string): ClientVideo {
+	// Official Pi and older Fitch Pi do not surface client video items as tool calls.
+	const names: unknown = Reflect.get(piAi, "OPENAI_RESPONSES_CLIENT_VIDEO_TOOL_NAMES");
+	const supported = isClientVideoToolNames(names);
+	const references = new Map<string, string>();
+	const visible = new Map<string, ClientVideoDetails>();
+	const sources = new Map<string, ClientVideoSource>();
+	const reads = new Map<string, ClientVideoRead>();
+	let readBytes = 0;
+	let requestRoute: ClientVideoRoute | undefined;
+
+	const routeFor = async (ctx: ExtensionContext): Promise<ClientVideoRoute | undefined> => {
+		const model = ctx.model;
+		if (
+			!supported ||
+			!hasModelApi(model) ||
+			!isClientVideoModel(model) ||
+			!names.every((name) => pi.getActiveTools().includes(name)) ||
+			ctx.modelRegistry.isUsingOAuth(model)
+		) {
+			return undefined;
+		}
+		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+		return resolveClientVideoRoute(model, auth, ctx.modelRegistry.isUsingOAuth(model));
+	};
+
+	const sourceFor = async (
+		id: string,
+		signal: AbortSignal | undefined,
+	): Promise<ClientVideoSource> => {
+		const details = visible.get(id);
+		if (details === undefined) {
+			throw new Error("Unknown video reference. Call watch_video to attach the clip first.");
+		}
+		const cached = sources.get(id);
+		if (cached !== undefined) {
+			await assertSameClientVideo(cached);
+			return cached;
+		}
+		const source = await probeClientVideo(details.path, signal);
+		if (source.videoId !== id) {
+			throw new Error("The local video changed. Call watch_video again.");
+		}
+		sources.set(id, source);
+		return source;
+	};
+
+	const remember = (id: string, read: ClientVideoRead, budget: number): void => {
+		readBytes -= reads.get(id)?.bytes ?? 0;
+		reads.delete(id);
+		reads.set(id, read);
+		readBytes += read.bytes;
+		while (readBytes > budget) {
+			const oldest = reads.entries().next().value;
+			if (oldest === undefined) {
+				break;
+			}
+			readBytes -= oldest[1].bytes;
+			reads.delete(oldest[0]);
+		}
+	};
+
+	if (supported) {
+		const hidden = {
+			exposure: "model-only" as const,
+			callers: ["model"] as const,
+			prepareLoadout: () => ({ hiddenDeclarations: names }),
+		};
+		pi.registerTool({
+			...hidden,
+			name: names[0],
+			label: "Read video metadata",
+			description: "Read metadata for an attached video.",
+			parameters: metadataParameters,
+			async execute(_id, params, signal, _onUpdate, ctx) {
+				try {
+					if (requestRoute === undefined || (await routeFor(ctx)) === undefined) {
+						throw new Error("Native video is unavailable on this route.");
+					}
+					return result(JSON.stringify((await sourceFor(params.video_id, signal)).metadata));
+				} catch (error) {
+					signal?.throwIfAborted();
+					return errorResult(error);
+				}
+			},
+		});
+		pi.registerTool({
+			...hidden,
+			name: names[1],
+			label: "Read video slice",
+			description: "Read frames or audio from an attached video.",
+			parameters: readParameters,
+			executionMode: "sequential",
+			async execute(id, params, signal, _onUpdate, ctx) {
+				try {
+					const route = requestRoute === undefined ? undefined : await routeFor(ctx);
+					if (route === undefined) {
+						throw new Error("Native video is unavailable on this route.");
+					}
+					const source = await sourceFor(params.video_id, signal);
+					const read = await readClientVideo(source, params, route.maxRequestBytes, signal);
+					remember(clientVideoCallId(id), read, route.maxRequestBytes);
+					return result(readNotice);
+				} catch (error) {
+					signal?.throwIfAborted();
+					return errorResult(error);
+				}
+			},
+		});
+	}
+
+	return {
+		routeFor,
+		async attach({ path, question, options, thinkingIgnored, route, signal }) {
+			if (
+				options?.processing !== "agentic" ||
+				hasStaticVideoMetadata(options) ||
+				options.resolution !== undefined
+			) {
+				assertRouteSupportsVideoOptions(route, "gpt-6.3-astra", options, "native");
+			}
+			try {
+				videoFormatForPath(path, route.formats);
+			} catch {
+				throw new Error(`Unsupported video container. Use ${route.formats.join(", ")}.`);
+			}
+			const source = await probeClientVideo(path, signal);
+			sources.set(source.videoId, source);
+			const details: ClientVideoDetails = {
+				mode: "native",
+				transport: "client_video",
+				path: source.path,
+				videoId: source.videoId,
+			};
+			const lines = [`Attached video ${source.videoId} for native video inspection.`];
+			if (thinkingIgnored) {
+				lines.push(
+					"Note: thinking applies to delegated calls; pass model to run a delegated sub-call.",
+				);
+			}
+			if (question !== "") {
+				lines.push(`Focus: ${question}`);
+			}
+			return { ...result(lines.join("\n")), details };
+		},
+		reset(): void {
+			requestRoute = undefined;
+			references.clear();
+			visible.clear();
+			sources.clear();
+			reads.clear();
+			readBytes = 0;
+		},
+		async context(
+			messages: readonly ContextMessage[],
+			ctx: ExtensionContext,
+		): Promise<ContextMessage[] | undefined> {
+			references.clear();
+			visible.clear();
+			const attached = collectClientVideoReferences(messages, watchToolName);
+			requestRoute = attached.size === 0 ? undefined : await routeFor(ctx);
+			if (requestRoute !== undefined) {
+				for (const [callId, details] of attached) {
+					references.set(clientVideoCallId(callId), details.videoId);
+					visible.set(details.videoId, details);
+				}
+			}
+			return requestRoute === undefined ? omitClientVideo(messages, attached) : undefined;
+		},
+		inject(payload: unknown): Record<string, unknown> | undefined {
+			return requestRoute === undefined
+				? undefined
+				: injectOpenAIClientVideo(
+						payload,
+						references,
+						reads,
+						requestRoute.maxRequestBytes,
+						clientVideoAudioBudget,
+					);
+		},
+	};
+}
