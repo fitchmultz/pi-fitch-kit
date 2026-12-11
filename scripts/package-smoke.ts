@@ -264,6 +264,7 @@ try {
 	const models = [
 		{ provider: "openai", id: "gpt-6-astra" },
 		{ provider: "fireworks", id: "accounts/fireworks/routers/kimi-k3-fast" },
+		{ provider: "openai", id: "available-alternative" },
 	];
 	const modelStatus = await setupModelsTool.execute(
 		"models",
@@ -279,7 +280,7 @@ try {
 			return;
 		},
 		toolContextFrom({
-			modelRegistry: { getAll: () => models, getAvailable: () => [models[0]] },
+			modelRegistry: { getAll: () => models, getAvailable: () => [models[0], models[2]] },
 			isProjectTrusted: () => true,
 		}),
 	);
@@ -296,6 +297,7 @@ try {
 			{ route: "fireworks/accounts/fireworks/routers/kimi-k3-fast", known: true, available: false },
 			{ route: "anthropic/missing", known: false, available: false },
 		],
+		availableRoutes: ["openai/gpt-6-astra", "openai/available-alternative"],
 	};
 	const statusText = modelStatus.content.at(0);
 	if (statusText === undefined || !("text" in statusText)) {

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -80,11 +81,17 @@ type Metadata = {
 };
 export type ClientVideoSource = { path: string; videoId: string; metadata: Metadata };
 
+export class MissingVideoDecoderError extends Error {
+	constructor() {
+		super("Native video requires ffmpeg and ffprobe on PATH.");
+	}
+}
+
 function decodeError(error: unknown): Error {
 	// Child-process errors embed the local path and command.
 	if (isRecord(error)) {
 		if (error.code === "ENOENT") {
-			return new Error("Native video requires ffmpeg and ffprobe on PATH.");
+			return new MissingVideoDecoderError();
 		}
 		if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
 			return new Error(shortSlice);
@@ -107,28 +114,29 @@ async function decode(
 		encoding: "buffer",
 		maxBuffer,
 		timeout: decodeTimeoutMs,
-		signal,
 		killSignal: "SIGKILL",
 	});
-	// execFile rejects on abort before the child has closed.
-	const closed = new Promise<void>((resolve) => {
-		decoder.child.once("close", () => resolve());
-	});
+	// execFile's signal option sends SIGTERM and rejects before close, regardless of killSignal.
+	const abort =
+		signal === undefined
+			? undefined
+			: addAbortListener(signal, () => {
+					decoder.child.kill("SIGKILL");
+				});
 	try {
 		const decoded = await decoder;
 		signal?.throwIfAborted();
 		return decoded;
 	} catch (error) {
-		if (signal?.aborted === true) {
-			// execFile uses killSignal for its timeout, but abort may send SIGTERM.
-			if (isRecord(error) && error.code === "ABORT_ERR") {
-				decoder.child.kill("SIGKILL");
-			}
-			await closed;
-			signal.throwIfAborted();
-		}
+		signal?.throwIfAborted();
 		throw decodeError(error);
+	} finally {
+		abort?.[Symbol.dispose]();
 	}
+}
+
+export async function checkClientVideoDecoder(signal: AbortSignal | undefined): Promise<void> {
+	await decode("ffmpeg", ["-version"], MiB, signal);
 }
 
 async function identifyVideo(path: string): Promise<{ path: string; videoId: string }> {

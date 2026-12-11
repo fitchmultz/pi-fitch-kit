@@ -505,6 +505,61 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 	);
 });
 
+await test("Astra delegates when either native video decoder is missing", async (t) => {
+	if (
+		process.platform === "win32" ||
+		!Array.isArray(Reflect.get(piAi, "OPENAI_RESPONSES_CLIENT_VIDEO_TOOL_NAMES"))
+	) {
+		t.skip("requires the Fitch Pi client video protocol and POSIX executables");
+		return;
+	}
+	const astra = registerModel({
+		provider: "video-astra-missing-decoder-test",
+		api: "openai-responses",
+		baseUrl: "https://gateway.ai.cloudflare.com/v1/account/gateway/openai",
+		id: "gpt-6.3-astra",
+	});
+	const { session } = await createSession(astra);
+	t.after(() => session.dispose());
+	const folder = await mkdtemp(join(tmpdir(), "pi-video-missing-"));
+	const originalPath = process.env.PATH;
+	let requests = 0;
+	t.mock.method(
+		globalThis,
+		"fetch",
+		captureFetch(() => {
+			requests++;
+			return sse([
+				{
+					candidates: [
+						{ content: { role: "model", parts: [{ text: answer }] }, finishReason: "STOP" },
+					],
+				},
+			]);
+		}),
+	);
+	try {
+		process.env.PATH = folder;
+		const missingFfmpeg = await executeVideo(session);
+		assert.equal(requireRecord(missingFfmpeg.details, "result").mode, "delegated");
+		// Stand in for ffmpeg while ffprobe is absent.
+		await writeFile(join(folder, "ffmpeg"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		const missingFfprobe = await executeVideo(session);
+		assert.equal(requireRecord(missingFfprobe.details, "result").mode, "delegated");
+		assert.equal(requests, 2);
+		await writeFile(join(folder, "ffmpeg"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+		await assert.rejects(executeVideo(session), /Could not decode the local video/u);
+		assert.equal(requests, 2, "decoder failures other than a missing executable must not delegate");
+	} finally {
+		if (originalPath === undefined) {
+			delete process.env.PATH;
+		} else {
+			process.env.PATH = originalPath;
+		}
+		rmSync(folder, { recursive: true, force: true });
+	}
+});
+
 function completion(delta: Record<string, unknown>, finishReason = "stop"): Response {
 	return sse([
 		{

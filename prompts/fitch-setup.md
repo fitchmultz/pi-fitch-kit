@@ -8,7 +8,7 @@ Run the Fitch Pi setup in `${1:-setup}` mode. Lead it as an ordinary session tas
 ## Rules
 
 1. Find this prompt's installed `@fitchmultz/pi-fitch-kit` package root from Pi's package and resource information. `<package-root>/setup-manifest.json` is the source of truth for packages, model routes, and bundled resources. Read the installed Pi documentation for packages, settings, and models before you change anything.
-2. Install only sources listed in the manifest, exactly as written, with `pi install <source> --no-approve`. Do not add a ref or version, and do not substitute a different package or model.
+2. Install only sources listed in the manifest, exactly as written, with `pi install <source> --no-approve`. Do not add a ref or version or substitute a different package. Model routes must be available in the current session and explicitly selected by the user.
 3. Do not read or copy authentication files, credential stores, browser profiles, saved sessions, or private endpoints. Provider and service login belongs to the user.
 4. Make no service writes, commits, pushes, deployments, or account changes.
 5. Preserve everything you were not asked to change. Merge only the selected JSON keys, and never print a whole configuration file. If a file is malformed or a path holds something unexpected, stop and ask.
@@ -19,7 +19,7 @@ Resolve `<Pi agent dir>` once as `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}`.
 
 - Run `node --version`, `pi --version`, and `pi list --no-approve`. Check that the running Node and Pi versions satisfy the manifest's `runtime` semver ranges, including every upper bound and `||` alternative. A version you cannot establish is unverified, not passing.
 - Each package states its own Node and Pi requirements in its README or package metadata; some are stricter than the kit's. Check them for the packages in scope. If a host version falls outside a supported range, report the required upgrade and stop before any write. Setup does not upgrade Node or Pi.
-- Call `fitch_setup_models` with every key of the manifest's `modelContextWindows`. The result describes the running session, which can include routes from a trusted project. It also reports `supportsBuiltinChangeWorkingDir` for the running Pi. If the tool is unavailable, report both as unverified. Do not start another Pi process to list models: its startup migrations can change files.
+- Call `fitch_setup_models` with every key of the manifest's `modelContextWindows`. The result describes the running session, which can include routes from a trusted project, and lists all available routes for choices when an example route is missing. It also reports `supportsBuiltinChangeWorkingDir` for the running Pi. If the tool is unavailable, report both as unverified. Do not start another Pi process to list models: its startup migrations can change files.
 - Leave the kit's own package entry as it is, whatever its source, ref, or resource filters. A local path is a development checkout, and filters are the user's choice. Report an entry that is listed twice or pinned to a ref; do not change it.
 - A package already installed from npm or from Git counts as installed. Pi treats the two channels as different packages, so keep the existing channel and never install a second copy.
 
@@ -30,7 +30,7 @@ Skip this section in `verify` mode. Reuse choices already given and ask only for
 1. **Packages.** Complete core means every `corePackages` entry. Otherwise let the user pick; show each entry's `id` and `provides`. Offer each `optionalPackages` entry separately, and only on its `platform`.
 2. **Working agreement.** The baseline block, the process block, both, or neither, from `<package-root>/templates/working-agreement.md`.
 3. **Settings.** Each key in `<package-root>/examples/settings.json` is a separate, optional choice. Explain the non-obvious ones:
-   - `enabledModels` and the default model: offer only routes the session reports as available. If the example's default route is unavailable, ask which available route to use.
+   - `enabledModels` and the default model: offer only routes the session reports as available, including user-selected alternatives outside the example. If the example's default route is unavailable, ask which available route to use; ensure it is also enabled when merging an `enabledModels` list.
    - `images.autoResize: false` sends source images at full detail. The kit's image guard still resizes images sent to Claude.
    - `compaction` sets the reserve and the recent tail. With Posthorse installed, the same values set where context rolls over.
    - `defaultTools` turns on Pi's built-in `codemode`, `tool_search`, `grep`, `find`, and `ls`.

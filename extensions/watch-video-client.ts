@@ -9,9 +9,11 @@ import {
 } from "./watch-video-context.ts";
 import {
 	assertSameClientVideo,
+	checkClientVideoDecoder,
 	clientVideoAudioBudget,
 	type ClientVideoSource,
 	metadataParameters,
+	MissingVideoDecoderError,
 	probeClientVideo,
 	readClientVideo,
 	readParameters,
@@ -44,7 +46,7 @@ type ClientVideo = {
 	routeFor: (ctx: ExtensionContext) => Promise<ClientVideoRoute | undefined>;
 	attach: (
 		input: AttachClientVideo,
-	) => Promise<Omit<TextResult, "details"> & { details: ClientVideoDetails }>;
+	) => Promise<(Omit<TextResult, "details"> & { details: ClientVideoDetails }) | undefined>;
 	reset: () => void;
 	context: (
 		messages: readonly ContextMessage[],
@@ -63,6 +65,18 @@ const errorResult = (error: unknown) => ({
 	...result(error instanceof Error ? error.message : "Could not read the local video."),
 	isError: true,
 });
+
+async function probeAvailableClientVideo(path: string, signal: AbortSignal | undefined) {
+	try {
+		await checkClientVideoDecoder(signal);
+		return await probeClientVideo(path, signal);
+	} catch (error) {
+		if (error instanceof MissingVideoDecoderError) {
+			return;
+		}
+		throw error;
+	}
+}
 
 export function createClientVideo(pi: ExtensionAPI, watchToolName: string): ClientVideo {
 	// Official Pi and older Fitch Pi do not surface client video items as tool calls.
@@ -185,6 +199,10 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 	return {
 		routeFor,
 		async attach({ path, question, options, thinkingIgnored, route, signal }) {
+			const source = await probeAvailableClientVideo(path, signal);
+			if (source === undefined) {
+				return;
+			}
 			if (
 				options?.processing !== "agentic" ||
 				hasStaticVideoMetadata(options) ||
@@ -197,7 +215,6 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 			} catch {
 				throw new Error(`Unsupported video container. Use ${route.formats.join(", ")}.`);
 			}
-			const source = await probeClientVideo(path, signal);
 			sources.set(source.videoId, source);
 			const details: ClientVideoDetails = {
 				mode: "native",

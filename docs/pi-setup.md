@@ -90,6 +90,8 @@ Skills work the same way. Pi shows the model a one-line description of each skil
 
 My default is `gpt-6.3-astra` through a ChatGPT subscription at `xhigh` thinking. Claude runs through Anthropic directly or through Cloudflare AI Gateway. The [settings example](../examples/settings.json) lists the routes I enable.
 
+Model catalogs differ by Pi distribution and change over time. Check the routes available in your session before copying the example; `/fitch-setup` offers available alternatives when a listed model is missing.
+
 None of these routes is required. The kit's extensions work with any model, and setup offers only the routes your session can use.
 
 A child session inherits the parent's model unless the assignment names another one. That is how a review gets a second model family.
