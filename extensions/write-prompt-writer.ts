@@ -58,7 +58,75 @@ function modelSection({
 	return `<model>\nYou are powered by the model ${identity}.\n</model>`;
 }
 
-/** Retarget Pi's model section without rebuilding the surrounding prompt. */
+function advanceLiteral(prompt: string, cursor: number, expected: string): number {
+	return prompt.startsWith(expected, cursor) ? cursor + expected.length : -1;
+}
+
+function skipPreamble(prompt: string, customPrompt: string | undefined): number {
+	if (customPrompt !== undefined && customPrompt !== "") {
+		return advanceLiteral(prompt, 0, customPrompt);
+	}
+	const docsClose = "\n</docs>";
+	const docsEnd = prompt.indexOf(docsClose);
+	return prompt.includes("\n\n<tools>\n") && docsEnd !== -1 ? docsEnd + docsClose.length : -1;
+}
+
+function skipSkillsSection(prompt: string, cursor: number, skillCount: number): number {
+	if (cursor === -1 || skillCount === 0 || !prompt.startsWith("\n\n<skills>\n", cursor)) {
+		return cursor;
+	}
+	const skillsClose = "\n</skills>";
+	const skillsEnd = prompt.indexOf(skillsClose, cursor + 11);
+	return skillsEnd === -1 ? -1 : skillsEnd + skillsClose.length;
+}
+
+function skipOptionalSections(
+	prompt: string,
+	start: number,
+	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]>,
+): number {
+	let cursor = start;
+	if (options.appendSystemPrompt !== undefined && options.appendSystemPrompt !== "") {
+		cursor = advanceLiteral(
+			prompt,
+			cursor,
+			`\n\n<addendum>\n${options.appendSystemPrompt}\n</addendum>`,
+		);
+	}
+	if (cursor !== -1 && options.contextFiles !== undefined && options.contextFiles.length > 0) {
+		const projectContext = [
+			"Project-specific instructions and guidelines:",
+			...options.contextFiles.map(
+				({ path, content }) =>
+					`<project_instructions path="${path}">\n${content}\n</project_instructions>`,
+			),
+		].join("\n\n");
+		cursor = advanceLiteral(
+			prompt,
+			cursor,
+			`\n\n<project_context>\n${projectContext}\n</project_context>`,
+		);
+	}
+	return skipSkillsSection(prompt, cursor, options.skills?.length ?? 0);
+}
+
+/**
+ * Locate the exact byte offset where Pi's host-owned `<model>` section begins by walking past
+ * the structured preamble, addendum, project context, and skills declared in `getSystemPromptOptions()`.
+ * Returns -1 when the active prompt does not match those host options (for example, a forced prompt).
+ */
+function hostModelSectionOffset(
+	prompt: string,
+	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]>,
+): number {
+	if (options.forceSystemPrompt !== undefined) {
+		return -1;
+	}
+	const afterPreamble = skipPreamble(prompt, options.customPrompt);
+	return afterPreamble === -1 ? -1 : skipOptionalSections(prompt, afterPreamble, options);
+}
+
+/** Retarget Pi's host-owned `<model>` section without touching quoted examples or forced prompts. */
 export function writerSystemPrompt(
 	ctx: ExtensionCommandContext,
 	model: WriterRequest["model"],
@@ -69,20 +137,22 @@ export function writerSystemPrompt(
 	}
 	const current = modelSection(ctx.model);
 	const replacement = modelSection(model);
-	// Fresh Pi 1.9.1 prompts emit <model> immediately before <cwd> after any custom preamble/addendum.
-	// Use lastIndexOf with the exact active cwd so quoted examples earlier in custom instructions stay untouched.
-	const beforeCwd =
-		typeof ctx.cwd === "string" && ctx.cwd.length > 0
-			? `${current}\n\n<cwd>\n${ctx.cwd.replaceAll("\\", "/")}\n</cwd>`
-			: `${current}\n\n<cwd>\n`;
-	const beforeCwdIndex = prompt.lastIndexOf(beforeCwd);
-	if (beforeCwdIndex !== -1) {
-		return `${prompt.slice(0, beforeCwdIndex)}${replacement}${prompt.slice(beforeCwdIndex + current.length)}`;
+	if (typeof ctx.getSystemPromptOptions !== "function") {
+		const trailing = `\n\n${current}`;
+		return prompt.endsWith(trailing) ? `${prompt.slice(0, -current.length)}${replacement}` : prompt;
 	}
-	// Upgraded pre-1.9.1 sessions append <model> as the final top-level section.
-	const trailing = `\n\n${current}`;
-	if (prompt.endsWith(trailing)) {
-		return `${prompt.slice(0, -current.length)}${replacement}`;
+	const options = ctx.getSystemPromptOptions();
+	const cursor = hostModelSectionOffset(prompt, options);
+	if (cursor === -1) {
+		return prompt;
+	}
+	const expected = `\n\n${current}\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>`;
+	const afterCwd = cursor + expected.length;
+	if (
+		prompt.startsWith(expected, cursor) &&
+		(afterCwd === prompt.length || prompt.startsWith("\n\n<", afterCwd))
+	) {
+		return `${prompt.slice(0, cursor + 2)}${replacement}${prompt.slice(cursor + 2 + current.length)}`;
 	}
 	return prompt;
 }
