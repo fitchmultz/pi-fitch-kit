@@ -406,9 +406,6 @@ function hasRecentCacheActivity({ timestamp, usage }: AssistantMessage): boolean
 }
 
 function hasFastCache(manager: ExtensionContext["sessionManager"], model: Model<Api>): boolean {
-	if (manager.getHeader()?.parentSession === undefined) {
-		return false;
-	}
 	// Initially the copied parent reply, then the fork's own latest turn. Never
 	// look past a rewritten prompt or a newer reply to revive an older Fast tier.
 	const latest = getDeferredBranch(manager).findLast(
@@ -423,6 +420,7 @@ function hasFastCache(manager: ExtensionContext["sessionManager"], model: Model<
 		latest.message.role === "assistant" &&
 		latest.message.provider === model.provider &&
 		latest.message.model === model.id &&
+		(latest.message.responseModel === undefined || latest.message.responseModel === model.id) &&
 		"serviceTier" in latest.message &&
 		latest.message.serviceTier === "fast" &&
 		hasRecentCacheActivity(latest.message)
@@ -431,10 +429,12 @@ function hasFastCache(manager: ExtensionContext["sessionManager"], model: Model<
 
 const anthropicFastEnabled = (
 	model: Model<Api>,
-	options: SimpleStreamOptions | undefined,
+	options: (SimpleStreamOptions & { providerSummary?: unknown }) | undefined,
 	ctx: ExtensionContext | undefined,
 ): boolean =>
 	anthropicEligible(model) &&
+	// Fitch Pi replays an earlier turn under the same cache ID for compaction.
+	options?.providerSummary === undefined &&
 	!(options !== undefined && "client" in options) &&
 	enabled(ANTHROPIC_TOGGLE.statePath) &&
 	(!isDelegatedSubagent(ctx) ||

@@ -2091,6 +2091,11 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 	assert.equal(standard.payload?.speed, undefined);
 	assert.equal(standard.message.stopReason, "stop");
 	assert.equal(snapshot.message.stopReason, "stop");
+	const parentSummary = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+		providerSummary: {},
+	});
+	assert.equal(parentSummary.payload?.speed, undefined);
+	assert.ok(!parentSummary.beta.includes("fast-mode-2026-02-01"));
 	const standardFork = makeFork(standard.message);
 	assert.equal(snapshot.message.usage.cacheWrite, 4096);
 	const anthropicFork = makeFork(snapshot.message);
@@ -2107,6 +2112,12 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 	const extendedFork = makeFork({ ...aged, usage: { ...aged.usage, cacheWrite1h: 4096 } });
 	const officialAnthropicFork = makeFork(snapshot.message, false);
 	const crossModelFork = makeFork({ ...snapshot.message, model: "claude-opus-4-8" });
+	const fallbackFork = makeFork({ ...snapshot.message, responseModel: "claude-opus-4-8" });
+	const ephemeralFork = makeFork(snapshot.message);
+	// pi-subagents copies an in-memory parent's cache ID and branch, but has no file to link.
+	const header = ephemeralFork.manager.getHeader();
+	assert.ok(header);
+	delete header.parentSession;
 	const otherFork = (model: { id: string; provider: string }) =>
 		makeFork({ ...fauxAssistantMessage("parent"), provider: model.provider, model: model.id });
 	const openaiFork = otherFork(rotatedCodexSol62);
@@ -2143,6 +2154,7 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 			["Fast parent without cache reads or writes", uncachedFork],
 			["Fast parent whose cache expired during the turn", expiredFork],
 			["Fast parent on another Opus model", crossModelFork],
+			["Fast parent answered by a fallback model", fallbackFork],
 		] as const) {
 			const result = await forkRequest(fork);
 			assert.equal(result.payload?.speed, undefined, reason);
@@ -2157,6 +2169,7 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 			"a continued fork must not look past its latest standard reply",
 		);
 		assert.equal((await forkRequest(readOnlyFork)).payload?.speed, "fast");
+		assert.equal((await forkRequest(ephemeralFork)).payload?.speed, "fast");
 		const forkedAnthropic = await forkRequest(anthropicFork);
 		assert.equal(
 			forkedAnthropic.payload?.speed,
@@ -2167,6 +2180,13 @@ await test("same-model cache-sharing forks preserve Anthropic fast on cache-ID h
 			forkedAnthropic.beta.includes("fast-mode-2026-02-01"),
 			"same-model cache-sharing fork preserves Anthropic fast beta header",
 		);
+		// Fitch Pi replays an earlier turn for a summary using the normal session cache ID.
+		const summary = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+			sessionId: owner,
+			providerSummary: {},
+		});
+		assert.equal(summary.payload?.speed, undefined);
+		assert.ok(!summary.beta.includes("fast-mode-2026-02-01"));
 		const compactionAnthropic = await fastRequest(
 			"anthropic",
 			"claude-opus-5",
