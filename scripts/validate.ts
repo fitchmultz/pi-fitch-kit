@@ -33,7 +33,7 @@ const isExactRelease = (version: string): boolean =>
 	semver.valid(version) === version && semver.prerelease(version) === null;
 
 const checkPromptFrontmatter = (promptPath: string): void => {
-	const raw = readFileSync(join(root, promptPath), "utf-8");
+	const raw = readFileSync(join(root, promptPath), "utf-8").replaceAll("\r\n", "\n");
 	const match = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(raw);
 	assert(match !== null, `prompt ${promptPath} must start with YAML frontmatter`);
 	const keys = (match[1] ?? "")

@@ -10,6 +10,7 @@ import fs, {
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 import { mock, test } from "node:test";
@@ -1764,17 +1765,11 @@ try {
 
 // Event-driven directory watching must use zero StatWatcher pollers while active,
 // react to external shared-file edits, ignore unrelated agentDir writes, and stop on shutdown.
-const sleep = (ms: number): Promise<void> =>
-	new Promise<void>((resolve) => {
-		setTimeout(resolve, ms);
-	});
-const waitForStatus = async (key: string, expected: string): Promise<void> => {
-	const deadline = Date.now() + 1500;
-	while (status.get(key) !== expected) {
-		if (Date.now() >= deadline) {
-			assert.equal(status.get(key), expected, `timed out waiting for ${key} footer refresh`);
-		}
-		await sleep(15);
+const waitFor = async (condition: () => boolean, description: string): Promise<void> => {
+	const deadline = performance.now() + 10_000;
+	while (!condition()) {
+		assert.ok(performance.now() < deadline, `timed out waiting for ${description}`);
+		await delay(15);
 	}
 };
 writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled: false }));
@@ -1787,23 +1782,44 @@ assert.equal(
 );
 assert.equal(statWatchers(), watcherBaseline, "UI sessions must not start StatWatcher pollers");
 assert.equal(status.get("anthropic-fast"), undefined);
+const [watcher] = openStateWatchers;
+assert.ok(watcher);
+const unrelated = "unrelated-note.json";
+let readsBeforeUnrelated: number | undefined;
+let readsAfterUnrelated: number | undefined;
+watcher.prependListener("change", (_event, filename: unknown) => {
+	if (filename === unrelated) {
+		readsBeforeUnrelated = toggleFileReads.mock.callCount();
+	}
+});
+watcher.on("change", (_event, filename: unknown) => {
+	if (filename === unrelated) {
+		readsAfterUnrelated = toggleFileReads.mock.callCount();
+	}
+});
+// macOS can miss writes made immediately after fs.watch() returns. Keep probing
+// until an OS event reaches this watcher before replacing either state file.
+await waitFor(() => {
+	if (readsAfterUnrelated !== undefined) {
+		return true;
+	}
+	writeFileSync(join(agentDir, unrelated), "{}\n");
+	return false;
+}, "an unrelated directory event");
+assert.equal(
+	readsAfterUnrelated,
+	readsBeforeUnrelated,
+	"unrelated agentDir writes must not re-read shared tier files",
+);
 const externalState = join(agentDir, ".external-state");
 writeFileSync(externalState, JSON.stringify({ enabled: true }));
 renameSync(externalState, join(agentDir, "anthropic-fast.json"));
-await waitForStatus("anthropic-fast", "accent:fast");
+await waitFor(() => status.get("anthropic-fast") === "accent:fast", "Anthropic footer refresh");
 await runHandlers("model_select", {}, uiCtx(gatewayGoogle));
 assert.equal(status.get("google-tier"), undefined);
 writeFileSync(externalState, JSON.stringify({ tier: "flex" }));
 renameSync(externalState, googleStatePath);
-await waitForStatus("google-tier", "accent:Google flex");
-const readsBeforeUnrelated = toggleFileReads.mock.callCount();
-writeFileSync(join(agentDir, "unrelated-note.json"), "{}\n");
-await sleep(60);
-assert.equal(
-	toggleFileReads.mock.callCount(),
-	readsBeforeUnrelated,
-	"unrelated agentDir writes must not re-read shared tier files",
-);
+await waitFor(() => status.get("google-tier") === "accent:Google flex", "Google footer refresh");
 await runHandlers("session_start", {}, { ...uiCtx(gatewayGoogle), hasUI: false });
 assert.equal(openStateWatchers.size, 0, "headless session_start must close open FSWatchers");
 await runHandlers("session_start", {}, uiCtx(gatewayGoogle));

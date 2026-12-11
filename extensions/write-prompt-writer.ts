@@ -5,6 +5,7 @@ import {
 	prepareClaudeImages,
 	sharedImageCache,
 } from "./anthropic-image-guard.ts";
+import { getDeferredSystemMessages } from "./session-entries.ts";
 import type { ThinkingLevel } from "./write-prompt-config.ts";
 
 /** A cancelled dialog result. */
@@ -45,6 +46,120 @@ export type WriterRequest = {
 	sessionId: string;
 	recordUsage: (response: piAi.AssistantMessage) => void;
 };
+
+function modelSection({
+	name,
+	id,
+	provider,
+}: Pick<WriterRequest["model"], "name" | "id" | "provider">): string {
+	const identity =
+		name !== "" && name !== id
+			? `${name} (id: ${id}, provider: ${provider})`
+			: `${id} (provider: ${provider})`;
+	return `<model>\nYou are powered by the model ${identity}.\n</model>`;
+}
+
+function stripTrailingHostAndSections(
+	prompt: string,
+	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]>,
+): string | undefined {
+	let prefix = prompt;
+	for (const [name, content] of Object.entries(options.sections ?? {}).reverse()) {
+		if (content === "") {
+			continue;
+		}
+		const suffix = `\n\n<${name}>\n${content}\n</${name}>`;
+		if (!prefix.endsWith(suffix)) {
+			return undefined;
+		}
+		prefix = prefix.slice(0, -suffix.length);
+	}
+	if (prefix.endsWith("\n</host>")) {
+		const hostOpen = prefix.lastIndexOf("\n\n<host>\n");
+		if (hostOpen !== -1 && prefix.indexOf("\n</host>", hostOpen + 9) === prefix.length - 8) {
+			prefix = prefix.slice(0, hostOpen);
+		}
+	}
+	return prefix;
+}
+
+type WriterPromptContext = {
+	readonly getSystemPrompt: () => string;
+	readonly getSystemPromptOptions?: ExtensionCommandContext["getSystemPromptOptions"];
+	readonly isIdle?: () => boolean;
+	readonly model: Pick<WriterRequest["model"], "id" | "name" | "provider"> | undefined;
+	readonly sessionManager: Parameters<typeof getDeferredSystemMessages>[0];
+};
+
+function retargetFromTranscript(
+	ctx: WriterPromptContext,
+	prompt: string,
+	current: string,
+	replacement: string,
+): { matched: true; value: string } | { matched: false } {
+	const system = piAi.getCurrentSystemMessage(getDeferredSystemMessages(ctx.sessionManager));
+	if (system === undefined) {
+		return { matched: false };
+	}
+	if (system.sections?.model === undefined) {
+		return system.content === prompt ? { matched: true, value: prompt } : { matched: false };
+	}
+	const expected = piAi.getSystemMessageText({
+		...system,
+		sections: { ...system.sections, model: current },
+	});
+	if (expected !== prompt) {
+		return { matched: false };
+	}
+	return {
+		matched: true,
+		value: piAi.getSystemMessageText({
+			...system,
+			sections: { ...system.sections, model: replacement },
+		}),
+	};
+}
+
+function retargetIdlePrompt(
+	ctx: WriterPromptContext,
+	prompt: string,
+	current: string,
+	replacement: string,
+): string {
+	if (typeof ctx.getSystemPromptOptions !== "function") {
+		const trailing = `\n\n${current}`;
+		return prompt.endsWith(trailing) ? `${prompt.slice(0, -current.length)}${replacement}` : prompt;
+	}
+	const options = ctx.getSystemPromptOptions();
+	if (options.forceSystemPrompt !== undefined) {
+		return prompt;
+	}
+	const beforeTail = stripTrailingHostAndSections(prompt, options);
+	const modelAndCwd = `\n\n${current}\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>`;
+	if (beforeTail === undefined || !beforeTail.endsWith(modelAndCwd)) {
+		return prompt;
+	}
+	const modelStart = beforeTail.length - modelAndCwd.length + 2;
+	return `${prompt.slice(0, modelStart)}${replacement}${prompt.slice(modelStart + current.length)}`;
+}
+
+/** Retarget Pi's host-owned `<model>` section without touching quoted examples or forced prompts. */
+export function writerSystemPrompt(
+	ctx: WriterPromptContext,
+	model: Pick<WriterRequest["model"], "id" | "name" | "provider">,
+): string {
+	const prompt = ctx.getSystemPrompt();
+	if (ctx.model === undefined || ctx.model === model) {
+		return prompt;
+	}
+	const current = modelSection(ctx.model);
+	const replacement = modelSection(model);
+	const fromTranscript = retargetFromTranscript(ctx, prompt, current, replacement);
+	if (fromTranscript.matched) {
+		return fromTranscript.value;
+	}
+	return ctx.isIdle?.() === false ? prompt : retargetIdlePrompt(ctx, prompt, current, replacement);
+}
 
 /** Flattens one assistant message to plain text, dropping thinking blocks and tool calls. */
 function assistantMessage(message: piAi.Message & { role: "assistant" }): piAi.Message {
