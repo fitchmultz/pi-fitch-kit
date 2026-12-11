@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep Anthropic Fast on cache-sharing forks of unsaved sessions, but skip it after a model fallback and on provider summary requests. (PSA-246)
+
 - Limit `watch_video` to supported native video routes and reject unknown arguments. Question dialogs show `option` instead of `alt` on macOS.
 
 - Require Pi 1.9.0 or later. When using Google AI Ultra, `watch_video` delegates to a configured video-capable route. Bundled extensions no longer skip registration for retired standalones; `/fitch-setup` removes those packages (PEA-243).
