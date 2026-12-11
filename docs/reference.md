@@ -282,7 +282,7 @@ To turn the guard off, run `pi config`, or add `-extensions/tmux-guard.ts` to th
 
 In the TUI, use PageUp and PageDown to scroll a long draft. The dialog shows how many lines are above and below the visible text. Use the arrow keys, Enter, and Escape to navigate, select, or cancel. In fullscreen mode, you can also scroll the draft with the mouse wheel. Over the action list, the wheel moves the selection and clicking chooses an action.
 
-`/ambitious` rewrites your next turn to attack the root bottleneck, replace fragile workarounds, and demand primary evidence, adversarial checks, and end-to-end proof within your constraints and permissions. At session start it invents no prior work. Mid-session it uses the conversation without recapping settled history: earlier work, decisions, and ambitious prompts are the baseline for raising the bar again.
+`/ambitious` rewrites your next turn with high-intensity, hyped, unvarnished founder energy to attack the root bottleneck, burn fragile workarounds to the ground, and demand primary evidence, ruthless adversarial checks, and end-to-end proof within your constraints and permissions. At session start it invents no prior work. Mid-session it uses the conversation without recapping settled history: earlier work, decisions, and ambitious prompts are the baseline for raising the bar again.
 
 Tweak keeps the same standards, and a failed Tweak keeps the previous draft available. There is no kit-specific character cap. With text, `/ambitious` always writes a fresh prompt. Without text, it reopens only the most recent accepted `/ambitious` draft on the current branch.
 
