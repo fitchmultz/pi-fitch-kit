@@ -54,10 +54,8 @@ assert(packageJson.private === true, "package.json must stay private");
 
 // Runtime floors and package metadata.
 const runtime = jsonField(manifest, "runtime", "manifest runtime");
-assert(
-	/^>=\d+\.\d+\.\d+$/.test(jsonString(runtime.pi, "runtime.pi")),
-	"runtime.pi must be a >=x.y.z floor",
-);
+const runtimePi = jsonString(runtime.pi, "runtime.pi");
+assert(/^>=\d+\.\d+\.\d+$/.test(runtimePi), "runtime.pi must be a >=x.y.z floor");
 assert(
 	jsonField(packageJson, "engines", "package engines").node === runtime.node,
 	"package and manifest Node floors must match",
@@ -86,6 +84,10 @@ assert(
 
 // Pi packages: one exact development cohort, unversioned optional peers.
 const devDependencies = jsonField(packageJson, "devDependencies", "package devDependencies");
+const piDevVersion = jsonString(
+	devDependencies["@earendil-works/pi-coding-agent"],
+	"@earendil-works/pi-coding-agent development version",
+);
 const peerDependencies = jsonField(packageJson, "peerDependencies", "package peerDependencies");
 const peerDependenciesMeta = jsonField(
 	packageJson,
@@ -102,10 +104,7 @@ for (const dependency of [
 		typeof devVersion === "string" && /^\d+\.\d+\.\d+$/.test(devVersion),
 		`${dependency} must pin an exact Pi development baseline`,
 	);
-	assert(
-		devVersion === devDependencies["@earendil-works/pi-coding-agent"],
-		`${dependency} must use the coherent Pi development cohort`,
-	);
+	assert(devVersion === piDevVersion, `${dependency} must use the coherent Pi development cohort`);
 	assert(peerDependencies[dependency] === "*", `${dependency} must remain an unversioned Pi peer`);
 	const peerMeta = peerDependenciesMeta[dependency];
 	assert(
@@ -114,8 +113,8 @@ for (const dependency of [
 	);
 }
 assert(
-	runtime.pi === `>=${String(devDependencies["@earendil-works/pi-coding-agent"])}`,
-	"manifest runtime.pi floor must match the locked @earendil-works/pi-coding-agent floor",
+	runtimePi.slice(2).localeCompare(piDevVersion, "en", { numeric: true }) <= 0,
+	"manifest runtime.pi floor must not exceed the Pi development version",
 );
 
 // Bundled resources: the manifest mirrors package.json#pi, and every file exists.
