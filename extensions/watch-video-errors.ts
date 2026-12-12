@@ -92,18 +92,22 @@ function analysisCode(response: AssistantMessage): string {
 			return String(details.status);
 		}
 	}
-	return normalizedErrorCode(response);
+	// A final error frame can follow a candidate's finish reason (even STOP).
+	return sdkErrorCode(response.api, response.errorMessage ?? "") ?? normalizedErrorCode(response);
 }
 
 function normalizedErrorCode(response: AssistantMessage): string {
 	const raw = response.errorMessage ?? "";
 	const reason = response.rawStopReason ?? "";
-	// A generic final status is not an error code. Fitch Pi supplies the code here when available.
-	if (/^[\w.-]+$/u.test(reason) && !["failed", "error"].includes(reason)) {
+	// Only Interactions uses this field for a structured failure code.
+	if (
+		response.api === "google-interactions" &&
+		/^[\w.-]+$/u.test(reason) &&
+		!["failed", "error"].includes(reason)
+	) {
 		return reason;
 	}
 	return (
-		sdkErrorCode(response.api, raw) ??
 		providerHttpCode(reason) ??
 		providerHttpCode(raw) ??
 		/\b(?:service_unavailable|permission_denied|not_found)\b/iu.exec(`${reason} ${raw}`)?.[0] ??

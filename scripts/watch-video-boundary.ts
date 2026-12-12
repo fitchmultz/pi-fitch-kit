@@ -1093,6 +1093,10 @@ await test("HTTP 200 video streams use provider codes before error prose", async
 		const busy = { message: "Overloaded", code: 503, status: "UNAVAILABLE" };
 		await check(`${model.api}: invalid argument`, model, sse([{ error: badRequest }]), false);
 		await check(`${model.api}: unavailable`, model, sse([{ error: busy }]), true);
+		const done = {
+			candidates: [{ content: { role: "model", parts: [{ text: answer }] }, finishReason: "STOP" }],
+		};
+		await check(`${model.api}: 503 after STOP`, model, sse([done, { error: busy }]), true);
 	}
 	const error = { type: "invalid_request_error", message: invalid };
 	await check("MiniMax: invalid request", minimax, sse([{ type: "error", error }], "error"), false);
