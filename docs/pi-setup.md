@@ -27,7 +27,7 @@ The [README](../README.md#what-setup-installs) lists every package in the setup,
 - **Connected work:** [`pi-mcp-adapter`](https://github.com/fitchmultz/pi-mcp-adapter) and [`pi-agent-browser-native`](https://github.com/fitchmultz/pi-agent-browser-native).
 - **Repository work:** Pi's built-in `grep`, `find`, and `ls`, and [`pi-apply-edits`](https://github.com/fitchmultz/pi-apply-edits) for changes.
 - **Long tasks:** [`pi-posthorse`](https://github.com/fitchmultz/pi-posthorse) for context rollover, notes, and history.
-- **Skills:** [`pi-agent-skills`](https://github.com/fitchmultz/pi-agent-skills). The kit itself includes [`/skill:xqc`](../skills/xqc/SKILL.md) for explicit, spoken-style prompt rewrites on request.
+- **Skills:** [`pi-agent-skills`](https://github.com/fitchmultz/pi-agent-skills). The kit itself includes the [xqc skill](../skills/xqc/SKILL.md). Use `/xqc` to review a spoken-style rewrite before sending it.
 - **The kit's own extensions:** structured questions, `/grill-me`, `/ctx`, reply styling, a calculator, draft stash, message copy, a compact footer, session naming, fast-mode controls, local Gemini 4 cache telemetry, the Claude image guard, the backtick and tmux guards for shell calls, and the `/draft` family of prompt-writing commands. The [reference](reference.md#bundled-extensions) describes each one.
 
 Every package is an independent repository. None depends on the kit, and the kit does not patch Pi.

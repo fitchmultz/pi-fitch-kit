@@ -706,6 +706,7 @@ try {
 			["ambitious", "Tweak", "Deny"],
 			["unreasonable", "Tweak", "Deny"],
 			["ste", "Tweak", "Deny"],
+			["xqc", "Tweak", "Deny"],
 			["side-question", "Ask again", "Dismiss"],
 		];
 		const expectedInstructions: Record<string, string> = {
@@ -713,6 +714,7 @@ try {
 			ambitious: "a more ambitious coding-agent prompt",
 			unreasonable: "an unreasonably demanding, outcome-driven agent prompt",
 			ste: "an ASD-STE100 Issue 9 Simplified Technical English prompt",
+			xqc: "an xQc-style voice prompt",
 		};
 		const tweakPatterns: Record<string, RegExp> = {
 			ambitious:
@@ -720,6 +722,7 @@ try {
 			unreasonable:
 				/unreasonably demanding.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 			ste: /ASD-STE100 Issue 9.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
+			xqc: /one take on an open mic.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 		};
 		for (const [command, followup, dismiss] of commandTable) {
 			const before = structuredClone(sm.getEntries());
@@ -789,7 +792,7 @@ try {
 		const [identity] = sessions;
 		assert.ok(identity !== undefined, `${label}: writer requests carry a provider session`);
 		console.log(
-			`PASS ${api} ${label}: draft/ambitious/unreasonable/ste tweak/deny and side-question/ask-again/dismiss`,
+			`PASS ${api} ${label}: draft/ambitious/unreasonable/ste/xqc tweak/deny and side-question/ask-again/dismiss`,
 		);
 		return identity;
 	};
@@ -946,7 +949,7 @@ try {
 	assert.equal(editorText, "", "successful acceptance must not replace editor input");
 
 	// A different flavor must not reopen the accepted /draft entry.
-	for (const command of ["ambitious", "unreasonable", "ste"]) {
+	for (const command of ["ambitious", "unreasonable", "ste", "xqc"]) {
 		const before = requests.length;
 		await freshActive.prompt(`/${command}`);
 		assert.equal(requests.length, before);
@@ -967,7 +970,7 @@ try {
 		const configPath = join(agentDir, "write-prompt.json");
 		writeFileSync(configPath, JSON.stringify({ model: "writer-boundary/override" }));
 		try {
-			for (const command of ["draft", "ambitious", "unreasonable", "ste", "side-question"]) {
+			for (const command of ["draft", "ambitious", "unreasonable", "ste", "xqc", "side-question"]) {
 				const before = structuredClone(fresh.getEntries());
 				const mainMessages = structuredClone(freshActive.agent.state.messages);
 				const start = requests.length;

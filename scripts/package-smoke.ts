@@ -582,6 +582,7 @@ try {
 		"ultrafast",
 		"unreasonable",
 		"xai-fast",
+		"xqc",
 	];
 	if (JSON.stringify(commandNames) !== JSON.stringify(expectedCommands)) {
 		throw new Error(

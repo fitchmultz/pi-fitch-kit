@@ -1,7 +1,9 @@
+import { readFileSync } from "node:fs";
 import {
 	copyToClipboard,
 	type ExtensionAPI,
 	type ExtensionCommandContext,
+	stripFrontmatter,
 } from "@earendil-works/pi-coding-agent";
 import {
 	resolveWriterCandidates,
@@ -27,6 +29,7 @@ const SAVED_DRAFT = "fitch-kit.draft";
 const SAVED_AMBITIOUS_DRAFT = "fitch-kit.ambitious";
 const SAVED_UNREASONABLE_DRAFT = "fitch-kit.unreasonable";
 const SAVED_STE_DRAFT = "fitch-kit.ste";
+const SAVED_XQC_DRAFT = "fitch-kit.xqc";
 const SIDE_QUESTION_STATUS = { loader: "Answering...", failure: "Answer failed" };
 
 const WRITER_ROLE = `You are not the session agent. Its chat brevity, formatting, and tool rules do not govern the rewrite. Carry over the applicable project facts, constraints, and permissions from the system prompt and conversation.`;
@@ -376,6 +379,21 @@ export default function writePrompt(pi: ExtensionAPI): void {
 		savedType: SAVED_STE_DRAFT,
 		instruction: STE_INSTRUCTION,
 		tweakInstruction: `${STE_INSTRUCTION}\nRevise the current draft using the revision notes.`,
+		loader: "Drafting...",
+		failure: "Draft failed",
+	});
+
+	const xqcInstruction = `Rewrite the boxed text into an xQc-style voice prompt.
+${WRITER_ROLE}
+${stripFrontmatter(readFileSync(new URL("../skills/xqc/SKILL.md", import.meta.url), "utf8"))}`;
+	registerRewriteCommand(pi, {
+		name: "xqc",
+		description:
+			"Rewrite text as a profane xQc-style voice prompt; omit text to reopen the last accepted draft",
+		usage: "/xqc <text>",
+		savedType: SAVED_XQC_DRAFT,
+		instruction: xqcInstruction,
+		tweakInstruction: `${xqcInstruction}\nRevise the current draft using the revision notes.`,
 		loader: "Drafting...",
 		failure: "Draft failed",
 	});
