@@ -256,6 +256,7 @@ let session: AgentSession | undefined;
 let loader: DefaultResourceLoader | undefined;
 const notices: Array<{ text: string; level: string | undefined }> = [];
 const actions: Array<string | (() => string | Promise<string>)> = [];
+const revisionNotes: string[] = [];
 const lifecycle: string[] = [];
 const sendErrors: unknown[] = [];
 const inputs: unknown[] = [];
@@ -530,7 +531,7 @@ try {
 					);
 					return typeof action === "function" ? action() : action;
 				},
-				editor: async () => "FOLLOWUP_SENTINEL",
+				editor: async () => revisionNotes.shift() ?? "FOLLOWUP_SENTINEL",
 				setEditorText: (text) => {
 					editorText = text;
 				},
@@ -1286,6 +1287,20 @@ try {
 	console.log(
 		`PASS ${api}: three default-chain outcomes with route-specific identity, images, thinking, and usage`,
 	);
+	// Only extraction should have to discover the healthy fallback on each round.
+	failingModelIds.clear();
+	failingModelIds.add(neon);
+	const xqcStart = requests.length;
+	revisionNotes.push("OMIT_PRICE", "SHORTEN");
+	actions.push("Tweak", "Tweak", "Deny");
+	await defaultsActive.prompt("/xqc PRICE_SOURCE");
+	const rounds = requests.slice(xqcStart);
+	assert.deepEqual(
+		rounds.map((body) => body.model),
+		[neon, opus, opus, neon, opus, opus, neon, opus, opus],
+	);
+	assert.match(JSON.stringify(rounds.at(-2)), /PRICE_SOURCE.*OMIT_PRICE.*SHORTEN/s);
+	assert.doesNotMatch(JSON.stringify(rounds.at(-1)), /PRICE_SOURCE|OMIT_PRICE|SHORTEN/);
 	assert.equal(
 		notices.some((notice) => notice.level === "error"),
 		false,

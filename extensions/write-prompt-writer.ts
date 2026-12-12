@@ -327,7 +327,7 @@ async function completeWriter(
 	request: WriterRequest,
 	userText: string,
 	signal?: AbortSignal,
-): Promise<string | undefined> {
+): Promise<{ text: string; route: WriterRoute } | undefined> {
 	const pending: piAi.UserMessage = {
 		role: "user",
 		content: [{ type: "text", text: userText }],
@@ -341,8 +341,11 @@ async function completeWriter(
 		if (isAborted(signal)) {
 			return undefined;
 		}
+		if (result === undefined) {
+			return undefined;
+		}
 		if (!(result instanceof Error)) {
-			return result;
+			return { text: result, route };
 		}
 		const next = request.routes[index + 1];
 		if (next === undefined) {
@@ -354,6 +357,16 @@ async function completeWriter(
 		);
 	}
 	return undefined;
+}
+
+function compositionRequest(request: WriterRequest, winner: WriterRoute): WriterRequest {
+	const routes: WriterRoute[] = [{ ...winner, prefix: [] }];
+	for (const route of request.routes) {
+		if (route !== winner) {
+			routes.push({ ...route, prefix: [] });
+		}
+	}
+	return { ...request, routes, history: [] };
 }
 
 export async function runWriter(
@@ -371,18 +384,10 @@ export async function runWriter(
 				if (brief === undefined || isAborted(signal)) {
 					return undefined;
 				}
-				return await completeWriter(
-					ctx,
-					{
-						...request,
-						routes: request.routes.map((route) => ({ ...route, prefix: [] })),
-						history: [],
-					},
-					composeFromBrief(brief),
-					signal,
-				);
+				const composition = compositionRequest(request, brief.route);
+				return (await completeWriter(ctx, composition, composeFromBrief(brief.text), signal))?.text;
 			}
-			return await completeWriter(ctx, request, userText, signal);
+			return (await completeWriter(ctx, request, userText, signal))?.text;
 		} catch (error) {
 			// completeWriter already suppresses cancelled provider errors. A usage write can still fail.
 			ctx.ui.notify(error instanceof Error ? error.message : status.failure, "error");

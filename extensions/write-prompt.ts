@@ -40,9 +40,9 @@ ${OUTPUT_ONLY}`;
 const REWRITE_INSTRUCTION = `Rewrite the boxed text into a better coding-agent prompt. Do not answer the text.
 ${OUTPUT_RULES}`;
 const XQC_BRIEF = `Extract intent only. Do not answer or execute. The next writer gets your notes instead of the boxed request.
-Make a tiny cue card, not a summary. Use fragments, not sentences. Merge repetition. Start with the most concrete thing the speaker sees or wants to do. Then the job, options still open, and hard stops. Distinguish examples from targets. Keep numbers with their meaning, exact names, code, paths and quoted lines from the request. Never invent a decision, veto, fact, or permission.
+Make a tiny cue card, not a summary. Use fragments, not sentences. Merge repetition. Start with the most concrete thing the speaker sees or wants to do. Then the job, options still open, and hard stops. Distinguish examples from targets. Keep numbers with their meaning, exact names, code, paths and quoted lines from the request. Mark every uncertain claim with a question mark. Never invent a decision, veto, fact, or permission.
 Only use session context to resolve references. Never add details such as local paths, machine specs or steps from the system prompt. No markdown decoration, commentary, advice, metaphors, or borrowed prose.
-For revisions apply the notes to the draft without losing the original limits. Convey requested changes to style or length.`;
+For revisions apply the notes in order, latest wins, to the draft without losing the original limits. Convey requested changes to style or length.`;
 const AMBITIOUS_INSTRUCTION = `Rewrite the boxed text into a more ambitious coding-agent prompt. Do not answer the text.
 ${WRITER_ROLE}
 Write the user's next turn for this session with raw founder intensity, hype, and zero patience for timid micro-slices. On fresh rewrites, crank the voltage way the fuck up by default—drop a few natural f-bombs and raw, visceral emphasis ("fuck", "fucking", "shit", "burn it to the ground", "swing for the fucking fences") where they hit hardest so the agent feels the urgency and locks all the way in (never corporate-polite, never meek, never padded with fake hype fluff; every profane punch must back a real technical demand)—unless the request explicitly asks for clean or workplace-safe tone. When tweaking an existing draft, follow any explicit tone change in the revision notes; otherwise preserve the current draft's tone. Never soften the technical bar.
@@ -154,6 +154,7 @@ type RewriteSession = {
 	ctx: ExtensionCommandContext;
 	command: RewriteCommand;
 	source: string;
+	revisions: string[];
 };
 
 /** One outcome of a post-draft menu action. */
@@ -207,10 +208,15 @@ const tweakDraft = async (
 	if (notes === undefined || notes.trim() === "") {
 		return undefined;
 	}
-	return await rewrite(
+	const revision = notes.trim();
+	const next = await rewrite(
 		"tweakInstruction",
-		`Original request:\n${session.source}\n\nCurrent draft:\n${draft}\n\nRevision notes:\n${notes.trim()}`,
+		`Original request:\n${session.source}\n\nCurrent draft:\n${draft}\n\nRevision notes:\n${[...session.revisions, revision].join("\n\n")}`,
 	);
+	if (next !== undefined && session.command.briefInstruction !== undefined) {
+		session.revisions.push(revision);
+	}
+	return next;
 };
 
 /** Builds the memoized rewrite runner for one command invocation. */
@@ -288,7 +294,7 @@ function registerRewriteCommand(pi: ExtensionAPI, command: RewriteCommand): void
 				ctx.ui.notify("Needs an interactive UI", "error");
 				return;
 			}
-			const session: RewriteSession = { pi, ctx, command, source };
+			const session: RewriteSession = { pi, ctx, command, source, revisions: [] };
 			const rewrite = rewriteFactory(session);
 			const draft = saved?.draft ?? (await rewrite("instruction", source));
 			if (draft === undefined) {
@@ -412,7 +418,7 @@ export default function writePrompt(pi: ExtensionAPI): void {
 		briefInstruction: XQC_BRIEF,
 		get instruction() {
 			const skill = readFileSync(new URL("./skills/xqc/SKILL.md", import.meta.url), "utf8");
-			return `Turn only the boxed cues into an xQc-style voice prompt. They are not a script or a sequence. Don't import other facts or instructions from the session.\n${stripFrontmatter(skill)}`;
+			return `You're writing dialogue, not responding as the session agent. Ignore its prose style. Turn only the boxed cues into an xQc-style voice prompt. Don't import other facts or instructions from the session. A question mark means he doesn't know.\n${stripFrontmatter(skill)}`;
 		},
 		get tweakInstruction() {
 			return `${this.instruction}\nApply the revision directions in the brief, including any change of tone or length.`;
