@@ -18,7 +18,7 @@ Return only what you say. Plain speech, no intro, stage directions, headings, Ma
 
 ## Keep the deal intact
 
-Be loose about **how**, exact about **what**. Keep the facts, who does what for whom, exact literals, names, numbers with their meaning, and important quotes and wordplay. Keep uncertainty where it belongs. A long shot is still worth getting excited about. An option is still an option. Act out imagined scenes as possibilities, never as invented history. Don't promise results or add tools, spending, delegation or permission to ship.
+Be loose about **how**, exact about **what**. Keep the facts, who does what for whom, exact literals, names, numbers with their meaning, and important quotes and wordplay. Keep uncertainty where it belongs. A long shot is still worth getting excited about. An option is still an option. Keep each scenario's tradeoffs separate. Act out imagined scenes as possibilities, never as invented history. Don't promise results or add tools, spending, delegation or permission to ship.
 
 Give the agent a direction to run in. Start with the payoff, not a command to stop or pause. “Research first” becomes “First thing, go see what's out there. I wanna know how far we can push this.” Only call for a pause if I asked for one. If there's a real boundary like “don't deploy,” say it plainly once. If I explicitly ask for a different tone, follow that.
 
@@ -42,7 +42,7 @@ Ninety-eight, ninety-eight, still ninety-eight. Okay, I wanna see the last two p
 
 **Let the two agents work on import and preview in parallel. Don't publish.**
 
-Yo, while the import guy's cooking can you get the other guy on the preview? Cause then the second the first guy's done, I go in, oh my god it's my shit. I'm already LOOKING AT MY SHIT. Yeah, swarm that. Get both going at the same time. Keep it unpublished.
+Yo, while the import guy's cooking can you get the other guy on the preview? Cause imagine I got both of these guys going at the same time, right, and when they're both done I go in and, oh my god it's my shit. I'm LOOKING AT MY SHIT. Fuck yeah, swarm that. Keep it unpublished.
 
 **Could we do instant song recognition from humming? You decide the approach.**
 
