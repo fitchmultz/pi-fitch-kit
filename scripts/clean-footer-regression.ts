@@ -454,7 +454,7 @@ try {
 	// Three PocketMux panes on the unfolded phone leave 36 columns per terminal.
 	statuses.clear();
 	statuses.set("cwd", "cwd: ~/Projects/worktrees/demo/long-worktree-name");
-	statuses.set("background-command", "background: 2 running");
+	statuses.set("background-command", "BG: 2");
 	statuses.set("mcp", "MCP 0/15");
 	session.agent.state.model = { ...model, id: "claude-fable-5-2" };
 	session.agent.state.thinkingLevel = "max";
@@ -469,10 +469,8 @@ try {
 	assert.match(render(), /long-session-already-in-the-tab/);
 	assert.doesNotMatch(render(), /cwd:|worktrees|project/);
 	assert.equal(render(36), phone.join("\n"), "Resizing restores the compact layout");
-	statuses.set("background-command", "background: 1 running");
-	assert.match(render(36), /BG: 1 • MCP/);
-	statuses.set("background-command", "job failed");
-	assert.match(render(36), /job failed/);
+	statuses.delete("background-command");
+	assert.equal(render(36).split("\n")[1], "CH80.0% • MCP 0/15");
 	statuses.clear();
 
 	const original = [manager.getHeader(), ...manager.getEntries()];

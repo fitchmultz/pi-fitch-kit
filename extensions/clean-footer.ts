@@ -211,16 +211,7 @@ function statusItems(footerData: ReadonlyFooterDataProvider): string[] {
 	return [...footerData.getExtensionStatuses()]
 		.filter(([key]) => key !== "cwd")
 		.sort(([a], [b]) => a.localeCompare(b))
-		.map(([key, text]) => {
-			const status = sanitize(text);
-			if (key === "background-command") {
-				const count = /^background: (\d+) running$/.exec(status)?.[1];
-				if (count !== undefined) {
-					return `BG: ${count}`;
-				}
-			}
-			return status;
-		});
+		.map(([, text]) => sanitize(text));
 }
 
 // Keep items intact unless a single item is wider than the entire pane.

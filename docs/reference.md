@@ -14,7 +14,7 @@ Requires Pi 1.9.0 or later. Apple Silicon macOS and Linux are actively tested, a
 
 [`clean-footer`](../extensions/clean-footer.ts) shows the model, thinking level, context usage, and latest prompt cache hit rate. The session name and provider appear when space permits. The footer omits the working directory, repository, branch, and cumulative counters. Use `/cwd` to check the current directory with Fitch Pi or the working-directory extension.
 
-Running background jobs appear as `BG: 2` for two jobs. Other extension statuses wrap as whole items unless an item exceeds the pane width. Resizing, theme switches, and status changes don't rescan session history. `/clean-footer` switches between this layout and Pi's built-in footer.
+Extension statuses wrap as whole items unless an item exceeds the pane width. Resizing, theme switches, and status changes don't rescan session history. `/clean-footer` switches between this layout and Pi's built-in footer.
 
 `/clean-footer` sets the footer for the running Pi instance; new toggles are not saved. A legacy same-session `clean-footer-checkpoint` entry from an earlier kit version can still disable the compact footer on cold resume (`startup`). Reload, new, fork, and in-process resume start with the compact footer, and `/tree` leaves the current choice alone.
 
