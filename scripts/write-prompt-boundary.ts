@@ -994,7 +994,7 @@ try {
 				assert.deepEqual(freshActive.agent.state.messages, mainMessages);
 			}
 			console.log(
-				`PASS ${api}: all five writer commands see the in-flight user turn without changing it`,
+				`PASS ${api}: all writer commands see the in-flight user turn without changing it`,
 			);
 		} finally {
 			rmSync(configPath);

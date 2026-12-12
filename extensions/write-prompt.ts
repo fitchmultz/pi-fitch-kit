@@ -383,17 +383,19 @@ export default function writePrompt(pi: ExtensionAPI): void {
 		failure: "Draft failed",
 	});
 
-	const xqcInstruction = `Rewrite the boxed text into an xQc-style voice prompt.
-${WRITER_ROLE}
-${stripFrontmatter(readFileSync(new URL("./skills/xqc/SKILL.md", import.meta.url), "utf8"))}`;
 	registerRewriteCommand(pi, {
 		name: "xqc",
 		description:
 			"Rewrite text as a profane xQc-style voice prompt; omit text to reopen the last accepted draft",
 		usage: "/xqc <text>",
 		savedType: SAVED_XQC_DRAFT,
-		instruction: xqcInstruction,
-		tweakInstruction: `${xqcInstruction}\nRevise the current draft using the revision notes.`,
+		get instruction() {
+			const skill = readFileSync(new URL("./skills/xqc/SKILL.md", import.meta.url), "utf8");
+			return `Rewrite the boxed text into an xQc-style voice prompt.\n${WRITER_ROLE}\n${stripFrontmatter(skill)}`;
+		},
+		get tweakInstruction() {
+			return `${this.instruction}\nRevise the current draft using the revision notes.`;
+		},
 		loader: "Drafting...",
 		failure: "Draft failed",
 	});
