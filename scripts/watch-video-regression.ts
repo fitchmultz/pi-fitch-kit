@@ -169,7 +169,7 @@ await test("watch_video records completed usage and never retries an abort or jo
 		baseUrl: bedrock,
 	} satisfies Model<"bedrock-converse-stream">;
 	const streamError = "Model stream error: upstream returned 503";
-	for (const [scenario, stopReason, expectedAttempts, status, detail, originalStatusCode] of [
+	for (const [scenario, stopReason, expectedAttempts, status, detail, bedrockFailure] of [
 		["success", "stop", 1],
 		["transient", "error", 2],
 		["bad request", "error", 1, undefined, "400 Invalid frame 503"],
@@ -177,7 +177,9 @@ await test("watch_video records completed usage and never retries an abort or jo
 		["transport 504", "error", 2, 504, "Gateway timeout"],
 		["Bedrock upstream 503", "error", 2, 200, streamError, 503],
 		["Bedrock upstream 400", "error", 1, 200, streamError, 400],
-		["Bedrock unstructured 503", "error", 1, 200, streamError, null],
+		["Bedrock exception 503", "error", 2, 200, streamError, { originalStatusCode: 503 }],
+		["Bedrock exception 400", "error", 1, 200, streamError, { originalStatusCode: 400 }],
+		["Bedrock unstructured 503", "error", 1, 200, streamError, {}],
 		["symbolic", "error", 2, undefined, "SERVICE_UNAVAILABLE"],
 		["local", "error", 1],
 		["provider abort", "aborted", 1],
@@ -200,7 +202,7 @@ await test("watch_video records completed usage and never retries an abort or jo
 			model: activeNonVideoModel,
 			modelRegistry: {
 				getAvailable: () => [
-					originalStatusCode === undefined ? fallbackModel : nova,
+					bedrockFailure === undefined ? fallbackModel : nova,
 					{ ...fallbackModel, provider: "backup" },
 				],
 				streamSimple: (
@@ -220,12 +222,25 @@ await test("watch_video records completed usage and never retries an abort or jo
 						if (status !== undefined) {
 							await options?.onResponse?.({ status, headers: {} }, model);
 						}
-						if (model.id === nova.id && typeof originalStatusCode === "number") {
+						if (model.id === nova.id && typeof bedrockFailure === "number") {
 							const modelStreamErrorException = {
-								originalStatusCode,
+								originalStatusCode: bedrockFailure,
 								message: "upstream returned 503",
 							};
 							await options?.onProviderStreamEvent?.({ modelStreamErrorException }, model);
+						}
+						if (model.id === nova.id && typeof bedrockFailure === "object") {
+							return {
+								...message,
+								api: model.api,
+								diagnostics: [
+									{
+										type: "bedrock_response_failure",
+										timestamp: Date.now(),
+										details: { errorCode: "ModelStreamErrorException", ...bedrockFailure },
+									},
+								],
+							};
 						}
 						if (scenario === "signal") {
 							controller.abort(reason);
