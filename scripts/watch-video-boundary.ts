@@ -1475,7 +1475,7 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 	let uploadSeq = 0;
 	let pollChecks = 0;
 	let failNextGenerateAsExpired = false;
-	let failNextStartWithSecret = false;
+	let startFailure: 400 | 503 | undefined;
 	let failNextPollWith503 = false;
 
 	t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
@@ -1486,11 +1486,12 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 			request.method === "POST" &&
 			!url.searchParams.has("upload_id")
 		) {
-			if (failNextStartWithSecret) {
-				failNextStartWithSecret = false;
+			if (startFailure !== undefined) {
+				const status = startFailure;
+				startFailure = undefined;
 				return new Response(
-					"Bad request echoing x-goog-api-key: offline-test-key and upload_id=supersecret99",
-					{ status: 400 },
+					"Invalid frame 503 echoing x-goog-api-key: offline-test-key and upload_id=supersecret99",
+					{ status },
 				);
 			}
 			uploadSeq += 1;
@@ -1571,10 +1572,13 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 
 	const { session } = await createSession(stillImage);
 	const ctx = session.extensionRunner.createToolContext("files-api-1", AbortSignal.timeout(10_000));
-	t.mock.method(ctx.modelRegistry, "getAvailable", () => [tightGatewayModel, tightHydrogen]);
+	const tightNeon = { ...tightHydrogen, id: "gemini-4-neon" };
+	t.mock.method(ctx.modelRegistry, "getAvailable", () =>
+		startFailure === undefined ? [tightGatewayModel, tightHydrogen] : [tightHydrogen, tightNeon],
+	);
 
 	// 0a. Files API errors redact echoed API keys and upload_id tokens.
-	failNextStartWithSecret = true;
+	startFailure = 400;
 	await assert.rejects(
 		toolOf(session).execute(
 			"files-api-redact",
@@ -1636,24 +1640,29 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 	]);
 	assert.equal(events.filter((e) => e.startsWith("upload:")).length, 1);
 
-	// A caller's reason is not a provider response and must not evict the cached URI.
-	const controller = new AbortController();
-	const reason = new Error("404 File not found");
-	const cancel = t.mock.method(ctx.modelRegistry, "streamSimple", () => {
-		controller.abort(reason);
-		throw reason;
-	});
-	await assert.rejects(
-		toolOf(session).execute(
-			"files-api-cancel",
-			{ path: bigFilename },
-			controller.signal,
-			undefined,
-			ctx,
-		),
-		(error: unknown) => error === reason,
-	);
-	cancel.mock.restore();
+	// Neither cancellation nor a local exception is evidence of an expired provider URI.
+	for (const cancelled of [true, false]) {
+		const controller = new AbortController();
+		const reason = new Error("404 File not found");
+		const failure = t.mock.method(ctx.modelRegistry, "streamSimple", () => {
+			if (cancelled) {
+				controller.abort(reason);
+			}
+			throw reason;
+		});
+		await assert.rejects(
+			toolOf(session).execute(
+				"files-api-local-error",
+				{ path: bigFilename },
+				controller.signal,
+				undefined,
+				ctx,
+			),
+			(error: unknown) => error === reason,
+		);
+		assert.equal(failure.mock.callCount(), 1);
+		failure.mock.restore();
+	}
 
 	// 2. Subsequent pass reuses cached URI (zero re-upload!).
 	events.length = 0;
@@ -1704,12 +1713,27 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 		"generate:https://generativelanguage.googleapis.com/v1beta/files/u3",
 	]);
 
-	// 5. Session shutdown cleans up all still-tracked uploaded files via DELETE.
+	// 5. The same upload error body with actual HTTP 503 advances to the next provider route.
+	await writeFile(join(cwd, "another.mp4"), bigClipBytes);
+	startFailure = 503;
+	const fallback = await toolOf(session).execute(
+		"files-api-start-503",
+		{ path: "another.mp4" },
+		AbortSignal.timeout(10_000),
+		undefined,
+		ctx,
+	);
+	assert.equal(
+		requireRecord(fallback.details, "fallback").model,
+		`${tightNeon.provider}/${tightNeon.id}`,
+	);
+
+	// 6. Session shutdown cleans up all still-tracked uploaded files via DELETE.
 	events.length = 0;
 	await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 	assert.deepEqual(
 		events.toSorted((a: string, b: string) => a.localeCompare(b)),
-		["delete:files/u2", "delete:files/u3"],
+		["delete:files/u2", "delete:files/u3", "delete:files/u4"],
 	);
 	session.dispose();
 });

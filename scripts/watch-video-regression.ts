@@ -161,15 +161,20 @@ await test("watch_video records completed usage and never retries an abort or jo
 		totalTokens: 120,
 		cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
 	};
-	for (const [scenario, stopReason] of [
-		["success", "stop"],
-		["transient", "error"],
-		["provider abort", "aborted"],
-		["journal", "stop"],
-		["signal", "aborted"],
+	for (const [scenario, stopReason, expectedAttempts, status, detail] of [
+		["success", "stop", 1],
+		["transient", "error", 2],
+		["bad request", "error", 1, undefined, "400 Invalid frame 503"],
+		["transport 400", "error", 1, 400],
+		["transport 504", "error", 2, 504, "Gateway timeout"],
+		["symbolic", "error", 2, undefined, "SERVICE_UNAVAILABLE"],
+		["local", "error", 1],
+		["provider abort", "aborted", 1],
+		["journal", "stop", 1],
+		["signal", "aborted", 1],
 	] as const) {
 		const controller = new AbortController();
-		const reason = new Error("503 Service Unavailable");
+		const reason = new Error(detail ?? "503 Service Unavailable");
 		let attempts = 0;
 		const message = {
 			...fauxAssistantMessage("Video answer", { stopReason }),
@@ -191,10 +196,16 @@ await test("watch_video records completed usage and never retries an abort or jo
 				) => ({
 					result: async () => {
 						attempts += 1;
+						if (scenario === "local") {
+							throw reason;
+						}
 						await options?.onPayload?.(
 							{ messages: [{ role: "user", content: [{ type: "text", text: "question" }] }] },
 							fallbackModel,
 						);
+						if (status !== undefined) {
+							await options?.onResponse?.({ status, headers: {} }, fallbackModel);
+						}
 						if (scenario === "signal") {
 							controller.abort(reason);
 							await rm(path); // The caller releases its temporary clip on cancellation.
@@ -211,16 +222,16 @@ await test("watch_video records completed usage and never retries an abort or jo
 			records.push(record);
 		};
 		const answer = tool.execute("watch", { path }, controller.signal, undefined, ctx);
-		if (scenario === "signal") {
+		if (scenario === "signal" || scenario === "local") {
 			await assert.rejects(answer, (error: unknown) => error === reason);
 		} else if (scenario === "journal") {
-			await assert.rejects(answer, /Could not record video usage: ENOENT/u);
+			await assert.rejects(answer, /ENOENT/u);
 		} else if (scenario === "success") {
 			assert.deepEqual((await answer).content, [{ type: "text", text: "Video answer" }]);
 		} else {
 			await assert.rejects(answer, new RegExp(`\\(${stopReason}\\)`, "u"));
 		}
-		assert.equal(attempts, stopReason === "error" ? 2 : 1, "Only a provider error can retry a 503");
+		assert.equal(attempts, expectedAttempts, scenario);
 	}
 
 	assert.deepEqual(records, [

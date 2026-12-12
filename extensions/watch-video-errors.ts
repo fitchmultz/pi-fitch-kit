@@ -1,16 +1,57 @@
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+
 const maxErrorExcerptChars = 300;
 const minClipPrefixChars = 8;
 const minClipSubstringChars = 12;
+
+export class TransientVideoError extends Error {}
+export class ExpiredFileUriError extends Error {}
+
+export const isTransientStatus = (status: number): boolean =>
+	status === 502 || status === 503 || status === 504;
+
+const providerHttpCode = (raw: string): string | undefined =>
+	/(?:^|\bHTTP(?:\/[\d.]+)?\s+|\bAPI error\s*\(|\b(?:status(?:\s+code)?|code)["':=\s]+)([45]\d{2})\b/iu.exec(
+		raw,
+	)?.[1];
+
+/** Some adapters expose only a normalized provider error, without an HTTP callback. */
+function analysisCode(response: AssistantMessage): string {
+	const raw = response.errorMessage ?? "";
+	const reason = response.rawStopReason ?? "";
+	return (
+		providerHttpCode(reason) ??
+		providerHttpCode(raw) ??
+		/\b(?:service_unavailable|permission_denied|not_found)\b/iu.exec(`${reason} ${raw}`)?.[0] ??
+		""
+	);
+}
+
+export function analysisErrorType(
+	response: AssistantMessage,
+	httpStatus: number | undefined,
+): new (message: string) => Error {
+	if (response.stopReason !== "error") {
+		return Error;
+	}
+	const code = httpStatus === undefined ? analysisCode(response) : String(httpStatus);
+	if (isTransientStatus(Number(code)) || /^service_unavailable$/iu.test(code)) {
+		return TransientVideoError;
+	}
+	if (
+		/^(?:403|404|PERMISSION_DENIED|NOT_FOUND)$/iu.test(code) &&
+		/\b(?:file|uri|not found|permission)\b/iu.test(response.errorMessage ?? "")
+	) {
+		return ExpiredFileUriError;
+	}
+	return Error;
+}
 
 function collectRawErrorTokens(
 	raw: string,
 	pushUnique: (token: string | undefined) => void,
 ): string | undefined {
-	const httpMatch =
-		/(?:^|\bHTTP\/[\d.]+\s+|\bAPI error\s*\(|\b(?:status(?:\s+code)?|code)["':=\s]+)([45]\d{2})\b/iu.exec(
-			raw,
-		);
-	pushUnique(httpMatch?.[1]);
+	pushUnique(providerHttpCode(raw));
 	const stopMatch =
 		/\b(?:Provider (?:stopped with|finish_reason)|prompt blocked):\s*([A-Za-z][A-Za-z0-9_.-]{0,63})\b/iu.exec(
 			raw,

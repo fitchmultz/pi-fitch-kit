@@ -22,12 +22,13 @@ import {
 	resolveExplicitModelCandidates,
 	VideoContextCache,
 } from "./watch-video-context.ts";
-import { formatProviderErrorDetail } from "./watch-video-errors.ts";
 import {
-	isExpiredFileUriError,
-	resolveGoogleFilesAuth,
-	UploadedVideoCache,
-} from "./watch-video-files.ts";
+	analysisErrorType,
+	ExpiredFileUriError,
+	formatProviderErrorDetail,
+	TransientVideoError,
+} from "./watch-video-errors.ts";
+import { resolveGoogleFilesAuth, UploadedVideoCache } from "./watch-video-files.ts";
 import {
 	isVideoFormat,
 	prepareVideoMedia,
@@ -141,29 +142,22 @@ const parameters = Type.Object(
 
 type WatchVideoParams = Static<typeof parameters>;
 
-// Neither an abort nor a local accounting failure can be fixed by resending the clip.
-class TerminalVideoError extends Error {}
-
-function rethrowTerminalError(error: unknown, signal: AbortSignal | undefined): void {
-	signal?.throwIfAborted();
-	if (error instanceof TerminalVideoError) {
-		throw error;
-	}
-}
-
 function videoAnalysisError(
 	model: Model<Api>,
 	source: VideoMediaSource,
 	response: AssistantMessage,
+	httpStatus: number | undefined,
 ): Error {
+	const Failure = analysisErrorType(response, httpStatus);
 	const detail = formatProviderErrorDetail(
 		response.errorMessage,
 		response.stopReason === "error" ? response.rawStopReason : undefined,
 		source.kind === "inline" ? source.video.bytes : undefined,
 	);
 	const suffix = detail === undefined ? "" : ` Provider error: ${detail}`;
-	const message = `Video analysis failed on ${model.provider}/${model.id} (${response.stopReason}). Check this route's access and video limits.${suffix}`;
-	return response.stopReason === "aborted" ? new TerminalVideoError(message) : new Error(message);
+	return new Failure(
+		`Video analysis failed on ${model.provider}/${model.id} (${response.stopReason}). Check this route's access and video limits.${suffix}`,
+	);
 }
 
 type VideoCompletion = {
@@ -190,6 +184,7 @@ async function completeVideo({
 	signal,
 }: VideoCompletion): Promise<string> {
 	const injection: { attached?: true; error?: Error } = {};
+	let httpStatus: number | undefined;
 	const response = await ctx.modelRegistry
 		.streamSimple(
 			model,
@@ -202,6 +197,9 @@ async function completeVideo({
 				cacheRetention: "none",
 				reasoning: thinking,
 				...(signal === undefined ? {} : { signal }),
+				onResponse({ status }) {
+					httpStatus = status >= 400 ? status : undefined;
+				},
 				onPayload(payload) {
 					try {
 						const tiered = applyGoogleTierToPayload(payload, model, ctx) ?? payload;
@@ -218,18 +216,13 @@ async function completeVideo({
 			},
 		)
 		.result();
-	try {
-		recordWatchVideoUsage(pi, response);
-	} catch (cause) {
-		const detail = cause instanceof Error ? `: ${cause.message}` : "";
-		throw new TerminalVideoError(`Could not record video usage${detail}`, { cause });
-	}
+	recordWatchVideoUsage(pi, response);
 	if (injection.error !== undefined) {
 		throw injection.error;
 	}
 	signal?.throwIfAborted();
 	if (response.stopReason !== "stop" || injection.attached !== true) {
-		throw videoAnalysisError(model, source, response);
+		throw videoAnalysisError(model, source, response, httpStatus);
 	}
 	const answer = contentText(response.content).trim();
 	if (answer === "") {
@@ -316,7 +309,7 @@ async function completeOrRecoverMedia(
 	try {
 		return { answer: await runCompletion(), prepared };
 	} catch (error) {
-		rethrowTerminalError(error, request.signal);
+		request.signal?.throwIfAborted();
 		if (
 			prepared.transport === "inline" &&
 			entry.route.supportsFilesApi === true &&
@@ -329,7 +322,7 @@ async function completeOrRecoverMedia(
 		if (
 			prepared.cachedUpload === true &&
 			prepared.source.kind === "file_uri" &&
-			isExpiredFileUriError(error)
+			error instanceof ExpiredFileUriError
 		) {
 			request.uploadedCache.deleteByUri(prepared.source.uri);
 			prepared = await prepareVideoMedia({ ...basePrepare, bypassUploadCache: true });
@@ -381,13 +374,10 @@ const runDelegatedVideo = async (
 		try {
 			return await runDelegatedCandidate(pi, ctx, entry, request);
 		} catch (error) {
-			rethrowTerminalError(error, request.signal);
+			request.signal?.throwIfAborted();
 			if (error instanceof RouteCapabilityError) {
 				lastCapabilityError = error;
-			} else if (
-				error instanceof Error &&
-				/\b(?:502|503|504|service_unavailable)\b/iu.test(error.message)
-			) {
+			} else if (error instanceof TransientVideoError) {
 				lastRuntimeError = error;
 			} else {
 				throw error;

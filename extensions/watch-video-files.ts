@@ -5,7 +5,7 @@ import { basename } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { sanitizeErrorText } from "./watch-video-errors.ts";
+import { isTransientStatus, sanitizeErrorText, TransientVideoError } from "./watch-video-errors.ts";
 import { parseGeminiDurationSeconds, RouteCapabilityError } from "./watch-video-options.ts";
 import type { VideoFormat } from "./watch-video-routes.ts";
 
@@ -304,15 +304,18 @@ async function deleteAndUntrack(
 	}
 }
 
-async function readSanitizedErrorExcerpt(
+async function checkFilesResponse(
 	response: Response,
+	operation: string,
 	extraSecrets: readonly string[],
-): Promise<string> {
-	try {
-		const raw = await response.text();
-		return sanitizeErrorText(raw, extraSecrets) ?? "";
-	} catch {
-		return "";
+): Promise<void> {
+	if (!response.ok) {
+		const Failure = isTransientStatus(response.status) ? TransientVideoError : Error;
+		const raw = await response.text().catch(() => "");
+		const excerpt = sanitizeErrorText(raw, extraSecrets);
+		throw new Failure(
+			`Gemini Files API ${operation} failed (HTTP ${String(response.status)})${excerpt === undefined ? "." : `: ${excerpt}`}`,
+		);
 	}
 }
 
@@ -354,12 +357,7 @@ async function startResumableUpload(
 		body: JSON.stringify({ file: { display_name: basename(meta.path) } }),
 		signal,
 	});
-	if (!response.ok) {
-		const excerpt = await readSanitizedErrorExcerpt(response, authSecretValues(auth));
-		throw new Error(
-			`Gemini Files API upload start failed (HTTP ${String(response.status)})${excerpt.length > 0 ? `: ${excerpt}` : "."}`,
-		);
-	}
+	await checkFilesResponse(response, "upload start", authSecretValues(auth));
 	return validateUploadUrl(response.headers.get("x-goog-upload-url"));
 }
 
@@ -392,12 +390,7 @@ async function uploadResumableBody(
 			signal,
 		};
 		const response = await fetch(uploadUrl, init);
-		if (!response.ok) {
-			const excerpt = await readSanitizedErrorExcerpt(response, authSecretValues(auth, uploadUrl));
-			throw new Error(
-				`Gemini Files API upload failed (HTTP ${String(response.status)})${excerpt.length > 0 ? `: ${excerpt}` : "."}`,
-			);
-		}
+		await checkFilesResponse(response, "upload", authSecretValues(auth, uploadUrl));
 		return parseFileResource(await response.json());
 	} finally {
 		await fileHandle.close();
@@ -416,12 +409,7 @@ async function pollFileStatusOnce(
 		headers: auth.headers,
 		signal,
 	});
-	if (!response.ok) {
-		const excerpt = await readSanitizedErrorExcerpt(response, secrets);
-		throw new Error(
-			`Gemini Files API status poll failed (HTTP ${String(response.status)})${excerpt.length > 0 ? `: ${excerpt}` : "."}`,
-		);
-	}
+	await checkFilesResponse(response, "status poll", secrets);
 	return parseFileResource(await response.json());
 }
 
@@ -591,8 +579,3 @@ export async function uploadVideoToFilesApi(
 	const entry = await awaitSharedUpload(shared, request.signal);
 	return { entry, cached: false };
 }
-
-export const isExpiredFileUriError = (error: unknown): boolean =>
-	error instanceof Error &&
-	/\b(?:403|404|PERMISSION_DENIED|NOT_FOUND)\b/iu.test(error.message) &&
-	/\b(?:file|uri|not found|permission)\b/iu.test(error.message);
