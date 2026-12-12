@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `/skill:xqc <text>` to rewrite a request in chat as a profane, improvised voice prompt without doing the work.
+
 - Keep Anthropic Fast on cache-sharing forks of unsaved sessions, but skip it after a model fallback and on provider summary requests. (PSA-246)
 
 - Limit `watch_video` to supported native video routes and reject unknown arguments. Question dialogs show `option` instead of `alt` on macOS.

@@ -43,7 +43,7 @@ The session tools need no setup and work with any model. Step 3 is enough if you
 
 ## Commands
 
-The package loads sixteen extensions, six prompts, and the `calm` theme.
+The package loads sixteen extensions, six prompts, one manual skill, and the `calm` theme.
 
 | Command                                                            | Use                                                                                                                                                                                                                                      |
 | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -51,6 +51,7 @@ The package loads sixteen extensions, six prompts, and the `calm` theme.
 | `/ambitious <text>`                                                | Rewrite a request to aim higher: the outcome, expert methods, justified targets, and runnable verification.                                                                                                                              |
 | `/unreasonable <text>`                                             | Rewrite a tentative request as a forceful mandate with stronger methods and proof. It adds no scope or permissions.                                                                                                                      |
 | `/ste <text>`                                                      | Rewrite a request into ASD-STE100 Issue 9 Simplified Technical English. Keeps code, paths, flags, and constraints intact.                                                                                                                |
+| `/skill:xqc <text>`                                                | Get a profane xQc-style voice prompt back in chat. It rewrites your request without carrying it out.                                                                                                                                     |
 | `/side-question <text>`                                            | Ask a question with session context. The answer stays outside the main conversation.                                                                                                                                                     |
 | `/stash [text]`, `/stash-list`                                     | Stash and restore editor drafts per working directory (`Ctrl+Shift+S` to stash, `Ctrl+Shift+R` to restore or pick).                                                                                                                      |
 | `/copy-message [latest\|N] [--with-meta]`, `/copy-user`            | Search, preview, and copy session messages or the most recent user message to the clipboard.                                                                                                                                             |

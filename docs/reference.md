@@ -284,6 +284,10 @@ The guard checks the effective socket: the last `-S` takes precedence over any `
 
 To turn the guard off, run `pi config`, or add `-extensions/tmux-guard.ts` to the `extensions` list of the kit's package entry in your settings.
 
+### Voice prompt skill
+
+`/skill:xqc <text>` returns a single xQc-style rewrite in chat, with profanity, false starts and bursts of yelling. It leaves open decisions to the agent while keeping your constraints. For example, try `/skill:xqc Make checkout feel expensive. Keep the colors.` The [skill](../skills/xqc/SKILL.md) is manual only. It doesn't execute the request or open a draft dialog.
+
 ### Prompt-writing commands
 
 [`write-prompt`](../extensions/write-prompt.ts) adds `/draft <text>`, `/ambitious <text>`, `/unreasonable <text>`, `/ste <text>`, and `/side-question <text>`. All five use the current session system prompt once and conversation off-transcript, flattening past tool-call semantics while retaining tool-result images, without replaying historical system messages or exposing tools. `/draft` rewrites the source into an agent request, then offers Accept, Copy prompt, Tweak, Restore original, or Deny. Accept sends normally when idle and steers the active agent when busy. Before sending, it saves the draft and original input in native session metadata outside model context. `/draft` without text reopens the last accepted draft on the current branch without another rewrite, including after a failed send. Restore original puts the original command back in the editor; synchronous send errors keep the dialog open for retry.
@@ -346,7 +350,7 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `runtime`                                          | Supported Pi and Node.js semver ranges for the kit itself                                                                                                                                                      |
 | `kit`                                              | The kit's package name and install source                                                                                                                                                                      |
-| `kitResources`                                     | The extensions, prompts, and theme the package loads, plus the working-agreement template and settings example                                                                                                 |
+| `kitResources`                                     | The extensions, prompts, skills, and theme the package loads, plus the working-agreement template and settings example                                                                                         |
 | `corePackages`                                     | The packages in complete core. Each entry has an `id`, an unpinned `source`, and what it `provides`. `externalPrerequisite` names a command-line tool the package needs and links to its install instructions. |
 | `optionalPackages`                                 | Packages outside complete core. `platform` limits an entry to one operating system.                                                                                                                            |
 | `retiredPackageSources`                            | Standalone packages that setup no longer installs                                                                                                                                                              |

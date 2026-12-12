@@ -14,6 +14,7 @@
   "files": [
     "extensions/",
     "prompts/",
+    "skills/",
     "templates/",
     "themes/",
     "examples/settings.json",
@@ -113,6 +114,9 @@
     "prompts": [
       "./prompts/*.md",
       "./prompts/audit/*.md"
+    ],
+    "skills": [
+      "./skills/xqc/SKILL.md"
     ],
     "themes": [
       "./themes/calm.json"

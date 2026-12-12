@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Loads this repo as a real Pi package in a throwaway agent dir and asserts
-// its active prompts, themes and bundled extensions load cleanly. Catches resource
+// its prompts, skills, themes and bundled extensions load cleanly. Catches resource
 // breakage that static validation cannot see. Requires `npm install` first.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -80,7 +80,6 @@ try {
 		cwd,
 		agentDir,
 		settingsManager,
-		noSkills: true,
 		noContextFiles: true,
 	});
 	await loader.reload();
@@ -206,6 +205,11 @@ try {
 		);
 	}
 	assert.ok(promptNames.includes("fitch-setup"), "Expected Pi to register /fitch-setup");
+	assert.equal(
+		loader.getSkills().skills.find(({ name }) => name === "xqc")?.disableModelInvocation,
+		true,
+		"Expected Pi to register /skill:xqc for manual use only",
+	);
 	const errors = prompts.diagnostics.filter(({ type }) => type === "error");
 	if (errors.length > 0) {
 		throw new Error(`Prompt load errors: ${JSON.stringify(errors)}`);
