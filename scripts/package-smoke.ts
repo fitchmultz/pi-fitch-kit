@@ -527,6 +527,17 @@ try {
 	if (wideFooter.length !== 2) {
 		throw new Error(`Expected two wide footer lines, got ${JSON.stringify(wideFooter)}`);
 	}
+	if (
+		wideFooter[0]?.includes("footer-smoke") !== true ||
+		!wideFooter[0].includes("(openai-codex)")
+	) {
+		throw new Error(`Wide footer lost session or provider: ${JSON.stringify(wideFooter)}`);
+	}
+	for (const width of [46, 47]) {
+		if (footer.render(width).length !== 3) {
+			throw new Error(`Expected three rows at ${width} columns`);
+		}
+	}
 	const narrowFooter = footer.render(45);
 	const narrowText = narrowFooter.join("\n");
 	const normalizedNarrowText = narrowText.replace(/\s+/g, " ");
@@ -539,9 +550,9 @@ try {
 		}
 	}
 	for (const expected of [
-		"footer-smoke",
-		"(openai-codex) gpt-6-astra • high",
-		"74.0%/272k • CH0.0%",
+		"gpt-6-astra • high",
+		"74.0%/272k",
+		"CH0.0%",
 		"MCP: 13 servers enabled (2 connected)",
 		"todo 0 active · 1 pending",
 	]) {

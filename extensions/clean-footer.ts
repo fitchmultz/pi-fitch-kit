@@ -1,6 +1,3 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
 import type {
 	ContextUsage,
 	ExtensionAPI,
@@ -8,14 +5,7 @@ import type {
 	ReadonlyFooterDataProvider,
 	Theme,
 } from "@earendil-works/pi-coding-agent";
-import {
-	indexedColor,
-	replaceControlCharacters,
-	styleText,
-	visibleWidth,
-	wrapTextWithAnsi,
-} from "@earendil-works/pi-tui";
-import { resolveExecutionCwd } from "./execution-cwd.ts";
+import { replaceControlCharacters, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { getDeferredEntries } from "./session-entries.ts";
 
 type SessionManager = ExtensionContext["sessionManager"];
@@ -43,54 +33,6 @@ function formatCount(count: number): string {
 		return `${Math.round(count / 1_000)}k`;
 	}
 	return `${(count / 1_000_000).toFixed(1)}M`;
-}
-
-function formatCwd(cwd: string): string {
-	const resolved = resolve(cwd);
-	if (resolved === homedir()) {
-		return "~";
-	}
-	// ponytail: last two segments are the disambiguator (repo, or repo/slug for worktrees); full path if ever needed
-	return resolved.split(sep).filter(Boolean).slice(-2).join(sep);
-}
-
-// Low-chroma xterm-256 tones: identity without neon; stays quiet next to a single-hue theme.
-const REPO_COLORS = [66, 72, 96, 102, 108, 132, 138, 144, 151, 174, 180, 187];
-
-function repoColor(key: string): number {
-	let hash = 5381;
-	for (const char of key) {
-		hash = ((hash << 5) + hash + char.charCodeAt(0)) >>> 0;
-	}
-	// The hash is unsigned and the palette is non-empty, so the index always lands in range;
-	// 66 is the fallback tone if that ever changes.
-	return REPO_COLORS[hash % REPO_COLORS.length] ?? 66;
-}
-
-function findRepoRoot(cwd: string): string | undefined {
-	const home = homedir();
-	let dir = resolve(cwd);
-	while (true) {
-		// A home-dir dotfiles repo is not a project; show the path instead.
-		if (existsSync(join(dir, ".git"))) {
-			return dir === home ? undefined : dir;
-		}
-		if (dir === home) {
-			return undefined;
-		}
-		const parent = dirname(dir);
-		if (parent === dir) {
-			return undefined;
-		}
-		dir = parent;
-	}
-}
-
-// worktrees/<repo>/<slug>: color keys on the repo, slug stays for disambiguation.
-function repoName(root: string): { text: string; key: string } {
-	return basename(dirname(dirname(root))) === "worktrees"
-		? { text: `${basename(dirname(root))}/${basename(root)}`, key: dirname(root) }
-		: { text: basename(root), key: root };
 }
 
 function sanitize(text: string): string {
@@ -236,102 +178,6 @@ class FooterSnapshot {
 	}
 }
 
-function resolveGitHeadPath(root: string): string | undefined {
-	const gitEntry = join(root, ".git");
-	const stat = statSync(gitEntry, { throwIfNoEntry: false });
-	if (stat?.isDirectory() === true) {
-		return join(gitEntry, "HEAD");
-	}
-	if (stat?.isFile() !== true) {
-		return undefined;
-	}
-	try {
-		const raw = readFileSync(gitEntry, "utf8").trim();
-		if (!raw.startsWith("gitdir:")) {
-			return undefined;
-		}
-		return join(resolve(root, raw.slice("gitdir:".length).trim()), "HEAD");
-	} catch {
-		return undefined;
-	}
-}
-
-function parseGitHead(content: string): string | null {
-	const trimmed = content.trim();
-	if (trimmed === "") {
-		return null;
-	}
-	if (trimmed.startsWith("ref: refs/heads/")) {
-		const branch = trimmed.slice("ref: refs/heads/".length);
-		return branch === "" ? null : branch;
-	}
-	if (trimmed.startsWith("ref:")) {
-		const target = trimmed.slice("ref:".length).trim();
-		return target === "" ? null : target;
-	}
-	return "detached";
-}
-
-type RepoEntry = {
-	cwd: string;
-	root: string | undefined;
-	name: { text: string; key: string } | undefined;
-	headPath: string | undefined;
-	headMtimeMs: number | undefined;
-	branch: string | null;
-};
-
-/** Cached repo label and virtual-cwd git branch so redraws avoid repeated disk work. */
-class RepoLabelCache {
-	private entry: RepoEntry | undefined;
-
-	private inspect(cwd: string): RepoEntry {
-		if (this.entry?.cwd !== cwd) {
-			const root = findRepoRoot(cwd);
-			this.entry = {
-				cwd,
-				root,
-				name: root === undefined ? undefined : repoName(root),
-				headPath: root === undefined ? undefined : resolveGitHeadPath(root),
-				headMtimeMs: undefined,
-				branch: null,
-			};
-		}
-		return this.entry;
-	}
-
-	label(cwd: string): { text: string; key: string } | undefined {
-		return this.inspect(cwd).name;
-	}
-
-	branchFor(cwd: string, sessionCwd: string, nativeBranch: () => string | null): string | null {
-		const repo = this.inspect(cwd);
-		if (repo.name === undefined) {
-			return null;
-		}
-		if (resolve(cwd) === resolve(sessionCwd)) {
-			return nativeBranch();
-		}
-		if (repo.headPath === undefined) {
-			return null;
-		}
-		const mtimeMs = statSync(repo.headPath, { throwIfNoEntry: false })?.mtimeMs;
-		if (mtimeMs === undefined) {
-			return null;
-		}
-		if (mtimeMs === repo.headMtimeMs) {
-			return repo.branch;
-		}
-		try {
-			repo.branch = parseGitHead(readFileSync(repo.headPath, "utf8"));
-			repo.headMtimeMs = mtimeMs;
-			return repo.branch;
-		} catch {
-			return null;
-		}
-	}
-}
-
 /** Inputs shared by the footer render helpers. */
 type FooterFrame = {
 	ctx: ExtensionContext;
@@ -339,40 +185,6 @@ type FooterFrame = {
 	footerData: ReadonlyFooterDataProvider;
 	snapshot: FooterSnapshot;
 };
-
-/** Location segment: colored repo name or plain path, plus branch and session name. */
-function inspectLocation(pi: ExtensionAPI, frame: FooterFrame, repoLabels: RepoLabelCache): string {
-	const sessionCwd = frame.ctx.sessionManager.getCwd();
-	const active = resolveExecutionCwd(pi, frame.ctx, sessionCwd);
-	if (!active.ok) {
-		const label = active.cwd === undefined ? "Working directory" : formatCwd(active.cwd);
-		return frame.theme.fg("warning", `${replaceControlCharacters(label)} (unavailable)`);
-	}
-	const { cwd } = active;
-	const name = repoLabels.label(cwd);
-	let location =
-		name !== undefined
-			? styleText(
-					replaceControlCharacters(name.text),
-					{ fg: indexedColor(repoColor(name.key)) },
-					"256color",
-				)
-			: frame.theme.fg("dim", replaceControlCharacters(formatCwd(cwd)));
-	// getGitBranch crawls into the home dotfiles repo; only show a branch for a real project repo.
-	const branch = repoLabels.branchFor(cwd, sessionCwd, () => frame.footerData.getGitBranch());
-	if (branch !== null && branch !== "" && name !== undefined) {
-		location += frame.theme.fg("dim", ` (${replaceControlCharacters(branch)})`);
-	}
-	return location;
-}
-
-function renderLocation(location: string, frame: FooterFrame): string {
-	const { sessionName } = frame.snapshot;
-	if (sessionName !== undefined) {
-		return `${location}${frame.theme.fg("dim", ` • ${replaceControlCharacters(sessionName)}`)}`;
-	}
-	return location;
-}
 
 /** Context window from usage or the active model, or 0 when neither is known. */
 const contextWindowOf = (frame: FooterFrame, usage: ContextUsage | undefined): number =>
@@ -395,114 +207,79 @@ const contextSegment = (frame: FooterFrame, usage: ContextUsage | undefined): st
 	return frame.theme.fg("dim", text);
 };
 
-/** Right-aligned segment: model, thinking level, and provider. */
-const renderRightSegment = (frame: FooterFrame): string => {
-	const model = replaceControlCharacters(frame.ctx.model?.id.split("/").pop() ?? "no-model");
-	const thinking =
-		frame.ctx.model?.reasoning === true
-			? ` • ${replaceControlCharacters(frame.ctx.thinkingLevel ?? "off")}`
-			: "";
-	const provider =
-		frame.footerData.getAvailableProviderCount() > 1 && frame.ctx.model !== undefined
-			? `(${replaceControlCharacters(frame.ctx.model.provider)}) `
-			: "";
-	return `${provider}${model}${thinking}`;
-};
+function statusItems(footerData: ReadonlyFooterDataProvider): string[] {
+	return [...footerData.getExtensionStatuses()]
+		.filter(([key]) => key !== "cwd")
+		.sort(([a], [b]) => a.localeCompare(b))
+		.map(([, text]) => sanitize(text));
+}
 
-/** Top line(s): location and right segment on one line, or wrapped separately. */
-const renderTopLines = (
-	theme: Theme,
-	width: number,
-	location: string,
-	rightText: string,
-): string[] => {
-	const locationWidth = visibleWidth(location);
-	const rightWidth = visibleWidth(rightText);
-	if (locationWidth + rightWidth + 2 <= width) {
-		return [location + " ".repeat(width - locationWidth - rightWidth) + theme.fg("dim", rightText)];
-	}
-	const wrapped = wrapTextWithAnsi(theme.fg("dim", rightText), Math.max(1, width));
-	return [
-		...wrapTextWithAnsi(location, Math.max(1, width)),
-		...wrapped.map((line) => " ".repeat(Math.max(0, width - visibleWidth(line))) + line),
-	];
-};
-
-/** Context with the cache-hit suffix, when any cache activity was observed. */
-const withCacheSuffix = (snapshot: FooterSnapshot, theme: Theme, context: string): string =>
-	snapshot.hasCacheActivity && snapshot.latestCacheHitRate !== undefined
-		? `${context} ${theme.fg("dim", `• CH${snapshot.latestCacheHitRate.toFixed(1)}%`)}`
-		: context;
-
-/** Remaining lines: statuses joined with separators and wrapped to width. */
-const renderStatusLines = (
-	theme: Theme,
-	width: number,
-	context: string,
-	statuses: string[],
-): string[] => {
+// Keep items intact unless a single item is wider than the entire pane.
+function packItems(items: string[], width: number, theme: Theme): string[] {
 	const lines: string[] = [];
-	let current = context;
-	for (const [index, status] of statuses.entries()) {
-		const candidate = `${current}${index === 0 ? ` ${theme.fg("dim", "•")}` : ""} ${status}`;
-		if (visibleWidth(candidate) <= width) {
-			current = candidate;
+	const separator = theme.fg("dim", " • ");
+	let current = "";
+	for (const item of items) {
+		const candidate = current === "" ? item : current + separator + item;
+		if (current !== "" && visibleWidth(candidate) > width) {
+			lines.push(...wrapTextWithAnsi(current, width));
+			current = item;
 		} else {
-			lines.push(...wrapTextWithAnsi(current, Math.max(1, width)));
-			current = status;
+			current = candidate;
 		}
 	}
-	lines.push(...wrapTextWithAnsi(current, Math.max(1, width)));
+	if (current !== "") {
+		lines.push(...wrapTextWithAnsi(current, width));
+	}
 	return lines;
-};
+}
 
-function installFooter(pi: ExtensionAPI, ctx: ExtensionContext, snapshot: FooterSnapshot): void {
-	ctx.ui.setFooter((tui, theme, footerData) => {
-		const frame: FooterFrame = { ctx, theme, footerData, snapshot };
-		const repoLabels = new RepoLabelCache();
-		let location = inspectLocation(pi, frame, repoLabels);
-		const refresh = () => {
-			const next = inspectLocation(pi, frame, repoLabels);
-			if (next !== location) {
-				location = next;
-				tui.requestRender();
-			}
-		};
-		const unsubscribe = footerData.onBranchChange(refresh);
-		// The cwd owner does not broadcast changes, and native branch notifications
-		// refer to the launch directory. Poll both outside the render path.
-		const timer = setInterval(refresh, 1_000).unref();
+function modelLabels({ ctx, footerData }: FooterFrame): { short: string; full: string } {
+	const model = replaceControlCharacters(ctx.model?.id.split("/").pop() ?? "no-model");
+	const thinking =
+		ctx.model?.reasoning === true
+			? ` • ${replaceControlCharacters(ctx.thinkingLevel ?? "off")}`
+			: "";
+	const provider =
+		footerData.getAvailableProviderCount() > 1 && ctx.model !== undefined
+			? `(${replaceControlCharacters(ctx.model.provider)}) `
+			: "";
+	return { short: model + thinking, full: provider + model + thinking };
+}
 
-		return {
-			dispose() {
-				clearInterval(timer);
-				unsubscribe();
-			},
-			invalidate() {
-				// The branch listener and timer refresh the location.
-			},
-			render(width: number): string[] {
-				const usage = snapshot.read(ctx);
-				const statuses = [...footerData.getExtensionStatuses().entries()]
-					.sort(([a], [b]) => a.localeCompare(b))
-					.map(([, text]) => sanitize(text));
-				return [
-					...renderTopLines(
-						theme,
-						width,
-						renderLocation(location, frame),
-						renderRightSegment(frame),
-					),
-					...renderStatusLines(
-						theme,
-						width,
-						withCacheSuffix(snapshot, theme, contextSegment(frame, usage)),
-						statuses,
-					),
-				];
-			},
-		};
-	});
+function renderFooter(frame: FooterFrame, width: number): string[] {
+	const { ctx, theme, footerData, snapshot } = frame;
+	const context = contextSegment(frame, snapshot.read(ctx));
+	const { short, full } = modelLabels(frame);
+	const name = snapshot.sessionName ?? "";
+	const items = statusItems(footerData);
+	if (snapshot.hasCacheActivity && snapshot.latestCacheHitRate !== undefined) {
+		items.unshift(theme.fg("dim", `CH${snapshot.latestCacheHitRate.toFixed(1)}%`));
+	}
+
+	// Reserve context space first so optional labels never displace a status.
+	const available = width - visibleWidth(context);
+	if (visibleWidth(short) + 2 > available) {
+		return packItems([theme.fg("dim", short), context, ...items], width, theme);
+	}
+	const label = visibleWidth(full) + 2 <= available ? full : short;
+	const left =
+		name !== "" && visibleWidth(name) + 4 + visibleWidth(label) <= available
+			? `${name}  ${label}`
+			: label;
+	const header = theme.fg("dim", left) + " ".repeat(available - visibleWidth(left)) + context;
+	return [header, ...packItems(items, width, theme)];
+}
+
+function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
+	ctx.ui.setFooter((_tui, theme, footerData) => ({
+		invalidate() {
+			// Each render reads live theme and extension state.
+		},
+		render(width: number): string[] {
+			return renderFooter({ ctx, theme, footerData, snapshot }, Math.max(1, width));
+		},
+	}));
 }
 
 function legacyFooterEnabled(manager: SessionManager): boolean | undefined {
@@ -552,7 +329,7 @@ export default function cleanFooter(pi: ExtensionAPI): void {
 			enabled = legacyFooterEnabled(ctx.sessionManager) ?? true;
 		}
 		if (enabled && ctx.mode === "tui") {
-			installFooter(pi, ctx, snapshot);
+			installFooter(ctx, snapshot);
 		}
 	});
 
@@ -564,7 +341,7 @@ export default function cleanFooter(pi: ExtensionAPI): void {
 			}
 			enabled = !enabled;
 			if (enabled) {
-				installFooter(pi, ctx, snapshot);
+				installFooter(ctx, snapshot);
 			} else {
 				ctx.ui.setFooter(undefined);
 			}
