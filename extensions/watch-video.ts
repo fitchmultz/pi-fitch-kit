@@ -54,6 +54,7 @@ import {
 	type VideoFormat,
 	type VideoRoute,
 } from "./watch-video-routes.ts";
+import { isRecord } from "./watch-video-wire-apply.ts";
 import {
 	injectToolResultVideos,
 	nativeVideoTurnEnvelopeBytes,
@@ -199,6 +200,16 @@ async function completeVideo({
 				...(signal === undefined ? {} : { signal }),
 				onResponse({ status }) {
 					httpStatus = status >= 400 ? status : undefined;
+				},
+				onProviderStreamEvent(event) {
+					// Converse can report an upstream failure after opening the stream with HTTP 200.
+					if (route.wire !== "converse" || !isRecord(event)) {
+						return;
+					}
+					const failure = event.modelStreamErrorException;
+					if (isRecord(failure) && typeof failure.originalStatusCode === "number") {
+						httpStatus = failure.originalStatusCode;
+					}
 				},
 				onPayload(payload) {
 					try {

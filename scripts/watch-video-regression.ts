@@ -161,12 +161,23 @@ await test("watch_video records completed usage and never retries an abort or jo
 		totalTokens: 120,
 		cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
 	};
-	for (const [scenario, stopReason, expectedAttempts, status, detail] of [
+	const nova = {
+		...fallbackModel,
+		api: "bedrock-converse-stream",
+		provider: "amazon-bedrock",
+		id: "amazon.nova-lite-v1:0",
+		baseUrl: bedrock,
+	} satisfies Model<"bedrock-converse-stream">;
+	const streamError = "Model stream error: upstream returned 503";
+	for (const [scenario, stopReason, expectedAttempts, status, detail, originalStatusCode] of [
 		["success", "stop", 1],
 		["transient", "error", 2],
 		["bad request", "error", 1, undefined, "400 Invalid frame 503"],
 		["transport 400", "error", 1, 400],
 		["transport 504", "error", 2, 504, "Gateway timeout"],
+		["Bedrock upstream 503", "error", 2, 200, streamError, 503],
+		["Bedrock upstream 400", "error", 1, 200, streamError, 400],
+		["Bedrock unstructured 503", "error", 1, 200, streamError, null],
 		["symbolic", "error", 2, undefined, "SERVICE_UNAVAILABLE"],
 		["local", "error", 1],
 		["provider abort", "aborted", 1],
@@ -188,9 +199,12 @@ await test("watch_video records completed usage and never retries an abort or jo
 			cwd,
 			model: activeNonVideoModel,
 			modelRegistry: {
-				getAvailable: () => [fallbackModel, { ...fallbackModel, provider: "backup" }],
+				getAvailable: () => [
+					originalStatusCode === undefined ? fallbackModel : nova,
+					{ ...fallbackModel, provider: "backup" },
+				],
 				streamSimple: (
-					_model: unknown,
+					model: typeof nova | typeof fallbackModel,
 					_context: unknown,
 					options: Parameters<ModelRegistry["streamSimple"]>[2],
 				) => ({
@@ -201,10 +215,17 @@ await test("watch_video records completed usage and never retries an abort or jo
 						}
 						await options?.onPayload?.(
 							{ messages: [{ role: "user", content: [{ type: "text", text: "question" }] }] },
-							fallbackModel,
+							model,
 						);
 						if (status !== undefined) {
-							await options?.onResponse?.({ status, headers: {} }, fallbackModel);
+							await options?.onResponse?.({ status, headers: {} }, model);
+						}
+						if (model.id === nova.id && typeof originalStatusCode === "number") {
+							const modelStreamErrorException = {
+								originalStatusCode,
+								message: "upstream returned 503",
+							};
+							await options?.onProviderStreamEvent?.({ modelStreamErrorException }, model);
 						}
 						if (scenario === "signal") {
 							controller.abort(reason);
