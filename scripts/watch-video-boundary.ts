@@ -21,7 +21,8 @@ import {
 	SettingsManager,
 	type AgentSession,
 } from "@earendil-works/pi-coding-agent";
-import { injectVideo, resolveVideoRoute } from "../extensions/watch-video.ts";
+import { EventStreamCodec } from "@smithy/core/event-streams";
+import { fromUtf8, toUtf8 } from "@smithy/core/serde";
 import { clientVideoCompanionNames } from "../extensions/watch-video-context.ts";
 import { jsonList, requireRecord } from "./test-harness.ts";
 
@@ -1008,21 +1009,19 @@ await test(
 	},
 );
 
-await test("Bedrock Converse SDK serializes original bytes using its native video block", async (t) => {
+await test("Bedrock Converse sends native video and retries only a reported upstream 503", async (t) => {
 	const model = registry.find("amazon-bedrock", "amazon.nova-lite-v1:0");
 	assert.ok(model);
-	const route = resolveVideoRoute(model);
-	assert.ok(route);
+	const codec = new EventStreamCodec(toUtf8, fromUtf8);
+	const message = "upstream returned 503";
+	let frame: Uint8Array;
 	const requests: unknown[] = [];
 	const server = createServer((request, response) => {
 		buffer(request)
 			.then((bytes) => {
 				requests.push(JSON.parse(bytes.toString()));
-				response.writeHead(400, {
-					"content-type": "application/json",
-					"x-amzn-errortype": "ValidationException",
-				});
-				response.end('{"message":"end of wire test"}');
+				response.writeHead(200, { "content-type": "application/vnd.amazon.eventstream" });
+				response.end(frame);
 			})
 			.catch((error: unknown) => {
 				response.destroy(
@@ -1041,21 +1040,75 @@ await test("Bedrock Converse SDK serializes original bytes using its native vide
 		provider: "video-bedrock-test",
 		baseUrl: `http://127.0.0.1:${address.port}`,
 	});
-	const result = await registry
-		.streamSimple(
-			local,
-			{
-				messages: [{ role: "user", content: "What color is it?", timestamp: Date.now() }],
-			},
-			{
+	const { session } = await createSession(stillImage);
+	t.after(() => session.dispose());
+	const ctx = session.extensionRunner.createToolContext("bedrock", AbortSignal.timeout(10_000));
+	t.mock.method(ctx.modelRegistry, "getAvailable", () => [model, completions]);
+	const backup = t.mock.method(
+		globalThis,
+		"fetch",
+		captureFetch(() => completion({ content: answer })),
+	);
+	// Keep routing on the catalog model; redirect only the real SDK's transport to loopback.
+	const send = ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry);
+	const calls = t.mock.method(
+		ctx.modelRegistry,
+		"streamSimple",
+		(...args: Parameters<ModelRegistry["streamSimple"]>) => {
+			const [chosen, context, options] = args;
+			if (chosen === completions) {
+				return send(...args);
+			}
+			assert.equal(chosen, model);
+			return send(local, context, {
+				...options,
 				env: { AWS_BEDROCK_FORCE_HTTP1: "1", AWS_BEDROCK_SKIP_AUTH: "1" },
-				cacheRetention: "none",
-				onPayload: (payload) =>
-					injectVideo(payload, route, { bytes: clip, format: "mp4", mimeType: "video/mp4" }),
+			});
+		},
+	);
+	for (const [type, originalStatusCode] of [
+		["exception", 400],
+		["exception", 503],
+		["event", 503],
+	] as const) {
+		frame = codec.encode({
+			headers: {
+				":message-type": { type: "string", value: type },
+				[`:${type}-type`]: { type: "string", value: "modelStreamErrorException" },
+				":content-type": { type: "string", value: "application/json" },
 			},
-		)
-		.result();
-	assert.equal(requests.length, 1, result.errorMessage);
+			body: fromUtf8(JSON.stringify({ originalStatusCode, message })),
+		});
+		calls.mock.resetCalls();
+		backup.mock.resetCalls();
+		const outcome = await executeVideo(session, filename, "What color is it?").then(
+			(result) => result.content,
+			(error: unknown) => error,
+		);
+		const result = await calls.mock.calls[0]?.result?.result();
+		assert.equal(result?.stopReason, "error");
+		assert.equal(result.errorMessage, `Model stream error: ${message}`);
+		const details = result.diagnostics?.find((d) => d.type === "bedrock_response_failure")?.details;
+		assert.equal(details?.errorCode, "ModelStreamErrorException");
+		const reported = details.originalStatusCode;
+		if (reported !== undefined) {
+			assert.equal(reported, originalStatusCode);
+		}
+		// Smithy throws exception frames before the stream hook. Official Pi 1.10.0
+		// omits the original status, so both exceptions have the same observable error.
+		const retry = type === "event" || reported === 503;
+		assert.equal(backup.mock.callCount(), retry ? 1 : 0);
+		t.diagnostic(
+			`${type} ${originalStatusCode}: diagnostic status ${String(reported ?? "absent")}, ${retry ? "retried" : "stopped"}`,
+		);
+		if (retry) {
+			assert.deepEqual(outcome, [{ type: "text", text: answer }]);
+		} else {
+			assert.ok(outcome instanceof Error);
+			assert.ok(outcome.message.includes(result.errorMessage));
+		}
+	}
+	assert.equal(requests.length, 3);
 	const body = requireRecord(requests[0], "Converse request");
 	assert.deepEqual(userParts(body, "messages", "content"), [
 		{ text: "What color is it?" },
