@@ -465,12 +465,12 @@ try {
 	const phone = render(36).split("\n");
 	assert.equal(phone.length, 2);
 	assert.match(phone[0] ?? "", /^claude-fable-5-2 • max +[\d.]+%\/200k$/);
-	assert.equal(phone[1], "CH80.0% • 2 jobs • MCP 0/15");
+	assert.equal(phone[1], "CH80.0% • BG: 2 • MCP 0/15");
 	assert.match(render(), /long-session-already-in-the-tab/);
 	assert.doesNotMatch(render(), /cwd:|worktrees|project/);
 	assert.equal(render(36), phone.join("\n"), "Resizing restores the compact layout");
 	statuses.set("background-command", "background: 1 running");
-	assert.match(render(36), /1 job • MCP/);
+	assert.match(render(36), /BG: 1 • MCP/);
 	statuses.set("background-command", "job failed");
 	assert.match(render(36), /job failed/);
 	statuses.clear();

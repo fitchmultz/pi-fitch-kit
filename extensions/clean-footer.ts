@@ -216,7 +216,7 @@ function statusItems(footerData: ReadonlyFooterDataProvider): string[] {
 			if (key === "background-command") {
 				const count = /^background: (\d+) running$/.exec(status)?.[1];
 				if (count !== undefined) {
-					return count === "1" ? "1 job" : `${count} jobs`;
+					return `BG: ${count}`;
 				}
 			}
 			return status;
