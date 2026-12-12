@@ -1,4 +1,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { VideoRoute } from "./watch-video-routes.ts";
+import { isRecord, isUnknownArray } from "./watch-video-wire-apply.ts";
 
 const maxErrorExcerptChars = 300;
 const minClipPrefixChars = 8;
@@ -7,13 +9,76 @@ const minClipSubstringChars = 12;
 export class TransientVideoError extends Error {}
 export class ExpiredFileUriError extends Error {}
 
-export const isTransientStatus = (status: number): boolean =>
-	status === 502 || status === 503 || status === 504;
+// Interactions uses snake_case HTTP names and deadline_exceeded for a 504.
+// https://aistudio.google.com/docs/api-errors
+const transientCodes = new Set([
+	"502",
+	"503",
+	"504",
+	"bad_gateway",
+	"service_unavailable",
+	"gateway_timeout",
+	"deadline_exceeded",
+]);
+export const isTransientStatus = (status: number | string): boolean =>
+	transientCodes.has(String(status).toLowerCase());
 
 const providerHttpCode = (raw: string): string | undefined =>
 	/(?:^|\bHTTP(?:\/[\d.]+)?\s+|\bAPI error\s*\(|\b(?:status(?:\s+code)?|code)["':=\s]+)([45]\d{2})\b/iu.exec(
 		raw,
-	)?.[1];
+	)?.[1] ?? /\(([45]\d{2})\)\s*$/u.exec(raw)?.[1];
+
+function errorCode(error: unknown): string | undefined {
+	if (!isRecord(error)) {
+		return undefined;
+	}
+	const code = error.code ?? error.status ?? error.type;
+	return typeof code === "number" || (typeof code === "string" && code !== "")
+		? String(code)
+		: undefined;
+}
+
+// A missing upstream status is terminal: neither the Bedrock wrapper nor the prose can replace it.
+function modelStreamCode({ originalStatusCode }: Record<string, unknown>): string {
+	return typeof originalStatusCode === "number" ? String(originalStatusCode) : "";
+}
+
+/** Capture failures before Pi converts stream events into display messages. */
+export function streamFailureCode(wire: VideoRoute["wire"], event: unknown): string | undefined {
+	if (!isRecord(event)) {
+		return undefined;
+	}
+	if (wire === "converse" && isRecord(event.modelStreamErrorException)) {
+		return modelStreamCode(event.modelStreamErrorException);
+	}
+	if (wire === "interactions") {
+		if (event.event_type === "error") {
+			return errorCode(event.error);
+		}
+		if (event.event_type === "interaction.completed" && isRecord(event.interaction)) {
+			const { errors } = event.interaction;
+			return isUnknownArray(errors) ? errorCode(errors[0]) : undefined;
+		}
+	}
+	return undefined;
+}
+
+/** GenAI and Anthropic throw before the event hook, retaining the error envelope as JSON. */
+function sdkErrorCode(api: string, raw: string): string | undefined {
+	if (api !== "google-generative-ai" && api !== "google-vertex" && api !== "anthropic-messages") {
+		return undefined;
+	}
+	const body = raw.replace(/^got status: \w+\. /u, "");
+	if (!body.startsWith("{")) {
+		return undefined;
+	}
+	try {
+		const parsed: unknown = JSON.parse(body);
+		return isRecord(parsed) ? errorCode(parsed.error) : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 function analysisCode(response: AssistantMessage): string {
 	if (response.api === "bedrock-converse-stream") {
@@ -21,10 +86,7 @@ function analysisCode(response: AssistantMessage): string {
 			(d) => d.type === "bedrock_response_failure",
 		)?.details;
 		if (details?.errorCode === "ModelStreamErrorException") {
-			// Only the upstream status describes a model failure, never the wrapper or prose.
-			return typeof details.originalStatusCode === "number"
-				? String(details.originalStatusCode)
-				: "";
+			return modelStreamCode(details);
 		}
 		if (typeof details?.status === "number") {
 			return String(details.status);
@@ -33,11 +95,15 @@ function analysisCode(response: AssistantMessage): string {
 	return normalizedErrorCode(response);
 }
 
-/** Some adapters expose only a normalized provider error, without an HTTP callback. */
 function normalizedErrorCode(response: AssistantMessage): string {
 	const raw = response.errorMessage ?? "";
 	const reason = response.rawStopReason ?? "";
+	// A generic final status is not an error code. Fitch Pi supplies the code here when available.
+	if (/^[\w.-]+$/u.test(reason) && !["failed", "error"].includes(reason)) {
+		return reason;
+	}
 	return (
+		sdkErrorCode(response.api, raw) ??
 		providerHttpCode(reason) ??
 		providerHttpCode(raw) ??
 		/\b(?:service_unavailable|permission_denied|not_found)\b/iu.exec(`${reason} ${raw}`)?.[0] ??
@@ -47,13 +113,13 @@ function normalizedErrorCode(response: AssistantMessage): string {
 
 export function analysisErrorType(
 	response: AssistantMessage,
-	httpStatus: number | undefined,
+	reportedCode: string | undefined,
 ): new (message: string) => Error {
 	if (response.stopReason !== "error") {
 		return Error;
 	}
-	const code = httpStatus === undefined ? analysisCode(response) : String(httpStatus);
-	if (isTransientStatus(Number(code)) || /^service_unavailable$/iu.test(code)) {
+	const code = reportedCode ?? analysisCode(response);
+	if (isTransientStatus(code)) {
 		return TransientVideoError;
 	}
 	if (

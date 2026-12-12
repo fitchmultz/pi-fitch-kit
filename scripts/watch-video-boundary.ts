@@ -73,11 +73,16 @@ function registerModel({
 	baseUrl,
 	id,
 	reasoning = false,
-}: Pick<Model<Api>, "provider" | "api" | "baseUrl" | "id"> & { reasoning?: boolean }): Model<Api> {
+	authHeader = false,
+}: Pick<Model<Api>, "provider" | "api" | "baseUrl" | "id"> & {
+	reasoning?: boolean;
+	authHeader?: boolean;
+}): Model<Api> {
 	registry.registerProvider(provider, {
 		api,
 		baseUrl,
 		apiKey: "offline-test-key",
+		authHeader,
 		models: [
 			{
 				id,
@@ -228,10 +233,14 @@ function captureFetch(reply: (request: Wire) => Response): typeof fetch {
 	};
 }
 
-function sse(events: unknown[]): Response {
-	return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
-		headers: { "content-type": "text/event-stream" },
-	});
+function sse(events: unknown[], name?: string): Response {
+	const prefix = name === undefined ? "" : `event: ${name}\n`;
+	return new Response(
+		events.map((event) => `${prefix}data: ${JSON.stringify(event)}\n\n`).join(""),
+		{
+			headers: { "content-type": "text/event-stream" },
+		},
+	);
 }
 
 function responsesOutput(item: Record<string, unknown>): Response {
@@ -1008,6 +1017,86 @@ await test(
 		);
 	},
 );
+
+await test("HTTP 200 video streams use provider codes before error prose", async (t) => {
+	// Official Pi exposes Interactions through its bearer-authenticated quota adapter.
+	const interactions =
+		neon ??
+		registerModel({
+			provider: "video-quota-test",
+			authHeader: true,
+			api: "google-interactions",
+			baseUrl: google.baseUrl,
+			id: "gemini-4-neon",
+		});
+	if (neon === undefined) {
+		t.after(() => registry.unregisterProvider(interactions.provider));
+	}
+	const { session } = await createSession(stillImage);
+	t.after(() => session.dispose());
+	const ctx = session.extensionRunner.createToolContext("streams", AbortSignal.timeout(10_000));
+	const check = (name: string, model: Model<Api>, response: Response, retry: boolean) =>
+		t.test(name, async (sub) => {
+			sub.mock.method(ctx.modelRegistry, "getAvailable", () => [model, completions]);
+			const requests: Wire[] = [];
+			sub.mock.method(
+				globalThis,
+				"fetch",
+				captureFetch((request) => {
+					requests.push(request);
+					return request.url.pathname.endsWith("/chat/completions")
+						? completion({ content: answer })
+						: response;
+				}),
+			);
+			const result = executeVideo(session, filename, "What color is it?");
+			if (retry) {
+				assert.deepEqual((await result).content, [{ type: "text", text: answer }]);
+			} else {
+				await assert.rejects(result, /Video analysis failed/u);
+			}
+			assert.equal(requests.length, retry ? 2 : 1);
+			assert.ok(JSON.stringify(requests[0]?.body).includes(data));
+		});
+	const invalid = "Invalid input: upstream returned HTTP 503";
+	const deadline = "Deadline expired before operation could complete.";
+	for (const [code, message, retry] of [
+		["invalid_request", invalid, false],
+		["bad_gateway", "Proxy error", true],
+		["gateway_timeout", deadline, true],
+		["service_unavailable", "Overloaded", true],
+		[undefined, `${deadline} (504)`, true],
+	] as const) {
+		const frame = { event_type: "error", error: { message, code } };
+		await check(
+			`Interactions error: ${code ?? "text only"}`,
+			interactions,
+			sse([frame], frame.event_type),
+			retry,
+		);
+	}
+	for (const [code, message, retry] of [
+		["invalid_request", invalid, false],
+		["deadline_exceeded", deadline, true],
+	] as const) {
+		const interaction = { id: "i1", status: "failed", errors: [{ message, code }] };
+		const frame = { event_type: "interaction.completed", interaction };
+		await check(
+			`Interactions failed: ${code}`,
+			interactions,
+			sse([frame], frame.event_type),
+			retry,
+		);
+	}
+	for (const model of [google, vertex]) {
+		const badRequest = { message: invalid, code: 400, status: "INVALID_ARGUMENT" };
+		const busy = { message: "Overloaded", code: 503, status: "UNAVAILABLE" };
+		await check(`${model.api}: invalid argument`, model, sse([{ error: badRequest }]), false);
+		await check(`${model.api}: unavailable`, model, sse([{ error: busy }]), true);
+	}
+	const error = { type: "invalid_request_error", message: invalid };
+	await check("MiniMax: invalid request", minimax, sse([{ type: "error", error }], "error"), false);
+});
 
 await test("Bedrock Converse sends native video and retries only a reported 503", async (t) => {
 	const model = registry.find("amazon-bedrock", "amazon.nova-lite-v1:0");

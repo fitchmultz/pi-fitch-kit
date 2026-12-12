@@ -26,6 +26,7 @@ import {
 	analysisErrorType,
 	ExpiredFileUriError,
 	formatProviderErrorDetail,
+	streamFailureCode,
 	TransientVideoError,
 } from "./watch-video-errors.ts";
 import { resolveGoogleFilesAuth, UploadedVideoCache } from "./watch-video-files.ts";
@@ -54,7 +55,6 @@ import {
 	type VideoFormat,
 	type VideoRoute,
 } from "./watch-video-routes.ts";
-import { isRecord } from "./watch-video-wire-apply.ts";
 import {
 	injectToolResultVideos,
 	nativeVideoTurnEnvelopeBytes,
@@ -147,9 +147,9 @@ function videoAnalysisError(
 	model: Model<Api>,
 	source: VideoMediaSource,
 	response: AssistantMessage,
-	httpStatus: number | undefined,
+	reportedCode: string | undefined,
 ): Error {
-	const Failure = analysisErrorType(response, httpStatus);
+	const Failure = analysisErrorType(response, reportedCode);
 	const detail = formatProviderErrorDetail(
 		response.errorMessage,
 		response.stopReason === "error" ? response.rawStopReason : undefined,
@@ -185,7 +185,7 @@ async function completeVideo({
 	signal,
 }: VideoCompletion): Promise<string> {
 	const injection: { attached?: true; error?: Error } = {};
-	let httpStatus: number | undefined;
+	let reportedCode: string | undefined;
 	const response = await ctx.modelRegistry
 		.streamSimple(
 			model,
@@ -199,17 +199,10 @@ async function completeVideo({
 				reasoning: thinking,
 				...(signal === undefined ? {} : { signal }),
 				onResponse({ status }) {
-					httpStatus = status >= 400 ? status : undefined;
+					reportedCode = status >= 400 ? String(status) : undefined;
 				},
 				onProviderStreamEvent(event) {
-					// Converse can report an upstream failure after opening the stream with HTTP 200.
-					if (route.wire !== "converse" || !isRecord(event)) {
-						return;
-					}
-					const failure = event.modelStreamErrorException;
-					if (isRecord(failure) && typeof failure.originalStatusCode === "number") {
-						httpStatus = failure.originalStatusCode;
-					}
+					reportedCode = streamFailureCode(route.wire, event) ?? reportedCode;
 				},
 				onPayload(payload) {
 					try {
@@ -233,7 +226,7 @@ async function completeVideo({
 	}
 	signal?.throwIfAborted();
 	if (response.stopReason !== "stop" || injection.attached !== true) {
-		throw videoAnalysisError(model, source, response, httpStatus);
+		throw videoAnalysisError(model, source, response, reportedCode);
 	}
 	const answer = contentText(response.content).trim();
 	if (answer === "") {
