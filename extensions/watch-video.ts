@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { contentText, type Api, type Model } from "@earendil-works/pi-ai";
+import { contentText, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -141,6 +141,31 @@ const parameters = Type.Object(
 
 type WatchVideoParams = Static<typeof parameters>;
 
+// Neither an abort nor a local accounting failure can be fixed by resending the clip.
+class TerminalVideoError extends Error {}
+
+function rethrowTerminalError(error: unknown, signal: AbortSignal | undefined): void {
+	signal?.throwIfAborted();
+	if (error instanceof TerminalVideoError) {
+		throw error;
+	}
+}
+
+function videoAnalysisError(
+	model: Model<Api>,
+	source: VideoMediaSource,
+	response: AssistantMessage,
+): Error {
+	const detail = formatProviderErrorDetail(
+		response.errorMessage,
+		response.stopReason === "error" ? response.rawStopReason : undefined,
+		source.kind === "inline" ? source.video.bytes : undefined,
+	);
+	const suffix = detail === undefined ? "" : ` Provider error: ${detail}`;
+	const message = `Video analysis failed on ${model.provider}/${model.id} (${response.stopReason}). Check this route's access and video limits.${suffix}`;
+	return response.stopReason === "aborted" ? new TerminalVideoError(message) : new Error(message);
+}
+
 type VideoCompletion = {
 	pi: ExtensionAPI;
 	ctx: ExtensionContext;
@@ -193,22 +218,18 @@ async function completeVideo({
 			},
 		)
 		.result();
-	recordWatchVideoUsage(pi, response);
+	try {
+		recordWatchVideoUsage(pi, response);
+	} catch (cause) {
+		const detail = cause instanceof Error ? `: ${cause.message}` : "";
+		throw new TerminalVideoError(`Could not record video usage${detail}`, { cause });
+	}
 	if (injection.error !== undefined) {
 		throw injection.error;
 	}
 	signal?.throwIfAborted();
 	if (response.stopReason !== "stop" || injection.attached !== true) {
-		const rawBytes = source.kind === "inline" ? source.video.bytes : undefined;
-		const detail = formatProviderErrorDetail(
-			response.errorMessage,
-			response.stopReason === "error" ? response.rawStopReason : undefined,
-			rawBytes,
-		);
-		const suffix = detail === undefined ? "" : ` Provider error: ${detail}`;
-		throw new Error(
-			`Video analysis failed on ${model.provider}/${model.id} (${response.stopReason}). Check this route's access and video limits.${suffix}`,
-		);
+		throw videoAnalysisError(model, source, response);
 	}
 	const answer = contentText(response.content).trim();
 	if (answer === "") {
@@ -230,12 +251,6 @@ const resolveFallbackCandidates = (
 	candidates.sort(compareVideoCandidates);
 	return candidates;
 };
-
-const isTransientServiceError = (error: unknown): boolean =>
-	error instanceof Error && /\b(?:502|503|504|service_unavailable)\b/iu.test(error.message);
-
-const shouldAdvanceFallbackCandidate = (error: unknown): boolean =>
-	error instanceof RouteCapabilityError || isTransientServiceError(error);
 
 const assertStartWithinDuration = (
 	options: VideoIngestionOptions | undefined,
@@ -301,6 +316,7 @@ async function completeOrRecoverMedia(
 	try {
 		return { answer: await runCompletion(), prepared };
 	} catch (error) {
+		rethrowTerminalError(error, request.signal);
 		if (
 			prepared.transport === "inline" &&
 			entry.route.supportsFilesApi === true &&
@@ -360,30 +376,31 @@ const runDelegatedVideo = async (
 	request: DelegatedVideoRequest,
 ): Promise<DelegatedVideoResult> => {
 	let lastRuntimeError: Error | undefined;
-	let lastError: unknown;
-	for (let index = 0; index < candidates.length; index += 1) {
-		const entry = candidates[index];
-		if (entry === undefined) {
-			continue;
-		}
+	let lastCapabilityError: RouteCapabilityError | undefined;
+	for (const entry of candidates) {
 		try {
 			return await runDelegatedCandidate(pi, ctx, entry, request);
 		} catch (error) {
-			lastError = error;
-			if (error instanceof Error && !(error instanceof RouteCapabilityError)) {
+			rethrowTerminalError(error, request.signal);
+			if (error instanceof RouteCapabilityError) {
+				lastCapabilityError = error;
+			} else if (
+				error instanceof Error &&
+				/\b(?:502|503|504|service_unavailable)\b/iu.test(error.message)
+			) {
 				lastRuntimeError = error;
-			}
-			if (!shouldAdvanceFallbackCandidate(error)) {
+			} else {
 				throw error;
 			}
 		}
 	}
-	const failure = lastRuntimeError ?? lastError;
-	throw failure instanceof Error
-		? failure
-		: new Error(
-				"The active model does not support native video and no configured video-capable fallback route (such as google/gemini-4-hydrogen) is available.",
-			);
+	throw (
+		lastRuntimeError ??
+		lastCapabilityError ??
+		new Error(
+			"The active model does not support native video and no configured video-capable fallback route (such as google/gemini-4-hydrogen) is available.",
+		)
+	);
 };
 
 const optionalFields = <T extends Record<string, unknown>>(

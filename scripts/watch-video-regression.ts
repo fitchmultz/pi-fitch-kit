@@ -114,7 +114,7 @@ const hidden = [
 	["anthropic-messages", minimax, "MiniMax-M2.7"],
 ] as const;
 
-await test("watch_video records completed provider usage but skips error and abort", async (t) => {
+await test("watch_video records completed usage and never retries an abort or journal failure", async (t) => {
 	const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-usage-"));
 	t.after(() => rm(cwd, { recursive: true, force: true }));
 	const path = join(cwd, "clip.mp4");
@@ -128,9 +128,6 @@ await test("watch_video records completed provider usage but skips error and abo
 	const tool = soleExtension(loaded).tools.get("watch_video")?.definition;
 	assert.ok(tool);
 	const records: UsageRecord[] = [];
-	loaded.runtime.appendUsage = (record) => {
-		records.push(record);
-	};
 
 	const fallbackModel = {
 		id: "kimi-k3",
@@ -164,9 +161,19 @@ await test("watch_video records completed provider usage but skips error and abo
 		totalTokens: 120,
 		cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
 	};
-	for (const stopReason of ["stop", "error", "aborted"] as const) {
+	for (const [scenario, stopReason] of [
+		["success", "stop"],
+		["transient", "error"],
+		["provider abort", "aborted"],
+		["journal", "stop"],
+		["signal", "aborted"],
+	] as const) {
+		const controller = new AbortController();
+		const reason = new Error("503 Service Unavailable");
+		let attempts = 0;
 		const message = {
 			...fauxAssistantMessage("Video answer", { stopReason }),
+			...(stopReason === "stop" ? {} : { errorMessage: reason.message }),
 			provider: "moonshot",
 			model: fallbackModel.id,
 			responseModel: "kimi-k3-actual",
@@ -176,28 +183,44 @@ await test("watch_video records completed provider usage but skips error and abo
 			cwd,
 			model: activeNonVideoModel,
 			modelRegistry: {
-				getAvailable: () => [fallbackModel],
+				getAvailable: () => [fallbackModel, { ...fallbackModel, provider: "backup" }],
 				streamSimple: (
 					_model: unknown,
 					_context: unknown,
 					options: Parameters<ModelRegistry["streamSimple"]>[2],
 				) => ({
 					result: async () => {
+						attempts += 1;
 						await options?.onPayload?.(
 							{ messages: [{ role: "user", content: [{ type: "text", text: "question" }] }] },
 							fallbackModel,
 						);
+						if (scenario === "signal") {
+							controller.abort(reason);
+							await rm(path); // The caller releases its temporary clip on cancellation.
+						}
 						return message;
 					},
 				}),
 			},
 		});
-		const answer = tool.execute("watch", { path }, undefined, undefined, ctx);
-		if (stopReason === "stop") {
+		loaded.runtime.appendUsage = (record) => {
+			if (scenario === "journal") {
+				throw new Error("ENOENT: no such file or directory, open '/tmp/issue-503/session.jsonl'");
+			}
+			records.push(record);
+		};
+		const answer = tool.execute("watch", { path }, controller.signal, undefined, ctx);
+		if (scenario === "signal") {
+			await assert.rejects(answer, (error: unknown) => error === reason);
+		} else if (scenario === "journal") {
+			await assert.rejects(answer, /Could not record video usage: ENOENT/u);
+		} else if (scenario === "success") {
 			assert.deepEqual((await answer).content, [{ type: "text", text: "Video answer" }]);
 		} else {
 			await assert.rejects(answer, new RegExp(`\\(${stopReason}\\)`, "u"));
 		}
+		assert.equal(attempts, stopReason === "error" ? 2 : 1, "Only a provider error can retry a 503");
 	}
 
 	assert.deepEqual(records, [

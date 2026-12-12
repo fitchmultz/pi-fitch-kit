@@ -1636,6 +1636,25 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 	]);
 	assert.equal(events.filter((e) => e.startsWith("upload:")).length, 1);
 
+	// A caller's reason is not a provider response and must not evict the cached URI.
+	const controller = new AbortController();
+	const reason = new Error("404 File not found");
+	const cancel = t.mock.method(ctx.modelRegistry, "streamSimple", () => {
+		controller.abort(reason);
+		throw reason;
+	});
+	await assert.rejects(
+		toolOf(session).execute(
+			"files-api-cancel",
+			{ path: bigFilename },
+			controller.signal,
+			undefined,
+			ctx,
+		),
+		(error: unknown) => error === reason,
+	);
+	cancel.mock.restore();
+
 	// 2. Subsequent pass reuses cached URI (zero re-upload!).
 	events.length = 0;
 	const pass2 = await toolOf(session).execute(
