@@ -17,15 +17,17 @@ const providerHttpCode = (raw: string): string | undefined =>
 
 function analysisCode(response: AssistantMessage): string {
 	if (response.api === "bedrock-converse-stream") {
-		const failure = response.diagnostics?.findLast(
-			(d) =>
-				d.type === "bedrock_response_failure" &&
-				d.details?.errorCode === "ModelStreamErrorException",
-		);
-		if (failure !== undefined) {
-			// Smithy can throw before the stream hook. The message may contradict the actual status.
-			const status = failure.details?.originalStatusCode;
-			return typeof status === "number" ? String(status) : "";
+		const details = response.diagnostics?.findLast(
+			(d) => d.type === "bedrock_response_failure",
+		)?.details;
+		if (details?.errorCode === "ModelStreamErrorException") {
+			// Only the upstream status describes a model failure, never the wrapper or prose.
+			return typeof details.originalStatusCode === "number"
+				? String(details.originalStatusCode)
+				: "";
+		}
+		if (typeof details?.status === "number") {
+			return String(details.status);
 		}
 	}
 	return normalizedErrorCode(response);

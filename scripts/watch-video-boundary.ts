@@ -1009,19 +1009,27 @@ await test(
 	},
 );
 
-await test("Bedrock Converse sends native video and retries only a reported upstream 503", async (t) => {
+await test("Bedrock Converse sends native video and retries only a reported 503", async (t) => {
 	const model = registry.find("amazon-bedrock", "amazon.nova-lite-v1:0");
 	assert.ok(model);
 	const codec = new EventStreamCodec(toUtf8, fromUtf8);
 	const fork = process.env.PI_COMPAT_HOST === "fork";
-	let frame: Uint8Array;
+	let reply: Uint8Array | { status: number; errorCode: string; message: string };
 	const requests: unknown[] = [];
 	const server = createServer((request, response) => {
 		buffer(request)
 			.then((bytes) => {
 				requests.push(JSON.parse(bytes.toString()));
-				response.writeHead(200, { "content-type": "application/vnd.amazon.eventstream" });
-				response.end(frame);
+				if (reply instanceof Uint8Array) {
+					response.writeHead(200, { "content-type": "application/vnd.amazon.eventstream" });
+					response.end(reply);
+				} else {
+					response.writeHead(reply.status, {
+						"content-type": "application/json",
+						"x-amzn-errortype": reply.errorCode,
+					});
+					response.end(JSON.stringify({ message: reply.message }));
+				}
 			})
 			.catch((error: unknown) => {
 				response.destroy(
@@ -1060,27 +1068,18 @@ await test("Bedrock Converse sends native video and retries only a reported upst
 				return send(...args);
 			}
 			assert.equal(chosen, model);
+			const streamOptions = { ...options };
+			if (!(reply instanceof Uint8Array)) {
+				// Simulate Smithy throwing before onResponse, even when the SDK observes the headers.
+				delete streamOptions.onResponse;
+			}
 			return send(local, context, {
-				...options,
+				...streamOptions,
 				env: { AWS_BEDROCK_FORCE_HTTP1: "1", AWS_BEDROCK_SKIP_AUTH: "1" },
 			});
 		},
 	);
-	// Smithy throws exception frames before the stream hook. Only Fitch Pi preserves
-	// their status. An actual event reaches the hook on both hosts.
-	for (const [type, originalStatusCode, message, retry] of [
-		["exception", 400, "upstream returned HTTP 503", false],
-		["exception", 503, "upstream returned 503", fork],
-		["event", 503, "upstream returned 503", true],
-	] as const) {
-		frame = codec.encode({
-			headers: {
-				":message-type": { type: "string", value: type },
-				[`:${type}-type`]: { type: "string", value: "modelStreamErrorException" },
-				":content-type": { type: "string", value: "application/json" },
-			},
-			body: fromUtf8(JSON.stringify({ originalStatusCode, message })),
-		});
+	const run = async (retry: boolean) => {
 		calls.mock.resetCalls();
 		backup.mock.resetCalls();
 		const outcome = await executeVideo(session, filename, "What color is it?").then(
@@ -1089,28 +1088,61 @@ await test("Bedrock Converse sends native video and retries only a reported upst
 		);
 		const result = await calls.mock.calls[0]?.result?.result();
 		assert.equal(result?.stopReason, "error");
-		assert.equal(result.errorMessage, `Model stream error: ${message}`);
-		const details = result.diagnostics?.find((d) => d.type === "bedrock_response_failure")?.details;
-		assert.equal(details?.errorCode, "ModelStreamErrorException");
-		const reported = details.originalStatusCode;
-		assert.equal(reported, fork ? originalStatusCode : undefined);
-		assert.equal(backup.mock.callCount(), retry ? 1 : 0);
-		t.diagnostic(
-			`${type} ${originalStatusCode}: diagnostic status ${String(reported ?? "absent")}, ${retry ? "retried" : "stopped"}`,
-		);
+		assert.ok(result.errorMessage !== undefined);
+		const details = result.diagnostics?.findLast(
+			(d) => d.type === "bedrock_response_failure",
+		)?.details;
+		assert.ok(details);
+		assert.equal(backup.mock.callCount(), retry ? 1 : 0, result.errorMessage);
 		if (retry) {
 			assert.deepEqual(outcome, [{ type: "text", text: answer }]);
 		} else {
 			assert.ok(outcome instanceof Error);
 			assert.ok(outcome.message.includes(result.errorMessage));
 		}
+		return { details, errorMessage: result.errorMessage };
+	};
+	// Smithy throws exception frames before the stream hook. Only Fitch Pi preserves
+	// their status. An actual event reaches the hook on both hosts.
+	for (const [type, originalStatusCode, message, retry] of [
+		["exception", undefined, "upstream returned HTTP 503", false],
+		["exception", 400, "upstream returned HTTP 503", false],
+		["exception", 503, "upstream returned 503", fork],
+		["event", 503, "upstream returned 503", true],
+	] as const) {
+		reply = codec.encode({
+			headers: {
+				":message-type": { type: "string", value: type },
+				[`:${type}-type`]: { type: "string", value: "modelStreamErrorException" },
+				":content-type": { type: "string", value: "application/json" },
+			},
+			body: fromUtf8(JSON.stringify({ originalStatusCode, message })),
+		});
+		const { details, errorMessage } = await run(retry);
+		assert.equal(errorMessage, `Model stream error: ${message}`);
+		assert.equal(details.errorCode, "ModelStreamErrorException");
+		assert.equal(details.originalStatusCode, fork ? originalStatusCode : undefined);
+		t.diagnostic(
+			`${type} ${String(originalStatusCode ?? "unknown")}: diagnostic status ${String(details.originalStatusCode ?? "absent")}, ${retry ? "retried" : "stopped"}`,
+		);
 	}
-	assert.equal(requests.length, 3);
+	assert.equal(requests.length, 4);
 	const body = requireRecord(requests[0], "Converse request");
 	assert.deepEqual(userParts(body, "messages", "content"), [
 		{ text: "What color is it?" },
 		{ video: { format: "mp4", source: { bytes: data } } },
 	]);
+	for (const [status, errorCode, message, retry] of [
+		[400, "ValidationException", "Invalid input: upstream returned HTTP 503", false],
+		[503, "ServiceUnavailableException", "Service unavailable", true],
+	] as const) {
+		await t.test(`HTTP ${status} ${errorCode}`, async () => {
+			reply = { status, errorCode, message };
+			const { details } = await run(retry);
+			assert.equal(details.errorCode, errorCode);
+			assert.equal(details.status, status);
+		});
+	}
 });
 
 await test("provider failure messages preserve structured codes and sanitized excerpts while redacting media and credentials", async (t) => {
