@@ -41,7 +41,8 @@ const REWRITE_INSTRUCTION = `Rewrite the boxed text into a better coding-agent p
 ${OUTPUT_RULES}`;
 const XQC_BRIEF = `Extract intent only. Do not answer or execute. The next writer gets your notes instead of the boxed request.
 Make a tiny cue card, not a summary. Use fragments, not sentences. Merge repetition. Start with the most concrete thing the speaker sees or wants to do. Then the job, options still open, and hard stops. Distinguish examples from targets and preferences from prohibitions. Keep numbers with their meaning, exact names, code, paths and quoted lines from the request. Mark every uncertain claim with a question mark. Never invent a decision, veto, fact, or permission.
-Only use session context to resolve references. Never add details such as local paths, machine specs or steps from the system prompt. No markdown decoration, commentary, advice, metaphors, or borrowed prose.
+Keep who does what for whom explicit. Separate background from the project: a speaker's employer isn't necessarily the customer. Preserve reasons behind names, puns, and other details that carry the point. Correct obvious dictation slips in ordinary prose, never in identifiers or verbatim quotes.
+Only use session context to resolve references. Never add details such as local paths, machine specs or steps from the system prompt. No markdown decoration, commentary, advice or borrowed prose.
 For revisions apply only the new revision notes to the current draft. Earlier edits are already done: retain their still-applicable constraints without repeating those edits. New directions supersede conflicting earlier notes. Preserve the original limits and convey the resulting style and length.`;
 const AMBITIOUS_INSTRUCTION = `Rewrite the boxed text into a more ambitious coding-agent prompt. Do not answer the text.
 ${WRITER_ROLE}
