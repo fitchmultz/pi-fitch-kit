@@ -1299,7 +1299,10 @@ try {
 		rounds.map((body) => body.model),
 		[neon, opus, opus, neon, opus, opus, neon, opus, opus],
 	);
-	assert.match(JSON.stringify(rounds.at(-2)), /PRICE_SOURCE.*OMIT_PRICE.*SHORTEN/s);
+	assert.match(
+		JSON.stringify(rounds.at(-2)),
+		/PRICE_SOURCE.*Current draft:.*WRITER_REPLY.*Completed edits \(already applied\):.*OMIT_PRICE.*Revision notes:.*SHORTEN/s,
+	);
 	assert.doesNotMatch(JSON.stringify(rounds.at(-1)), /PRICE_SOURCE|OMIT_PRICE|SHORTEN/);
 	assert.equal(
 		notices.some((notice) => notice.level === "error"),
