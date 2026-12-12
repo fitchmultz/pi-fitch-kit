@@ -239,8 +239,6 @@ try {
 	const manager = HostSessionManager.open(initialPath);
 	const settingsManager = HostSettingsManager.inMemory({ compaction: { enabled: false } });
 	let observeArmed = false;
-	let virtualExecutionCwd: string | undefined;
-	let virtualCwdUnavailable = false;
 	const resourceOptions: ConstructorParameters<typeof HostLoader>[0] = {
 		cwd,
 		agentDir,
@@ -248,22 +246,6 @@ try {
 		additionalExtensionPaths: [join(root, "extensions/clean-footer.ts")],
 		extensionFactories: [
 			(pi: ExtensionAPI): void => {
-				pi.events.on("pi-change-working-dir:resolve-execution-cwd", (payload) => {
-					if (
-						virtualExecutionCwd !== undefined &&
-						typeof payload === "object" &&
-						payload !== null
-					) {
-						Object.assign(payload, {
-							result: {
-								cwd: virtualExecutionCwd,
-								...(virtualCwdUnavailable
-									? { error: "The selected directory no longer exists" }
-									: {}),
-							},
-						});
-					}
-				});
 				pi.on("message_end", (event) => {
 					if (!observeArmed || event.message.role !== "assistant") {
 						return;
@@ -315,15 +297,12 @@ try {
 		tui: { requestRender: () => void },
 		theme: typeof ui.theme,
 		footerData: {
-			getGitBranch: () => string | null;
 			getAvailableProviderCount: () => number;
 			getExtensionStatuses: () => Map<string, string>;
-			onBranchChange: (listener: () => void) => () => void;
 		},
 	) => FooterComponent;
 	const statuses = new Map<string, string>();
 	let providerCount = 1;
-	let branchChanged: (() => void) | undefined;
 	/* oxlint-disable typescript/no-unsafe-type-assertion -- QX-002: the setFooter stub
 	 * drives the real footer factory with partial TUI/footer-data fixtures; the cast
 	 * lives only at this boundary, matching the harness allowance. */
@@ -341,15 +320,8 @@ try {
 					},
 					ui.theme,
 					{
-						getGitBranch: () => null,
 						getAvailableProviderCount: () => providerCount,
 						getExtensionStatuses: () => statuses,
-						onBranchChange: (listener: () => void) => {
-							branchChanged = listener;
-							return () => {
-								branchChanged = undefined;
-							};
-						},
 					},
 				);
 			},
@@ -470,11 +442,36 @@ try {
 	assert.ok(render().includes(`(${model.provider})`));
 	assert.match(render(), /Working now/);
 	const narrow = render(30);
-	assert.match(narrow, /Original/);
+	assert.doesNotMatch(narrow, /Original/);
+	assert.match(narrow, /other-model • high/);
 	assert.match(narrow, /CH80\.0%/);
 	for (const line of footer.render(30)) {
 		assert.ok(visibleWidth(line) <= 30);
 	}
+
+	// Three PocketMux panes on the unfolded phone leave 36 columns per terminal.
+	statuses.clear();
+	statuses.set("cwd", "cwd: ~/Projects/worktrees/demo/long-worktree-name");
+	statuses.set("background-command", "background: 2 running");
+	statuses.set("mcp", "MCP 0/15");
+	session.agent.state.model = { ...model, id: "claude-fable-5-2" };
+	session.agent.state.thinkingLevel = "max";
+	await session.extensionRunner.emit({
+		type: "session_info_changed",
+		name: "long-session-already-in-the-tab",
+	});
+	const phone = render(36).split("\n");
+	assert.equal(phone.length, 2);
+	assert.match(phone[0] ?? "", /^claude-fable-5-2 • max +[\d.]+%\/200k$/);
+	assert.equal(phone[1], "CH80.0% • 2 jobs • MCP 0/15");
+	assert.match(render(), /long-session-already-in-the-tab/);
+	assert.doesNotMatch(render(), /cwd:|worktrees|project/);
+	assert.equal(render(36), phone.join("\n"), "Resizing restores the compact layout");
+	statuses.set("background-command", "background: 1 running");
+	assert.match(render(36), /1 job • MCP/);
+	statuses.set("background-command", "job failed");
+	assert.match(render(36), /job failed/);
+	statuses.clear();
 
 	const original = [manager.getHeader(), ...manager.getEntries()];
 	await session.extensionRunner.emitMessageEnd({ type: "message_end", message: assistant(100, 0) });
@@ -591,45 +588,6 @@ try {
 		0,
 		"Settled redraws remain bounded after native append events",
 	);
-
-	// Virtual execution cwd updates the rendered repo/worktree label and git branch without redraw reads.
-	const virtualRepo = join(temp, "other-repo");
-	mkdirSync(join(virtualRepo, ".git"), { recursive: true });
-	writeFileSync(join(virtualRepo, ".git", "HEAD"), "ref: refs/heads/feat/virtual-cwd\n");
-	virtualExecutionCwd = virtualRepo;
-	branchChanged?.();
-	assert.match(render(), /other-repo \(feat\/virtual-cwd\)/);
-	const virtualReads = mock.method(fs, "readFileSync");
-	const virtualStats = mock.method(fs, "statSync");
-	syncBuiltinESMExports();
-	for (let i = 0; i < 100; i++) {
-		render();
-	}
-	assert.equal(virtualReads.mock.callCount(), 0, "Unchanged virtual-cwd redraws cache HEAD branch");
-	assert.equal(
-		virtualStats.mock.callCount(),
-		0,
-		"Unchanged redraws do not stat the active directory or Git HEAD",
-	);
-	virtualReads.mock.restore();
-	virtualStats.mock.restore();
-	syncBuiltinESMExports();
-
-	const worktreeGitDir = join(temp, "git-store", "worktrees", "slug");
-	mkdirSync(worktreeGitDir, { recursive: true });
-	writeFileSync(join(worktreeGitDir, "HEAD"), "ref: refs/heads/fix/worktree-branch\n");
-	const virtualWorktree = join(temp, "worktrees", "other-repo", "slug");
-	mkdirSync(virtualWorktree, { recursive: true });
-	writeFileSync(join(virtualWorktree, ".git"), `gitdir: ${worktreeGitDir}\n`);
-	virtualExecutionCwd = virtualWorktree;
-	branchChanged?.();
-	assert.match(render(), /other-repo\/slug \(fix\/worktree-branch\)/);
-	virtualCwdUnavailable = true;
-	branchChanged?.();
-	assert.match(render(), /other-repo\/slug \(unavailable\)/);
-	assert.doesNotMatch(render(), /fix\/worktree-branch/);
-	virtualExecutionCwd = undefined;
-	virtualCwdUnavailable = false;
 
 	// The instance toggle remains live-only; reload resets to enabled.
 	await session.prompt("/clean-footer");

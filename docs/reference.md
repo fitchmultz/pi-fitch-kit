@@ -12,9 +12,9 @@ Requires Pi 1.9.0 or later. Apple Silicon macOS and Linux are actively tested, a
 
 ### Footer
 
-[`clean-footer`](../extensions/clean-footer.ts) replaces Pi's footer with a compact one. It removes cumulative token, cache, and cost counters while retaining the latest prompt cache hit rate, active execution working directory and git branch, session name, context usage, model, thinking level, and extension statuses. Statuses come from Pi's native status API, so the footer shows what any extension reports and reads no other package's configuration. It uses two lines when everything fits and wraps whole status items onto additional lines instead of truncating them. `/clean-footer` toggles the compact and built-in footers for comparison.
+[`clean-footer`](../extensions/clean-footer.ts) shows the model, thinking level, context usage, and latest prompt cache hit rate. The session name and provider appear when space permits. The footer omits the working directory, repository, branch, and cumulative counters. Use `/cwd` to check the current directory with Fitch Pi or the working-directory extension.
 
-The footer caches journal-derived name and cache-hit facts incrementally outside the render path so resizing, theme switches, and status-only redraws never rescan session history. It marks a selected working directory unavailable if it disappears; provider, model, thinking level, and extension statuses update live.
+Background commands appear as a job count. Other extension statuses wrap as whole items unless an item exceeds the pane width. Resizing, theme switches, and status changes don't rescan session history. `/clean-footer` switches between this layout and Pi's built-in footer.
 
 `/clean-footer` sets the footer for the running Pi instance; new toggles are not saved. A legacy same-session `clean-footer-checkpoint` entry from an earlier kit version can still disable the compact footer on cold resume (`startup`). Reload, new, fork, and in-process resume start with the compact footer, and `/tree` leaves the current choice alone.
 

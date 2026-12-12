@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Remove paths and branches from the compact footer. Narrow panes prioritize the model, thinking level, context usage, and active statuses over the session name and provider. (PFK-231)
+
 - Add `/xqc <text>` to review a high-energy voice prompt before sending it. The default keeps the profanity and cheers the agent on. Each draft and tweak uses two writer calls: one to extract intent and one to build a fresh take from those notes.
 
 - Keep Anthropic Fast on cache-sharing forks of unsaved sessions, but skip it after a model fallback and on provider summary requests. (PSA-246)
