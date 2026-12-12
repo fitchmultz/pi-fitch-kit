@@ -288,7 +288,7 @@ To turn the guard off, run `pi config`, or add `-extensions/tmux-guard.ts` to th
 
 `/xqc Make checkout feel expensive. Keep the colors.` turns that request into an improvised voice prompt with profanity, false starts and bursts of yelling. It leaves open decisions to the agent while keeping your constraints. Use the draft dialog to copy, tweak, or discard the result. Only Accept sends it to the agent. Blank `/xqc` reopens its own last accepted draft.
 
-The kit loads the [xqc skill](../extensions/skills/xqc/SKILL.md) through the writer rather than expanding it in a tool-enabled chat turn. Use `/xqc`, not `/skill:xqc`.
+Each new draft and Tweak uses two writer calls. The first uses the conversation to extract goals, open questions, examples, and limits. It keeps successful Tweak notes in order while the dialog is open. The second starts with the model that produced the notes and uses the [xqc skill](../extensions/skills/xqc/SKILL.md) to speak from them. It keeps the system prompt but doesn't get the conversation, raw command arguments, or previous draft. Only the final take appears in the dialog. Use `/xqc`, not `/skill:xqc`.
 
 ### Prompt-writing commands
 

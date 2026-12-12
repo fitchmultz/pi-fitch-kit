@@ -1104,6 +1104,29 @@ assert.equal(reviewCalls, 2);
 assert.ok(notices.includes("revision unavailable"));
 assert.equal(sent, undefined);
 
+// An interrupted extraction cannot start composition. A failed composition
+// cannot turn the private notes into a draft.
+for (const stopAt of [1, 2]) {
+	let calls = 0;
+	await writerCommand("xqc").handler(
+		"make this obvious",
+		ctx({
+			modelRegistry: {
+				complete: async () =>
+					piAi.fauxAssistantMessage("private notes", {
+						stopReason: ++calls === stopAt ? "aborted" : "stop",
+					}),
+			},
+			ui: {
+				...baseUi,
+				select: async () => assert.fail("intermediate notes reached the draft dialog"),
+			},
+		}),
+	);
+	assert.equal(calls, stopAt);
+	assert.equal(sent, undefined);
+}
+
 sent = undefined;
 let usedSelect = false;
 let customCalls = 0;

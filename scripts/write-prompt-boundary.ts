@@ -256,6 +256,7 @@ let session: AgentSession | undefined;
 let loader: DefaultResourceLoader | undefined;
 const notices: Array<{ text: string; level: string | undefined }> = [];
 const actions: Array<string | (() => string | Promise<string>)> = [];
+const revisionNotes: string[] = [];
 const lifecycle: string[] = [];
 const sendErrors: unknown[] = [];
 const inputs: unknown[] = [];
@@ -530,7 +531,7 @@ try {
 					);
 					return typeof action === "function" ? action() : action;
 				},
-				editor: async () => "FOLLOWUP_SENTINEL",
+				editor: async () => revisionNotes.shift() ?? "FOLLOWUP_SENTINEL",
 				setEditorText: (text) => {
 					editorText = text;
 				},
@@ -689,6 +690,43 @@ try {
 			);
 		}
 	};
+	const exerciseDraft = async (
+		active: AgentSession,
+		command: string,
+		followup: string,
+		dismiss: string,
+		label: string,
+	) => {
+		const start = requests.length;
+		const stages = command === "xqc" ? 2 : 1;
+		if (command === "xqc") {
+			replies.push("FIRST_BRIEF", "WRITER_REPLY", "REVISED_BRIEF", "WRITER_REPLY");
+		}
+		actions.push(followup, dismiss);
+		await active.prompt(`/${command} SOURCE_SENTINEL`);
+		assert.equal(
+			requests.length - start,
+			2 * stages,
+			`${label} /${command} must complete and follow up`,
+		);
+		if (command === "xqc") {
+			const extract = JSON.stringify(requests[start]);
+			const compose = JSON.stringify(requests[start + 1]);
+			const revise = JSON.stringify(requests[start + 2]);
+			const recompose = JSON.stringify(requests[start + 3]);
+			assert.match(extract, /Extract intent only.*SOURCE_SENTINEL/s);
+			assert.match(compose, /one take on an open mic.*FIRST_BRIEF/s);
+			assert.match(revise, /SOURCE_SENTINEL.*WRITER_REPLY.*FOLLOWUP_SENTINEL/s);
+			assert.match(recompose, /one take on an open mic.*REVISED_BRIEF/s);
+			assert.doesNotMatch(recompose, /FIRST_BRIEF/);
+			for (const take of [compose, recompose]) {
+				assert.doesNotMatch(take, /SOURCE_SENTINEL|FOLLOWUP_SENTINEL|WRITER_REPLY/);
+				assert.doesNotMatch(take, /CONVERSATION_SENTINEL|HISTORY_REPLY|RESULT_SENTINEL|data:image/);
+			}
+		}
+
+		return stages;
+	};
 	const exercise = async (
 		sm: SessionManager,
 		label: string,
@@ -714,7 +752,6 @@ try {
 			ambitious: "a more ambitious coding-agent prompt",
 			unreasonable: "an unreasonably demanding, outcome-driven agent prompt",
 			ste: "an ASD-STE100 Issue 9 Simplified Technical English prompt",
-			xqc: "an xQc-style voice prompt",
 		};
 		const tweakPatterns: Record<string, RegExp> = {
 			ambitious:
@@ -722,16 +759,13 @@ try {
 			unreasonable:
 				/unreasonably demanding.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 			ste: /ASD-STE100 Issue 9.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
-			xqc: /one take on an open mic.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 		};
 		for (const [command, followup, dismiss] of commandTable) {
 			const before = structuredClone(sm.getEntries());
 			const messages = structuredClone(sm.buildSessionContext().messages);
 			const journal = file !== undefined && existsSync(file) ? readFileSync(file) : undefined;
 			const start = requests.length;
-			actions.push(followup, dismiss);
-			await active.prompt(`/${command} SOURCE_SENTINEL`);
-			assert.equal(requests.length - start, 2, `${label} /${command} must complete and follow up`);
+			const stages = await exerciseDraft(active, command, followup, dismiss, label);
 			const expectedInstruction = expectedInstructions[command];
 			if (expectedInstruction !== undefined) {
 				assert.ok(
@@ -761,15 +795,15 @@ try {
 					`Tweak retains ${command} instructions in the new request, not just prior history`,
 				);
 			}
-			for (const body of requests.slice(start)) {
-				check(body, expectedModel, history);
-			}
-			assert.match(JSON.stringify(requests[start + 1]), /WRITER_REPLY.*FOLLOWUP_SENTINEL/);
+			requests.slice(start).forEach((body, index) => {
+				check(body, expectedModel, history && index % stages === 0);
+			});
+			assert.match(JSON.stringify(requests[start + stages]), /WRITER_REPLY.*FOLLOWUP_SENTINEL/);
 			assert.equal(actions.length, 0);
 			const after = sm.getEntries();
 			assert.deepEqual(after.slice(0, before.length), before);
 			const added = after.slice(before.length);
-			assert.equal(added.length, 2, "one usage entry per completion");
+			assert.equal(added.length, 2 * stages, "one usage entry per completion");
 			for (const entry of added) {
 				assert.ok(entry.type === "usage", "off-transcript commands only append usage");
 				assert.equal(entry.kind, command === "side-question" ? "side_question" : "write_prompt");
@@ -976,8 +1010,9 @@ try {
 				const start = requests.length;
 				actions.push(command === "side-question" ? "Dismiss" : "Deny");
 				await freshActive.prompt(`/${command} FORCED_PROMPT_SOURCE`);
-				assert.equal(requests.length, start + 1, `/${command} runs while streaming`);
-				const request = requireRecord(requests.at(-1), "writer request under forced prompt");
+				const stages = command === "xqc" ? 2 : 1;
+				assert.equal(requests.length, start + stages, `/${command} runs while streaming`);
+				const request = requireRecord(requests.at(start), "writer request under forced prompt");
 				assert.equal(request.model, "override");
 				assert.equal(
 					wirePrompt(request),
@@ -989,7 +1024,7 @@ try {
 				assert.deepEqual(after.slice(0, before.length), before);
 				assert.deepEqual(
 					after.slice(before.length).map((entry) => entry.type),
-					["usage"],
+					Array.from({ length: stages }, () => "usage"),
 				);
 				assert.deepEqual(freshActive.agent.state.messages, mainMessages);
 			}
@@ -1252,6 +1287,23 @@ try {
 	console.log(
 		`PASS ${api}: three default-chain outcomes with route-specific identity, images, thinking, and usage`,
 	);
+	// Only extraction should have to discover the healthy fallback on each round.
+	failingModelIds.clear();
+	failingModelIds.add(neon);
+	const xqcStart = requests.length;
+	revisionNotes.push("OMIT_PRICE", "SHORTEN");
+	actions.push("Tweak", "Tweak", "Deny");
+	await defaultsActive.prompt("/xqc PRICE_SOURCE");
+	const rounds = requests.slice(xqcStart);
+	assert.deepEqual(
+		rounds.map((body) => body.model),
+		[neon, opus, opus, neon, opus, opus, neon, opus, opus],
+	);
+	assert.match(
+		JSON.stringify(rounds.at(-2)),
+		/PRICE_SOURCE.*Current draft:.*WRITER_REPLY.*Completed edits \(already applied\):.*OMIT_PRICE.*Revision notes:.*SHORTEN/s,
+	);
+	assert.doesNotMatch(JSON.stringify(rounds.at(-1)), /PRICE_SOURCE|OMIT_PRICE|SHORTEN/);
 	assert.equal(
 		notices.some((notice) => notice.level === "error"),
 		false,
