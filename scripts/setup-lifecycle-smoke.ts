@@ -122,11 +122,14 @@ try {
 		cwd,
 		agentDir,
 		settingsManager,
-		noSkills: true,
 		noContextFiles: true,
 	});
 	await loader.reload();
 	assert.equal(loader.getPrompts().prompts.length, 0, "the stale filter fixture must hide prompts");
+	assert.ok(
+		!loader.getSkills().skills.some(({ name }) => name === "xqc"),
+		"filtered installs must not expose the writer skill as a chat command",
+	);
 
 	const canonicalSource = "https://github.com/fitchmultz/pi-fitch-kit";
 	filtered.packages = [{ source: canonicalSource, prompts: [] }, `${canonicalSource}#v0.4.3`];

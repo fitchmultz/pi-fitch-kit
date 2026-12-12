@@ -385,7 +385,7 @@ export default function writePrompt(pi: ExtensionAPI): void {
 
 	const xqcInstruction = `Rewrite the boxed text into an xQc-style voice prompt.
 ${WRITER_ROLE}
-${stripFrontmatter(readFileSync(new URL("../skills/xqc/SKILL.md", import.meta.url), "utf8"))}`;
+${stripFrontmatter(readFileSync(new URL("./skills/xqc/SKILL.md", import.meta.url), "utf8"))}`;
 	registerRewriteCommand(pi, {
 		name: "xqc",
 		description:

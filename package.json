@@ -14,7 +14,6 @@
   "files": [
     "extensions/",
     "prompts/",
-    "skills/",
     "templates/",
     "themes/",
     "examples/settings.json",
