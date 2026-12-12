@@ -1,7 +1,9 @@
+import { readFileSync } from "node:fs";
 import {
 	copyToClipboard,
 	type ExtensionAPI,
 	type ExtensionCommandContext,
+	stripFrontmatter,
 } from "@earendil-works/pi-coding-agent";
 import {
 	resolveWriterCandidates,
@@ -27,6 +29,7 @@ const SAVED_DRAFT = "fitch-kit.draft";
 const SAVED_AMBITIOUS_DRAFT = "fitch-kit.ambitious";
 const SAVED_UNREASONABLE_DRAFT = "fitch-kit.unreasonable";
 const SAVED_STE_DRAFT = "fitch-kit.ste";
+const SAVED_XQC_DRAFT = "fitch-kit.xqc";
 const SIDE_QUESTION_STATUS = { loader: "Answering...", failure: "Answer failed" };
 
 const WRITER_ROLE = `You are not the session agent. Its chat brevity, formatting, and tool rules do not govern the rewrite. Carry over the applicable project facts, constraints, and permissions from the system prompt and conversation.`;
@@ -184,43 +187,49 @@ const copyText = async (
 	}
 };
 
+type Rewrite = (
+	kind: "instruction" | "tweakInstruction",
+	text: string,
+) => Promise<string | undefined>;
+
 /** Runs one Tweak round; returns the revised draft, or undefined to keep the current one. */
 const tweakDraft = async (
 	session: RewriteSession,
 	draft: string,
-	rewrite: (task: string) => Promise<string | undefined>,
+	rewrite: Rewrite,
 ): Promise<string | undefined> => {
 	const notes = await session.ctx.ui.editor("Tweak notes");
 	if (notes === undefined || notes.trim() === "") {
 		return undefined;
 	}
 	return await rewrite(
-		boxedTask(
-			session.command.tweakInstruction,
-			`Original request:\n${session.source}\n\nCurrent draft:\n${draft}\n\nRevision notes:\n${notes.trim()}`,
-		),
+		"tweakInstruction",
+		`Original request:\n${session.source}\n\nCurrent draft:\n${draft}\n\nRevision notes:\n${notes.trim()}`,
 	);
 };
 
 /** Builds the memoized rewrite runner for one command invocation. */
-function rewriteFactory(session: RewriteSession): (task: string) => Promise<string | undefined> {
+function rewriteFactory(session: RewriteSession): Rewrite {
 	const { ctx, command } = session;
 	let ready: WriterRequest | undefined;
-	return async (task: string): Promise<string | undefined> => {
+	return async (kind, text): Promise<string | undefined> => {
 		ready ??= prepare(session.pi, ctx, "write_prompt");
 		if (ready === undefined) {
 			return undefined;
 		}
-		return await runWriter(ctx, ready, task, command);
+		let instruction: string;
+		try {
+			instruction = command[kind];
+		} catch (error) {
+			ctx.ui.notify(`Cannot load /${command.name} instructions: ${String(error)}`, "error");
+			return undefined;
+		}
+		return await runWriter(ctx, ready, boxedTask(instruction, text), command);
 	};
 }
 
 /** Runs the post-draft action menu until the user finishes. */
-async function draftMenu(
-	session: RewriteSession,
-	draft: string,
-	rewrite: (task: string) => Promise<string | undefined>,
-): Promise<void> {
+async function draftMenu(session: RewriteSession, draft: string, rewrite: Rewrite): Promise<void> {
 	const { ctx, command, source } = session;
 	let current = draft;
 	while (true) {
@@ -267,7 +276,7 @@ function registerRewriteCommand(pi: ExtensionAPI, command: RewriteCommand): void
 			}
 			const session: RewriteSession = { pi, ctx, command, source };
 			const rewrite = rewriteFactory(session);
-			const draft = saved?.draft ?? (await rewrite(boxedTask(command.instruction, source)));
+			const draft = saved?.draft ?? (await rewrite("instruction", source));
 			if (draft === undefined) {
 				return;
 			}
@@ -376,6 +385,23 @@ export default function writePrompt(pi: ExtensionAPI): void {
 		savedType: SAVED_STE_DRAFT,
 		instruction: STE_INSTRUCTION,
 		tweakInstruction: `${STE_INSTRUCTION}\nRevise the current draft using the revision notes.`,
+		loader: "Drafting...",
+		failure: "Draft failed",
+	});
+
+	registerRewriteCommand(pi, {
+		name: "xqc",
+		description:
+			"Rewrite text as a profane xQc-style voice prompt; omit text to reopen the last accepted draft",
+		usage: "/xqc <text>",
+		savedType: SAVED_XQC_DRAFT,
+		get instruction() {
+			const skill = readFileSync(new URL("./skills/xqc/SKILL.md", import.meta.url), "utf8");
+			return `Rewrite the boxed text into an xQc-style voice prompt.\n${WRITER_ROLE}\n${stripFrontmatter(skill)}`;
+		},
+		get tweakInstruction() {
+			return `${this.instruction}\nRevise the current draft using the revision notes.`;
+		},
 		loader: "Drafting...",
 		failure: "Draft failed",
 	});

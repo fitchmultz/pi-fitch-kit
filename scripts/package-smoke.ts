@@ -80,7 +80,6 @@ try {
 		cwd,
 		agentDir,
 		settingsManager,
-		noSkills: true,
 		noContextFiles: true,
 	});
 	await loader.reload();
@@ -206,6 +205,10 @@ try {
 		);
 	}
 	assert.ok(promptNames.includes("fitch-setup"), "Expected Pi to register /fitch-setup");
+	assert.ok(
+		!loader.getSkills().skills.some(({ name }) => name === "xqc"),
+		"Only the isolated writer should expose xqc",
+	);
 	const errors = prompts.diagnostics.filter(({ type }) => type === "error");
 	if (errors.length > 0) {
 		throw new Error(`Prompt load errors: ${JSON.stringify(errors)}`);
@@ -578,6 +581,7 @@ try {
 		"ultrafast",
 		"unreasonable",
 		"xai-fast",
+		"xqc",
 	];
 	if (JSON.stringify(commandNames) !== JSON.stringify(expectedCommands)) {
 		throw new Error(

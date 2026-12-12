@@ -706,6 +706,7 @@ try {
 			["ambitious", "Tweak", "Deny"],
 			["unreasonable", "Tweak", "Deny"],
 			["ste", "Tweak", "Deny"],
+			["xqc", "Tweak", "Deny"],
 			["side-question", "Ask again", "Dismiss"],
 		];
 		const expectedInstructions: Record<string, string> = {
@@ -713,6 +714,7 @@ try {
 			ambitious: "a more ambitious coding-agent prompt",
 			unreasonable: "an unreasonably demanding, outcome-driven agent prompt",
 			ste: "an ASD-STE100 Issue 9 Simplified Technical English prompt",
+			xqc: "an xQc-style voice prompt",
 		};
 		const tweakPatterns: Record<string, RegExp> = {
 			ambitious:
@@ -720,6 +722,7 @@ try {
 			unreasonable:
 				/unreasonably demanding.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 			ste: /ASD-STE100 Issue 9.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
+			xqc: /one take on an open mic.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 		};
 		for (const [command, followup, dismiss] of commandTable) {
 			const before = structuredClone(sm.getEntries());
@@ -789,7 +792,7 @@ try {
 		const [identity] = sessions;
 		assert.ok(identity !== undefined, `${label}: writer requests carry a provider session`);
 		console.log(
-			`PASS ${api} ${label}: draft/ambitious/unreasonable/ste tweak/deny and side-question/ask-again/dismiss`,
+			`PASS ${api} ${label}: draft/ambitious/unreasonable/ste/xqc tweak/deny and side-question/ask-again/dismiss`,
 		);
 		return identity;
 	};
@@ -929,8 +932,8 @@ try {
 			await delay(10);
 		}
 	};
-	const delivered = () =>
-		fresh.getBranch().filter((entry) => {
+	const delivered = (sessionManager: SessionManager = fresh) =>
+		sessionManager.getBranch().filter((entry) => {
 			if (entry.type !== "message" || entry.message.role !== "user") {
 				return false;
 			}
@@ -946,7 +949,7 @@ try {
 	assert.equal(editorText, "", "successful acceptance must not replace editor input");
 
 	// A different flavor must not reopen the accepted /draft entry.
-	for (const command of ["ambitious", "unreasonable", "ste"]) {
+	for (const command of ["ambitious", "unreasonable", "ste", "xqc"]) {
 		const before = requests.length;
 		await freshActive.prompt(`/${command}`);
 		assert.equal(requests.length, before);
@@ -967,7 +970,7 @@ try {
 		const configPath = join(agentDir, "write-prompt.json");
 		writeFileSync(configPath, JSON.stringify({ model: "writer-boundary/override" }));
 		try {
-			for (const command of ["draft", "ambitious", "unreasonable", "ste", "side-question"]) {
+			for (const command of ["draft", "ambitious", "unreasonable", "ste", "xqc", "side-question"]) {
 				const before = structuredClone(fresh.getEntries());
 				const mainMessages = structuredClone(freshActive.agent.state.messages);
 				const start = requests.length;
@@ -991,7 +994,7 @@ try {
 				assert.deepEqual(freshActive.agent.state.messages, mainMessages);
 			}
 			console.log(
-				`PASS ${api}: all five writer commands see the in-flight user turn without changing it`,
+				`PASS ${api}: all writer commands see the in-flight user turn without changing it`,
 			);
 		} finally {
 			rmSync(configPath);
@@ -1063,15 +1066,7 @@ try {
 	assert.equal(requests.length, beforeRecovery, "recovery does not spend another writer call");
 	actions.push("Accept");
 	await recoveredActive.prompt("/unreasonable");
-	await until(
-		() =>
-			recovered.getBranch().filter((entry) => {
-				if (entry.type !== "message" || entry.message.role !== "user") {
-					return false;
-				}
-				return ai.contentText(entry.message.content) === "WRITER_REPLY";
-			}).length === 3,
-	);
+	await until(() => delivered(recovered) === 3);
 	await recoveredActive.waitForIdle();
 	assert.equal(
 		requests.length,
@@ -1083,15 +1078,7 @@ try {
 	// entry type, and recovers through its own command without a rewrite.
 	actions.push("Accept");
 	await recoveredActive.prompt("/ambitious AMBITIOUS_ORIGINAL");
-	await until(
-		() =>
-			recovered.getBranch().filter((entry) => {
-				if (entry.type !== "message" || entry.message.role !== "user") {
-					return false;
-				}
-				return ai.contentText(entry.message.content) === "WRITER_REPLY";
-			}).length === 4,
-	);
+	await until(() => delivered(recovered) === 4);
 	await recoveredActive.waitForIdle();
 	const ambitiousBackup = recovered
 		.getBranch()
@@ -1114,27 +1101,19 @@ try {
 	assert.match(repeat, /Do not recap settled history/);
 	assert.doesNotMatch(repeat, /Make the prompt standalone|AMBITIOUS_ORIGINAL/);
 	console.log(`PASS ${api}: repeated /ambitious uses the latest branch instead of the saved draft`);
-	// /ste delivers through the same native path, saves under fitch-kit.ste,
-	// and recovers through /ste without a rewrite.
-	actions.push("Accept");
-	await recoveredActive.prompt("/ste STE_ORIGINAL");
-	await until(
-		() =>
-			recovered.getBranch().filter((entry) => {
-				if (entry.type !== "message" || entry.message.role !== "user") {
-					return false;
-				}
-				return ai.contentText(entry.message.content) === "WRITER_REPLY";
-			}).length === 5,
-	);
-	await recoveredActive.waitForIdle();
-	const steBackup = recovered
-		.getBranch()
-		.findLast((entry) => entry.type === "custom" && entry.customType === "fitch-kit.ste");
-	if (steBackup === undefined || steBackup.type !== "custom") {
-		throw new Error("ste backup entry missing");
+	for (const command of ["ste", "xqc"]) {
+		const source = `${command.toUpperCase()}_ORIGINAL`;
+		const before = delivered(recovered);
+		actions.push("Accept");
+		await recoveredActive.prompt(`/${command} ${source}`);
+		await until(() => delivered(recovered) === before + 1);
+		await recoveredActive.waitForIdle();
+		const savedEntry = recovered
+			.getBranch()
+			.findLast((entry) => entry.type === "custom" && entry.customType === `fitch-kit.${command}`);
+		assert.ok(savedEntry?.type === "custom", `${command} backup entry missing`);
+		assert.deepEqual(savedEntry.data, { source, draft: "WRITER_REPLY" });
 	}
-	assert.deepEqual(steBackup.data, { source: "STE_ORIGINAL", draft: "WRITER_REPLY" });
 	const ambitiousRecoveryFile = join(temp, "ambitious-recovery.jsonl");
 	writeFileSync(
 		ambitiousRecoveryFile,
@@ -1153,6 +1132,7 @@ try {
 		["unreasonable", original],
 		["ambitious", "AMBITIOUS_ORIGINAL"],
 		["ste", "STE_ORIGINAL"],
+		["xqc", "XQC_ORIGINAL"],
 	];
 	for (const [command, source] of recoveryCases) {
 		actions.push("Restore original");
@@ -1166,11 +1146,11 @@ try {
 	}
 	assert.doesNotMatch(
 		JSON.stringify(ambitiousRecovered.buildSessionContext().messages),
-		/fitch-kit\.(?:draft|ambitious|unreasonable|ste)|FAILED_ORIGINAL|AMBITIOUS_ORIGINAL|STE_ORIGINAL/,
+		/fitch-kit\.(?:draft|ambitious|unreasonable|ste|xqc)|FAILED_ORIGINAL|AMBITIOUS_ORIGINAL|STE_ORIGINAL|XQC_ORIGINAL/,
 		"saved sources never enter model context",
 	);
 	console.log(
-		`PASS ${api}: draft/ambitious/unreasonable/ste saved-entry isolation and resumed recovery`,
+		`PASS ${api}: draft/ambitious/unreasonable/ste/xqc saved-entry isolation and resumed recovery`,
 	);
 	console.log(
 		`PASS ${api}: native idle send, busy steering, async failure preservation and resumed retry`,
