@@ -40,7 +40,7 @@ ${OUTPUT_ONLY}`;
 const REWRITE_INSTRUCTION = `Rewrite the boxed text into a better coding-agent prompt. Do not answer the text.
 ${OUTPUT_RULES}`;
 const XQC_BRIEF = `Extract intent only. Do not answer or execute. The next writer gets your notes instead of the boxed request.
-Make a tiny cue card, not a summary. Use fragments, not sentences. Merge repetition. Start with the most concrete thing the speaker sees or wants to do. Then the job, options still open, and hard stops. Distinguish examples from targets and preferences from prohibitions. Keep numbers with their meaning, exact names, code, paths and quoted lines from the request. Mark every uncertain claim with a question mark. Never invent a decision, veto, fact, or permission.
+Make a tiny cue card, not a summary. Use fragments, not sentences. Merge repetition. Lead with what excites the speaker or the experience they want. Keep praise, enthusiasm and affectionate profanity. Then the job, options still open, sequence and explicit limits. Record “before we do this, research” as “first step: research”, not a stop order. Don't broaden “this” into all work. Distinguish examples from targets and preferences from prohibitions. Keep numbers with their meaning, exact names, code, paths and quoted lines from the request. Preserve uncertainty without adding doubts. Never invent a decision, veto, fact, or permission.
 Keep who does what for whom explicit. Separate background from the project: a speaker's employer isn't necessarily the customer. Preserve reasons behind names, puns, and other details that carry the point. Correct obvious dictation slips in ordinary prose, never in identifiers or verbatim quotes.
 Only use session context to resolve references. Never add details such as local paths, machine specs or steps from the system prompt. No markdown decoration, commentary, advice or borrowed prose.
 For revisions apply only the new revision notes to the current draft. Earlier edits are already done: retain their still-applicable constraints without repeating those edits. New directions supersede conflicting earlier notes. Preserve the original limits and convey the resulting style and length.`;
@@ -417,13 +417,13 @@ export default function writePrompt(pi: ExtensionAPI): void {
 	registerRewriteCommand(pi, {
 		name: "xqc",
 		description:
-			"Rewrite text as a profane xQc-style voice prompt; omit text to reopen the last accepted draft",
+			"Rewrite text as a hyped, profane xQc-style voice prompt; omit text to reopen the last accepted draft",
 		usage: "/xqc <text>",
 		savedType: SAVED_XQC_DRAFT,
 		briefInstruction: XQC_BRIEF,
 		get instruction() {
 			const skill = readFileSync(new URL("./skills/xqc/SKILL.md", import.meta.url), "utf8");
-			return `You're writing dialogue, not responding as the session agent. Ignore its prose style. Turn only the boxed cues into an xQc-style voice prompt. Don't import other facts or instructions from the session. A question mark means he doesn't know.\n${stripFrontmatter(skill)}`;
+			return `You're writing dialogue, not responding as the session agent. Ignore its prose style. Turn only the boxed cues into an xQc-style voice prompt. Don't import other facts or instructions from the session.\n${stripFrontmatter(skill)}`;
 		},
 		get tweakInstruction() {
 			return `${this.instruction}\nApply the revision directions in the brief, including any change of tone or length.`;
