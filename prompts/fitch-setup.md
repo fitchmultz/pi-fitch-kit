@@ -73,7 +73,7 @@ In either mode, verification is read-only and happens after the required new pro
 
 - each package in scope: installed or missing, and from which channel;
 - any installed source that qualifies for removal under the preview rules;
-- whether the kit's bundled extensions, prompts, skills, and theme loaded, and any resource filter that hides one;
+- whether the kit's bundled extensions, prompts, and theme loaded, and any resource filter that hides one;
 - for each installed package, whether the tools or commands its README documents are registered;
 - user-wide route availability, including the saved startup pair and selected alternatives, and context-window overrides compared with the manifest. Report session-only results as unverified for user-wide use;
 - the selected settings keys compared with the example. A different or absent value is information, not a failure.

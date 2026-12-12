@@ -115,9 +115,6 @@
       "./prompts/*.md",
       "./prompts/audit/*.md"
     ],
-    "skills": [
-      "./skills/xqc/SKILL.md"
-    ],
     "themes": [
       "./themes/calm.json"
     ]

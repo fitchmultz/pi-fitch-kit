@@ -288,7 +288,7 @@ To turn the guard off, run `pi config`, or add `-extensions/tmux-guard.ts` to th
 
 `/xqc Make checkout feel expensive. Keep the colors.` turns that request into an improvised voice prompt with profanity, false starts and bursts of yelling. It leaves open decisions to the agent while keeping your constraints. Use the draft dialog to copy, tweak, or discard the result. Only Accept sends it to the agent. Blank `/xqc` reopens its own last accepted draft.
 
-The same [skill](../skills/xqc/SKILL.md) is available as `/skill:xqc <text>` for an ordinary in-chat turn. That form puts the instructions and input in conversation history and uses the session's normal tools. Use `/xqc` for an isolated rewrite.
+The kit loads the [xqc skill](../skills/xqc/SKILL.md) through the writer rather than expanding it in a tool-enabled chat turn. Use `/xqc`, not `/skill:xqc`.
 
 ### Prompt-writing commands
 
@@ -352,7 +352,7 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `runtime`                                          | Supported Pi and Node.js semver ranges for the kit itself                                                                                                                                                      |
 | `kit`                                              | The kit's package name and install source                                                                                                                                                                      |
-| `kitResources`                                     | The extensions, prompts, skills, and theme the package loads, plus the working-agreement template and settings example                                                                                         |
+| `kitResources`                                     | The extensions, prompts, and theme the package loads, plus the working-agreement template and settings example                                                                                                 |
 | `corePackages`                                     | The packages in complete core. Each entry has an `id`, an unpinned `source`, and what it `provides`. `externalPrerequisite` names a command-line tool the package needs and links to its install instructions. |
 | `optionalPackages`                                 | Packages outside complete core. `platform` limits an entry to one operating system.                                                                                                                            |
 | `retiredPackageSources`                            | Standalone packages that setup no longer installs                                                                                                                                                              |

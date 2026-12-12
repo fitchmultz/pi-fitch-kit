@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add `/xqc <text>` to review a profane, improvised voice prompt before sending it. The same style is available as a manual `/skill:xqc` in chat.
+- Add `/xqc <text>` to review a profane, improvised voice prompt before sending it.
 
 - Keep Anthropic Fast on cache-sharing forks of unsaved sessions, but skip it after a model fallback and on provider summary requests. (PSA-246)
 

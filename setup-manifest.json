@@ -29,7 +29,6 @@
       "extensions/write-prompt.ts"
     ],
     "prompts": ["prompts/*.md", "prompts/audit/*.md"],
-    "skills": ["skills/xqc/SKILL.md"],
     "themes": ["themes/calm.json"],
     "workingAgreementTemplate": "templates/working-agreement.md",
     "settingsExample": "examples/settings.json"

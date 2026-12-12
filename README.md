@@ -43,7 +43,7 @@ The session tools need no setup and work with any model. Step 3 is enough if you
 
 ## Commands
 
-The package loads sixteen extensions, six prompts, one manual skill, and the `calm` theme.
+The package loads sixteen extensions, six prompts, and the `calm` theme.
 
 | Command                                                            | Use                                                                                                                                                                                                                                      |
 | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

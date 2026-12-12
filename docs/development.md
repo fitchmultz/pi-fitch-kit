@@ -10,7 +10,7 @@ npm run check:compat
 ```
 
 - `npm run check` (`scripts/run-gates.ts`) runs `tsc --noEmit`, declaration checking (`tsconfig.declarations.json`), `oxlint --deny-warnings .`, `oxfmt --check .`, and all regression, boundary, lifecycle, and structural validator suites under `node --test`.
-- `npm run smoke` (`scripts/package-smoke.ts`) loads the checkout through the selected Pi host's `DefaultResourceLoader` and offline CLI to verify prompt, skill, extension, tool, hook, footer, and `calm` theme registration without diagnostics.
+- `npm run smoke` (`scripts/package-smoke.ts`) loads the checkout through the selected Pi host's `DefaultResourceLoader` and offline CLI to verify prompt, extension, tool, hook, footer, and `calm` theme registration without diagnostics.
 - `npm run check:compat` runs `check` plus `smoke` against the installed host graph. CI (`.github/workflows/pi-compatibility.yml`) qualifies both latest stable official Pi and current Fitch Pi across Node 24 and 26 on Ubuntu using each host's independent SDK, declaration, and CLI graphs without running paid providers. Audit the locked development cohort separately from any globally installed `pi` binary.
 
 ## Live writer quality checks (opt-in)

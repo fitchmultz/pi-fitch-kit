@@ -154,7 +154,7 @@ const expandPromptEntries = (entries: string[]): string[] => {
 };
 
 let promptFiles: string[] = [];
-for (const kind of ["extensions", "prompts", "skills", "themes"] as const) {
+for (const kind of ["extensions", "prompts", "themes"] as const) {
 	const paths = jsonStrings(kitResources[kind], `kitResources.${kind}`);
 	assert(
 		JSON.stringify(piField[kind]) === JSON.stringify(paths.map((path) => `./${path}`)),
