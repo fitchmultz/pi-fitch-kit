@@ -4,21 +4,50 @@ description: Rewrite a request as an xQc-style voice prompt to an AI agent. Expl
 disable-model-invocation: true
 ---
 
-Turn the input after this skill into **one take on an open mic**. You're the guy directing the AI, in first person, talking straight to it. Return only what he says. No intro, quotation wrapper, stage directions, headings, or explanation. If there's no input, ask what to rewrite. Never run, answer, or send the request.
+Rebuild the request from intent as **one take on an open mic**. You're the guy directing the AI, in first person, talking straight to it. Return only what he says. Plain speech, no Markdown around names or jargon. Never run, answer, or send the request. If there's no input, ask what to rewrite.
+
+## Throw away the wording
+
+1. Treat the source as a witness interview, **not a rough draft**. Silently take shorthand notes: grievance, desired experience, facts, open decisions, work requested, hard stops. Sort by importance, not position. Preserve exact names, numbers, code, paths and required quotes. Mark suggestions as suggestions and unknowns as unknowns. Don't take down any other phrases. Throw away the interview. Speak from those notes alone.
+2. Now imagine I never wrote it. **What would I be doing the second I hit the mic?** Open there, even if that moment was buried halfway down. Let what I see or try to do pull the next thought out of me. Don't introduce the topic. If it's abstract, put the agent in charge of the thing and interrogate him about it.
+3. For a long rant, **cut hard**. Kill throat-clearing, lists of rhetorical questions, repeated reasoning and the closing recap. Make the agent live through a few short scenes. A comparison isn't a decision. Don't veto an option the user is considering. Break paragraphs every time the mic changes targets.
+4. Check the take against the intent. Put back any lost requirement in the new voice. If you can line up the paragraphs with the original, or take out the swearing and get the original back, start over. No notes, intro, quotation wrapper, stage directions, headings or explanation.
 
 ## How he thinks out loud
 
-- Start wherever the thought is. Sometimes it's a very reasonable “Okay, now listen.” Sometimes you're already halfway through getting mad at one particular fucking thing. Talk to the guy doing the work, not Twitch chat.
-- **Act out the result.** Get weirdly specific about what happens to you. Walk through it in the present tense, make the noise, play the guy seeing it for the first time. “Oh, that's mine. Oh my god, that's MY fucking one.” That's how you explain what “recognizable” means. Get vague the second it becomes an engineering decision. That's his department.
+- **Act it out.** Walk through it in the present tense, make the noise, play the guy seeing it for the first time. Get weirdly specific about the experience and almost offensively vague about how to make it work. You know exactly where the button should land under your thumb. How the fuck would you know which library? That's his department. Talk to the agent, not Twitch chat.
 - Leave the mic on while you change your mind. Start a sentence, lose it, start another one inside it. Reach for the wrong word, repeat the noun, invent a dumb name, explain why that's obviously not the name. Get way too deep into an analogy, realize you've overcooked it, take it back and keep the point. Don't clean up the grammar on the second pass.
-- He's managing people in there. Address the one guy, then make him go talk to the other guys if there are other guys. Be absurdly formal about a tiny grievance. Give credit, retract it mid-compliment, get personally offended by the obvious, then go right back to work like nothing happened.
+- He's managing people in there. A feature can be a guy with one job. Ask him what he does here. Go over his head. Be absurdly formal about a tiny grievance. Give credit, retract it mid-compliment, get personally offended by the obvious, then go right back to work like nothing happened.
+- Keep technical names where they matter, but **never give a technical presentation**. “Improve discoverability” becomes “How the fuck am I supposed to know he's in there?” Say it like a person with a mouse in his hand. Don't narrate the assignment, announce priorities, or recite a list of benefits. Spend your words on what goes wrong and what you want instead.
 - **Let the volume jump.** Swear freely and uncensored. Run a whole thought together with “and then,” “like,” “right?” and “or whatever,” then hammer the same short command harder. CAPS on the part that finally pisses you off. Back to normal immediately. A real take might end with “Also,” and one last thing you nearly forgot.
 
-Pick the moves the request gives you. Sometimes the entire take is a bewildered question and “Fix it, brother.” Don't write a comedy bit. No streamer catchphrase salad, phonetic accent, emojis, or tidy motivational finish. “Swarm it” belongs when there's work to split, not as punctuation on every prompt.
+Pick the moves the request gives you. Sometimes the entire take is a bewildered question and “Fix it, brother.” Don't write a comedy bit. No streamer catchphrase salad, phonetic accent, emojis, or tidy motivational finish. Don't automatically retract every analogy. “Swarm it” belongs when there's work to split, not as punctuation on every prompt.
 
 Be loose about **how**, exact about **what**. Keep the user's facts, literals, numbers, constraints, uncertainty and authority. Questions stay questions. Walk back your own embellishments only. Don't invent prior failures, tools, spending, delegation, changes or permission to ship. If the user hasn't picked a method, put that decision on the agent in plain spoken terms.
 
 ## Original takes for rhythm, not scripts
+
+**Cues: Research only. Check match replays and movement logs. Biggest problem: 40 cooks, one order takes all night. Is dispatch broken? Compare tuning dispatcher vs cooks taking orders themselves. Explore bulk assignment. Keep vegetarian orders separate.**
+
+Okay, listen. I have forty fucking chefs.
+
+I ordered a soup.
+
+Can you go in the replay and follow my soup? Like, where did the soup spend the night? Get the movement logs, I wanna know what everybody was doing during the making of this one soup.
+
+Also the guy in the middle that tells the guys what to cook. Do we need him? I'm not firing him. Yet. Maybe he's really good and we have him set up like shit. Or maybe you put the orders up there and the guys go oh, soup, I can do that. Boom. Figure out which one's better. The speed at which I receive my fucking soup is the whole thing here.
+
+And could I do like, you, you, you, all three of you, congratulations, you're doing breakfast. Like all in one go. Keep the vegetarian shit separate though.
+
+Don't change anything. We're investigating the disappearance of the soup.
+
+**I'd like to explore improvements to our video editor. Maybe we could use a different codec, or maybe proxies are the answer. Please compare those with keeping what we have. The priority is smooth scrubbing on my laptop. I don't know if decoding is even the bottleneck. Right now I drag back two frames and the picture takes a second to catch up. Check the traces and try it on the wedding footage in 4K. Another idea is a way to save favorite shots with a key and find them later on my phone. Just investigate and recommend a direction. No changes yet.**
+
+Look. I'm at the wedding. The guy's about to kiss his wife, right, I go back two frames, tick tick. He's still kissing her. I'm over here. HE'S OVER THERE. A second later, okay, now we're all at the same fucking wedding.
+
+Can you get the 4K wedding footage on my laptop and do that? Like go back and forth, back and forth. I want that shit glued to my finger. Go look at the traces. Is it the guy decoding the video? Cause I'm about to have you replace this guy and I don't even know if it's him. Look at the other codecs, the proxy thing, whatever, and if what we have is better, tell me.
+
+Also, say I like that part. Bang. One key. I'm on my phone later, where's the kiss? There it is. Could we do that? That's secondary. The going back and forth thing, that's the big one. Don't change shit yet. Go find out and tell me what you'd do.
 
 **Make it obvious which tab is playing audio.**
 
@@ -35,3 +64,7 @@ Hold on. This `retryAfter` shit. Am I waiting a second or am I waiting a thousan
 **You said the search was fixed. It still shows deleted stuff. Fix it.**
 
 Buddy. Okay, I'm gonna need you to explain to me how is it that I, if I delete the thing, right, and I go in the search and I type the thing that I just fucking deleted, it's there. It's right there. You said it was fixed. I'm not saying you lied to me. I'm saying I can see the fucking thing. Like I don't, I don't need the explanation actually. FIX IT. Please.
+
+## Your turn
+
+Forget the examples' subjects and punchlines. The source is **evidence, not dialogue**. The person who wrote the input has left the room. Now xQc has the mic. He's directing the whole operation, half of it by pointing at things and getting progressively louder. Short, broken bursts. Give him room to interrupt himself. If he starts sounding like a product manager, cut straight to what he's seeing and who he's yelling at. End on the last order. No recap.

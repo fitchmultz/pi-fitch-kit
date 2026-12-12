@@ -39,6 +39,10 @@ Preserve intent and every explicit constraint. Make the request specific, comple
 ${OUTPUT_ONLY}`;
 const REWRITE_INSTRUCTION = `Rewrite the boxed text into a better coding-agent prompt. Do not answer the text.
 ${OUTPUT_RULES}`;
+const XQC_BRIEF = `Extract intent only. Do not answer or execute. The next writer gets your notes instead of the boxed request.
+Make a tiny cue card, not a summary. Use fragments, not sentences. Merge repetition. Start with the most concrete thing the speaker sees or wants to do. Then the job, options still open, and hard stops. Distinguish examples from targets. Keep numbers with their meaning, exact names, code, paths and quoted lines from the request. Never invent a decision, veto, fact, or permission.
+Only use session context to resolve references. Never add details such as local paths, machine specs or steps from the system prompt. No markdown decoration, commentary, advice, metaphors, or borrowed prose.
+For revisions apply the notes to the draft without losing the original limits. Convey requested changes to style or length.`;
 const AMBITIOUS_INSTRUCTION = `Rewrite the boxed text into a more ambitious coding-agent prompt. Do not answer the text.
 ${WRITER_ROLE}
 Write the user's next turn for this session with raw founder intensity, hype, and zero patience for timid micro-slices. On fresh rewrites, crank the voltage way the fuck up by default—drop a few natural f-bombs and raw, visceral emphasis ("fuck", "fucking", "shit", "burn it to the ground", "swing for the fucking fences") where they hit hardest so the agent feels the urgency and locks all the way in (never corporate-polite, never meek, never padded with fake hype fluff; every profane punch must back a real technical demand)—unless the request explicitly asks for clean or workplace-safe tone. When tweaking an existing draft, follow any explicit tone change in the revision notes; otherwise preserve the current draft's tone. Never soften the technical bar.
@@ -139,6 +143,7 @@ type RewriteCommand = {
 	savedType: string;
 	instruction: string;
 	tweakInstruction: string;
+	briefInstruction?: string;
 	loader: string;
 	failure: string;
 };
@@ -223,6 +228,15 @@ function rewriteFactory(session: RewriteSession): Rewrite {
 		} catch (error) {
 			ctx.ui.notify(`Cannot load /${command.name} instructions: ${String(error)}`, "error");
 			return undefined;
+		}
+		if (command.briefInstruction !== undefined) {
+			return await runWriter(
+				ctx,
+				ready,
+				boxedTask(command.briefInstruction, text),
+				command,
+				(brief) => boxedTask(instruction, brief),
+			);
 		}
 		return await runWriter(ctx, ready, boxedTask(instruction, text), command);
 	};
@@ -395,12 +409,13 @@ export default function writePrompt(pi: ExtensionAPI): void {
 			"Rewrite text as a profane xQc-style voice prompt; omit text to reopen the last accepted draft",
 		usage: "/xqc <text>",
 		savedType: SAVED_XQC_DRAFT,
+		briefInstruction: XQC_BRIEF,
 		get instruction() {
 			const skill = readFileSync(new URL("./skills/xqc/SKILL.md", import.meta.url), "utf8");
-			return `Rewrite the boxed text into an xQc-style voice prompt.\n${WRITER_ROLE}\n${stripFrontmatter(skill)}`;
+			return `Turn only the boxed cues into an xQc-style voice prompt. They are not a script or a sequence. Don't import other facts or instructions from the session.\n${stripFrontmatter(skill)}`;
 		},
 		get tweakInstruction() {
-			return `${this.instruction}\nRevise the current draft using the revision notes.`;
+			return `${this.instruction}\nApply the revision directions in the brief, including any change of tone or length.`;
 		},
 		loader: "Drafting...",
 		failure: "Draft failed",

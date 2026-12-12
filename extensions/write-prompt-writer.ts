@@ -361,9 +361,27 @@ export async function runWriter(
 	request: WriterRequest,
 	userText: string,
 	status: WriterStatus,
+	composeFromBrief?: (brief: string) => string,
 ): Promise<string | undefined> {
 	const complete = async (signal: AbortSignal | undefined): Promise<string | undefined> => {
 		try {
+			if (composeFromBrief) {
+				// Only extraction sees the conversation. Compose from the brief, even on Tweak.
+				const brief = await completeWriter(ctx, { ...request, history: [] }, userText, signal);
+				if (brief === undefined || isAborted(signal)) {
+					return undefined;
+				}
+				return await completeWriter(
+					ctx,
+					{
+						...request,
+						routes: request.routes.map((route) => ({ ...route, prefix: [] })),
+						history: [],
+					},
+					composeFromBrief(brief),
+					signal,
+				);
+			}
 			return await completeWriter(ctx, request, userText, signal);
 		} catch (error) {
 			// completeWriter already suppresses cancelled provider errors. A usage write can still fail.
