@@ -114,7 +114,7 @@ const hidden = [
 	["anthropic-messages", minimax, "MiniMax-M2.7"],
 ] as const;
 
-await test("watch_video records completed provider usage but skips error and abort", async (t) => {
+await test("watch_video records completed usage and never retries an abort or journal failure", async (t) => {
 	const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-usage-"));
 	t.after(() => rm(cwd, { recursive: true, force: true }));
 	const path = join(cwd, "clip.mp4");
@@ -128,9 +128,6 @@ await test("watch_video records completed provider usage but skips error and abo
 	const tool = soleExtension(loaded).tools.get("watch_video")?.definition;
 	assert.ok(tool);
 	const records: UsageRecord[] = [];
-	loaded.runtime.appendUsage = (record) => {
-		records.push(record);
-	};
 
 	const fallbackModel = {
 		id: "kimi-k3",
@@ -164,9 +161,37 @@ await test("watch_video records completed provider usage but skips error and abo
 		totalTokens: 120,
 		cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
 	};
-	for (const stopReason of ["stop", "error", "aborted"] as const) {
+	const nova = {
+		...fallbackModel,
+		api: "bedrock-converse-stream",
+		provider: "amazon-bedrock",
+		id: "amazon.nova-lite-v1:0",
+		baseUrl: bedrock,
+	} satisfies Model<"bedrock-converse-stream">;
+	const streamError = "Model stream error: upstream returned 503";
+	for (const [scenario, stopReason, expectedAttempts, status, detail, bedrockFailure] of [
+		["success", "stop", 1],
+		["transient", "error", 2],
+		["bad request", "error", 1, undefined, "400 Invalid frame 503"],
+		["transport 400", "error", 1, 400],
+		["transport 504", "error", 2, 504, "Gateway timeout"],
+		["Bedrock upstream 503", "error", 2, 200, streamError, 503],
+		["Bedrock upstream 400", "error", 1, 200, streamError, 400],
+		["Bedrock exception 503", "error", 2, 200, streamError, { originalStatusCode: 503 }],
+		["Bedrock exception 400", "error", 1, 200, streamError, { originalStatusCode: 400 }],
+		["Bedrock unstructured 503", "error", 1, 200, streamError, {}],
+		["symbolic", "error", 2, undefined, "SERVICE_UNAVAILABLE"],
+		["local", "error", 1],
+		["provider abort", "aborted", 1],
+		["journal", "stop", 1],
+		["signal", "aborted", 1],
+	] as const) {
+		const controller = new AbortController();
+		const reason = new Error(detail ?? "503 Service Unavailable");
+		let attempts = 0;
 		const message = {
 			...fauxAssistantMessage("Video answer", { stopReason }),
+			...(stopReason === "stop" ? {} : { errorMessage: reason.message }),
 			provider: "moonshot",
 			model: fallbackModel.id,
 			responseModel: "kimi-k3-actual",
@@ -176,28 +201,73 @@ await test("watch_video records completed provider usage but skips error and abo
 			cwd,
 			model: activeNonVideoModel,
 			modelRegistry: {
-				getAvailable: () => [fallbackModel],
+				getAvailable: () => [
+					bedrockFailure === undefined ? fallbackModel : nova,
+					{ ...fallbackModel, provider: "backup" },
+				],
 				streamSimple: (
-					_model: unknown,
+					model: typeof nova | typeof fallbackModel,
 					_context: unknown,
 					options: Parameters<ModelRegistry["streamSimple"]>[2],
 				) => ({
 					result: async () => {
+						attempts += 1;
+						if (scenario === "local") {
+							throw reason;
+						}
 						await options?.onPayload?.(
 							{ messages: [{ role: "user", content: [{ type: "text", text: "question" }] }] },
-							fallbackModel,
+							model,
 						);
+						if (status !== undefined) {
+							await options?.onResponse?.({ status, headers: {} }, model);
+						}
+						if (model.id === nova.id && typeof bedrockFailure === "number") {
+							const modelStreamErrorException = {
+								originalStatusCode: bedrockFailure,
+								message: "upstream returned 503",
+							};
+							await options?.onProviderStreamEvent?.({ modelStreamErrorException }, model);
+						}
+						if (model.id === nova.id && typeof bedrockFailure === "object") {
+							return {
+								...message,
+								api: model.api,
+								diagnostics: [
+									{
+										type: "bedrock_response_failure",
+										timestamp: Date.now(),
+										details: { errorCode: "ModelStreamErrorException", ...bedrockFailure },
+									},
+								],
+							};
+						}
+						if (scenario === "signal") {
+							controller.abort(reason);
+							await rm(path); // The caller releases its temporary clip on cancellation.
+						}
 						return message;
 					},
 				}),
 			},
 		});
-		const answer = tool.execute("watch", { path }, undefined, undefined, ctx);
-		if (stopReason === "stop") {
+		loaded.runtime.appendUsage = (record) => {
+			if (scenario === "journal") {
+				throw new Error("ENOENT: no such file or directory, open '/tmp/issue-503/session.jsonl'");
+			}
+			records.push(record);
+		};
+		const answer = tool.execute("watch", { path }, controller.signal, undefined, ctx);
+		if (scenario === "signal" || scenario === "local") {
+			await assert.rejects(answer, (error: unknown) => error === reason);
+		} else if (scenario === "journal") {
+			await assert.rejects(answer, /ENOENT/u);
+		} else if (scenario === "success") {
 			assert.deepEqual((await answer).content, [{ type: "text", text: "Video answer" }]);
 		} else {
 			await assert.rejects(answer, new RegExp(`\\(${stopReason}\\)`, "u"));
 		}
+		assert.equal(attempts, expectedAttempts, scenario);
 	}
 
 	assert.deepEqual(records, [

@@ -21,7 +21,8 @@ import {
 	SettingsManager,
 	type AgentSession,
 } from "@earendil-works/pi-coding-agent";
-import { injectVideo, resolveVideoRoute } from "../extensions/watch-video.ts";
+import { EventStreamCodec } from "@smithy/core/event-streams";
+import { fromUtf8, toUtf8 } from "@smithy/core/serde";
 import { clientVideoCompanionNames } from "../extensions/watch-video-context.ts";
 import { jsonList, requireRecord } from "./test-harness.ts";
 
@@ -72,11 +73,16 @@ function registerModel({
 	baseUrl,
 	id,
 	reasoning = false,
-}: Pick<Model<Api>, "provider" | "api" | "baseUrl" | "id"> & { reasoning?: boolean }): Model<Api> {
+	authHeader = false,
+}: Pick<Model<Api>, "provider" | "api" | "baseUrl" | "id"> & {
+	reasoning?: boolean;
+	authHeader?: boolean;
+}): Model<Api> {
 	registry.registerProvider(provider, {
 		api,
 		baseUrl,
 		apiKey: "offline-test-key",
+		authHeader,
 		models: [
 			{
 				id,
@@ -227,10 +233,14 @@ function captureFetch(reply: (request: Wire) => Response): typeof fetch {
 	};
 }
 
-function sse(events: unknown[]): Response {
-	return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
-		headers: { "content-type": "text/event-stream" },
-	});
+function sse(events: unknown[], name?: string): Response {
+	const prefix = name === undefined ? "" : `event: ${name}\n`;
+	return new Response(
+		events.map((event) => `${prefix}data: ${JSON.stringify(event)}\n\n`).join(""),
+		{
+			headers: { "content-type": "text/event-stream" },
+		},
+	);
 }
 
 function responsesOutput(item: Record<string, unknown>): Response {
@@ -1008,21 +1018,111 @@ await test(
 	},
 );
 
-await test("Bedrock Converse SDK serializes original bytes using its native video block", async (t) => {
+await test("HTTP 200 video streams use provider codes before error prose", async (t) => {
+	// Official Pi exposes Interactions through its bearer-authenticated quota adapter.
+	const interactions =
+		neon ??
+		registerModel({
+			provider: "video-quota-test",
+			authHeader: true,
+			api: "google-interactions",
+			baseUrl: google.baseUrl,
+			id: "gemini-4-neon",
+		});
+	if (neon === undefined) {
+		t.after(() => registry.unregisterProvider(interactions.provider));
+	}
+	const { session } = await createSession(stillImage);
+	t.after(() => session.dispose());
+	const ctx = session.extensionRunner.createToolContext("streams", AbortSignal.timeout(10_000));
+	const check = (name: string, model: Model<Api>, response: Response, retry: boolean) =>
+		t.test(name, async (sub) => {
+			sub.mock.method(ctx.modelRegistry, "getAvailable", () => [model, completions]);
+			const requests: Wire[] = [];
+			sub.mock.method(
+				globalThis,
+				"fetch",
+				captureFetch((request) => {
+					requests.push(request);
+					return request.url.pathname.endsWith("/chat/completions")
+						? completion({ content: answer })
+						: response;
+				}),
+			);
+			const result = executeVideo(session, filename, "What color is it?");
+			if (retry) {
+				assert.deepEqual((await result).content, [{ type: "text", text: answer }]);
+			} else {
+				await assert.rejects(result, /Video analysis failed/u);
+			}
+			assert.equal(requests.length, retry ? 2 : 1);
+			assert.ok(JSON.stringify(requests[0]?.body).includes(data));
+		});
+	const invalid = "Invalid input: upstream returned HTTP 503";
+	const deadline = "Deadline expired before operation could complete.";
+	for (const [code, message, retry] of [
+		["invalid_request", invalid, false],
+		["bad_gateway", "Proxy error", true],
+		["gateway_timeout", deadline, true],
+		["service_unavailable", "Overloaded", true],
+		[undefined, `${deadline} (504)`, true],
+	] as const) {
+		const frame = { event_type: "error", error: { message, code } };
+		await check(
+			`Interactions error: ${code ?? "text only"}`,
+			interactions,
+			sse([frame], frame.event_type),
+			retry,
+		);
+	}
+	for (const [code, message, retry] of [
+		["invalid_request", invalid, false],
+		["deadline_exceeded", deadline, true],
+	] as const) {
+		const interaction = { id: "i1", status: "failed", errors: [{ message, code }] };
+		const frame = { event_type: "interaction.completed", interaction };
+		await check(
+			`Interactions failed: ${code}`,
+			interactions,
+			sse([frame], frame.event_type),
+			retry,
+		);
+	}
+	for (const model of [google, vertex]) {
+		const badRequest = { message: invalid, code: 400, status: "INVALID_ARGUMENT" };
+		const busy = { message: "Overloaded", code: 503, status: "UNAVAILABLE" };
+		await check(`${model.api}: invalid argument`, model, sse([{ error: badRequest }]), false);
+		await check(`${model.api}: unavailable`, model, sse([{ error: busy }]), true);
+		const done = {
+			candidates: [{ content: { role: "model", parts: [{ text: answer }] }, finishReason: "STOP" }],
+		};
+		await check(`${model.api}: 503 after STOP`, model, sse([done, { error: busy }]), true);
+	}
+	const error = { type: "invalid_request_error", message: invalid };
+	await check("MiniMax: invalid request", minimax, sse([{ type: "error", error }], "error"), false);
+});
+
+await test("Bedrock Converse sends native video and retries only a reported 503", async (t) => {
 	const model = registry.find("amazon-bedrock", "amazon.nova-lite-v1:0");
 	assert.ok(model);
-	const route = resolveVideoRoute(model);
-	assert.ok(route);
+	const codec = new EventStreamCodec(toUtf8, fromUtf8);
+	const fork = process.env.PI_COMPAT_HOST === "fork";
+	let reply: Uint8Array | { status: number; errorCode: string; message: string };
 	const requests: unknown[] = [];
 	const server = createServer((request, response) => {
 		buffer(request)
 			.then((bytes) => {
 				requests.push(JSON.parse(bytes.toString()));
-				response.writeHead(400, {
-					"content-type": "application/json",
-					"x-amzn-errortype": "ValidationException",
-				});
-				response.end('{"message":"end of wire test"}');
+				if (reply instanceof Uint8Array) {
+					response.writeHead(200, { "content-type": "application/vnd.amazon.eventstream" });
+					response.end(reply);
+				} else {
+					response.writeHead(reply.status, {
+						"content-type": "application/json",
+						"x-amzn-errortype": reply.errorCode,
+					});
+					response.end(JSON.stringify({ message: reply.message }));
+				}
 			})
 			.catch((error: unknown) => {
 				response.destroy(
@@ -1041,26 +1141,101 @@ await test("Bedrock Converse SDK serializes original bytes using its native vide
 		provider: "video-bedrock-test",
 		baseUrl: `http://127.0.0.1:${address.port}`,
 	});
-	const result = await registry
-		.streamSimple(
-			local,
-			{
-				messages: [{ role: "user", content: "What color is it?", timestamp: Date.now() }],
-			},
-			{
+	const { session } = await createSession(stillImage);
+	t.after(() => session.dispose());
+	const ctx = session.extensionRunner.createToolContext("bedrock", AbortSignal.timeout(10_000));
+	t.mock.method(ctx.modelRegistry, "getAvailable", () => [model, completions]);
+	const backup = t.mock.method(
+		globalThis,
+		"fetch",
+		captureFetch(() => completion({ content: answer })),
+	);
+	// Keep routing on the catalog model; redirect only the real SDK's transport to loopback.
+	const send = ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry);
+	const calls = t.mock.method(
+		ctx.modelRegistry,
+		"streamSimple",
+		(...args: Parameters<ModelRegistry["streamSimple"]>) => {
+			const [chosen, context, options] = args;
+			if (chosen === completions) {
+				return send(...args);
+			}
+			assert.equal(chosen, model);
+			const streamOptions = { ...options };
+			if (!(reply instanceof Uint8Array)) {
+				// Simulate Smithy throwing before onResponse, even when the SDK observes the headers.
+				delete streamOptions.onResponse;
+			}
+			return send(local, context, {
+				...streamOptions,
 				env: { AWS_BEDROCK_FORCE_HTTP1: "1", AWS_BEDROCK_SKIP_AUTH: "1" },
-				cacheRetention: "none",
-				onPayload: (payload) =>
-					injectVideo(payload, route, { bytes: clip, format: "mp4", mimeType: "video/mp4" }),
+			});
+		},
+	);
+	const run = async (retry: boolean) => {
+		calls.mock.resetCalls();
+		backup.mock.resetCalls();
+		const outcome = await executeVideo(session, filename, "What color is it?").then(
+			(result) => result.content,
+			(error: unknown) => error,
+		);
+		const result = await calls.mock.calls[0]?.result?.result();
+		assert.equal(result?.stopReason, "error");
+		assert.ok(result.errorMessage !== undefined);
+		const details = result.diagnostics?.findLast(
+			(d) => d.type === "bedrock_response_failure",
+		)?.details;
+		assert.ok(details);
+		assert.equal(backup.mock.callCount(), retry ? 1 : 0, result.errorMessage);
+		if (retry) {
+			assert.deepEqual(outcome, [{ type: "text", text: answer }]);
+		} else {
+			assert.ok(outcome instanceof Error);
+			assert.ok(outcome.message.includes(result.errorMessage));
+		}
+		return { details, errorMessage: result.errorMessage };
+	};
+	// Smithy throws exception frames before the stream hook. Only Fitch Pi preserves
+	// their status. An actual event reaches the hook on both hosts.
+	for (const [type, originalStatusCode, message, retry] of [
+		["exception", undefined, "upstream returned HTTP 503", false],
+		["exception", 400, "upstream returned HTTP 503", false],
+		["exception", 503, "upstream returned 503", fork],
+		["event", 503, "upstream returned 503", true],
+	] as const) {
+		reply = codec.encode({
+			headers: {
+				":message-type": { type: "string", value: type },
+				[`:${type}-type`]: { type: "string", value: "modelStreamErrorException" },
+				":content-type": { type: "string", value: "application/json" },
 			},
-		)
-		.result();
-	assert.equal(requests.length, 1, result.errorMessage);
+			body: fromUtf8(JSON.stringify({ originalStatusCode, message })),
+		});
+		const { details, errorMessage } = await run(retry);
+		assert.equal(errorMessage, `Model stream error: ${message}`);
+		assert.equal(details.errorCode, "ModelStreamErrorException");
+		assert.equal(details.originalStatusCode, fork ? originalStatusCode : undefined);
+		t.diagnostic(
+			`${type} ${String(originalStatusCode ?? "unknown")}: diagnostic status ${String(details.originalStatusCode ?? "absent")}, ${retry ? "retried" : "stopped"}`,
+		);
+	}
+	assert.equal(requests.length, 4);
 	const body = requireRecord(requests[0], "Converse request");
 	assert.deepEqual(userParts(body, "messages", "content"), [
 		{ text: "What color is it?" },
 		{ video: { format: "mp4", source: { bytes: data } } },
 	]);
+	for (const [status, errorCode, message, retry] of [
+		[400, "ValidationException", "Invalid input: upstream returned HTTP 503", false],
+		[503, "ServiceUnavailableException", "Service unavailable", true],
+	] as const) {
+		await t.test(`HTTP ${status} ${errorCode}`, async () => {
+			reply = { status, errorCode, message };
+			const { details } = await run(retry);
+			assert.equal(details.errorCode, errorCode);
+			assert.equal(details.status, status);
+		});
+	}
 });
 
 await test("provider failure messages preserve structured codes and sanitized excerpts while redacting media and credentials", async (t) => {
@@ -1475,7 +1650,7 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 	let uploadSeq = 0;
 	let pollChecks = 0;
 	let failNextGenerateAsExpired = false;
-	let failNextStartWithSecret = false;
+	let startFailure: 400 | 503 | undefined;
 	let failNextPollWith503 = false;
 
 	t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
@@ -1486,11 +1661,12 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 			request.method === "POST" &&
 			!url.searchParams.has("upload_id")
 		) {
-			if (failNextStartWithSecret) {
-				failNextStartWithSecret = false;
+			if (startFailure !== undefined) {
+				const status = startFailure;
+				startFailure = undefined;
 				return new Response(
-					"Bad request echoing x-goog-api-key: offline-test-key and upload_id=supersecret99",
-					{ status: 400 },
+					"Invalid frame 503 echoing x-goog-api-key: offline-test-key and upload_id=supersecret99",
+					{ status },
 				);
 			}
 			uploadSeq += 1;
@@ -1571,10 +1747,13 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 
 	const { session } = await createSession(stillImage);
 	const ctx = session.extensionRunner.createToolContext("files-api-1", AbortSignal.timeout(10_000));
-	t.mock.method(ctx.modelRegistry, "getAvailable", () => [tightGatewayModel, tightHydrogen]);
+	const tightNeon = { ...tightHydrogen, id: "gemini-4-neon" };
+	t.mock.method(ctx.modelRegistry, "getAvailable", () =>
+		startFailure === undefined ? [tightGatewayModel, tightHydrogen] : [tightHydrogen, tightNeon],
+	);
 
 	// 0a. Files API errors redact echoed API keys and upload_id tokens.
-	failNextStartWithSecret = true;
+	startFailure = 400;
 	await assert.rejects(
 		toolOf(session).execute(
 			"files-api-redact",
@@ -1636,6 +1815,30 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 	]);
 	assert.equal(events.filter((e) => e.startsWith("upload:")).length, 1);
 
+	// Neither cancellation nor a local exception is evidence of an expired provider URI.
+	for (const cancelled of [true, false]) {
+		const controller = new AbortController();
+		const reason = new Error("404 File not found");
+		const failure = t.mock.method(ctx.modelRegistry, "streamSimple", () => {
+			if (cancelled) {
+				controller.abort(reason);
+			}
+			throw reason;
+		});
+		await assert.rejects(
+			toolOf(session).execute(
+				"files-api-local-error",
+				{ path: bigFilename },
+				controller.signal,
+				undefined,
+				ctx,
+			),
+			(error: unknown) => error === reason,
+		);
+		assert.equal(failure.mock.callCount(), 1);
+		failure.mock.restore();
+	}
+
 	// 2. Subsequent pass reuses cached URI (zero re-upload!).
 	events.length = 0;
 	const pass2 = await toolOf(session).execute(
@@ -1685,12 +1888,27 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 		"generate:https://generativelanguage.googleapis.com/v1beta/files/u3",
 	]);
 
-	// 5. Session shutdown cleans up all still-tracked uploaded files via DELETE.
+	// 5. The same upload error body with actual HTTP 503 advances to the next provider route.
+	await writeFile(join(cwd, "another.mp4"), bigClipBytes);
+	startFailure = 503;
+	const fallback = await toolOf(session).execute(
+		"files-api-start-503",
+		{ path: "another.mp4" },
+		AbortSignal.timeout(10_000),
+		undefined,
+		ctx,
+	);
+	assert.equal(
+		requireRecord(fallback.details, "fallback").model,
+		`${tightNeon.provider}/${tightNeon.id}`,
+	);
+
+	// 6. Session shutdown cleans up all still-tracked uploaded files via DELETE.
 	events.length = 0;
 	await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 	assert.deepEqual(
 		events.toSorted((a: string, b: string) => a.localeCompare(b)),
-		["delete:files/u2", "delete:files/u3"],
+		["delete:files/u2", "delete:files/u3", "delete:files/u4"],
 	);
 	session.dispose();
 });

@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { contentText, type Api, type Model } from "@earendil-works/pi-ai";
+import { contentText, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -22,12 +22,14 @@ import {
 	resolveExplicitModelCandidates,
 	VideoContextCache,
 } from "./watch-video-context.ts";
-import { formatProviderErrorDetail } from "./watch-video-errors.ts";
 import {
-	isExpiredFileUriError,
-	resolveGoogleFilesAuth,
-	UploadedVideoCache,
-} from "./watch-video-files.ts";
+	analysisErrorType,
+	ExpiredFileUriError,
+	formatProviderErrorDetail,
+	streamFailureCode,
+	TransientVideoError,
+} from "./watch-video-errors.ts";
+import { resolveGoogleFilesAuth, UploadedVideoCache } from "./watch-video-files.ts";
 import {
 	isVideoFormat,
 	prepareVideoMedia,
@@ -141,6 +143,24 @@ const parameters = Type.Object(
 
 type WatchVideoParams = Static<typeof parameters>;
 
+function videoAnalysisError(
+	model: Model<Api>,
+	source: VideoMediaSource,
+	response: AssistantMessage,
+	reportedCode: string | undefined,
+): Error {
+	const Failure = analysisErrorType(response, reportedCode);
+	const detail = formatProviderErrorDetail(
+		response.errorMessage,
+		response.stopReason === "error" ? response.rawStopReason : undefined,
+		source.kind === "inline" ? source.video.bytes : undefined,
+	);
+	const suffix = detail === undefined ? "" : ` Provider error: ${detail}`;
+	return new Failure(
+		`Video analysis failed on ${model.provider}/${model.id} (${response.stopReason}). Check this route's access and video limits.${suffix}`,
+	);
+}
+
 type VideoCompletion = {
 	pi: ExtensionAPI;
 	ctx: ExtensionContext;
@@ -165,6 +185,7 @@ async function completeVideo({
 	signal,
 }: VideoCompletion): Promise<string> {
 	const injection: { attached?: true; error?: Error } = {};
+	let reportedCode: string | undefined;
 	const response = await ctx.modelRegistry
 		.streamSimple(
 			model,
@@ -177,6 +198,12 @@ async function completeVideo({
 				cacheRetention: "none",
 				reasoning: thinking,
 				...(signal === undefined ? {} : { signal }),
+				onResponse({ status }) {
+					reportedCode = status >= 400 ? String(status) : undefined;
+				},
+				onProviderStreamEvent(event) {
+					reportedCode = streamFailureCode(route.wire, event) ?? reportedCode;
+				},
 				onPayload(payload) {
 					try {
 						const tiered = applyGoogleTierToPayload(payload, model, ctx) ?? payload;
@@ -199,16 +226,7 @@ async function completeVideo({
 	}
 	signal?.throwIfAborted();
 	if (response.stopReason !== "stop" || injection.attached !== true) {
-		const rawBytes = source.kind === "inline" ? source.video.bytes : undefined;
-		const detail = formatProviderErrorDetail(
-			response.errorMessage,
-			response.stopReason === "error" ? response.rawStopReason : undefined,
-			rawBytes,
-		);
-		const suffix = detail === undefined ? "" : ` Provider error: ${detail}`;
-		throw new Error(
-			`Video analysis failed on ${model.provider}/${model.id} (${response.stopReason}). Check this route's access and video limits.${suffix}`,
-		);
+		throw videoAnalysisError(model, source, response, reportedCode);
 	}
 	const answer = contentText(response.content).trim();
 	if (answer === "") {
@@ -230,12 +248,6 @@ const resolveFallbackCandidates = (
 	candidates.sort(compareVideoCandidates);
 	return candidates;
 };
-
-const isTransientServiceError = (error: unknown): boolean =>
-	error instanceof Error && /\b(?:502|503|504|service_unavailable)\b/iu.test(error.message);
-
-const shouldAdvanceFallbackCandidate = (error: unknown): boolean =>
-	error instanceof RouteCapabilityError || isTransientServiceError(error);
 
 const assertStartWithinDuration = (
 	options: VideoIngestionOptions | undefined,
@@ -301,6 +313,7 @@ async function completeOrRecoverMedia(
 	try {
 		return { answer: await runCompletion(), prepared };
 	} catch (error) {
+		request.signal?.throwIfAborted();
 		if (
 			prepared.transport === "inline" &&
 			entry.route.supportsFilesApi === true &&
@@ -313,7 +326,7 @@ async function completeOrRecoverMedia(
 		if (
 			prepared.cachedUpload === true &&
 			prepared.source.kind === "file_uri" &&
-			isExpiredFileUriError(error)
+			error instanceof ExpiredFileUriError
 		) {
 			request.uploadedCache.deleteByUri(prepared.source.uri);
 			prepared = await prepareVideoMedia({ ...basePrepare, bypassUploadCache: true });
@@ -360,30 +373,28 @@ const runDelegatedVideo = async (
 	request: DelegatedVideoRequest,
 ): Promise<DelegatedVideoResult> => {
 	let lastRuntimeError: Error | undefined;
-	let lastError: unknown;
-	for (let index = 0; index < candidates.length; index += 1) {
-		const entry = candidates[index];
-		if (entry === undefined) {
-			continue;
-		}
+	let lastCapabilityError: RouteCapabilityError | undefined;
+	for (const entry of candidates) {
 		try {
 			return await runDelegatedCandidate(pi, ctx, entry, request);
 		} catch (error) {
-			lastError = error;
-			if (error instanceof Error && !(error instanceof RouteCapabilityError)) {
+			request.signal?.throwIfAborted();
+			if (error instanceof RouteCapabilityError) {
+				lastCapabilityError = error;
+			} else if (error instanceof TransientVideoError) {
 				lastRuntimeError = error;
-			}
-			if (!shouldAdvanceFallbackCandidate(error)) {
+			} else {
 				throw error;
 			}
 		}
 	}
-	const failure = lastRuntimeError ?? lastError;
-	throw failure instanceof Error
-		? failure
-		: new Error(
-				"The active model does not support native video and no configured video-capable fallback route (such as google/gemini-4-hydrogen) is available.",
-			);
+	throw (
+		lastRuntimeError ??
+		lastCapabilityError ??
+		new Error(
+			"The active model does not support native video and no configured video-capable fallback route (such as google/gemini-4-hydrogen) is available.",
+		)
+	);
 };
 
 const optionalFields = <T extends Record<string, unknown>>(
