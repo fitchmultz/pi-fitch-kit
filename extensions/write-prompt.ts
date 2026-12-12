@@ -187,43 +187,49 @@ const copyText = async (
 	}
 };
 
+type Rewrite = (
+	kind: "instruction" | "tweakInstruction",
+	text: string,
+) => Promise<string | undefined>;
+
 /** Runs one Tweak round; returns the revised draft, or undefined to keep the current one. */
 const tweakDraft = async (
 	session: RewriteSession,
 	draft: string,
-	rewrite: (task: string) => Promise<string | undefined>,
+	rewrite: Rewrite,
 ): Promise<string | undefined> => {
 	const notes = await session.ctx.ui.editor("Tweak notes");
 	if (notes === undefined || notes.trim() === "") {
 		return undefined;
 	}
 	return await rewrite(
-		boxedTask(
-			session.command.tweakInstruction,
-			`Original request:\n${session.source}\n\nCurrent draft:\n${draft}\n\nRevision notes:\n${notes.trim()}`,
-		),
+		"tweakInstruction",
+		`Original request:\n${session.source}\n\nCurrent draft:\n${draft}\n\nRevision notes:\n${notes.trim()}`,
 	);
 };
 
 /** Builds the memoized rewrite runner for one command invocation. */
-function rewriteFactory(session: RewriteSession): (task: string) => Promise<string | undefined> {
+function rewriteFactory(session: RewriteSession): Rewrite {
 	const { ctx, command } = session;
 	let ready: WriterRequest | undefined;
-	return async (task: string): Promise<string | undefined> => {
+	return async (kind, text): Promise<string | undefined> => {
 		ready ??= prepare(session.pi, ctx, "write_prompt");
 		if (ready === undefined) {
 			return undefined;
 		}
-		return await runWriter(ctx, ready, task, command);
+		let instruction: string;
+		try {
+			instruction = command[kind];
+		} catch (error) {
+			ctx.ui.notify(`Cannot load /${command.name} instructions: ${String(error)}`, "error");
+			return undefined;
+		}
+		return await runWriter(ctx, ready, boxedTask(instruction, text), command);
 	};
 }
 
 /** Runs the post-draft action menu until the user finishes. */
-async function draftMenu(
-	session: RewriteSession,
-	draft: string,
-	rewrite: (task: string) => Promise<string | undefined>,
-): Promise<void> {
+async function draftMenu(session: RewriteSession, draft: string, rewrite: Rewrite): Promise<void> {
 	const { ctx, command, source } = session;
 	let current = draft;
 	while (true) {
@@ -270,7 +276,7 @@ function registerRewriteCommand(pi: ExtensionAPI, command: RewriteCommand): void
 			}
 			const session: RewriteSession = { pi, ctx, command, source };
 			const rewrite = rewriteFactory(session);
-			const draft = saved?.draft ?? (await rewrite(boxedTask(command.instruction, source)));
+			const draft = saved?.draft ?? (await rewrite("instruction", source));
 			if (draft === undefined) {
 				return;
 			}
