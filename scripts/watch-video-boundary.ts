@@ -1013,7 +1013,7 @@ await test("Bedrock Converse sends native video and retries only a reported upst
 	const model = registry.find("amazon-bedrock", "amazon.nova-lite-v1:0");
 	assert.ok(model);
 	const codec = new EventStreamCodec(toUtf8, fromUtf8);
-	const message = "upstream returned 503";
+	const fork = process.env.PI_COMPAT_HOST === "fork";
 	let frame: Uint8Array;
 	const requests: unknown[] = [];
 	const server = createServer((request, response) => {
@@ -1066,10 +1066,12 @@ await test("Bedrock Converse sends native video and retries only a reported upst
 			});
 		},
 	);
-	for (const [type, originalStatusCode] of [
-		["exception", 400],
-		["exception", 503],
-		["event", 503],
+	// Smithy throws exception frames before the stream hook. Only Fitch Pi preserves
+	// their status. An actual event reaches the hook on both hosts.
+	for (const [type, originalStatusCode, message, retry] of [
+		["exception", 400, "upstream returned HTTP 503", false],
+		["exception", 503, "upstream returned 503", fork],
+		["event", 503, "upstream returned 503", true],
 	] as const) {
 		frame = codec.encode({
 			headers: {
@@ -1091,12 +1093,7 @@ await test("Bedrock Converse sends native video and retries only a reported upst
 		const details = result.diagnostics?.find((d) => d.type === "bedrock_response_failure")?.details;
 		assert.equal(details?.errorCode, "ModelStreamErrorException");
 		const reported = details.originalStatusCode;
-		if (reported !== undefined) {
-			assert.equal(reported, originalStatusCode);
-		}
-		// Smithy throws exception frames before the stream hook. Official Pi 1.10.0
-		// omits the original status, so both exceptions have the same observable error.
-		const retry = type === "event" || reported === 503;
+		assert.equal(reported, fork ? originalStatusCode : undefined);
 		assert.equal(backup.mock.callCount(), retry ? 1 : 0);
 		t.diagnostic(
 			`${type} ${originalStatusCode}: diagnostic status ${String(reported ?? "absent")}, ${retry ? "retried" : "stopped"}`,

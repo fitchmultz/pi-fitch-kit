@@ -15,20 +15,24 @@ const providerHttpCode = (raw: string): string | undefined =>
 		raw,
 	)?.[1];
 
-/** Smithy throws exception frames before the stream observer sees them. */
-function bedrockStreamStatus(response: AssistantMessage): number | undefined {
-	if (response.api !== "bedrock-converse-stream") {
-		return undefined;
+function analysisCode(response: AssistantMessage): string {
+	if (response.api === "bedrock-converse-stream") {
+		const failure = response.diagnostics?.findLast(
+			(d) =>
+				d.type === "bedrock_response_failure" &&
+				d.details?.errorCode === "ModelStreamErrorException",
+		);
+		if (failure !== undefined) {
+			// Smithy can throw before the stream hook. The message may contradict the actual status.
+			const status = failure.details?.originalStatusCode;
+			return typeof status === "number" ? String(status) : "";
+		}
 	}
-	const status = response.diagnostics?.findLast(
-		(d) =>
-			d.type === "bedrock_response_failure" && d.details?.errorCode === "ModelStreamErrorException",
-	)?.details?.originalStatusCode;
-	return typeof status === "number" ? status : undefined;
+	return normalizedErrorCode(response);
 }
 
 /** Some adapters expose only a normalized provider error, without an HTTP callback. */
-function analysisCode(response: AssistantMessage): string {
+function normalizedErrorCode(response: AssistantMessage): string {
 	const raw = response.errorMessage ?? "";
 	const reason = response.rawStopReason ?? "";
 	return (
@@ -46,8 +50,7 @@ export function analysisErrorType(
 	if (response.stopReason !== "error") {
 		return Error;
 	}
-	const status = httpStatus ?? bedrockStreamStatus(response);
-	const code = status === undefined ? analysisCode(response) : String(status);
+	const code = httpStatus === undefined ? analysisCode(response) : String(httpStatus);
 	if (isTransientStatus(Number(code)) || /^service_unavailable$/iu.test(code)) {
 		return TransientVideoError;
 	}
