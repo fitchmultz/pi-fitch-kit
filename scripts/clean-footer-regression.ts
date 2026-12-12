@@ -399,7 +399,9 @@ try {
 				percent,
 			}),
 		);
-		assert.equal(render().split("\n")[1], `${expected} • CH80.0%`);
+		const [header, cache] = render().split("\n");
+		assert.equal(header?.endsWith(expected), true);
+		assert.equal(cache, "CH80.0%");
 		assert.equal(contextUsage.mock.callCount(), 1, "A dirty snapshot acquires native usage once");
 		for (const line of footer.render(12)) {
 			assert.ok(visibleWidth(line) <= 12);
@@ -493,7 +495,7 @@ try {
 	manager.appendMessage(assistant(0, 0));
 	manager.branch(leaf);
 	await session.extensionRunner.emit({ type: "session_tree", oldLeafId: leaf, newLeafId: leaf });
-	assert.doesNotMatch(render(), /Renamed|Original|• CH/);
+	assert.doesNotMatch(render(), /Renamed|Original|CH\d/);
 
 	manager.createBranchedSession(leaf);
 	assert.match(render(), /Original/);
@@ -522,7 +524,7 @@ try {
 	assert.match(render(), /CH75\.0%/);
 	manager.newSession();
 	session.refreshContext();
-	assert.doesNotMatch(render(), /Reloaded|Original|• CH/);
+	assert.doesNotMatch(render(), /Reloaded|Original|CH\d/);
 
 	// Exercise message_end-before-append through the actual host, not just a handler fixture.
 	modelRuntime.registerNativeProvider(faux.provider);
@@ -548,7 +550,7 @@ try {
 	}
 	assert.doesNotMatch(
 		prePersistFooter,
-		/• CH/,
+		/CH\d/,
 		"An earlier handler must not publish unfinished assistant facts",
 	);
 	assert.equal(prePersistReads, 0, "Pre-append redraws do not repeatedly reconcile pending facts");

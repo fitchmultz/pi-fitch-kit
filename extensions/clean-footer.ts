@@ -261,28 +261,23 @@ function renderFooter(frame: FooterFrame, width: number): string[] {
 	const context = contextSegment(frame, snapshot.read(ctx));
 	const { short, full } = modelLabels(frame);
 	const name = snapshot.sessionName ?? "";
-	const gap = width - visibleWidth(name) - visibleWidth(full);
 	const items = statusItems(footerData);
 	if (snapshot.hasCacheActivity && snapshot.latestCacheHitRate !== undefined) {
 		items.unshift(theme.fg("dim", `CH${snapshot.latestCacheHitRate.toFixed(1)}%`));
 	}
 
-	// Session and provider are optional: never let them push the conversation up.
-	if (name !== "" && gap >= 2) {
-		return [
-			theme.fg("dim", name + " ".repeat(gap) + full),
-			...packItems([context, ...items], width, theme),
-		];
+	// Reserve context space first so optional labels never displace a status.
+	const available = width - visibleWidth(context);
+	if (visibleWidth(short) + 2 > available) {
+		return packItems([theme.fg("dim", short), context, ...items], width, theme);
 	}
-	const label = visibleWidth(full) + 2 + visibleWidth(context) <= width ? full : short;
-	const padding = width - visibleWidth(label) - visibleWidth(context);
-	if (padding >= 2) {
-		return [
-			theme.fg("dim", label) + " ".repeat(padding) + context,
-			...packItems(items, width, theme),
-		];
-	}
-	return packItems([theme.fg("dim", label), context, ...items], width, theme);
+	const label = visibleWidth(full) + 2 <= available ? full : short;
+	const left =
+		name !== "" && visibleWidth(name) + 4 + visibleWidth(label) <= available
+			? `${name}  ${label}`
+			: label;
+	const header = theme.fg("dim", left) + " ".repeat(available - visibleWidth(left)) + context;
+	return [header, ...packItems(items, width, theme)];
 }
 
 function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {

@@ -533,6 +533,11 @@ try {
 	) {
 		throw new Error(`Wide footer lost session or provider: ${JSON.stringify(wideFooter)}`);
 	}
+	for (const width of [46, 47]) {
+		if (footer.render(width).length !== 3) {
+			throw new Error(`Expected three rows at ${width} columns`);
+		}
+	}
 	const narrowFooter = footer.render(45);
 	const narrowText = narrowFooter.join("\n");
 	const normalizedNarrowText = narrowText.replace(/\s+/g, " ");
