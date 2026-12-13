@@ -331,6 +331,15 @@ await test(
 			assert.equal(silentRead.output.audio, undefined);
 			assert.equal(silentRead.output.frames.length, 120);
 			assert.ok(silentRead.output.frames.every((frame) => frame.timestamp_seconds < 1));
+			// Simulate a large variable-rate source with a 120-frame burst but a low clip-wide average.
+			const burst = {
+				...silent,
+				metadata: { ...silent.metadata, width: 1920, height: 1440, source_fps: 12 },
+			};
+			await assert.rejects(
+				readClientVideo(burst, { ...silentParams, modalities: ["frames"] }, MiB, undefined),
+				/shorter interval/u,
+			);
 			assert.equal(
 				await readClientVideo(silent, { ...silentParams, modalities: ["audio"] }, MiB, undefined),
 				undefined,

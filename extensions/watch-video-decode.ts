@@ -269,9 +269,14 @@ const dataUrl = (kind: keyof typeof mediaPrefixes, data: Buffer, budget: number)
 	return mediaPrefixes[kind] + data.toString("base64");
 };
 
-function* pngFrames(data: Buffer): Generator<Buffer> {
+function* pngFrames(data: Buffer, maxFrames: number): Generator<Buffer> {
 	let start = 0;
+	let count = 0;
 	while (start < data.length) {
+		count += 1;
+		if (count > maxFrames) {
+			throw new Error(shortSlice);
+		}
 		let offset = start + 8; // PNG signature; FFmpeg is the only producer.
 		while (offset + 12 <= data.length) {
 			const end = offset + 12 + data.readUInt32BE(offset);
@@ -313,14 +318,12 @@ const wav = (pcm: Buffer): Buffer => {
 	return Buffer.concat([header, pcm]);
 };
 
-function checkFramePixels(width: number, height: number, frames: number): void {
-	if (
-		width > maxFrameDimension ||
-		height > maxFrameDimension ||
-		width * height * frames > maxSlicePixels
-	) {
+function frameLimit(width: number, height: number, estimatedFrames: number): number {
+	const limit = Math.floor(maxSlicePixels / (width * height));
+	if (width > maxFrameDimension || height > maxFrameDimension || estimatedFrames > limit) {
 		throw new Error(shortSlice);
 	}
+	return limit;
 }
 
 export function clientVideoFrameRate(source: ClientVideoSource, automaticFps?: number): number {
@@ -328,14 +331,18 @@ export function clientVideoFrameRate(source: ClientVideoSource, automaticFps?: n
 	return Math.min(source.fps ?? automaticFps ?? source_fps, source_fps);
 }
 
-function frameFilters(params: ReadParameters, source: ClientVideoSource, duration: number): string {
+type FramePlan = { filters: string; maxFrames: number };
+
+function framePlan(params: ReadParameters, source: ClientVideoSource, duration: number): FramePlan {
 	const { metadata } = source;
 	const { crop, size, fps: automaticFps } = params.frames ?? {};
 	const fps = clientVideoFrameRate(source, automaticFps);
 	const output = size ?? crop ?? metadata;
 	// Bound source decode work even when the caller asks for a small crop or low FPS.
-	checkFramePixels(metadata.width, metadata.height, Math.ceil(duration * metadata.source_fps) + 1);
-	checkFramePixels(output.width, output.height, Math.ceil(duration * fps) + 1);
+	const maxFrames = Math.min(
+		frameLimit(metadata.width, metadata.height, Math.ceil(duration * metadata.source_fps) + 1),
+		frameLimit(output.width, output.height, Math.ceil(duration * fps) + 1),
+	);
 	const filters = [`trim=duration=${duration.toFixed(6)}`];
 	// At source rate, bucketing rounded container timestamps can discard original frames.
 	if (fps < metadata.source_fps) {
@@ -354,15 +361,14 @@ function frameFilters(params: ReadParameters, source: ClientVideoSource, duratio
 	if (size !== undefined) {
 		filters.push(`scale=${size.width}:${size.height}`);
 	}
-	return [...filters, "settb=AVTB", "showinfo=checksum=0"].join(",");
+	return { filters: [...filters, "settb=AVTB", "showinfo=checksum=0"].join(","), maxFrames };
 }
 
-type DecodeSlice = {
+type DecodeSlice = FramePlan & {
 	input: string[];
 	start: number;
 	end: number;
 	budget: number;
-	filters: string;
 	signal: AbortSignal | undefined;
 };
 
@@ -419,6 +425,9 @@ async function readFrames(slice: DecodeSlice): Promise<ClientVideoRead["output"]
 			"-an",
 			"-vf",
 			filters,
+			// A variable-rate burst can exceed the average-FPS estimate. Detect overflow without truncating silently.
+			"-frames:v",
+			String(slice.maxFrames + 1),
 			"-fps_mode",
 			"passthrough",
 			"-threads",
@@ -438,7 +447,7 @@ async function readFrames(slice: DecodeSlice): Promise<ClientVideoRead["output"]
 		.toString()
 		.matchAll(/Parsed_showinfo[^\n]*?\bn:\s*\d+\s+pts:\s*(-?\d+)/gu);
 	let previous = -1;
-	for (const png of pngFrames(stdout)) {
+	for (const png of pngFrames(stdout, slice.maxFrames)) {
 		const pts = timestamps.next().value?.[1];
 		if (pts === undefined) {
 			throw new Error("The video decoder did not report frame timestamps.");
@@ -475,8 +484,8 @@ export async function readClientVideo(
 	if (budget < 1024) {
 		throw new Error(shortSlice);
 	}
-	const filters = params.modalities.includes("frames")
-		? frameFilters(params, source, end - start)
+	const plan = params.modalities.includes("frames")
+		? framePlan(params, source, end - start)
 		: undefined;
 	const input = [
 		"-nostdin",
@@ -501,13 +510,13 @@ export async function readClientVideo(
 			remaining -= Buffer.byteLength(JSON.stringify(output.audio)) + 10;
 		}
 	}
-	if (filters !== undefined) {
+	if (plan !== undefined) {
 		output.frames = await readFrames({
+			...plan,
 			input,
 			start,
 			end,
 			budget: remaining,
-			filters,
 			signal,
 		});
 	}
