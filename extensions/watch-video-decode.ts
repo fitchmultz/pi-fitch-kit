@@ -5,7 +5,7 @@ import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { type Static, Type } from "typebox";
-import type { ClientVideoRead } from "./watch-video-parts.ts";
+import { type ClientVideoRead, tileMessageBytes } from "./watch-video-parts.ts";
 import { isRecord } from "./watch-video-wire-apply.ts";
 
 const exec = promisify(execFile);
@@ -426,7 +426,12 @@ function framePlan(params: ReadParameters, source: ClientVideoSource, duration: 
 				"The requested crop is outside the source frame. Use source pixel coordinates.",
 			);
 		}
-		filters.push(`crop=${crop.width}:${crop.height}:${crop.x}:${crop.y}:exact=1`);
+		// Convert the whole picture to the PNG encoder's pixel formats first.
+		// Cropping subsampled YUV can shift chroma throughout an odd-sized tile.
+		filters.push(
+			"format=rgb24|rgba|rgb48be|rgba64be|pal8|gray|ya8|gray16be|ya16be|monob",
+			`crop=${crop.width}:${crop.height}:${crop.x}:${crop.y}:exact=1`,
+		);
 	}
 	if (size !== undefined) {
 		filters.push(`scale=${size.width}:${size.height}`);
@@ -582,13 +587,10 @@ async function readFrameRegion(
 	let crop = nativeRegion(source, params);
 	const pending: Crop[] = [];
 	let current = slice;
+	let tileNotice: string | undefined;
 	for (;;) {
 		try {
 			const frames = await readFrames(current);
-			if (pending.length === 0) {
-				return { frames };
-			}
-			const tileNotice = `Partial video read: only frames.crop ${JSON.stringify(crop)} is shown. Inspect this tile now. To complete the same interval at full resolution, call video_read for each remaining frames.crop in order, one per turn, keeping the same FPS, frames only, no size: ${JSON.stringify(pending)}. Use the interior of each tile along the 32-pixel overlap.`;
 			return { frames, tileNotice };
 		} catch (error) {
 			if (!(error instanceof FrameOverflow) || crop === undefined) {
@@ -597,9 +599,14 @@ async function readFrameRegion(
 			const [first, next] = splitCrop(crop);
 			pending.unshift(next);
 			crop = first;
+			tileNotice = `Partial video read: only frames.crop ${JSON.stringify(crop)} is shown. This image disappears on the next read. Before calling video_read again, write a short assistant text observation about this region so you can combine it with later tiles. For full coverage read each remaining frames.crop in order, one per turn, same interval and FPS, frames only, no size: ${JSON.stringify(pending)}. Use the interior of each tile along the 32-pixel overlap.`;
 			const frames = { ...params.frames, crop };
 			delete frames.size;
-			current = { ...slice, ...framePlan({ ...params, frames }, source, slice.end - slice.start) };
+			current = {
+				...slice,
+				...framePlan({ ...params, frames }, source, slice.end - slice.start),
+				budget: slice.budget - tileMessageBytes(tileNotice),
+			};
 		}
 	}
 }

@@ -29,7 +29,11 @@ import {
 	isClientVideoModel,
 	resolveClientVideoRoute,
 } from "./watch-video-routes.ts";
-import { clientVideoCallId, injectOpenAIClientVideo } from "./watch-video-wire-apply.ts";
+import {
+	clientVideoCallId,
+	type FreshVideoRead,
+	injectOpenAIClientVideo,
+} from "./watch-video-wire-apply.ts";
 
 type AttachClientVideo = {
 	path: string;
@@ -50,11 +54,11 @@ type ClientVideo = {
 		messages: readonly ContextMessage[],
 		ctx: ExtensionContext,
 	) => Promise<ContextMessage[] | undefined>;
-	inject: (payload: unknown) => Record<string, unknown> | undefined;
+	inject: (payload: unknown) => Promise<Record<string, unknown> | undefined>;
 };
 
 const readNotice =
-	"Video slice decoded. If media is absent, read a shorter interval or overlapping frames.crop regions one per turn without size.";
+	"Media not attached here. Use recorded observations from earlier reads. If unseen, request a shorter interval or overlapping frames.crop regions one per turn without size.";
 const result = (text: string): TextResult => ({
 	content: [{ type: "text" as const, text }],
 	details: undefined,
@@ -78,6 +82,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 	const reads = new Map<string, ClientVideoRead>();
 	let readBytes = 0;
 	let requestRoute: ClientVideoRoute | undefined;
+	let fresh: FreshVideoRead | undefined;
 
 	const routeFor = async (ctx: ExtensionContext): Promise<ClientVideoRoute | undefined> => {
 		const model = ctx.model;
@@ -172,10 +177,24 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 					if (read === undefined) {
 						return result("No requested video media is available in this interval.");
 					}
-					remember(clientVideoCallId(id), read, route.maxRequestBytes);
-					return result(
-						read.tileNotice === undefined ? readNotice : `Tiled video read. ${readNotice}`,
-					);
+					const callId = clientVideoCallId(id);
+					remember(callId, read, route.maxRequestBytes);
+					fresh = {
+						callId,
+						async fit(budget) {
+							try {
+								const fitted = await readClientVideo(source, params, budget, signal);
+								if (fitted !== undefined) {
+									remember(callId, fitted, route.maxRequestBytes);
+								}
+								return fitted;
+							} catch {
+								signal?.throwIfAborted();
+								return;
+							}
+						},
+					};
+					return result(read.tileNotice === undefined ? readNotice : `Partial tile. ${readNotice}`);
 				} catch (error) {
 					signal?.throwIfAborted();
 					return errorResult(error);
@@ -227,6 +246,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 		},
 		reset(): void {
 			requestRoute = undefined;
+			fresh = undefined;
 			references.clear();
 			visible.clear();
 			sources.clear();
@@ -249,15 +269,17 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 			}
 			return requestRoute === undefined ? omitClientVideo(messages, attached) : undefined;
 		},
-		inject(payload: unknown): Record<string, unknown> | undefined {
+		async inject(payload: unknown): Promise<Record<string, unknown> | undefined> {
+			const latest = fresh;
+			fresh = undefined;
 			return requestRoute === undefined
 				? undefined
-				: injectOpenAIClientVideo(
+				: await injectOpenAIClientVideo(
 						payload,
 						references,
 						reads,
-						requestRoute.maxRequestBytes,
-						clientVideoAudioBudget,
+						{ bytes: requestRoute.maxRequestBytes, audio: clientVideoAudioBudget },
+						latest,
 					);
 		},
 	};

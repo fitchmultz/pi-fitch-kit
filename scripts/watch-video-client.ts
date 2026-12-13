@@ -97,7 +97,7 @@ await test("Astra video_read requires a verified Responses endpoint and API-key 
 	}
 });
 
-await test("Responses injection places references after their tool outputs and rehydrates bounded read results", () => {
+await test("Responses injection places references after their tool outputs and rehydrates bounded read results", async () => {
 	const attach = { type: "function_call_output", call_id: "watch", output: "Attached" };
 	const read = {
 		type: "video_read_call_output",
@@ -115,7 +115,10 @@ await test("Responses injection places references after their tool outputs and r
 	const reads = new Map([
 		["read", { output, bytes: Buffer.byteLength(JSON.stringify(output)), audioBytes: 30 }],
 	]);
-	const injected = injectOpenAIClientVideo(payload, references, reads, 2048, 64);
+	const injected = await injectOpenAIClientVideo(payload, references, reads, {
+		bytes: 2048,
+		audio: 64,
+	});
 	assert.deepEqual(injected?.tools, [ordinary, tool]);
 	assert.deepEqual(injected.input, [
 		attach,
@@ -136,27 +139,45 @@ await test("Responses injection places references after their tool outputs and r
 			{ output, bytes: Buffer.byteLength(JSON.stringify(output)), audioBytes: 0, tileNotice },
 		],
 	]);
-	const withTile = injectOpenAIClientVideo(payload, references, tiled, 2048, 64);
+	const withTile = await injectOpenAIClientVideo(payload, references, tiled, {
+		bytes: 2048,
+		audio: 64,
+	});
 	assert.ok(Array.isArray(withTile?.input));
 	assert.deepEqual(withTile.input.slice(-2), [
 		{ ...read, output },
 		{ role: "user", content: tileNotice },
 	]);
 	const exact = Buffer.byteLength(JSON.stringify(withTile));
-	assert.deepEqual(injectOpenAIClientVideo(payload, references, tiled, exact, 64), withTile);
-	const tooSmall = injectOpenAIClientVideo(payload, references, tiled, exact - 1, 64);
+	assert.deepEqual(
+		await injectOpenAIClientVideo(payload, references, tiled, { bytes: exact, audio: 64 }),
+		withTile,
+	);
+	const tooSmall = await injectOpenAIClientVideo(payload, references, tiled, {
+		bytes: exact - 1,
+		audio: 64,
+	});
 	assert.ok(Array.isArray(tooSmall?.input));
 	assert.deepEqual(tooSmall.input.at(-1), read, "Never show an unlabeled partial frame");
-	const limited = injectOpenAIClientVideo(payload, references, reads, 500, 64);
+	const limited = await injectOpenAIClientVideo(payload, references, reads, {
+		bytes: 500,
+		audio: 64,
+	});
 	assert.ok(Array.isArray(limited?.input));
 	assert.deepEqual(limited.input.at(-1), read);
-	const audioLimited = injectOpenAIClientVideo(payload, references, reads, 2048, 29);
+	const audioLimited = await injectOpenAIClientVideo(payload, references, reads, {
+		bytes: 2048,
+		audio: 29,
+	});
 	assert.ok(Array.isArray(audioLimited?.input));
 	assert.deepEqual(audioLimited.input.at(-1), read);
-	assert.equal(injectOpenAIClientVideo(payload, new Map(), reads, 2048, 64), undefined);
+	assert.equal(
+		await injectOpenAIClientVideo(payload, new Map(), reads, { bytes: 2048, audio: 64 }),
+		undefined,
+	);
 });
 
-await test("Responses reports an omitted attachment when its reference and tool exceed the cap", () => {
+await test("Responses reports an omitted attachment when its reference and tool exceed the cap", async () => {
 	const attach = {
 		type: "function_call_output",
 		call_id: "watch",
@@ -166,12 +187,11 @@ await test("Responses reports an omitted attachment when its reference and tool 
 	const ordinary = { type: "function", name: "watch_video" };
 	const payload = { input: [unrelated, attach], tools: [ordinary] };
 	const budget = Buffer.byteLength(JSON.stringify(payload));
-	const rewritten = injectOpenAIClientVideo(
+	const rewritten = await injectOpenAIClientVideo(
 		payload,
 		new Map([["watch", "video_opaque"]]),
 		new Map(),
-		budget,
-		64,
+		{ bytes: budget, audio: 64 },
 	);
 	assert.deepEqual(rewritten, {
 		tools: [ordinary],
@@ -493,14 +513,14 @@ await test(
 				"-f",
 				"lavfi",
 				"-i",
-				"testsrc2=s=320x160:r=1:d=1,noise=alls=40:allf=u,format=yuv420p10le",
+				"testsrc2=s=324x162:r=1:d=1,noise=alls=40:allf=u,format=yuv420p10le,crop=323:161:0:0:exact=1",
 				"-c:v",
 				"ffv1",
 				path,
 			);
 			const source = await probeClientVideo(path, undefined, 120);
 			const params = { video_id: source.videoId, start_seconds: 0, end_seconds: 1 };
-			const next = { x: 144, y: 0, width: 176, height: 160 };
+			const next = { x: 144, y: 0, width: 179, height: 161 };
 			const read = async (budget: number, crop?: typeof next) => {
 				const result = await readClientVideo(
 					source,
@@ -533,15 +553,31 @@ await test(
 			assert.equal(first.tileNotice?.includes(JSON.stringify(next)), true);
 			const second = await read(budget, next);
 			assert.equal(second.tileNotice, undefined);
-			for (let row = 0; row < 160; row++) {
+			for (let row = 0; row < 161; row++) {
 				const left = row * 176 * 6;
-				const right = left + 16 * 6;
+				const right = (row * 179 + 16) * 6;
 				const stitched = Buffer.concat([
 					first.pixels.subarray(left, left + 160 * 6),
-					second.pixels.subarray(right, right + 160 * 6),
+					second.pixels.subarray(right, right + 163 * 6),
 				]);
-				assert.deepEqual(stitched, full.pixels.subarray(row * 320 * 6, (row + 1) * 320 * 6));
+				assert.deepEqual(stitched, full.pixels.subarray(row * 323 * 6, (row + 1) * 323 * 6));
 			}
+			// A tile that fits by itself may not fit alongside the conversation and its label.
+			const limit = first.bytes + 200;
+			const fitted = await injectOpenAIClientVideo(
+				{
+					previous_response_id: "prior",
+					input: [{ type: "video_read_call_output", call_id: "latest", output: "pending" }],
+				},
+				new Map([["watch", source.videoId]]),
+				new Map([["latest", first]]),
+				{ bytes: limit, audio: 0 },
+				{ callId: "latest", fit: async (available) => await read(available) },
+			);
+			assert.ok(Array.isArray(fitted?.input));
+			assert.match(JSON.stringify(fitted.input), /Partial video read/u);
+			assert.match(JSON.stringify(fitted.input), /data:image\/png/u);
+			assert.ok(Buffer.byteLength(JSON.stringify(fitted)) <= limit);
 		} finally {
 			await rm(folder, { recursive: true, force: true });
 		}
