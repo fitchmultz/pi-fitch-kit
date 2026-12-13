@@ -183,6 +183,8 @@ await test("Astra measures images in raw bytes and audio in data-URL bytes withi
 	);
 });
 
+const runFFmpeg = (...args: string[]) =>
+	execFileSync("ffmpeg", ["-v", "error", "-nostdin", ...args]);
 const hasFFmpeg = ["ffmpeg", "ffprobe"].every(
 	(program) => spawnSync(program, ["-version"]).status === 0,
 );
@@ -193,10 +195,7 @@ await test(
 		const folder = await mkdtemp(join(tmpdir(), "pi-video-decode-"));
 		try {
 			const path = join(folder, "with-audio.mp4");
-			const silentPath = join(folder, "silent.mkv");
-			const run = (...args: string[]) =>
-				execFileSync("ffmpeg", ["-v", "error", "-nostdin", ...args]);
-			run(
+			runFFmpeg(
 				"-f",
 				"lavfi",
 				"-i",
@@ -212,8 +211,6 @@ await test(
 				"-shortest",
 				path,
 			);
-			// Matroska rounds timestamps to milliseconds, so adjacent source frames can share a bucket.
-			run("-f", "lavfi", "-i", "color=blue:s=80x48:r=120:d=1", "-c:v", "mpeg4", silentPath);
 			const source = await probeClientVideo(path, undefined);
 			assert.match(source.videoId, /^video_[a-f0-9]{32}$/u);
 			assert.equal((await probeClientVideo(path, undefined)).videoId, source.videoId);
@@ -318,8 +315,98 @@ await test(
 				shortPcm.subarray(end).every((byte) => byte === 0),
 				"only silence after end_seconds",
 			);
+			for (const size of [
+				{ width: 1_000_000, height: 1 },
+				{ width: 8192, height: 8192 },
+			]) {
+				await assert.rejects(
+					readClientVideo(
+						source,
+						{ ...params, modalities: ["audio", "frames"], frames: { size } },
+						MiB,
+						undefined,
+					),
+					/shorter interval/u,
+				);
+			}
+			await assert.rejects(
+				readClientVideo(source, { ...params, modalities: ["frames", "audio"] }, 4096, undefined),
+				/shorter interval/u,
+			);
+			await assert.rejects(
+				readClientVideo(
+					source,
+					{
+						...params,
+						modalities: ["frames"],
+						frames: { crop: { x: 159, y: 0, width: 10, height: 10 } },
+					},
+					MiB,
+					undefined,
+				),
+				/outside the source/u,
+			);
+			await writeFile(path, "broken");
+			await assert.rejects(
+				readClientVideo(source, { ...params, modalities: ["frames"] }, MiB, undefined),
+				/local video changed/u,
+			);
+			await assert.rejects(
+				probeClientVideo(path, undefined),
+				(error: Error) => !error.message.includes(folder),
+			);
+		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+);
+
+await test(
+	"Astra samples high-rate streams across seeks, audio offsets and variable-rate bursts",
+	{ skip: !hasFFmpeg },
+	async () => {
+		const folder = await mkdtemp(join(tmpdir(), "pi-video-rate-"));
+		try {
+			const silentPath = join(folder, "silent.mkv");
+			// Matroska rounds timestamps to milliseconds, so adjacent source frames can share a bucket.
+			runFFmpeg("-f", "lavfi", "-i", "color=blue:s=80x48:r=120:d=1", "-c:v", "mpeg4", silentPath);
 			const silent = await probeClientVideo(silentPath, undefined, 120);
 			assert.equal(silent.metadata.source_fps, 120);
+			const offsetPath = join(folder, "audio-first.mkv");
+			runFFmpeg(
+				"-f",
+				"lavfi",
+				"-i",
+				"anullsrc=r=48000:d=1.008",
+				"-itsoffset",
+				"0.008",
+				"-i",
+				silentPath,
+				"-map",
+				"1:v",
+				"-map",
+				"0:a",
+				"-c:v",
+				"copy",
+				"-c:a",
+				"pcm_s16le",
+				offsetPath,
+			);
+			const offset = await probeClientVideo(offsetPath, undefined, 120);
+			const delayed = await readClientVideo(
+				offset,
+				{
+					video_id: offset.videoId,
+					start_seconds: 0.008,
+					end_seconds: 1.008,
+					modalities: ["frames"],
+				},
+				MiB,
+				undefined,
+			);
+			assert.ok(delayed);
+			assert.equal(delayed.output.frames.length, 120);
+			assert.equal(delayed.output.frames[0]?.timestamp_seconds, 0.008);
 			const silentParams = { video_id: silent.videoId, start_seconds: 0, end_seconds: 3 };
 			const silentRead = await readClientVideo(
 				silent,
@@ -370,46 +457,6 @@ await test(
 			assert.equal(
 				await readClientVideo(silent, { ...silentParams, modalities: ["audio"] }, MiB, undefined),
 				undefined,
-			);
-			for (const size of [
-				{ width: 1_000_000, height: 1 },
-				{ width: 8192, height: 8192 },
-			]) {
-				await assert.rejects(
-					readClientVideo(
-						source,
-						{ ...params, modalities: ["audio", "frames"], frames: { size } },
-						MiB,
-						undefined,
-					),
-					/shorter interval/u,
-				);
-			}
-			await assert.rejects(
-				readClientVideo(source, { ...params, modalities: ["frames", "audio"] }, 4096, undefined),
-				/shorter interval/u,
-			);
-			await assert.rejects(
-				readClientVideo(
-					source,
-					{
-						...params,
-						modalities: ["frames"],
-						frames: { crop: { x: 159, y: 0, width: 10, height: 10 } },
-					},
-					MiB,
-					undefined,
-				),
-				/outside the source/u,
-			);
-			await writeFile(path, "broken");
-			await assert.rejects(
-				readClientVideo(source, { ...params, modalities: ["frames"] }, MiB, undefined),
-				/local video changed/u,
-			);
-			await assert.rejects(
-				probeClientVideo(path, undefined),
-				(error: Error) => !error.message.includes(folder),
 			);
 		} finally {
 			await rm(folder, { recursive: true, force: true });

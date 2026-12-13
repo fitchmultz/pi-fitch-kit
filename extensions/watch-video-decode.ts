@@ -80,7 +80,8 @@ type Metadata = {
 	has_audio: boolean;
 };
 export type ClientVideoReference = { path: string; videoId: string; fps?: number };
-export type ClientVideoSource = ClientVideoReference & { metadata: Metadata };
+type VideoProbe = { metadata: Metadata; videoStart: number };
+export type ClientVideoSource = ClientVideoReference & VideoProbe;
 
 class MissingVideoDecoderError extends Error {
 	constructor() {
@@ -206,7 +207,7 @@ export async function probeClientVideo(
 			"error",
 			...demuxerOptions,
 			"-show_entries",
-			"format=duration:stream=codec_type,width,height,duration,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic",
+			"format=duration,start_time:stream=codec_type,width,height,duration,start_time,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic",
 			"-of",
 			"json",
 			"-i",
@@ -215,24 +216,29 @@ export async function probeClientVideo(
 		MiB,
 		signal,
 	);
-	const metadata = readProbe(JSON.parse(stdout.toString()));
+	const probe = readProbe(JSON.parse(stdout.toString()));
 	await assertSameClientVideo(source);
-	return { ...source, metadata };
+	return { ...source, ...probe };
 }
 
 const isVideoStream = (stream: Record<string, unknown>): boolean =>
 	stream.codec_type === "video" &&
 	(!isRecord(stream.disposition) || stream.disposition.attached_pic !== 1);
 
-function readProbe(result: unknown): Metadata {
+function readProbe(result: unknown): VideoProbe {
 	const streams =
 		isRecord(result) && Array.isArray(result.streams) ? result.streams.filter(isRecord) : [];
 	const video = streams.find(isVideoStream) ?? {};
-	return readVideoMetadata(
-		video,
-		isRecord(result) && isRecord(result.format) ? result.format.duration : undefined,
-		streams.some((stream) => stream.codec_type === "audio"),
-	);
+	const format = isRecord(result) && isRecord(result.format) ? result.format : undefined;
+	const videoStart = Number(video.start_time) - Number(format?.start_time);
+	return {
+		videoStart: Number.isFinite(videoStart) ? videoStart : 0,
+		metadata: readVideoMetadata(
+			video,
+			format?.duration,
+			streams.some((stream) => stream.codec_type === "audio"),
+		),
+	};
 }
 
 function readVideoMetadata(
@@ -335,9 +341,9 @@ function frameLimit(
 
 type FramePlan = { filters: string; maxFrames: number };
 
-function samplingFilter(fps: number): string {
+function samplingFilter(fps: number, videoStart: number): string {
 	// Allow half a container tick for timestamp rounding (e.g. 8 ms for 1/120 s in MKV).
-	const bucket = (time: string) => `floor((${time}+TB/2)*min(${fps},1/TB)+1e-9)`;
+	const bucket = (time: string) => `floor((${time}-(${videoStart})+TB/2)*min(${fps},1/TB)+1e-9)`;
 	return `select='isnan(prev_selected_t)+gt(${bucket("t")},${bucket("prev_selected_t")})'`;
 }
 
@@ -350,9 +356,14 @@ function framePlan(params: ReadParameters, source: ClientVideoSource, duration: 
 		frameLimit(metadata, duration, metadata.source_fps),
 		frameLimit(output, duration, metadata.source_fps, fps),
 	);
-	const filters = [`trim=duration=${duration.toFixed(6)}`];
+	// Restore the seek offset after demuxing. Unlike -copyts, this keeps timestamp
+	// discontinuity correction in sync with audio on spliced transport streams.
+	const filters = [
+		`trim=duration=${duration.toFixed(6)}`,
+		`setpts=PTS+round(${params.start_seconds.toFixed(6)}/TB)`,
+	];
 	if (fps !== undefined) {
-		filters.push(samplingFilter(fps));
+		filters.push(samplingFilter(fps, source.videoStart));
 	}
 	if (crop !== undefined) {
 		if (crop.x + crop.width > metadata.width || crop.y + crop.height > metadata.height) {
@@ -423,9 +434,6 @@ async function readFrames(slice: DecodeSlice): Promise<ClientVideoRead["output"]
 		[
 			"-v",
 			"info",
-			// Keep sampling buckets on the file timeline even when a read seeks between frames.
-			"-copyts",
-			"-start_at_zero",
 			...input,
 			"-map",
 			"0:V:0",
