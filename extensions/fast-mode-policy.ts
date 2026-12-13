@@ -47,16 +47,18 @@ const NATIVE_CODEX_BASE_URLS = new Set([
 	"https://chatgpt.com/backend-api/codex/responses",
 ]);
 
-// Pi dispatches both APIs to one callback. Keep native-only fields on the full
-// path, but let Pi translate simple reasoning levels into Anthropic effort.
-const FULL_STREAM_KEYS = [
-	"thinkingEnabled",
-	"thinkingBudgetTokens",
-	"effort",
-	"interleavedThinking",
-	"client",
-	"claudeCodeToolNames",
-] satisfies Exclude<keyof AnthropicOptions, keyof SimpleStreamOptions>[];
+// Pi's provider composer routes both APIs to extension.streamSimple without
+// identifying the caller. Require every native-only option here until it does.
+// Fitch Pi shares thinkingDisplay with simple requests; stock Pi does not.
+type FullStreamKey = Exclude<keyof AnthropicOptions, keyof SimpleStreamOptions | "thinkingDisplay">;
+const FULL_STREAM_KEYS = Object.keys({
+	thinkingEnabled: true,
+	thinkingBudgetTokens: true,
+	effort: true,
+	interleavedThinking: true,
+	client: true,
+	claudeCodeToolNames: true,
+} satisfies Record<FullStreamKey, true>);
 
 const messagesApi = anthropicMessagesApi();
 
