@@ -340,6 +340,15 @@ await test(
 				readClientVideo(burst, { ...silentParams, modalities: ["frames"] }, MiB, undefined),
 				/shorter interval/u,
 			);
+			const halfRate = await probeClientVideo(silentPath, undefined, 60);
+			const sampled = await readClientVideo(
+				{ ...halfRate, metadata: burst.metadata },
+				{ ...silentParams, video_id: halfRate.videoId, modalities: ["frames"] },
+				MiB,
+				undefined,
+			);
+			assert.ok(sampled);
+			assert.equal(sampled.output.frames.length, 60);
 			assert.equal(
 				await readClientVideo(silent, { ...silentParams, modalities: ["audio"] }, MiB, undefined),
 				undefined,

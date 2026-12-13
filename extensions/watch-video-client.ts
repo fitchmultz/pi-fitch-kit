@@ -11,7 +11,6 @@ import {
 	assertSameClientVideo,
 	checkClientVideoDecoders,
 	clientVideoAudioBudget,
-	clientVideoFrameRate,
 	type ClientVideoSource,
 	metadataParameters,
 	probeClientVideo,
@@ -211,7 +210,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 			const lines = [`Attached video ${source.videoId} for native video inspection.`];
 			if (source.fps !== undefined) {
 				lines.push(
-					`Frame reads use ${clientVideoFrameRate(source)} fps. Use short intervals for high rates.`,
+					`Frame reads sample up to ${source.fps} fps without duplicating frames. Use short intervals for high rates.`,
 				);
 			}
 			if (thinkingIgnored) {

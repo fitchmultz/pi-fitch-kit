@@ -318,7 +318,14 @@ const wav = (pcm: Buffer): Buffer => {
 	return Buffer.concat([header, pcm]);
 };
 
-function frameLimit(width: number, height: number, estimatedFrames: number): number {
+function frameLimit(
+	{ width, height }: { width: number; height: number },
+	duration: number,
+	sourceFps: number,
+	requestedFps?: number,
+): number {
+	// Clip-wide averages estimate work, not the cadence of a variable-rate interval.
+	const estimatedFrames = Math.ceil(duration * Math.min(requestedFps ?? sourceFps, sourceFps)) + 1;
 	const limit = Math.floor(maxSlicePixels / (width * height));
 	if (width > maxFrameDimension || height > maxFrameDimension || estimatedFrames > limit) {
 		throw new Error(shortSlice);
@@ -326,29 +333,26 @@ function frameLimit(width: number, height: number, estimatedFrames: number): num
 	return limit;
 }
 
-export function clientVideoFrameRate(source: ClientVideoSource, automaticFps?: number): number {
-	const { source_fps } = source.metadata;
-	return Math.min(source.fps ?? automaticFps ?? source_fps, source_fps);
-}
-
 type FramePlan = { filters: string; maxFrames: number };
+
+function samplingFilter(fps: number): string {
+	// Allow half a container tick for timestamp rounding (e.g. 8 ms for 1/120 s in MKV).
+	const bucket = (time: string) => `floor((${time}+TB/2)*min(${fps},1/TB)+1e-9)`;
+	return `select='isnan(prev_selected_t)+gt(${bucket("t")},${bucket("prev_selected_t")})'`;
+}
 
 function framePlan(params: ReadParameters, source: ClientVideoSource, duration: number): FramePlan {
 	const { metadata } = source;
 	const { crop, size, fps: automaticFps } = params.frames ?? {};
-	const fps = clientVideoFrameRate(source, automaticFps);
+	const fps = source.fps ?? automaticFps;
 	const output = size ?? crop ?? metadata;
-	// Bound source decode work even when the caller asks for a small crop or low FPS.
 	const maxFrames = Math.min(
-		frameLimit(metadata.width, metadata.height, Math.ceil(duration * metadata.source_fps) + 1),
-		frameLimit(output.width, output.height, Math.ceil(duration * fps) + 1),
+		frameLimit(metadata, duration, metadata.source_fps),
+		frameLimit(output, duration, metadata.source_fps, fps),
 	);
 	const filters = [`trim=duration=${duration.toFixed(6)}`];
-	// At source rate, bucketing rounded container timestamps can discard original frames.
-	if (fps < metadata.source_fps) {
-		filters.push(
-			`select='isnan(prev_selected_t)+gt(floor(t*${fps}+1e-9),floor(prev_selected_t*${fps}+1e-9))'`,
-		);
+	if (fps !== undefined) {
+		filters.push(samplingFilter(fps));
 	}
 	if (crop !== undefined) {
 		if (crop.x + crop.width > metadata.width || crop.y + crop.height > metadata.height) {
