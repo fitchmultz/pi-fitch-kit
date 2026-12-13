@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Preserve the selected Claude effort when Pi hides thinking, with or without Fast mode. (PFK-237)
+
 - Show `• persistent` instead of the thinking level while Persistent mode is active on reasoning models. (PFK-232)
 
 - Remove paths and branches from the compact footer. Narrow panes prioritize the model, thinking level, context usage, and active statuses over the session name and provider. (PFK-231)

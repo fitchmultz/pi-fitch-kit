@@ -293,8 +293,43 @@ const gatewaySonnet = gatewayProvider
 	.getModels()
 	.find((model) => ["claude-sonnet-4.6", "claude-sonnet-4-6"].includes(model.id));
 assert.ok(gatewaySonnet);
+const nativeOpus55 = anthropicProvider()
+	.getModels()
+	.find((model) => model.id === "claude-opus-5-5");
+const gatewayFable = gatewayProvider.getModels().find((model) => model.id === "claude-fable-5-2");
+assert.ok(nativeOpus55 && gatewayFable);
+const effortModels: Model<Api>[] = [nativeOpus55, gatewayFable];
 for (const enabled of [false, true]) {
 	writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled }));
+	// Hidden thinking changes presentation, not the effort requested by a Pi session.
+	for (const model of effortModels) {
+		for (const reasoning of ["medium", "xhigh"]) {
+			const { payload } = await fastRequest(
+				model.provider,
+				model.id,
+				"pi-existing-beta",
+				{ reasoning, thinkingDisplay: "omitted" },
+				model,
+			);
+			assert.ok(payload);
+			if (process.env.PI_COMPAT_HOST === "fork") {
+				assert.equal(requireRecord(payload.thinking, "thinking").display, "omitted");
+			}
+			// The host catalog decides whether effort is per-message or top-level.
+			let config = payload.output_config;
+			if (requireRecord(model.compat, "Claude compat").supportsMidConvoEffort === true) {
+				assert.ok(Array.isArray(payload.messages));
+				const marker = requireRecord(payload.messages.at(-1), "effort marker");
+				assert.equal(marker.role, "system");
+				config = marker.output_config;
+			}
+			assert.equal(
+				requireRecord(config, "output_config").effort,
+				reasoning,
+				`${model.provider}/${model.id}, fast=${enabled}`,
+			);
+		}
+	}
 	for (const model of [nativeSonnet, gatewaySonnet]) {
 		const { result, reads } = await countToggleReads(() =>
 			fastRequest(

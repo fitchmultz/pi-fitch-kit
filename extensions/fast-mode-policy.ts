@@ -1,6 +1,12 @@
 import { type FSWatcher, mkdirSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { Api, AssistantMessage, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type {
+	AnthropicOptions,
+	Api,
+	AssistantMessage,
+	Model,
+	SimpleStreamOptions,
+} from "@earendil-works/pi-ai";
 // ponytail: Pi's Jiti root alias maps @earendil-works/pi-ai to its extension view and breaks api/* subpaths. Use the supported compat factory.
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/compat";
 import {
@@ -41,20 +47,16 @@ const NATIVE_CODEX_BASE_URLS = new Set([
 	"https://chatgpt.com/backend-api/codex/responses",
 ]);
 
-// Anthropic-native options a simple caller cannot express. Pi's composer collapses
-// Provider.stream() and Provider.streamSimple() into one extension callback and drops the
-// provenance, and streamSimple() keeps only a fixed field list, so any of these keys means
-// the call must stay on the full API. A future Anthropic-only key would not be listed here
-// and would be routed to the simple path, which loses it; that is the known cost of owning
-// this callback at all, and it is why the list must be updated when pi-ai adds options.
+// Pi dispatches both APIs to one callback. Keep native-only fields on the full
+// path, but let Pi translate simple reasoning levels into Anthropic effort.
 const FULL_STREAM_KEYS = [
 	"thinkingEnabled",
 	"thinkingBudgetTokens",
 	"effort",
-	"thinkingDisplay",
 	"interleavedThinking",
 	"client",
-];
+	"claudeCodeToolNames",
+] satisfies Exclude<keyof AnthropicOptions, keyof SimpleStreamOptions>[];
 
 const messagesApi = anthropicMessagesApi();
 
@@ -378,10 +380,12 @@ function fastOptions(options: SimpleStreamOptions | undefined): SimpleStreamOpti
 	};
 }
 
-/** True when the caller used an option only the full API can carry. */
+// Fitch Pi also sets thinkingDisplay on simple requests, including when
+// reasoning is explicitly undefined (off). Neither display nor toolChoice sets effort.
 const isFullStream = (options: SimpleStreamOptions | undefined): boolean =>
-	FULL_STREAM_KEYS.some((key) => options !== undefined && key in options) ||
-	(options !== undefined && "toolChoice" in options && options.reasoning === undefined);
+	options !== undefined &&
+	(FULL_STREAM_KEYS.some((key) => key in options) ||
+		(!("reasoning" in options) && ("toolChoice" in options || "thinkingDisplay" in options)));
 
 function usesInheritedCache(
 	manager: ExtensionContext["sessionManager"] & { getCacheSessionId?: () => string },
@@ -466,7 +470,6 @@ export function fastStream(
 			);
 		},
 	};
-	// toolChoice is shared by both APIs; explicit reasoning identifies a simple call.
 	const stream = isFullStream(options)
 		? messagesApi.stream(target, context, streamOptions)
 		: messagesApi.streamSimple(target, context, streamOptions);
