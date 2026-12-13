@@ -58,7 +58,9 @@ type ClientVideo = {
 };
 
 const readNotice =
-	"Media not attached here. Use recorded observations from earlier reads. If unseen, request a shorter interval or overlapping frames.crop regions one per turn without size.";
+	"Video slice decoded. If its media has rolled out of context, use your observations. Do not reread just to keep all tiles in context.";
+const tileReplay =
+	"This partial tile is no longer attached. Combine its recorded observations and coverage with subsequent tiles. Do not alternate between crops to get them in context together; they cannot fit together. Report any unverified gaps.";
 const result = (text: string): TextResult => ({
 	content: [{ type: "text" as const, text }],
 	details: undefined,
@@ -194,7 +196,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 							}
 						},
 					};
-					return result(read.tileNotice === undefined ? readNotice : `Partial tile. ${readNotice}`);
+					return result(read.tileNotice === undefined ? readNotice : tileReplay);
 				} catch (error) {
 					signal?.throwIfAborted();
 					return errorResult(error);
