@@ -434,6 +434,9 @@ try {
 	session.agent.state.model = astra;
 	assert.ok(render().includes(`(${model.provider}) gpt-6.3-astra • high`));
 	const setPersistent: unknown = Reflect.get(session, "setPersistent");
+	if (process.env.PI_COMPAT_HOST === "fork") {
+		assert.equal(typeof setPersistent, "function", "Fitch Pi must expose session.setPersistent");
+	}
 	if (typeof setPersistent === "function") {
 		Reflect.apply(setPersistent, session, [true]);
 		assert.ok(render().includes(`(${model.provider}) gpt-6.3-astra • persistent`));

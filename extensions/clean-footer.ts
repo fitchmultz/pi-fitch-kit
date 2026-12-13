@@ -236,9 +236,10 @@ function packItems(items: string[], width: number, theme: Theme): string[] {
 
 function modelLabels({ ctx, footerData }: FooterFrame): { short: string; full: string } {
 	const model = replaceControlCharacters(ctx.model?.id.split("/").pop() ?? "no-model");
+	const persistent: unknown = Reflect.get(ctx, "persistent");
 	const thinking =
 		ctx.model?.reasoning === true
-			? ` • ${Reflect.get(ctx, "persistent") === true ? "persistent" : replaceControlCharacters(ctx.thinkingLevel ?? "off")}`
+			? ` • ${persistent === true ? "persistent" : replaceControlCharacters(ctx.thinkingLevel ?? "off")}`
 			: "";
 	const provider =
 		footerData.getAvailableProviderCount() > 1 && ctx.model !== undefined
