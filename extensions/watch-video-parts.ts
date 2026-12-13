@@ -18,7 +18,16 @@ export type ClientVideoRead = {
 	};
 	bytes: number;
 	audioBytes: number;
+	tileNotice?: string | undefined;
 };
+
+// A video_read_call_output can contain media or text, but not both.
+export const tileMessage = (content: string): { role: "user"; content: string } => ({
+	role: "user",
+	content,
+});
+export const tileMessageBytes = (notice: string | undefined): number =>
+	notice === undefined ? 0 : Buffer.byteLength(JSON.stringify(tileMessage(notice))) + 1;
 
 export const buildOpenAIClientVideoReference = (
 	videoId: string,

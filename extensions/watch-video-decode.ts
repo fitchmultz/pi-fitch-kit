@@ -5,7 +5,7 @@ import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { type Static, Type } from "typebox";
-import type { ClientVideoRead } from "./watch-video-parts.ts";
+import { type ClientVideoRead, tileMessageBytes } from "./watch-video-parts.ts";
 import { isRecord } from "./watch-video-wire-apply.ts";
 
 const exec = promisify(execFile);
@@ -24,7 +24,7 @@ const pcmBytesPerSecond = audioRate * audioChannels * 2;
 const minAudioSamples = audioRate / 80;
 const wavHeaderBytes = 44;
 const shortSlice =
-	"The video slice is too large. Request a shorter interval, fewer frames, or smaller frames.";
+	"The video slice is too large. Request a shorter interval. For a single frame, read adjacent frames.crop regions in separate turns without frames.size.";
 // Do not let a playlist or manifest disguised as a video open other resources.
 const demuxerOptions = [
 	"-protocol_whitelist",
@@ -72,6 +72,7 @@ export const readParameters = Type.Object(
 );
 
 type ReadParameters = Static<typeof readParameters>;
+type Crop = NonNullable<NonNullable<ReadParameters["frames"]>["crop"]>;
 type Metadata = {
 	duration_seconds: number;
 	width: number;
@@ -88,6 +89,12 @@ type VideoProbe = {
 };
 export type ClientVideoSource = ClientVideoReference & VideoProbe;
 
+class FrameOverflow extends Error {
+	constructor() {
+		super(shortSlice);
+	}
+}
+
 class MissingVideoDecoderError extends Error {
 	constructor() {
 		super("Install ffmpeg and ffprobe on PATH to use native video.");
@@ -101,6 +108,9 @@ function decodeError(error: unknown): Error {
 			return new MissingVideoDecoderError();
 		}
 		if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+			if (Buffer.isBuffer(error.stdout) && oversizedFirstPng(error.stdout)) {
+				return new FrameOverflow();
+			}
 			return new Error(shortSlice);
 		}
 		if (error.killed === true && error.signal === "SIGKILL") {
@@ -278,17 +288,42 @@ export function checkClientVideoMediaSize(
 	kind: keyof typeof mediaPrefixes,
 	rawBytes: number,
 	budget: number,
-): void {
+	firstFrame = false,
+): number {
 	const bytes = mediaPrefixes[kind].length + base64Size(rawBytes);
 	if (bytes > budget || (kind === "image" ? rawBytes > mediaItemLimit : bytes > mediaItemLimit)) {
-		throw new Error(shortSlice);
+		throw firstFrame ? new FrameOverflow() : new Error(shortSlice);
 	}
+	return bytes;
 }
 
 const dataUrl = (kind: keyof typeof mediaPrefixes, data: Buffer, budget: number): string => {
 	checkClientVideoMediaSize(kind, data.length, budget);
 	return mediaPrefixes[kind] + data.toString("base64");
 };
+
+// A complete first PNG means a shorter interval, not a smaller rectangle, is needed.
+function oversizedFirstPng(data: Buffer): boolean {
+	if (data.toString("ascii", 1, 4) !== "PNG") {
+		return false;
+	}
+	return pngEnd(data, 0) === undefined;
+}
+
+function pngEnd(data: Buffer, start: number): number | undefined {
+	let offset = start + 8; // PNG signature; FFmpeg is the only producer.
+	while (offset + 12 <= data.length) {
+		const end = offset + 12 + data.readUInt32BE(offset);
+		if (end > data.length) {
+			break;
+		}
+		if (data.toString("ascii", offset + 4, offset + 8) === "IEND") {
+			return end;
+		}
+		offset = end;
+	}
+	return undefined;
+}
 
 function* pngFrames(data: Buffer, maxFrames: number): Generator<Buffer> {
 	let start = 0;
@@ -298,23 +333,8 @@ function* pngFrames(data: Buffer, maxFrames: number): Generator<Buffer> {
 		if (count > maxFrames) {
 			throw new Error(shortSlice);
 		}
-		let offset = start + 8; // PNG signature; FFmpeg is the only producer.
-		while (offset + 12 <= data.length) {
-			const end = offset + 12 + data.readUInt32BE(offset);
-			if (end > data.length) {
-				break;
-			}
-			const done = data.toString("ascii", offset + 4, offset + 8) === "IEND";
-			offset = end;
-			if (done) {
-				break;
-			}
-		}
-		if (
-			offset > data.length ||
-			offset <= start + 8 ||
-			data.toString("ascii", offset - 8, offset - 4) !== "IEND"
-		) {
+		const offset = pngEnd(data, start);
+		if (offset === undefined) {
 			throw new Error("The video decoder returned an incomplete frame. Try a shorter interval.");
 		}
 		yield data.subarray(start, offset);
@@ -406,7 +426,12 @@ function framePlan(params: ReadParameters, source: ClientVideoSource, duration: 
 				"The requested crop is outside the source frame. Use source pixel coordinates.",
 			);
 		}
-		filters.push(`crop=${crop.width}:${crop.height}:${crop.x}:${crop.y}:exact=1`);
+		// Convert the whole picture to the PNG encoder's pixel formats first.
+		// Cropping subsampled YUV can shift chroma throughout an odd-sized tile.
+		filters.push(
+			"format=rgb24|rgba|rgb48be|rgba64be|pal8|gray|ya8|gray16be|ya16be|monob",
+			`crop=${crop.width}:${crop.height}:${crop.x}:${crop.y}:exact=1`,
+		);
 	}
 	if (size !== undefined) {
 		filters.push(`scale=${size.width}:${size.height}`);
@@ -455,6 +480,15 @@ async function readAudio(
 		signal,
 	);
 	return stdout;
+}
+
+function encodeFrame(png: Buffer, timestamp_seconds: number, budget: number, first: boolean) {
+	const overhead = Buffer.byteLength(JSON.stringify({ timestamp_seconds, image_url: "" })) + 1;
+	const bytes = checkClientVideoMediaSize("image", png.length, budget - overhead, first);
+	return {
+		frame: { timestamp_seconds, image_url: mediaPrefixes.image + png.toString("base64") },
+		bytes: bytes + overhead,
+	};
 }
 
 async function readFrames(slice: DecodeSlice): Promise<ClientVideoRead["output"]["frames"]> {
@@ -506,15 +540,76 @@ async function readFrames(slice: DecodeSlice): Promise<ClientVideoRead["output"]
 		if (timestamp_seconds < start || timestamp_seconds >= end || timestamp_seconds <= previous) {
 			continue;
 		}
-		const frame = { timestamp_seconds, image_url: dataUrl("image", png, remaining) };
-		remaining -= Buffer.byteLength(JSON.stringify(frame)) + 1;
-		if (remaining < 0) {
-			throw new Error(shortSlice);
-		}
+		const { frame, bytes } = encodeFrame(png, timestamp_seconds, remaining, frames.length === 0);
+		remaining -= bytes;
 		frames.push(frame);
 		previous = timestamp_seconds;
 	}
 	return frames;
+}
+
+// The conversion before crop lets adjacent tiles meet exactly, even at odd coordinates.
+function splitCrop(crop: Crop): [Crop, Crop] {
+	const horizontal = crop.width >= crop.height;
+	const length = horizontal ? crop.width : crop.height;
+	const middle = Math.floor(length / 2);
+	if (middle === 0) {
+		throw new Error(shortSlice);
+	}
+	return horizontal
+		? [
+				{ ...crop, width: middle },
+				{ ...crop, x: crop.x + middle, width: length - middle },
+			]
+		: [
+				{ ...crop, height: middle },
+				{ ...crop, y: crop.y + middle, height: length - middle },
+			];
+}
+
+function nativeRegion(source: ClientVideoSource, params: ReadParameters): Crop | undefined {
+	const { width, height } = source.metadata;
+	const crop = params.frames?.crop ?? { x: 0, y: 0, width, height };
+	const size = params.frames?.size;
+	return size === undefined || (size.width === crop.width && size.height === crop.height)
+		? crop
+		: undefined;
+}
+
+async function readFrameRegion(
+	source: ClientVideoSource,
+	params: ReadParameters,
+	slice: DecodeSlice,
+): Promise<Pick<ClientVideoRead, "tileNotice"> & Pick<ClientVideoRead["output"], "frames">> {
+	let crop = nativeRegion(source, params);
+	const target =
+		params.frames?.crop === undefined
+			? "the full frame"
+			: `the requested crop ${JSON.stringify(params.frames.crop)}`;
+	const pending: Crop[] = [];
+	let current = slice;
+	let tileNotice: string | undefined;
+	for (;;) {
+		try {
+			const frames = await readFrames(current);
+			return { frames, tileNotice };
+		} catch (error) {
+			if (!(error instanceof FrameOverflow) || crop === undefined) {
+				throw error;
+			}
+			const [first, next] = splitCrop(crop);
+			pending.unshift(next);
+			crop = first;
+			tileNotice = `Partial video read: frames.crop ${JSON.stringify(crop)} of ${source.metadata.width}×${source.metadata.height} is shown. This image can disappear on the next read. Before calling video_read again, record the covered coordinates and your observation in one short assistant text sentence. Remaining frames.crop within ${target}: ${JSON.stringify(pending)}. Read one per turn, same interval and FPS, frames only, no size. Then resume any outstanding crops from earlier reads.`;
+			const frames = { ...params.frames, crop };
+			delete frames.size;
+			current = {
+				...slice,
+				...framePlan({ ...params, frames }, source, slice.end - slice.start),
+				budget: slice.budget - tileMessageBytes(tileNotice),
+			};
+		}
+	}
 }
 
 export async function readClientVideo(
@@ -560,8 +655,9 @@ export async function readClientVideo(
 			remaining -= Buffer.byteLength(JSON.stringify(output.audio)) + 10;
 		}
 	}
+	let tileNotice: string | undefined;
 	if (plan !== undefined) {
-		output.frames = await readFrames({
+		const region = await readFrameRegion(source, params, {
 			...plan,
 			input,
 			start,
@@ -569,10 +665,17 @@ export async function readClientVideo(
 			budget: remaining,
 			signal,
 		});
+		output.frames = region.frames;
+		tileNotice = region.tileNotice;
 	}
 	await assertSameClientVideo(source);
 	if (output.frames.length === 0 && output.audio === undefined) {
 		return undefined;
 	}
-	return { output, audioBytes, bytes: Buffer.byteLength(JSON.stringify(output)) };
+	return {
+		output,
+		audioBytes,
+		bytes: Buffer.byteLength(JSON.stringify(output)),
+		tileNotice,
+	};
 }

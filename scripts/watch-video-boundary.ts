@@ -318,6 +318,58 @@ await test("replayed tool patches hide inactive video companions on another Resp
 	assert.match(JSON.stringify(journal.getEntries()), /"name":"video_read_call"/u);
 });
 
+const retryRequestBytes = 100_000;
+
+async function assertVideoRetry(session: AgentSession, videoId: unknown): Promise<void> {
+	const runner = session.extensionRunner;
+	const assistant = session.messages.find((message) => message.role === "assistant");
+	assert.ok(assistant?.role === "assistant");
+	const reader = runner.getToolDefinition("video_read_call");
+	assert.ok(reader);
+	const input = [];
+	const cancelled = new AbortController();
+	for (const id of ["first", "second"]) {
+		const signal = id === "first" ? cancelled.signal : new AbortController().signal;
+		const args = { video_id: videoId, start_seconds: 0, end_seconds: 1, modalities: ["frames"] };
+		const response = await reader.execute(
+			id,
+			args,
+			signal,
+			undefined,
+			runner.createToolContext(id, signal),
+		);
+		input.push({
+			type: "video_read_call_output",
+			call_id: id,
+			output: response.content[0]?.type === "text" ? response.content[0].text : "",
+		});
+	}
+	// Leave enough room for diagnostics, but not a whole second of frames.
+	const payload = {
+		previous_response_id: "retry",
+		instructions: "x".repeat(retryRequestBytes - 3000),
+		input,
+	};
+	const attempt = async () => JSON.stringify(await runner.emitBeforeProviderRequest(payload));
+	const initial = await attempt();
+	assert.equal(initial.match(/shorter interval/gu)?.length, 2);
+	await runner.emitMessageEnd({
+		type: "message_end",
+		message: { ...assistant, stopReason: "error" },
+	});
+	assert.equal(await attempt(), initial);
+	cancelled.abort();
+	await runner.emitMessageEnd({
+		type: "message_end",
+		message: { ...assistant, stopReason: "aborted" },
+	});
+	const replay = await attempt();
+	assert.match(replay, /Video read cancelled\. Retry this region separately/u);
+	assert.equal(replay.match(/shorter interval/gu)?.length, 1);
+	await runner.emitMessageEnd({ type: "message_end", message: assistant });
+	assert.doesNotMatch(await attempt(), /shorter interval|Video read cancelled/u);
+}
+
 await test("Astra runs client video end to end on Fitch Pi and delegates on hosts without the protocol", async (t) => {
 	const astra = registerModel({
 		provider: "video-astra-gateway-test",
@@ -325,7 +377,10 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 		baseUrl: "https://gateway.ai.cloudflare.com/v1/account/gateway/openai",
 		id: "gpt-6.3-astra",
 	});
-	const { session, journal } = await createSession(astra);
+	const { session, journal } = await createSession({
+		...astra,
+		inputLimits: { maxRequestBytes: retryRequestBytes },
+	});
 	t.after(() => session.dispose());
 	const native = Array.isArray(Reflect.get(piAi, "OPENAI_RESPONSES_CLIENT_VIDEO_TOOL_NAMES"));
 	const makeClip = () =>
@@ -506,6 +561,7 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 	if (native) {
 		assert.equal(requests.length, 5);
 		await session.prompt("What color was it?");
+		await assertVideoRetry(session, videoId);
 		await session.setModel(stillImage);
 		await session.prompt("Follow up without native video.");
 	}

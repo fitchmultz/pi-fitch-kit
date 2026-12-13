@@ -579,7 +579,7 @@ const createTool = (
 	name,
 	label: "Watch video",
 	description:
-		"Inspect a local video in-session on supported routes, including GPT-6.3 Astra over OpenAI API-key or Cloudflare AI Gateway (automatic frame/audio reads, optional fps override). Otherwise delegates to Gemini 4 (default google/gemini-4-hydrogen, thinking 'medium'), including on ChatGPT sign-in and Codex. Gemini supports static clipping (start/end/fps/layers), resolution, agentic processing, and Files API uploads up to 2 GB on direct Google routes. Pass model to delegate explicitly.",
+		"Inspect a local video in-session on supported routes, including GPT-6.3 Astra over OpenAI API-key or Cloudflare AI Gateway (automatic frame/audio reads, optional fps override). Oversized native frames split into adjacent full-resolution tiles; read the remaining crops one per turn. Otherwise delegates to Gemini 4 (default google/gemini-4-hydrogen, thinking 'medium'), including on ChatGPT sign-in and Codex. Gemini supports static clipping (start/end/fps/layers), resolution, agentic processing, and Files API uploads up to 2 GB on direct Google routes. Pass model to delegate explicitly.",
 	parameters,
 	async execute(toolCallId, params, signal, _onUpdate, ctx) {
 		const resolvedCwd = resolveExecutionCwd(pi, ctx);

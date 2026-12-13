@@ -4,6 +4,8 @@ import {
 	buildInteractionsVideoPart,
 	buildOpenAIClientVideoReference,
 	type ClientVideoRead,
+	tileMessage,
+	tileMessageBytes,
 } from "./watch-video-parts.ts";
 import { isGemini2Model, type VideoFormat, type VideoRoute } from "./watch-video-routes.ts";
 
@@ -68,45 +70,88 @@ const appendClientVideoReferences = (
 	return { input, attached: seen.size > 0 };
 };
 
-function hydrateClientVideoReads(
+export type FitVideoRead = (budget: number) => Promise<ClientVideoRead | string>;
+
+type WireRead = Omit<ClientVideoRead, "output"> & { output: ClientVideoRead["output"] | string };
+const readSize = (read: WireRead) => read.bytes + tileMessageBytes(read.tileNotice);
+
+type ReadBudget = { bytes: number; audio: number };
+
+function omittedRead(reason: string, available: number): WireRead {
+	const output =
+		Buffer.byteLength(JSON.stringify(reason)) <= available
+			? reason
+			: "Video omitted. Request a shorter interval.";
+	return { output, bytes: Buffer.byteLength(JSON.stringify(output)), audioBytes: 0 };
+}
+
+// Only a new read can be decoded again. History must not trigger file access.
+async function fitRead(
+	cached: ClientVideoRead | undefined,
+	{ bytes, audio }: ReadBudget,
+	fit: FitVideoRead | undefined,
+): Promise<WireRead | undefined> {
+	if (cached === undefined || cached.audioBytes > audio) {
+		return fit === undefined
+			? undefined
+			: omittedRead(
+					"Video omitted: batch exceeds the request budget. Retry this read alone.",
+					bytes,
+				);
+	}
+	if (readSize(cached) <= bytes) {
+		return cached;
+	}
+	const fitted = await fit?.(bytes);
+	return typeof fitted === "string" ? omittedRead(fitted, bytes) : fitted;
+}
+
+function isReadOutput(item: unknown): item is Record<string, unknown> & { call_id: string } {
+	return (
+		isRecord(item) && item.type === "video_read_call_output" && typeof item.call_id === "string"
+	);
+}
+
+async function hydrateClientVideoReads(
 	items: unknown[],
 	reads: ReadonlyMap<string, ClientVideoRead>,
-	budgets: { bytes: number; audio: number },
-): unknown[] {
+	budgets: ReadBudget,
+	pending: ReadonlyMap<string, FitVideoRead> | undefined,
+): Promise<unknown[]> {
 	let { bytes, audio } = budgets;
 	const input = [...items];
 	// Prefer the newest reads. Older results keep their compact, actionable journal text.
 	for (let index = input.length - 1; index >= 0; index--) {
 		const item = input[index];
-		if (
-			!isRecord(item) ||
-			item.type !== "video_read_call_output" ||
-			typeof item.call_id !== "string"
-		) {
+		if (!isReadOutput(item)) {
 			continue;
 		}
-		const read = reads.get(item.call_id);
-		if (read === undefined || read.audioBytes > audio) {
+		const available = bytes + Buffer.byteLength(JSON.stringify(item.output ?? null));
+		const read = await fitRead(
+			reads.get(item.call_id),
+			{ bytes: available, audio },
+			pending?.get(item.call_id),
+		);
+		if (read === undefined || read.audioBytes > audio || readSize(read) > available) {
 			continue;
 		}
-		const delta = read.bytes - Buffer.byteLength(JSON.stringify(item.output ?? null));
-		if (delta > bytes) {
-			continue;
-		}
-		bytes -= delta;
+		bytes = available - readSize(read);
 		audio -= read.audioBytes;
 		input[index] = { ...item, output: read.output };
+		if (read.tileNotice !== undefined) {
+			input.splice(index + 1, 0, tileMessage(read.tileNotice));
+		}
 	}
 	return input;
 }
 
-export function injectOpenAIClientVideo(
+export async function injectOpenAIClientVideo(
 	payload: unknown,
 	references: ReadonlyMap<string, string>,
 	reads: ReadonlyMap<string, ClientVideoRead>,
-	maxRequestBytes: number,
-	maxAudioBytes: number,
-): Record<string, unknown> | undefined {
+	budget: ReadBudget,
+	pending?: ReadonlyMap<string, FitVideoRead>,
+): Promise<Record<string, unknown> | undefined> {
 	if (!isRecord(payload) || !isUnknownArray(payload.input) || references.size === 0) {
 		return undefined;
 	}
@@ -122,7 +167,7 @@ export function injectOpenAIClientVideo(
 		input,
 		tools: [...tools, { type: "video_read", execution: "client" }],
 	};
-	const bytes = maxRequestBytes - Buffer.byteLength(JSON.stringify(result));
+	const bytes = budget.bytes - Buffer.byteLength(JSON.stringify(result));
 	if (bytes < 0) {
 		return {
 			...payload,
@@ -139,7 +184,7 @@ export function injectOpenAIClientVideo(
 	}
 	return {
 		...result,
-		input: hydrateClientVideoReads(input, reads, { bytes, audio: maxAudioBytes }),
+		input: await hydrateClientVideoReads(input, reads, { bytes, audio: budget.audio }, pending),
 	};
 }
 
