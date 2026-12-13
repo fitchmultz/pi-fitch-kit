@@ -11,7 +11,6 @@ import {
 	sharedImageCache,
 } from "./anthropic-image-guard.ts";
 import { getDeferredSystemMessages } from "./session-entries.ts";
-import { hostBuildSystemPromptSections } from "./system-prompt-preview.ts";
 import type { WriterCandidate } from "./write-prompt-config.ts";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -197,7 +196,8 @@ export type WriterRunPrompt = {
 
 const isPromptBuilder = (value: unknown): value is (options: BuildSystemPromptOptions) => string =>
 	typeof value === "function";
-const buildSystemPrompt: unknown = Reflect.get(codingAgent, "buildSystemPrompt");
+const hostBuilder: unknown = Reflect.get(codingAgent, "buildSystemPrompt");
+export const buildSystemPrompt = isPromptBuilder(hostBuilder) ? hostBuilder : undefined;
 
 function effectiveOptions(ctx: WriterPromptContext): BuildSystemPromptOptions | undefined {
 	const get: unknown = Reflect.get(ctx, "getEffectiveSystemPromptOptions");
@@ -254,15 +254,9 @@ function matchesBudget(prompt: string, clean: string, tail: string): boolean {
 
 function matchesContinuation(
 	prompt: string,
-	rendered: string | Record<string, string>,
+	clean: string,
 	sections: BuildSystemPromptOptions["sections"],
 ): boolean {
-	const clean =
-		typeof rendered === "string"
-			? rendered
-			: Object.values(rendered)
-					.filter((text) => text !== "")
-					.join("\n\n");
 	if (prompt === clean || matchesBudget(prompt, clean, "")) {
 		return true;
 	}
@@ -306,13 +300,15 @@ function liveWriterPrompt(
 	if (options.forceSystemPrompt !== undefined) {
 		return options.forceSystemPrompt === prompt ? prompt : undefined;
 	}
-	if (!isPromptBuilder(buildSystemPrompt)) {
+	if (buildSystemPrompt === undefined) {
 		return hookWriterPrompt(options, run.render(), prompt, model);
 	}
 	if (buildSystemPrompt(options) !== prompt) {
 		const refreshed = continuationOptions(ctx, run);
-		const clean = hostBuildSystemPromptSections?.(refreshed) ?? buildSystemPrompt(refreshed);
-		if (!matchesContinuation(prompt, clean, run.options.sections)) {
+		if (
+			refreshed.forceSystemPrompt !== undefined ||
+			!matchesContinuation(prompt, buildSystemPrompt(refreshed), run.options.sections)
+		) {
 			return undefined;
 		}
 		options = refreshed;

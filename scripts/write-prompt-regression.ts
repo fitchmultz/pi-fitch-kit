@@ -20,7 +20,6 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { gate, type DrivenCommand } from "./test-harness.ts";
-import { hostBuildSystemPromptSections } from "../extensions/system-prompt-preview.ts";
 
 const agentDir = mkdtempSync(join(tmpdir(), "pi-kit-write-prompt-"));
 process.on("exit", () => rmSync(agentDir, { recursive: true, force: true }));
@@ -2211,7 +2210,8 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 }
 
 {
-	const { writerSystemPrompt } = await import("../extensions/write-prompt-writer.ts");
+	const { buildSystemPrompt, writerSystemPrompt } =
+		await import("../extensions/write-prompt-writer.ts");
 	const fg = { id: "fg-model", name: "Foreground", provider: "test" };
 	const writer = { id: "writer-model", name: "Writer", provider: "test" };
 	const fgSection =
@@ -2408,7 +2408,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	assert.equal(continuing(`${clean}\n\n${renewed}`, initiallyOff), expectedWriter);
 	assert.equal(continuing(starting.replace(budget, renewed)), expectedWriter);
 	assert.equal(continuing(clean), expectedWriter);
-	if (hostBuildSystemPromptSections !== undefined) {
+	if (buildSystemPrompt !== undefined) {
 		const initial = {
 			cwd,
 			model: fg,
@@ -2423,22 +2423,20 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 			sections: { ...initial.sections, persistent_mode: "Updated 24h budget. Use clock." },
 		};
 		const before = structuredClone(effective);
-		const visible = hostBuildSystemPromptSections(initial);
-		const hidden = hostBuildSystemPromptSections(effective);
-		assert.match(visible.tools ?? "", /- read:/);
-		assert.doesNotMatch(hidden.tools ?? "", /- read:/);
+		const visible = buildSystemPrompt(initial);
+		const hidden = buildSystemPrompt(effective);
+		assert.match(visible, /^- read:/m);
+		assert.doesNotMatch(hidden, /^- read:/m);
 		const tracked = {
 			options: initial,
-			render: () => Object.values(visible).join("\n\n"),
+			render: () => visible,
 			activeTools: () => ["read"],
 		};
 		const context = {
 			...startingContext,
-			getSystemPrompt: () => Object.values(hidden).join("\n\n"),
+			getSystemPrompt: () => hidden,
 		};
-		const expected = Object.values(
-			hostBuildSystemPromptSections({ ...baseOptions, model: writer }),
-		).join("\n\n");
+		const expected = buildSystemPrompt({ ...baseOptions, model: writer });
 		assert.equal(
 			writerSystemPrompt(
 				{ ...context, getSystemPromptOptions: () => baseOptions },
