@@ -2299,6 +2299,23 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	]) {
 		assert.equal(busyPrompt(opaque), opaque);
 	}
+	// A model switch adds guidance before docs, not after host where replay
+	// first encounters the key. Use the current model even if replay is stale.
+	const guidance = "<model_guidance>\nBe direct.\n</model_guidance>";
+	busy.appendMessage({
+		role: "system",
+		content: "",
+		sections: { model_guidance: guidance, model: "<model>\nPrevious model\n</model>" },
+		timestamp: 3,
+	});
+	const switched = live.replace(sections.docs, `${guidance}\n\n${sections.docs}`);
+	assert.equal(
+		busyPrompt(switched),
+		switched.replace(fgSection, writerSection).replace(`\n\n${budget}`, ""),
+	);
+	for (const opaque of [switched.replace(guidance, "different guidance"), `${switched}\n\nextra`]) {
+		assert.equal(busyPrompt(opaque), opaque);
+	}
 
 	// 2. Fresh unpersisted Turn 0 retargets tail <model>+<cwd> despite quoted </docs> and quoted <model>+<cwd>.
 	const freshManager = SessionManager.inMemory(cwd);

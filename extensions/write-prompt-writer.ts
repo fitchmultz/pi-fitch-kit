@@ -98,30 +98,33 @@ function splitIdlePrompt(
 	return { prefix, tail, cwd: `\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>` };
 }
 
-// Transcript patches keep first-insertion order. The live turn rebuilds custom
-// sections after <host> in hook order. Match whole sections, never quoted tags.
-function liveSectionOrder(sections: Record<string, string | null>, prompt: string) {
-	const entries = Object.entries(sections);
-	const host = entries.findIndex(([name]) => name === "host");
-	if (host === -1) {
-		return sections;
+// Replay keeps first-insertion order, but a new built-in or extension section
+// can appear anywhere in the live prompt. Match whole values, never quoted tags.
+type PromptSection = [string, string];
+
+function liveSectionOrder(
+	prompt: string,
+	remaining: PromptSection[],
+	offset = 0,
+): PromptSection[] | undefined {
+	if (remaining.length === 0) {
+		return offset === prompt.length ? [] : undefined;
 	}
-	const remaining = entries
-		.splice(host + 1)
-		.filter((entry): entry is [string, string] => entry[1] !== null && entry[1] !== "");
-	const tail = [];
-	let end = prompt.length;
-	while (remaining.length > 0) {
-		const index = remaining.findIndex(([, text]) => prompt.endsWith(`\n\n${text}`, end));
-		const entry = remaining[index];
-		if (entry === undefined) {
-			return sections;
+	for (const entry of remaining) {
+		const text = offset === 0 ? entry[1] : `\n\n${entry[1]}`;
+		if (!prompt.startsWith(text, offset)) {
+			continue;
 		}
-		remaining.splice(index, 1);
-		tail.push(entry);
-		end -= entry[1].length + 2;
+		const rest = liveSectionOrder(
+			prompt,
+			remaining.filter((other) => other !== entry),
+			offset + text.length,
+		);
+		if (rest !== undefined) {
+			return [entry, ...rest];
+		}
 	}
-	return Object.fromEntries([...entries, ...tail.reverse()]);
+	return undefined;
 }
 
 function transcriptWriterPrompt(
@@ -134,13 +137,23 @@ function transcriptWriterPrompt(
 	if (system === undefined) {
 		return undefined;
 	}
-	const sections = liveSectionOrder({ ...system.sections }, prompt);
+	let sections = { ...system.sections };
 	const hasModel = sections.model !== undefined && current !== undefined;
 	if (hasModel) {
 		sections.model = current;
 	}
 	if (piAi.getSystemMessageText({ ...system, sections }) !== prompt) {
-		return undefined;
+		if (system.content !== "") {
+			return undefined;
+		}
+		const entries = Object.entries(sections).filter(
+			(entry): entry is PromptSection => entry[1] !== null && entry[1] !== "",
+		);
+		const ordered = liveSectionOrder(prompt, entries);
+		if (ordered === undefined) {
+			return undefined;
+		}
+		sections = Object.fromEntries(ordered);
 	}
 	if (hasModel) {
 		sections.model = replacement;
