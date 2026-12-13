@@ -31,7 +31,7 @@ import {
 } from "./watch-video-routes.ts";
 import {
 	clientVideoCallId,
-	type FreshVideoRead,
+	type FitVideoRead,
 	injectOpenAIClientVideo,
 } from "./watch-video-wire-apply.ts";
 
@@ -85,7 +85,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 	const reads = new Map<string, ClientVideoRead>();
 	let readBytes = 0;
 	let requestRoute: ClientVideoRoute | undefined;
-	let fresh: FreshVideoRead | undefined;
+	let pending = new Map<string, FitVideoRead>();
 
 	const routeFor = async (ctx: ExtensionContext): Promise<ClientVideoRoute | undefined> => {
 		const model = ctx.model;
@@ -182,21 +182,18 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 					}
 					const callId = clientVideoCallId(id);
 					remember(callId, read, route.maxRequestBytes);
-					fresh = {
-						callId,
-						async fit(budget) {
-							try {
-								const fitted = await readClientVideo(source, params, budget, signal);
-								if (fitted !== undefined) {
-									remember(callId, fitted, route.maxRequestBytes);
-								}
-								return fitted ?? noMedia;
-							} catch (error) {
-								signal?.throwIfAborted();
-								return error instanceof Error ? error.message : "Could not read the local video.";
+					pending.set(callId, async (budget) => {
+						try {
+							const fitted = await readClientVideo(source, params, budget, signal);
+							if (fitted !== undefined) {
+								remember(callId, fitted, route.maxRequestBytes);
 							}
-						},
-					};
+							return fitted ?? noMedia;
+						} catch (error) {
+							signal?.throwIfAborted();
+							return error instanceof Error ? error.message : "Could not read the local video.";
+						}
+					});
 					return result(read.tileNotice === undefined ? readNotice : tileReplay);
 				} catch (error) {
 					signal?.throwIfAborted();
@@ -249,7 +246,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 		},
 		reset(): void {
 			requestRoute = undefined;
-			fresh = undefined;
+			pending.clear();
 			references.clear();
 			visible.clear();
 			sources.clear();
@@ -273,8 +270,8 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 			return requestRoute === undefined ? omitClientVideo(messages, attached) : undefined;
 		},
 		async inject(payload: unknown): Promise<Record<string, unknown> | undefined> {
-			const latest = fresh;
-			fresh = undefined;
+			const batch = pending;
+			pending = new Map();
 			return requestRoute === undefined
 				? undefined
 				: await injectOpenAIClientVideo(
@@ -282,7 +279,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 						references,
 						reads,
 						{ bytes: requestRoute.maxRequestBytes, audio: clientVideoAudioBudget },
-						latest,
+						batch,
 					);
 		},
 	};

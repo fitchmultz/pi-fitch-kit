@@ -24,7 +24,7 @@ const pcmBytesPerSecond = audioRate * audioChannels * 2;
 const minAudioSamples = audioRate / 80;
 const wavHeaderBytes = 44;
 const shortSlice =
-	"The video slice is too large. Request a shorter interval. For a single frame, read overlapping frames.crop regions in separate turns without frames.size.";
+	"The video slice is too large. Request a shorter interval. For a single frame, read adjacent frames.crop regions in separate turns without frames.size.";
 // Do not let a playlist or manifest disguised as a video open other resources.
 const demuxerOptions = [
 	"-protocol_whitelist",
@@ -548,25 +548,22 @@ async function readFrames(slice: DecodeSlice): Promise<ClientVideoRead["output"]
 	return frames;
 }
 
-// Keep the seam inside both crops: chroma interpolation can change pixels at a cut edge.
+// The conversion before crop lets adjacent tiles meet exactly, even at odd coordinates.
 function splitCrop(crop: Crop): [Crop, Crop] {
-	const overlap = 16;
 	const horizontal = crop.width >= crop.height;
 	const length = horizontal ? crop.width : crop.height;
-	const middle = Math.floor(length / 4) * 2;
-	if (middle <= overlap) {
+	const middle = Math.floor(length / 2);
+	if (middle === 0) {
 		throw new Error(shortSlice);
 	}
-	const left = middle + overlap;
-	const right = middle - overlap;
 	return horizontal
 		? [
-				{ ...crop, width: left },
-				{ ...crop, x: crop.x + right, width: length - right },
+				{ ...crop, width: middle },
+				{ ...crop, x: crop.x + middle, width: length - middle },
 			]
 		: [
-				{ ...crop, height: left },
-				{ ...crop, y: crop.y + right, height: length - right },
+				{ ...crop, height: middle },
+				{ ...crop, y: crop.y + middle, height: length - middle },
 			];
 }
 
@@ -603,7 +600,7 @@ async function readFrameRegion(
 			const [first, next] = splitCrop(crop);
 			pending.unshift(next);
 			crop = first;
-			tileNotice = `Partial video read: frames.crop ${JSON.stringify(crop)} of ${source.metadata.width}×${source.metadata.height} is shown. This image can disappear on the next read. Before calling video_read again, record the covered coordinates and your observation in one short assistant text sentence. Remaining frames.crop within ${target}: ${JSON.stringify(pending)}. Read one per turn, same interval and FPS, frames only, no size. Then resume any outstanding crops from earlier reads. Count the 32-pixel overlap once.`;
+			tileNotice = `Partial video read: frames.crop ${JSON.stringify(crop)} of ${source.metadata.width}×${source.metadata.height} is shown. This image can disappear on the next read. Before calling video_read again, record the covered coordinates and your observation in one short assistant text sentence. Remaining frames.crop within ${target}: ${JSON.stringify(pending)}. Read one per turn, same interval and FPS, frames only, no size. Then resume any outstanding crops from earlier reads.`;
 			const frames = { ...params.frames, crop };
 			delete frames.size;
 			current = {

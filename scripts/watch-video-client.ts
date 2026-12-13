@@ -170,7 +170,7 @@ await test("Responses injection places references after their tool outputs and r
 		references,
 		reads,
 		{ bytes: 500, audio: 64 },
-		{ callId: "read", fit: () => Promise.resolve("Too many frames. Request a shorter interval.") },
+		new Map([["read", () => Promise.resolve("Too many frames. Request a shorter interval.")]]),
 	);
 	assert.ok(Array.isArray(freshFailure?.input));
 	assert.deepEqual(freshFailure.input.at(-1), {
@@ -178,6 +178,23 @@ await test("Responses injection places references after their tool outputs and r
 		output: "Too many frames. Request a shorter interval.",
 	});
 	assert.ok(Buffer.byteLength(JSON.stringify(freshFailure)) <= 500);
+	const evicted = {
+		...read,
+		call_id: "earlier",
+		output: "Use observations from this earlier tile.".repeat(3),
+	};
+	const batched = await injectOpenAIClientVideo(
+		{ ...payload, input: [attach, evicted, read] },
+		references,
+		reads,
+		{ bytes: 2048, audio: 64 },
+		new Map(
+			["earlier", "read"].map((id) => [id, () => assert.fail("No re-decode for evicted reads")]),
+		),
+	);
+	assert.ok(Array.isArray(batched?.input));
+	assert.match(JSON.stringify(batched.input.at(-2)), /Retry this read alone/u);
+	assert.deepEqual(batched.input.at(-1), { ...read, output });
 	const audioLimited = await injectOpenAIClientVideo(payload, references, reads, {
 		bytes: 2048,
 		audio: 29,
@@ -533,7 +550,7 @@ await test(
 			);
 			const source = await probeClientVideo(path, undefined, 120);
 			const params = { video_id: source.videoId, start_seconds: 0, end_seconds: 1 };
-			const next = { x: 144, y: 0, width: 179, height: 161 };
+			const next = { x: 161, y: 0, width: 162, height: 161 };
 			const read = async (budget: number, crop?: typeof next) => {
 				const result = await readClientVideo(
 					source,
@@ -572,11 +589,11 @@ await test(
 				true,
 			);
 			for (let row = 0; row < 161; row++) {
-				const left = row * 176 * 6;
-				const right = (row * 179 + 16) * 6;
+				const left = row * 161 * 6;
+				const right = row * 162 * 6;
 				const stitched = Buffer.concat([
-					first.pixels.subarray(left, left + 160 * 6),
-					second.pixels.subarray(right, right + 163 * 6),
+					first.pixels.subarray(left, left + 161 * 6),
+					second.pixels.subarray(right, right + 162 * 6),
 				]);
 				assert.deepEqual(stitched, full.pixels.subarray(row * 323 * 6, (row + 1) * 323 * 6));
 			}
@@ -590,7 +607,7 @@ await test(
 				new Map([["watch", source.videoId]]),
 				new Map([["latest", first]]),
 				{ bytes: limit, audio: 0 },
-				{ callId: "latest", fit: async (available) => await read(available) },
+				new Map([["latest", async (available: number) => await read(available)]]),
 			);
 			assert.ok(Array.isArray(fitted?.input));
 			assert.match(JSON.stringify(fitted.input), /Partial video read/u);
