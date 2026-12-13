@@ -1516,8 +1516,18 @@ for (const command of ["draft", "side-question"]) {
 		ctx({
 			model,
 			getSystemPrompt: () =>
-				"Session\n\n<persistent_mode>\nRolling 24h budget.\nUse clock and background_command.\n</persistent_mode>\n\nStyle",
-			sessionManager: { buildSessionProjection: () => ({ messages: history }) },
+				"Session\n\n<persistent_mode>\nRolling 24h budget.\nUse clock and background_command.\n</persistent_mode>\n\n<style>\nTerse\n</style>",
+			getSystemPromptOptions: () => ({
+				cwd: "/repo",
+				sections: {
+					persistent_mode: "Rolling 24h budget.\nUse clock and background_command.",
+					style: "Terse",
+				},
+			}),
+			sessionManager: {
+				getBranch: () => [],
+				buildSessionProjection: () => ({ messages: history }),
+			},
 			modelRegistry: {
 				complete: async (
 					_model: unknown,
@@ -1534,7 +1544,7 @@ for (const command of ["draft", "side-question"]) {
 	const request = requests[0];
 	assert.ok(request);
 	assert.deepEqual(request.context.messages.slice(0, 2), [before[0], reply]);
-	assert.equal(request.context.systemPrompt, "Session\n\nStyle");
+	assert.equal(request.context.systemPrompt, "Session\n\n<style>\nTerse\n</style>");
 	assert.equal(request.context.tools, undefined);
 	assert.equal(request.options.reasoning, "high");
 	assert.equal("persistent" in request.options, false);
@@ -2210,8 +2220,11 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 
 	// 1. Persisted transcript sections retarget natively even when tool/guideline text contains </docs>.
 	const manager = SessionManager.inMemory(cwd);
+	const project =
+		"<project_context>\nQuoted <persistent_mode>example</persistent_mode>\n</project_context>";
 	const sections = {
 		preamble: "You are pi.",
+		project_context: project,
 		tools: "<tools>\n- doc_tool: prints\n</docs>\non its own line\n</tools>",
 		docs: "<docs>\nReal docs\n</docs>",
 		model: fgSection,
@@ -2238,7 +2251,13 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		persistedRetargeted.includes(writerSection),
 		"retargets persisted section despite quoted </docs>",
 	);
-	assert.doesNotMatch(persistedRetargeted, /persistent_mode|24h/);
+	assert.equal(
+		persistedRetargeted,
+		persistedPrompt
+			.replace(fgSection, writerSection)
+			.replace(`\n\n${sections.persistent_mode}`, ""),
+	);
+	assert.ok(persistedRetargeted.includes(project));
 	assert.ok(
 		persistedRetargeted.includes("- doc_tool: prints\n</docs>\n"),
 		"preserves tool snippet verbatim",
@@ -2248,11 +2267,13 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	const freshManager = SessionManager.inMemory(cwd);
 	const freshPrompt = [
 		"You are pi.",
+		project,
 		`<tools>\n- doc_tool: prints\n</docs>\n${fgSection}\n\n<cwd>\n${cwd}\n</cwd>\n</tools>`,
 		"<docs>\nReal docs\n</docs>",
 		fgSection,
 		`<cwd>\n${cwd}\n</cwd>`,
 		"<host>\nOS: macOS\n</host>",
+		sections.persistent_mode,
 		"<reply_style>\nKeep terse.\n</reply_style>",
 	].join("\n\n");
 	const freshRetargeted = writerSystemPrompt(
@@ -2260,15 +2281,21 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 			model: fg,
 			sessionManager: freshManager,
 			getSystemPrompt: () => freshPrompt,
-			getSystemPromptOptions: () => ({ cwd, sections: { reply_style: "Keep terse." } }),
+			getSystemPromptOptions: () => ({
+				cwd,
+				sections: { persistent_mode: "Rolling 24h budget.", reply_style: "Keep terse." },
+			}),
 		},
 		writer,
 	);
 	assert.equal(freshRetargeted.split(fgSection).length - 1, 1, "quoted example stays verbatim");
 	assert.equal(freshRetargeted.split(writerSection).length - 1, 1, "host model section updates");
+	assert.ok(freshRetargeted.includes(project));
+	assert.ok(!freshRetargeted.includes(sections.persistent_mode));
+	assert.ok(freshRetargeted.endsWith("<reply_style>\nKeep terse.\n</reply_style>"));
 
 	// 3. Forced prompts (both options.forceSystemPrompt and opaque forced transcript system message) stay verbatim.
-	const forcedText = `CUSTOM FORCED PROMPT\n\n${fgSection}\n\n<cwd>\n${cwd}\n</cwd>`;
+	const forcedText = `CUSTOM FORCED PROMPT\n\n${project}\n\n${fgSection}\n\n<cwd>\n${cwd}\n</cwd>`;
 	const forcedManager = SessionManager.inMemory(cwd);
 	forcedManager.appendMessage({ role: "system", content: forcedText, timestamp: 1 });
 	assert.equal(

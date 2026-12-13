@@ -492,7 +492,7 @@ try {
 			},
 		],
 	});
-	const open = async (sm: SessionManager): Promise<AgentSession> => {
+	const open = async (sm: SessionManager, selectedModel = model): Promise<AgentSession> => {
 		if (loader === undefined) {
 			throw new Error("loader not constructed");
 		}
@@ -502,7 +502,7 @@ try {
 			await sdk.createAgentSession({
 				cwd,
 				agentDir,
-				model,
+				model: selectedModel,
 				modelRuntime: runtime,
 				resourceLoader: loader,
 				settingsManager,
@@ -1215,6 +1215,59 @@ try {
 		`PASS ${api}: one writer provider session per session across resume, cwd override and compaction, separate from forks, new or same-ID sessions, and the main agent`,
 	);
 	await close();
+	if (api === "openai-responses") {
+		const id = "gpt-6.3-astra";
+		const template = writerModels[0];
+		assert.ok(template);
+		const compat = { supportsDeveloperRole: true, supportsPersistentMode: true };
+		registry.registerProvider("hosted-writer", {
+			...providerConfig,
+			models: [{ ...template, id, name: id, compat }],
+		});
+		const astra = registry.find("hosted-writer", id);
+		assert.ok(astra);
+		const hosted = sdk.SessionManager.inMemory(cwd);
+		const reply = {
+			...ai.fauxAssistantMessage("HOSTED_HISTORY"),
+			api: astra.api,
+			provider: astra.provider,
+			model: id,
+			persistentDeadline: { deadline: "2026-01-02T00:00:00Z", reason: "activated" as const },
+			providerThinkingLevel: "persistent",
+		};
+		hosted.appendMessage(reply);
+		// Fitch Pi infers a hosted clock from the reply even with fixed high effort.
+		if ("supportsPersistentMode" in ai) {
+			const result = await runtime.completeSimple(
+				astra,
+				{
+					messages: [reply, { role: "user", content: "control", timestamp: Date.now() }],
+				},
+				summaryControlOptions,
+			);
+			assert.equal(result.stopReason, "stop");
+			const raw = requireRecord(requests.at(-1), "hosted control");
+			const reasoning = requireRecord(raw.reasoning, "hosted reasoning");
+			assert.ok(
+				isRecord(requireRecord(reasoning.experimental, "experimental reasoning").persistent),
+			);
+			assert.deepEqual(raw.tools, [{ type: "clock" }]);
+		}
+		const active = await open(hosted, astra);
+		for (const command of ["draft", "side-question"]) {
+			const start = requests.length;
+			actions.push(command === "draft" ? "Deny" : "Dismiss");
+			await active.prompt(`/${command} HOSTED_SOURCE`);
+			assert.equal(requests.length, start + 1);
+			const body = requireRecord(requests[start], "hosted writer");
+			assert.equal(body.model, id);
+			assert.match(JSON.stringify(body.input), /HOSTED_HISTORY/);
+			assert.equal(effortOf(body), "high");
+			assert.equal(requireRecord(body.reasoning, "writer reasoning").experimental, undefined);
+			assert.deepEqual(body.tools ?? [], []);
+		}
+		await close();
+	}
 	const neon = "gemini-4-neon";
 	const opus = "claude-opus-5-5";
 	const defaultProviders = new Map([

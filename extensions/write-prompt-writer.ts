@@ -56,11 +56,25 @@ function modelSection({
 	return `<model>\nYou are powered by the model ${identity}.\n</model>`;
 }
 
-function stripTrailingHostAndSections(
+type WriterPromptContext = {
+	readonly getSystemPrompt: () => string;
+	readonly getSystemPromptOptions?: ExtensionCommandContext["getSystemPromptOptions"];
+	readonly isIdle?: () => boolean;
+	readonly model: Pick<WriterCandidate["model"], "id" | "name" | "provider"> | undefined;
+	readonly sessionManager: Parameters<typeof getDeferredSystemMessages>[0];
+};
+
+function splitIdlePrompt(
 	prompt: string,
-	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]>,
-): string | undefined {
+	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]> | undefined,
+): { prefix: string; tail: string; cwd: string } | undefined {
+	if (options === undefined) {
+		return { prefix: prompt, tail: "", cwd: "" };
+	}
+	// Verify the complete custom-section tail before removing just the host's
+	// Persistent instructions. Earlier sections can quote identical tags.
 	let prefix = prompt;
+	let tail = "";
 	for (const [name, content] of Object.entries(options.sections ?? {}).reverse()) {
 		if (content === "") {
 			continue;
@@ -70,103 +84,81 @@ function stripTrailingHostAndSections(
 			return undefined;
 		}
 		prefix = prefix.slice(0, -suffix.length);
+		if (name !== "persistent_mode") {
+			tail = suffix + tail;
+		}
 	}
 	if (prefix.endsWith("\n</host>")) {
 		const hostOpen = prefix.lastIndexOf("\n\n<host>\n");
 		if (hostOpen !== -1 && prefix.indexOf("\n</host>", hostOpen + 9) === prefix.length - 8) {
+			tail = prefix.slice(hostOpen) + tail;
 			prefix = prefix.slice(0, hostOpen);
 		}
 	}
-	return prefix;
+	return { prefix, tail, cwd: `\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>` };
 }
 
-type WriterPromptContext = {
-	readonly getSystemPrompt: () => string;
-	readonly getSystemPromptOptions?: ExtensionCommandContext["getSystemPromptOptions"];
-	readonly isIdle?: () => boolean;
-	readonly model: Pick<WriterCandidate["model"], "id" | "name" | "provider"> | undefined;
-	readonly sessionManager: Parameters<typeof getDeferredSystemMessages>[0];
-};
-
-function retargetFromTranscript(
+function transcriptWriterPrompt(
 	ctx: WriterPromptContext,
 	prompt: string,
-	current: string,
+	current: string | undefined,
 	replacement: string,
-): { matched: true; value: string } | { matched: false } {
+): string | undefined {
 	const system = piAi.getCurrentSystemMessage(getDeferredSystemMessages(ctx.sessionManager));
 	if (system === undefined) {
-		return { matched: false };
+		return undefined;
 	}
-	if (system.sections?.model === undefined) {
-		return system.content === prompt ? { matched: true, value: prompt } : { matched: false };
+	const sections = { ...system.sections };
+	const hasModel = sections.model !== undefined && current !== undefined;
+	if (hasModel) {
+		sections.model = current;
 	}
-	const expected = piAi.getSystemMessageText({
-		...system,
-		sections: { ...system.sections, model: current },
-	});
-	if (expected !== prompt) {
-		return { matched: false };
+	if (piAi.getSystemMessageText({ ...system, sections }) !== prompt) {
+		return undefined;
 	}
-	return {
-		matched: true,
-		value: piAi.getSystemMessageText({
-			...system,
-			sections: { ...system.sections, model: replacement },
-		}),
-	};
+	if (hasModel) {
+		sections.model = replacement;
+	}
+	delete sections.persistent_mode;
+	return piAi.getSystemMessageText({ ...system, sections });
 }
 
-function retargetIdlePrompt(
-	ctx: WriterPromptContext,
+function idleWriterPrompt(
 	prompt: string,
-	current: string,
+	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]> | undefined,
+	current: string | undefined,
 	replacement: string,
 ): string {
-	if (typeof ctx.getSystemPromptOptions !== "function") {
-		const trailing = `\n\n${current}`;
-		return prompt.endsWith(trailing) ? `${prompt.slice(0, -current.length)}${replacement}` : prompt;
-	}
-	const options = ctx.getSystemPromptOptions();
-	if (options.forceSystemPrompt !== undefined) {
+	const parts = splitIdlePrompt(prompt, options);
+	if (parts === undefined) {
 		return prompt;
 	}
-	const beforeTail = stripTrailingHostAndSections(prompt, options);
-	const modelAndCwd = `\n\n${current}\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>`;
-	if (beforeTail === undefined || !beforeTail.endsWith(modelAndCwd)) {
-		return prompt;
+	const { prefix, tail, cwd } = parts;
+	if (current !== undefined && prefix.endsWith(`\n\n${current}${cwd}`)) {
+		return prefix.slice(0, -current.length - cwd.length) + replacement + cwd + tail;
 	}
-	const modelStart = beforeTail.length - modelAndCwd.length + 2;
-	return `${prompt.slice(0, modelStart)}${replacement}${prompt.slice(modelStart + current.length)}`;
+	return prefix + tail;
 }
 
-/** Retarget Pi's host-owned `<model>` section without touching quoted examples or forced prompts. */
-function retargetWriterPrompt(
-	ctx: WriterPromptContext,
-	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
-): string {
-	const prompt = ctx.getSystemPrompt();
-	if (ctx.model === undefined || ctx.model === model) {
-		return prompt;
-	}
-	const current = modelSection(ctx.model);
-	const replacement = modelSection(model);
-	const fromTranscript = retargetFromTranscript(ctx, prompt, current, replacement);
-	if (fromTranscript.matched) {
-		return fromTranscript.value;
-	}
-	return ctx.isIdle?.() === false ? prompt : retargetIdlePrompt(ctx, prompt, current, replacement);
-}
-
+/** Change only verified host sections; quoted examples and opaque prompts stay verbatim. */
 export function writerSystemPrompt(
 	ctx: WriterPromptContext,
 	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
 ): string {
-	// Retarget first: transcript and idle section matching need the exact host prompt.
-	return retargetWriterPrompt(ctx, model).replaceAll(
-		/(?:\n\n)?<persistent_mode>.*?<\/persistent_mode>/gs,
-		"",
-	);
+	const prompt = ctx.getSystemPrompt();
+	const options = ctx.getSystemPromptOptions?.();
+	if (options?.forceSystemPrompt !== undefined) {
+		return prompt;
+	}
+	const current = ctx.model === undefined ? undefined : modelSection(ctx.model);
+	const replacement = modelSection(model);
+	const transcript = transcriptWriterPrompt(ctx, prompt, current, replacement);
+	if (transcript !== undefined) {
+		return transcript;
+	}
+	return ctx.isIdle?.() === false
+		? prompt
+		: idleWriterPrompt(prompt, options, current, replacement);
 }
 
 function userMessage({ content, timestamp }: piAi.UserMessage): piAi.UserMessage {
