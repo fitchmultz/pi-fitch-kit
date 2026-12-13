@@ -338,7 +338,11 @@ try {
 		return footer;
 	};
 	assert.throws(currentFooter, /footer not installed/, "Cold resume honors the legacy checkpoint");
+	const commandContext = mock.method(session.extensionRunner, "createCommandContext");
 	await session.prompt("/clean-footer");
+	const footerContext = commandContext.mock.calls.at(-1)?.result;
+	commandContext.mock.restore();
+	assert.ok(footerContext);
 	assert.ok(footer !== undefined, "/clean-footer can enable the footer after a cold resume");
 	const render = (width = 120): string =>
 		currentFooter().render(width).map(stripTerminalSequences).join("\n");
@@ -427,10 +431,21 @@ try {
 	assert.ok(afterUsage.percent > beforeUsage.percent);
 	assert.ok(render().includes(`${afterUsage.percent.toFixed(1)}%/200k`));
 	providerCount = 2;
+	session.agent.state.thinkingLevel = "high";
+	session.agent.state.model = { ...model, id: "gpt-6.3-astra" };
+	Reflect.deleteProperty(footerContext, "persistent");
+	assert.ok(render().includes(`(${model.provider}) gpt-6.3-astra • high`));
+	Object.defineProperty(footerContext, "persistent", { value: true, configurable: true });
+	assert.ok(render().includes(`(${model.provider}) gpt-6.3-astra • persistent`));
+	assert.match(render(30), /gpt-6\.3-astra • persistent/);
+	session.agent.state.model = { ...model, id: "plain-model", reasoning: false };
+	assert.match(render(), /plain-model(?! •)/);
+	session.agent.state.model = { ...model, id: "gpt-6.3-astra" };
+	Object.defineProperty(footerContext, "persistent", { value: false });
+	assert.ok(render().includes(`(${model.provider}) gpt-6.3-astra • high`));
 	statuses.set("status", "Working\nnow");
 	statuses.set("styled", "\x1b[36mfast\x1b[39m");
 	session.agent.state.model = { ...model, id: "other-model" };
-	session.agent.state.thinkingLevel = "high";
 	const dark = footer.render(120);
 	assert.ok(
 		dark.join("\n").includes("\x1b[36mfast\x1b[39m"),

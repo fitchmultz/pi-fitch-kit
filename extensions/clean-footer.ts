@@ -238,7 +238,7 @@ function modelLabels({ ctx, footerData }: FooterFrame): { short: string; full: s
 	const model = replaceControlCharacters(ctx.model?.id.split("/").pop() ?? "no-model");
 	const thinking =
 		ctx.model?.reasoning === true
-			? ` • ${replaceControlCharacters(ctx.thinkingLevel ?? "off")}`
+			? ` • ${Reflect.get(ctx, "persistent") === true ? "persistent" : replaceControlCharacters(ctx.thinkingLevel ?? "off")}`
 			: "";
 	const provider =
 		footerData.getAvailableProviderCount() > 1 && ctx.model !== undefined
