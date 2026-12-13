@@ -293,8 +293,31 @@ const gatewaySonnet = gatewayProvider
 	.getModels()
 	.find((model) => ["claude-sonnet-4.6", "claude-sonnet-4-6"].includes(model.id));
 assert.ok(gatewaySonnet);
+const nativeOpus55 = anthropicProvider()
+	.getModels()
+	.find((model) => model.id === "claude-opus-5-5");
+const gatewayFable = gatewayProvider.getModels().find((model) => model.id === "claude-fable-5-2");
+assert.ok(nativeOpus55 && gatewayFable);
+const effortModels: Model<Api>[] = [nativeOpus55, gatewayFable];
 for (const enabled of [false, true]) {
 	writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled }));
+	// Hidden thinking changes presentation, not the effort requested by a Pi session.
+	for (const model of effortModels) {
+		for (const reasoning of ["medium", "xhigh"]) {
+			const { payload, message } = await fastRequest(
+				model.provider,
+				model.id,
+				"pi-existing-beta",
+				{ reasoning, thinkingDisplay: "omitted" },
+				model,
+			);
+			// Direct Claude can use per-message effort markers instead of top-level effort.
+			const effort =
+				message.providerThinkingLevel ??
+				requireRecord(payload?.output_config, "output_config").effort;
+			assert.equal(effort, reasoning, `${model.provider}/${model.id}, fast=${enabled}`);
+		}
+	}
 	for (const model of [nativeSonnet, gatewaySonnet]) {
 		const { result, reads } = await countToggleReads(() =>
 			fastRequest(
