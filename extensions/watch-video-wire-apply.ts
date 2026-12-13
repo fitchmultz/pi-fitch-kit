@@ -68,6 +68,17 @@ const appendClientVideoReferences = (
 	return { input, attached: seen.size > 0 };
 };
 
+// Native video output accepts media or text, never both. Budget the tile label
+// and its media together, including when a replay can no longer fit them.
+function readInsertion(read: ClientVideoRead, previous: unknown) {
+	const notice = read.tileNotice === undefined ? [] : [{ role: "user", content: read.tileNotice }];
+	const extra = notice.reduce((n, item) => n + Buffer.byteLength(JSON.stringify(item)) + 1, 0);
+	return {
+		notice,
+		delta: read.bytes + extra - Buffer.byteLength(JSON.stringify(previous ?? null)),
+	};
+}
+
 function hydrateClientVideoReads(
 	items: unknown[],
 	reads: ReadonlyMap<string, ClientVideoRead>,
@@ -89,13 +100,13 @@ function hydrateClientVideoReads(
 		if (read === undefined || read.audioBytes > audio) {
 			continue;
 		}
-		const delta = read.bytes - Buffer.byteLength(JSON.stringify(item.output ?? null));
+		const { notice, delta } = readInsertion(read, item.output);
 		if (delta > bytes) {
 			continue;
 		}
 		bytes -= delta;
 		audio -= read.audioBytes;
-		input[index] = { ...item, output: read.output };
+		input.splice(index, 1, { ...item, output: read.output }, ...notice);
 	}
 	return input;
 }

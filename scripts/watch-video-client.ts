@@ -129,6 +129,24 @@ await test("Responses injection places references after their tool outputs and r
 		{ ...read, output },
 	]);
 	assert.deepEqual(payload.input, [attach, read]);
+	const tileNotice = "Partial video read: inspect the remaining crop.";
+	const tiled = new Map([
+		[
+			"read",
+			{ output, bytes: Buffer.byteLength(JSON.stringify(output)), audioBytes: 0, tileNotice },
+		],
+	]);
+	const withTile = injectOpenAIClientVideo(payload, references, tiled, 2048, 64);
+	assert.ok(Array.isArray(withTile?.input));
+	assert.deepEqual(withTile.input.slice(-2), [
+		{ ...read, output },
+		{ role: "user", content: tileNotice },
+	]);
+	const exact = Buffer.byteLength(JSON.stringify(withTile));
+	assert.deepEqual(injectOpenAIClientVideo(payload, references, tiled, exact, 64), withTile);
+	const tooSmall = injectOpenAIClientVideo(payload, references, tiled, exact - 1, 64);
+	assert.ok(Array.isArray(tooSmall?.input));
+	assert.deepEqual(tooSmall.input.at(-1), read, "Never show an unlabeled partial frame");
 	const limited = injectOpenAIClientVideo(payload, references, reads, 500, 64);
 	assert.ok(Array.isArray(limited?.input));
 	assert.deepEqual(limited.input.at(-1), read);
@@ -458,6 +476,72 @@ await test(
 				await readClientVideo(silent, { ...silentParams, modalities: ["audio"] }, MiB, undefined),
 				undefined,
 			);
+		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+);
+
+await test(
+	"Oversized native frames keep full-resolution pixels across the tile seam",
+	{ skip: !hasFFmpeg },
+	async () => {
+		const folder = await mkdtemp(join(tmpdir(), "pi-video-tiles-"));
+		try {
+			const path = join(folder, "tiles.mkv");
+			runFFmpeg(
+				"-f",
+				"lavfi",
+				"-i",
+				"testsrc2=s=320x160:r=1:d=1,noise=alls=40:allf=u,format=yuv420p10le",
+				"-c:v",
+				"ffv1",
+				path,
+			);
+			const source = await probeClientVideo(path, undefined, 120);
+			const params = { video_id: source.videoId, start_seconds: 0, end_seconds: 1 };
+			const next = { x: 144, y: 0, width: 176, height: 160 };
+			const read = async (budget: number, crop?: typeof next) => {
+				const result = await readClientVideo(
+					source,
+					{
+						...params,
+						modalities: ["frames"],
+						frames: crop === undefined ? {} : { crop },
+					},
+					budget,
+					undefined,
+				);
+				assert.ok(result);
+				assert.ok(result.bytes <= budget);
+				const [frame] = result.output.frames;
+				assert.ok(frame);
+				assert.equal(frame.timestamp_seconds, 0);
+				const png = Buffer.from(frame.image_url.split(",")[1] ?? "", "base64");
+				assert.equal(png[24], 16);
+				const pixels = execFileSync(
+					"ffmpeg",
+					["-v", "error", "-i", "pipe:0", "-pix_fmt", "rgb48be", "-f", "rawvideo", "pipe:1"],
+					{ input: png },
+				);
+				return { ...result, pixels };
+			};
+			const full = await read(MiB);
+			assert.equal(full.tileNotice, undefined);
+			const budget = Math.floor(full.bytes * 0.8);
+			const first = await read(budget);
+			assert.equal(first.tileNotice?.includes(JSON.stringify(next)), true);
+			const second = await read(budget, next);
+			assert.equal(second.tileNotice, undefined);
+			for (let row = 0; row < 160; row++) {
+				const left = row * 176 * 6;
+				const right = left + 16 * 6;
+				const stitched = Buffer.concat([
+					first.pixels.subarray(left, left + 160 * 6),
+					second.pixels.subarray(right, right + 160 * 6),
+				]);
+				assert.deepEqual(stitched, full.pixels.subarray(row * 320 * 6, (row + 1) * 320 * 6));
+			}
 		} finally {
 			await rm(folder, { recursive: true, force: true });
 		}

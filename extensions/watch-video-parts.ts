@@ -18,6 +18,7 @@ export type ClientVideoRead = {
 	};
 	bytes: number;
 	audioBytes: number;
+	tileNotice?: string | undefined;
 };
 
 export const buildOpenAIClientVideoReference = (

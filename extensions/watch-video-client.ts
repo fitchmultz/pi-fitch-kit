@@ -54,7 +54,7 @@ type ClientVideo = {
 };
 
 const readNotice =
-	"Video slice decoded. If its media is unavailable in context, request a shorter or smaller slice.";
+	"Video slice decoded. If media is absent, read a shorter interval or overlapping frames.crop regions one per turn without size.";
 const result = (text: string): TextResult => ({
 	content: [{ type: "text" as const, text }],
 	details: undefined,
@@ -173,7 +173,9 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 						return result("No requested video media is available in this interval.");
 					}
 					remember(clientVideoCallId(id), read, route.maxRequestBytes);
-					return result(readNotice);
+					return result(
+						read.tileNotice === undefined ? readNotice : `Tiled video read. ${readNotice}`,
+					);
 				} catch (error) {
 					signal?.throwIfAborted();
 					return errorResult(error);
