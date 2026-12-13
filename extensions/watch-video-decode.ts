@@ -423,6 +423,9 @@ async function readFrames(slice: DecodeSlice): Promise<ClientVideoRead["output"]
 		[
 			"-v",
 			"info",
+			// Keep sampling buckets on the file timeline even when a read seeks between frames.
+			"-copyts",
+			"-start_at_zero",
 			...input,
 			"-map",
 			"0:V:0",
@@ -456,7 +459,7 @@ async function readFrames(slice: DecodeSlice): Promise<ClientVideoRead["output"]
 		if (pts === undefined) {
 			throw new Error("The video decoder did not report frame timestamps.");
 		}
-		const timestamp_seconds = Number((start + Number(pts) / 1e6).toFixed(6));
+		const timestamp_seconds = Number(pts) / 1e6;
 		if (timestamp_seconds < start || timestamp_seconds >= end || timestamp_seconds <= previous) {
 			continue;
 		}

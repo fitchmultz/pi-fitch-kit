@@ -331,6 +331,24 @@ await test(
 			assert.equal(silentRead.output.audio, undefined);
 			assert.equal(silentRead.output.frames.length, 120);
 			assert.ok(silentRead.output.frames.every((frame) => frame.timestamp_seconds < 1));
+			const seek = await readClientVideo(
+				silent,
+				{
+					video_id: silent.videoId,
+					start_seconds: 0.009,
+					end_seconds: 0.909,
+					modalities: ["frames"],
+				},
+				MiB,
+				undefined,
+			);
+			assert.ok(seek);
+			assert.deepEqual(
+				seek.output.frames,
+				silentRead.output.frames.filter(
+					({ timestamp_seconds }) => timestamp_seconds >= 0.009 && timestamp_seconds < 0.909,
+				),
+			);
 			// Simulate a large variable-rate source with a 120-frame burst but a low clip-wide average.
 			const burst = {
 				...silent,
