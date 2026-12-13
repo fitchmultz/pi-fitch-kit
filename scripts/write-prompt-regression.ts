@@ -1481,6 +1481,66 @@ assert.equal(notices[0], "Using anthropic/claude-opus-5 (high thinking)");
 assert.equal(sent, "claude-opus-5");
 rmSync(join(agentDir, WRITE_PROMPT_FILE));
 
+for (const command of ["draft", "side-question"]) {
+	const model = {
+		provider: "openai",
+		api: "openai-responses",
+		id: "gpt-6.3-astra",
+		reasoning: true,
+	};
+	const deadline = { deadline: "2026-01-02T00:00:00Z", reason: "activated" as const };
+	const reply = {
+		...assistantBase,
+		model: model.id,
+		stopReason: "stop" as const,
+		content: [{ type: "text" as const, text: "Earlier reply" }],
+	};
+	const history = [
+		{ role: "user" as const, content: "Earlier question", timestamp: 1 },
+		{
+			...reply,
+			persistent: true,
+			providerThinkingLevel: "persistent",
+			persistentDeadline: deadline,
+			reasoningDeadline: deadline,
+			openaiResponsesReplay: {
+				contentLength: 1,
+				timingItems: [{ beforeContentIndex: 0, item: { type: "reasoning_deadline", ...deadline } }],
+			},
+		},
+	];
+	const before = structuredClone(history);
+	const requests: { context: piAi.Context; options: piAi.SimpleStreamOptions }[] = [];
+	await writerCommand(command).handler(
+		"Follow up",
+		ctx({
+			model,
+			getSystemPrompt: () =>
+				"Session\n\n<persistent_mode>\nRolling 24h budget.\nUse clock and background_command.\n</persistent_mode>\n\nStyle",
+			sessionManager: { buildSessionProjection: () => ({ messages: history }) },
+			modelRegistry: {
+				complete: async (
+					_model: unknown,
+					context: piAi.Context,
+					options: piAi.SimpleStreamOptions,
+				) => {
+					requests.push({ context, options });
+					return reply;
+				},
+			},
+		}),
+	);
+	assert.equal(requests.length, 1);
+	const request = requests[0];
+	assert.ok(request);
+	assert.deepEqual(request.context.messages.slice(0, 2), [before[0], reply]);
+	assert.equal(request.context.systemPrompt, "Session\n\nStyle");
+	assert.equal(request.context.tools, undefined);
+	assert.equal(request.options.reasoning, "high");
+	assert.equal("persistent" in request.options, false);
+	assert.deepEqual(history, before);
+}
+
 const captured: Array<{
 	systemPrompt: string | undefined;
 	messages: Array<{ role?: string; content?: unknown }>;
@@ -2156,6 +2216,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		docs: "<docs>\nReal docs\n</docs>",
 		model: fgSection,
 		cwd: `<cwd>\n${cwd}\n</cwd>`,
+		persistent_mode: "<persistent_mode>\nRolling 24h budget.\n</persistent_mode>",
 	};
 	manager.appendMessage({ role: "system", content: "", sections, timestamp: 1 });
 	const persistedPrompt = piAi.getSystemMessageText({
@@ -2177,6 +2238,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		persistedRetargeted.includes(writerSection),
 		"retargets persisted section despite quoted </docs>",
 	);
+	assert.doesNotMatch(persistedRetargeted, /persistent_mode|24h/);
 	assert.ok(
 		persistedRetargeted.includes("- doc_tool: prints\n</docs>\n"),
 		"preserves tool snippet verbatim",

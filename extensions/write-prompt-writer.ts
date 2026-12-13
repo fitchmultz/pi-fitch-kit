@@ -141,7 +141,7 @@ function retargetIdlePrompt(
 }
 
 /** Retarget Pi's host-owned `<model>` section without touching quoted examples or forced prompts. */
-export function writerSystemPrompt(
+function retargetWriterPrompt(
 	ctx: WriterPromptContext,
 	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
 ): string {
@@ -158,8 +158,30 @@ export function writerSystemPrompt(
 	return ctx.isIdle?.() === false ? prompt : retargetIdlePrompt(ctx, prompt, current, replacement);
 }
 
+export function writerSystemPrompt(
+	ctx: WriterPromptContext,
+	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
+): string {
+	// Retarget first: transcript and idle section matching need the exact host prompt.
+	return retargetWriterPrompt(ctx, model).replaceAll(
+		/(?:\n\n)?<persistent_mode>.*?<\/persistent_mode>/gs,
+		"",
+	);
+}
+
+function userMessage({ content, timestamp }: piAi.UserMessage): piAi.UserMessage {
+	return { role: "user", content, timestamp };
+}
+
 /** Flattens one assistant message to plain text, dropping thinking blocks and tool calls. */
-function assistantMessage(message: piAi.Message & { role: "assistant" }): piAi.Message {
+function assistantMessage(message: piAi.AssistantMessage): piAi.AssistantMessage {
+	// Responses infers hosted Persistent mode from replay/deadline fields even
+	// with fixed effort. Only carry portable fields into the private request.
+	const { role, api, provider, model, usage, stopReason, timestamp } = message;
+	const base = { role, api, provider, model, usage, stopReason, timestamp };
+	if (!Array.isArray(message.content)) {
+		return { ...base, content: message.content };
+	}
 	const parts: piAi.TextContent[] = [];
 	const calls: string[] = [];
 	for (const part of message.content) {
@@ -181,7 +203,7 @@ function assistantMessage(message: piAi.Message & { role: "assistant" }): piAi.M
 		parts.push({ type: "text", text: `[called ${calls.join(", ")}]` });
 	}
 	return {
-		...message,
+		...base,
 		content: parts.length > 0 ? parts : [{ type: "text", text: "[empty]" }],
 	};
 }
@@ -190,7 +212,7 @@ export function flattenToolHistory(messages: piAi.Message[]): piAi.Message[] {
 	const out: piAi.Message[] = [];
 	const standIn = providerSummaryStandIn(messages);
 	if (standIn !== undefined) {
-		out.push(standIn);
+		out.push(userMessage(standIn));
 	}
 	for (const message of messages) {
 		// Current instructions come from getSystemPrompt(), once. Transcript hosts
@@ -198,15 +220,11 @@ export function flattenToolHistory(messages: piAi.Message[]): piAi.Message[] {
 		// not conversation and must not enable tools in this off-transcript writer.
 		if (message.role === "user") {
 			// Image preparation replaces only message.content; a shallow copy keeps history intact.
-			out.push({ ...message });
+			out.push(userMessage(message));
 			continue;
 		}
 		if (message.role === "assistant") {
-			if (Array.isArray(message.content)) {
-				out.push(assistantMessage(message));
-				continue;
-			}
-			out.push({ ...message });
+			out.push(assistantMessage(message));
 			continue;
 		}
 		if (message.role === "toolResult") {
