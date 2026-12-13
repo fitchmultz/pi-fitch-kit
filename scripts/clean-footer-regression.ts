@@ -427,10 +427,28 @@ try {
 	assert.ok(afterUsage.percent > beforeUsage.percent);
 	assert.ok(render().includes(`${afterUsage.percent.toFixed(1)}%/200k`));
 	providerCount = 2;
+	session.agent.state.thinkingLevel = "high";
+	const astra = { ...model, id: "gpt-6.3-astra", api: "openai-responses" };
+	// Official Pi's Responses compat type doesn't declare the Fitch capability.
+	Object.assign(astra, { compat: { supportsPersistentMode: true } });
+	session.agent.state.model = astra;
+	assert.ok(render().includes(`(${model.provider}) gpt-6.3-astra • high`));
+	const setPersistent: unknown = Reflect.get(session, "setPersistent");
+	if (process.env.PI_COMPAT_HOST === "fork") {
+		assert.equal(typeof setPersistent, "function", "Fitch Pi must expose session.setPersistent");
+	}
+	if (typeof setPersistent === "function") {
+		Reflect.apply(setPersistent, session, [true]);
+		assert.ok(render().includes(`(${model.provider}) gpt-6.3-astra • persistent`));
+		assert.match(render(30), /gpt-6\.3-astra • persistent/);
+		Reflect.apply(setPersistent, session, [false]);
+		assert.ok(render().includes(`(${model.provider}) gpt-6.3-astra • high`));
+	}
+	session.agent.state.model = { ...model, id: "plain-model", reasoning: false };
+	assert.match(render(), /plain-model(?! •)/);
 	statuses.set("status", "Working\nnow");
 	statuses.set("styled", "\x1b[36mfast\x1b[39m");
 	session.agent.state.model = { ...model, id: "other-model" };
-	session.agent.state.thinkingLevel = "high";
 	const dark = footer.render(120);
 	assert.ok(
 		dark.join("\n").includes("\x1b[36mfast\x1b[39m"),
