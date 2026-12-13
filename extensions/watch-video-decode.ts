@@ -80,7 +80,12 @@ type Metadata = {
 	has_audio: boolean;
 };
 export type ClientVideoReference = { path: string; videoId: string; fps?: number };
-type VideoProbe = { metadata: Metadata; containerStart: number; videoStart: number };
+type VideoProbe = {
+	metadata: Metadata;
+	containerStart: number;
+	videoStart: number;
+	videoTick: number;
+};
 export type ClientVideoSource = ClientVideoReference & VideoProbe;
 
 class MissingVideoDecoderError extends Error {
@@ -207,7 +212,7 @@ export async function probeClientVideo(
 			"error",
 			...demuxerOptions,
 			"-show_entries",
-			"format=duration,start_time:stream=codec_type,width,height,duration,start_time,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic",
+			"format=duration,start_time:stream=codec_type,width,height,duration,start_time,time_base,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic",
 			"-of",
 			"json",
 			"-i",
@@ -229,16 +234,19 @@ function readProbe(result: unknown): VideoProbe {
 	const streams =
 		isRecord(result) && Array.isArray(result.streams) ? result.streams.filter(isRecord) : [];
 	const video = streams.find(isVideoStream) ?? {};
-	const format = isRecord(result) && isRecord(result.format) ? result.format : undefined;
-	const start = Number(format?.start_time);
+	const format = isRecord(result) && isRecord(result.format) ? result.format : {};
+	const start = Number(format.start_time);
 	const containerStart = Number.isFinite(start) ? start : 0;
-	const videoStart = Number(video.start_time);
+	const offset = Number(video.start_time) - containerStart;
+	const videoStart = Number.isFinite(offset) ? offset : 0;
 	return {
 		containerStart,
-		videoStart: Number.isFinite(videoStart) ? videoStart : containerStart,
+		videoStart,
+		videoTick: rate(video.time_base) ?? 1e-6,
 		metadata: readVideoMetadata(
 			video,
-			format?.duration,
+			videoStart,
+			format.duration,
 			streams.some((stream) => stream.codec_type === "audio"),
 		),
 	};
@@ -246,13 +254,17 @@ function readProbe(result: unknown): VideoProbe {
 
 function readVideoMetadata(
 	video: Record<string, unknown>,
+	videoStart: number,
 	containerDuration: unknown,
 	hasAudio: boolean,
 ): Metadata {
 	const width = positive(video.width);
 	const height = positive(video.height);
 	const fps = rate(video.avg_frame_rate) ?? rate(video.r_frame_rate);
-	const duration = positive(video.duration) ?? positive(containerDuration);
+	// Reads are container-relative, but the stream duration excludes any leading audio.
+	const streamDuration = positive(video.duration);
+	const duration =
+		streamDuration === undefined ? positive(containerDuration) : streamDuration + videoStart;
 	if (width === undefined || height === undefined || fps === undefined || duration === undefined) {
 		throw new Error("The file has no readable video stream with a known duration and frame rate.");
 	}
@@ -344,32 +356,34 @@ function frameLimit(
 
 type FramePlan = { filters: string; maxFrames: number };
 
-function samplingFilter(fps: number, videoStart: number): string {
+function samplingFilter(fps: number, videoStart: number, tick: number): string {
 	// Allow half a container tick for timestamp rounding (e.g. 8 ms for 1/120 s in MKV).
-	const bucket = (time: string) => `floor((${time}-(${videoStart})+TB/2)*min(${fps},1/TB)+1e-9)`;
+	const bucket = (time: string) =>
+		`floor((${time}-(${videoStart})+${tick / 2})*${Math.min(fps, 1 / tick)}+1e-9)`;
 	return `select='isnan(prev_selected_t)+gt(${bucket("t")},${bucket("prev_selected_t")})'`;
 }
 
 function timelineFilters(
-	{ containerStart, videoStart }: VideoProbe,
+	{ containerStart, videoStart, videoTick }: VideoProbe,
 	start: number,
 	duration: number,
 	fps: number | undefined,
 ): string[] {
 	// FFmpeg subtracts container start + seek as one offset rounded to video ticks.
 	// Undo it after demuxing so audio and video retain the same discontinuity correction.
-	const ticks = (seconds: number) => `round(${Math.round(seconds * 1e6)}/(1e6*TB))`;
-	const seek = Number(start.toFixed(6));
+	const origin = Math.round(containerStart * 1e6);
+	const seek = Math.round((containerStart + Number(start.toFixed(6))) * 1e6);
+	// Keep interval boundaries in microseconds: audio can start between video ticks.
+	const startUs = Math.floor(start * 1e6);
+	const endUs = Math.ceil((start + duration) * 1e6);
 	const filters = [
-		`trim=duration=${duration.toFixed(6)}`,
-		`setpts=PTS+${ticks(containerStart + seek)}`,
+		`setpts=PTS+round(${seek}/(1e6*TB))`,
+		"settb=AVTB",
+		`setpts=PTS-(${origin})`,
+		`trim=start_pts=${startUs}:end_pts=${endUs}`,
 	];
 	if (fps !== undefined) {
-		filters.push(samplingFilter(fps, videoStart));
-	}
-	// Sample on the original video timeline, then report container-relative timestamps.
-	if (containerStart !== 0) {
-		filters.push(`setpts=PTS-${ticks(containerStart)}`);
+		filters.push(samplingFilter(fps, videoStart, videoTick));
 	}
 	return filters;
 }
@@ -395,7 +409,7 @@ function framePlan(params: ReadParameters, source: ClientVideoSource, duration: 
 	if (size !== undefined) {
 		filters.push(`scale=${size.width}:${size.height}`);
 	}
-	return { filters: [...filters, "settb=AVTB", "showinfo=checksum=0"].join(","), maxFrames };
+	return { filters: [...filters, "showinfo=checksum=0"].join(","), maxFrames };
 }
 
 type DecodeSlice = FramePlan & {

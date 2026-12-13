@@ -471,9 +471,9 @@ await test(
 		const folder = await mkdtemp(join(tmpdir(), "pi-video-ticks-"));
 		try {
 			// Start audio just below and above half a millisecond, with video at 25 ms.
-			for (const [audioSamples, firstTick, seek] of [
-				[19, 25, 0.0262],
-				[29, 24, 0.0268],
+			for (const [audioSamples, firstUs, seek] of [
+				[19, 24_604, 0.0262],
+				[29, 24_396, 0.0268],
 			] as const) {
 				const path = join(folder, `${audioSamples}.mov`);
 				runFFmpeg(
@@ -500,24 +500,22 @@ await test(
 					path,
 				);
 				const source = await probeClientVideo(path, undefined, 120);
-				const slice = await readClientVideo(
-					source,
-					{
-						video_id: source.videoId,
-						start_seconds: seek,
-						end_seconds: 0.7262,
-						modalities: ["frames"],
-					},
-					MiB,
-					undefined,
+				const timestamps = async (start_seconds: number, end_seconds: number) => {
+					const slice = await readClientVideo(
+						source,
+						{ video_id: source.videoId, start_seconds, end_seconds, modalities: ["frames"] },
+						MiB,
+						undefined,
+					);
+					return slice?.output.frames.map((frame) => frame.timestamp_seconds);
+				};
+				const expected = Array.from(
+					{ length: 120 },
+					(_, i) => (firstUs + Math.round((i * 1000) / 120) * 1000) / 1e6,
 				);
-				assert.deepEqual(
-					slice?.output.frames.map((frame) => frame.timestamp_seconds),
-					Array.from(
-						{ length: 84 },
-						(_, i) => (firstTick + Math.round(((i + 1) * 1000) / 120)) / 1000,
-					),
-				);
+				assert.deepEqual(await timestamps(0, 2), expected);
+				assert.deepEqual(await timestamps(seek, 0.7262), expected.slice(1, 85));
+				assert.deepEqual(await timestamps(0.0242, 0.03261), expected.slice(0, 2));
 			}
 		} finally {
 			await rm(folder, { recursive: true, force: true });
