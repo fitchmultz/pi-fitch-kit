@@ -80,7 +80,7 @@ type Metadata = {
 	has_audio: boolean;
 };
 export type ClientVideoReference = { path: string; videoId: string; fps?: number };
-type VideoProbe = { metadata: Metadata; videoStart: number };
+type VideoProbe = { metadata: Metadata; containerStart: number; videoStart: number };
 export type ClientVideoSource = ClientVideoReference & VideoProbe;
 
 class MissingVideoDecoderError extends Error {
@@ -230,9 +230,12 @@ function readProbe(result: unknown): VideoProbe {
 		isRecord(result) && Array.isArray(result.streams) ? result.streams.filter(isRecord) : [];
 	const video = streams.find(isVideoStream) ?? {};
 	const format = isRecord(result) && isRecord(result.format) ? result.format : undefined;
-	const videoStart = Number(video.start_time) - Number(format?.start_time);
+	const start = Number(format?.start_time);
+	const containerStart = Number.isFinite(start) ? start : 0;
+	const videoStart = Number(video.start_time);
 	return {
-		videoStart: Number.isFinite(videoStart) ? videoStart : 0,
+		containerStart,
+		videoStart: Number.isFinite(videoStart) ? videoStart : containerStart,
 		metadata: readVideoMetadata(
 			video,
 			format?.duration,
@@ -347,6 +350,30 @@ function samplingFilter(fps: number, videoStart: number): string {
 	return `select='isnan(prev_selected_t)+gt(${bucket("t")},${bucket("prev_selected_t")})'`;
 }
 
+function timelineFilters(
+	{ containerStart, videoStart }: VideoProbe,
+	start: number,
+	duration: number,
+	fps: number | undefined,
+): string[] {
+	// FFmpeg subtracts container start + seek as one offset rounded to video ticks.
+	// Undo it after demuxing so audio and video retain the same discontinuity correction.
+	const ticks = (seconds: number) => `round(${Math.round(seconds * 1e6)}/(1e6*TB))`;
+	const seek = Number(start.toFixed(6));
+	const filters = [
+		`trim=duration=${duration.toFixed(6)}`,
+		`setpts=PTS+${ticks(containerStart + seek)}`,
+	];
+	if (fps !== undefined) {
+		filters.push(samplingFilter(fps, videoStart));
+	}
+	// Sample on the original video timeline, then report container-relative timestamps.
+	if (containerStart !== 0) {
+		filters.push(`setpts=PTS-${ticks(containerStart)}`);
+	}
+	return filters;
+}
+
 function framePlan(params: ReadParameters, source: ClientVideoSource, duration: number): FramePlan {
 	const { metadata } = source;
 	const { crop, size, fps: automaticFps } = params.frames ?? {};
@@ -356,15 +383,7 @@ function framePlan(params: ReadParameters, source: ClientVideoSource, duration: 
 		frameLimit(metadata, duration, metadata.source_fps),
 		frameLimit(output, duration, metadata.source_fps, fps),
 	);
-	// Restore the seek offset after demuxing. Unlike -copyts, this keeps timestamp
-	// discontinuity correction in sync with audio on spliced transport streams.
-	const filters = [
-		`trim=duration=${duration.toFixed(6)}`,
-		`setpts=PTS+round(${params.start_seconds.toFixed(6)}/TB)`,
-	];
-	if (fps !== undefined) {
-		filters.push(samplingFilter(fps, source.videoStart));
-	}
+	const filters = timelineFilters(source, params.start_seconds, duration, fps);
 	if (crop !== undefined) {
 		if (crop.x + crop.width > metadata.width || crop.y + crop.height > metadata.height) {
 			throw new Error(

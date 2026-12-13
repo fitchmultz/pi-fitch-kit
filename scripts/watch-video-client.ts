@@ -465,6 +465,67 @@ await test(
 );
 
 await test(
+	"Astra preserves source frames when the container starts between video ticks",
+	{ skip: !hasFFmpeg },
+	async () => {
+		const folder = await mkdtemp(join(tmpdir(), "pi-video-ticks-"));
+		try {
+			// Start audio just below and above half a millisecond, with video at 25 ms.
+			for (const [audioSamples, firstTick, seek] of [
+				[19, 25, 0.0262],
+				[29, 24, 0.0268],
+			] as const) {
+				const path = join(folder, `${audioSamples}.mov`);
+				runFFmpeg(
+					"-f",
+					"lavfi",
+					"-i",
+					"color=blue:s=80x48:r=120:d=1",
+					"-f",
+					"lavfi",
+					"-i",
+					"anullsrc=r=48000:d=1",
+					"-vf",
+					"setpts=PTS+3",
+					"-af",
+					`asetpts=PTS+${audioSamples}`,
+					"-c:v",
+					"mpeg4",
+					"-c:a",
+					"pcm_s16le",
+					"-video_track_timescale",
+					"1000",
+					"-movie_timescale",
+					"48000",
+					path,
+				);
+				const source = await probeClientVideo(path, undefined, 120);
+				const slice = await readClientVideo(
+					source,
+					{
+						video_id: source.videoId,
+						start_seconds: seek,
+						end_seconds: 0.7262,
+						modalities: ["frames"],
+					},
+					MiB,
+					undefined,
+				);
+				assert.deepEqual(
+					slice?.output.frames.map((frame) => frame.timestamp_seconds),
+					Array.from(
+						{ length: 84 },
+						(_, i) => (firstTick + Math.round(((i + 1) * 1000) / 120)) / 1000,
+					),
+				);
+			}
+		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+);
+
+await test(
 	"Astra hard-kills decoders that ignore SIGTERM on cancellation and at the deadline",
 	{ skip: process.platform === "win32", timeout: 36_000 },
 	async () => {
