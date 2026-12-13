@@ -79,7 +79,14 @@ type Metadata = {
 	source_fps: number;
 	has_audio: boolean;
 };
-export type ClientVideoSource = { path: string; videoId: string; metadata: Metadata };
+export type ClientVideoReference = { path: string; videoId: string; fps?: number };
+type VideoProbe = {
+	metadata: Metadata;
+	containerStart: number;
+	videoStart: number;
+	videoTick: number;
+};
+export type ClientVideoSource = ClientVideoReference & VideoProbe;
 
 class MissingVideoDecoderError extends Error {
 	constructor() {
@@ -158,16 +165,18 @@ export async function checkClientVideoDecoders(
 	return checks.find((check) => check instanceof MissingVideoDecoderError);
 }
 
-async function identifyVideo(path: string): Promise<{ path: string; videoId: string }> {
+async function identifyVideo(path: string, fps?: number): Promise<ClientVideoReference> {
 	try {
 		const canonical = await realpath(path);
 		const info = await stat(canonical, { bigint: true });
 		if (info.isFile()) {
 			const digest = createHash("sha256")
 				.update(JSON.stringify([canonical, String(info.size), String(info.mtimeNs)]))
+				// Keep existing automatic references stable and isolate different rates for the same file.
+				.update(fps === undefined ? "" : String(fps))
 				.digest("hex")
 				.slice(0, 32);
-			return { path: canonical, videoId: `video_${digest}` };
+			return { path: canonical, videoId: `video_${digest}`, ...(fps !== undefined ? { fps } : {}) };
 		}
 	} catch {
 		// Never pass a filesystem or decoder error (which contains a path) to the provider.
@@ -175,10 +184,8 @@ async function identifyVideo(path: string): Promise<{ path: string; videoId: str
 	throw new Error("Local video is unavailable. Call watch_video with a readable video file.");
 }
 
-export async function assertSameClientVideo(
-	source: Pick<ClientVideoSource, "path" | "videoId">,
-): Promise<void> {
-	if ((await identifyVideo(source.path)).videoId !== source.videoId) {
+export async function assertSameClientVideo(source: ClientVideoReference): Promise<void> {
+	if ((await identifyVideo(source.path, source.fps)).videoId !== source.videoId) {
 		throw new Error("The local video changed. Call watch_video again.");
 	}
 }
@@ -195,8 +202,9 @@ const rate = (value: unknown): number | undefined => {
 export async function probeClientVideo(
 	path: string,
 	signal: AbortSignal | undefined,
+	fps?: number,
 ): Promise<ClientVideoSource> {
-	const source = await identifyVideo(path);
+	const source = await identifyVideo(path, fps);
 	const { stdout } = await decode(
 		"ffprobe",
 		[
@@ -204,7 +212,7 @@ export async function probeClientVideo(
 			"error",
 			...demuxerOptions,
 			"-show_entries",
-			"format=duration:stream=codec_type,width,height,duration,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic",
+			"format=duration,start_time:stream=codec_type,width,height,duration,start_time,time_base,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic",
 			"-of",
 			"json",
 			"-i",
@@ -213,35 +221,50 @@ export async function probeClientVideo(
 		MiB,
 		signal,
 	);
-	const metadata = readProbe(JSON.parse(stdout.toString()));
+	const probe = readProbe(JSON.parse(stdout.toString()));
 	await assertSameClientVideo(source);
-	return { ...source, metadata };
+	return { ...source, ...probe };
 }
 
 const isVideoStream = (stream: Record<string, unknown>): boolean =>
 	stream.codec_type === "video" &&
 	(!isRecord(stream.disposition) || stream.disposition.attached_pic !== 1);
 
-function readProbe(result: unknown): Metadata {
+function readProbe(result: unknown): VideoProbe {
 	const streams =
 		isRecord(result) && Array.isArray(result.streams) ? result.streams.filter(isRecord) : [];
 	const video = streams.find(isVideoStream) ?? {};
-	return readVideoMetadata(
-		video,
-		isRecord(result) && isRecord(result.format) ? result.format.duration : undefined,
-		streams.some((stream) => stream.codec_type === "audio"),
-	);
+	const format = isRecord(result) && isRecord(result.format) ? result.format : {};
+	const start = Number(format.start_time);
+	const containerStart = Number.isFinite(start) ? start : 0;
+	const offset = Number(video.start_time) - containerStart;
+	const videoStart = Number.isFinite(offset) ? offset : 0;
+	return {
+		containerStart,
+		videoStart,
+		videoTick: rate(video.time_base) ?? 1e-6,
+		metadata: readVideoMetadata(
+			video,
+			videoStart,
+			format.duration,
+			streams.some((stream) => stream.codec_type === "audio"),
+		),
+	};
 }
 
 function readVideoMetadata(
 	video: Record<string, unknown>,
+	videoStart: number,
 	containerDuration: unknown,
 	hasAudio: boolean,
 ): Metadata {
 	const width = positive(video.width);
 	const height = positive(video.height);
 	const fps = rate(video.avg_frame_rate) ?? rate(video.r_frame_rate);
-	const duration = positive(video.duration) ?? positive(containerDuration);
+	// Reads are container-relative, but the stream duration excludes any leading audio.
+	const streamDuration = positive(video.duration);
+	const duration =
+		streamDuration === undefined ? positive(containerDuration) : streamDuration + videoStart;
 	if (width === undefined || height === undefined || fps === undefined || duration === undefined) {
 		throw new Error("The file has no readable video stream with a known duration and frame rate.");
 	}
@@ -267,9 +290,14 @@ const dataUrl = (kind: keyof typeof mediaPrefixes, data: Buffer, budget: number)
 	return mediaPrefixes[kind] + data.toString("base64");
 };
 
-function* pngFrames(data: Buffer): Generator<Buffer> {
+function* pngFrames(data: Buffer, maxFrames: number): Generator<Buffer> {
 	let start = 0;
+	let count = 0;
 	while (start < data.length) {
+		count += 1;
+		if (count > maxFrames) {
+			throw new Error(shortSlice);
+		}
 		let offset = start + 8; // PNG signature; FFmpeg is the only producer.
 		while (offset + 12 <= data.length) {
 			const end = offset + 12 + data.readUInt32BE(offset);
@@ -311,32 +339,67 @@ const wav = (pcm: Buffer): Buffer => {
 	return Buffer.concat([header, pcm]);
 };
 
-function checkFramePixels(width: number, height: number, frames: number): void {
-	if (
-		width > maxFrameDimension ||
-		height > maxFrameDimension ||
-		width * height * frames > maxSlicePixels
-	) {
+function frameLimit(
+	{ width, height }: { width: number; height: number },
+	duration: number,
+	sourceFps: number,
+	requestedFps?: number,
+): number {
+	// Clip-wide averages estimate work, not the cadence of a variable-rate interval.
+	const estimatedFrames = Math.ceil(duration * Math.min(requestedFps ?? sourceFps, sourceFps)) + 1;
+	const limit = Math.floor(maxSlicePixels / (width * height));
+	if (width > maxFrameDimension || height > maxFrameDimension || estimatedFrames > limit) {
 		throw new Error(shortSlice);
 	}
+	return limit;
 }
 
-function frameFilters(
-	params: ReadParameters,
-	{ metadata }: ClientVideoSource,
+type FramePlan = { filters: string; maxFrames: number };
+
+function samplingFilter(fps: number, videoStart: number, tick: number): string {
+	// The source can round by half a tick. For fractional-microsecond ticks, both
+	// ffprobe's video start and FFmpeg's AVTB frame time can round by another 0.5 µs each.
+	const tolerance = tick / 2 + (Number.isInteger(tick * 1e6) ? 0 : 1e-6);
+	const bucket = (time: string) =>
+		`floor((${time}-(${videoStart})+${tolerance})*${Math.min(fps, 1 / tick)}+1e-9)`;
+	return `select='isnan(prev_selected_t)+gt(${bucket("t")},${bucket("prev_selected_t")})'`;
+}
+
+function timelineFilters(
+	{ containerStart, videoStart, videoTick }: VideoProbe,
+	start: number,
 	duration: number,
-): string {
-	const fps = Math.min(params.frames?.fps ?? metadata.source_fps, metadata.source_fps);
-	const { crop, size } = params.frames ?? {};
-	const output = size ?? crop ?? metadata;
-	// The selected frames span at most this many timestamp buckets. Also bound
-	// source decode work, even when the caller asks for a small crop or low FPS.
-	checkFramePixels(metadata.width, metadata.height, Math.ceil(duration * metadata.source_fps) + 1);
-	checkFramePixels(output.width, output.height, Math.ceil(duration * fps) + 1);
+	fps: number | undefined,
+): string[] {
+	// FFmpeg subtracts container start + seek as one offset rounded to video ticks.
+	// Undo it after demuxing so audio and video retain the same discontinuity correction.
+	const origin = Math.round(containerStart * 1e6);
+	const seek = Math.round((containerStart + Number(start.toFixed(6))) * 1e6);
+	// Keep interval boundaries in microseconds: audio can start between video ticks.
+	const startUs = Math.floor(start * 1e6);
+	const endUs = Math.ceil((start + duration) * 1e6);
 	const filters = [
-		`trim=duration=${duration.toFixed(6)}`,
-		`select='isnan(prev_selected_t)+gt(floor(t*${fps}+1e-9),floor(prev_selected_t*${fps}+1e-9))'`,
+		`setpts=PTS+round(${seek}/(1e6*TB))`,
+		"settb=AVTB",
+		`setpts=PTS-(${origin})`,
+		`trim=start_pts=${startUs}:end_pts=${endUs}`,
 	];
+	if (fps !== undefined) {
+		filters.push(samplingFilter(fps, videoStart, videoTick));
+	}
+	return filters;
+}
+
+function framePlan(params: ReadParameters, source: ClientVideoSource, duration: number): FramePlan {
+	const { metadata } = source;
+	const { crop, size, fps: automaticFps } = params.frames ?? {};
+	const fps = source.fps ?? automaticFps;
+	const output = size ?? crop ?? metadata;
+	const maxFrames = Math.min(
+		frameLimit(metadata, duration, metadata.source_fps),
+		frameLimit(output, duration, metadata.source_fps, fps),
+	);
+	const filters = timelineFilters(source, params.start_seconds, duration, fps);
 	if (crop !== undefined) {
 		if (crop.x + crop.width > metadata.width || crop.y + crop.height > metadata.height) {
 			throw new Error(
@@ -348,15 +411,14 @@ function frameFilters(
 	if (size !== undefined) {
 		filters.push(`scale=${size.width}:${size.height}`);
 	}
-	return [...filters, "settb=AVTB", "showinfo=checksum=0"].join(",");
+	return { filters: [...filters, "showinfo=checksum=0"].join(","), maxFrames };
 }
 
-type DecodeSlice = {
+type DecodeSlice = FramePlan & {
 	input: string[];
 	start: number;
 	end: number;
 	budget: number;
-	filters: string;
 	signal: AbortSignal | undefined;
 };
 
@@ -413,6 +475,9 @@ async function readFrames(slice: DecodeSlice): Promise<ClientVideoRead["output"]
 			"-an",
 			"-vf",
 			filters,
+			// A variable-rate burst can exceed the average-FPS estimate. Detect overflow without truncating silently.
+			"-frames:v",
+			String(slice.maxFrames + 1),
 			"-fps_mode",
 			"passthrough",
 			"-threads",
@@ -432,12 +497,12 @@ async function readFrames(slice: DecodeSlice): Promise<ClientVideoRead["output"]
 		.toString()
 		.matchAll(/Parsed_showinfo[^\n]*?\bn:\s*\d+\s+pts:\s*(-?\d+)/gu);
 	let previous = -1;
-	for (const png of pngFrames(stdout)) {
+	for (const png of pngFrames(stdout, slice.maxFrames)) {
 		const pts = timestamps.next().value?.[1];
 		if (pts === undefined) {
 			throw new Error("The video decoder did not report frame timestamps.");
 		}
-		const timestamp_seconds = Number((start + Number(pts) / 1e6).toFixed(6));
+		const timestamp_seconds = Number(pts) / 1e6;
 		if (timestamp_seconds < start || timestamp_seconds >= end || timestamp_seconds <= previous) {
 			continue;
 		}
@@ -469,8 +534,8 @@ export async function readClientVideo(
 	if (budget < 1024) {
 		throw new Error(shortSlice);
 	}
-	const filters = params.modalities.includes("frames")
-		? frameFilters(params, source, end - start)
+	const plan = params.modalities.includes("frames")
+		? framePlan(params, source, end - start)
 		: undefined;
 	const input = [
 		"-nostdin",
@@ -495,13 +560,13 @@ export async function readClientVideo(
 			remaining -= Buffer.byteLength(JSON.stringify(output.audio)) + 10;
 		}
 	}
-	if (filters !== undefined) {
+	if (plan !== undefined) {
 		output.frames = await readFrames({
+			...plan,
 			input,
 			start,
 			end,
 			budget: remaining,
-			filters,
 			signal,
 		});
 	}

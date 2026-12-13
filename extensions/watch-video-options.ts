@@ -39,7 +39,7 @@ const isNonNegativeNumber = (value: unknown): value is number =>
 	typeof value === "number" && Number.isFinite(value) && value >= 0;
 
 const isValidFps = (value: unknown): value is number =>
-	typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 24;
+	typeof value === "number" && Number.isFinite(value) && value > 0;
 
 const isVideoResolution = (value: unknown): value is VideoResolution =>
 	value === "low" || value === "high";
@@ -187,12 +187,12 @@ export function normalizeVideoIngestionOptions(
 	const bounds = normalizeClipBounds(raw.start, raw.end);
 	const { fps, resolution, processing } = raw;
 	if (fps !== undefined && !isValidFps(fps)) {
-		throw new Error("Invalid fps: expected a number greater than 0 and at most 24.");
+		throw new Error("Invalid fps: expected a finite number greater than 0.");
 	}
 	const layers = normalizeLayers(raw.layers);
 	const options: VideoIngestionOptions = {
 		...bounds,
-		...(fps !== undefined ? { fps: roundMicros(fps) } : {}),
+		...(fps !== undefined ? { fps } : {}),
 		...(resolution !== undefined ? { resolution } : {}),
 		...(layers !== undefined ? { layers } : {}),
 		...(processing !== undefined ? { processing } : {}),
@@ -208,7 +208,8 @@ export function normalizeVideoIngestionOptions(
 const isOptionalNonNegative = (value: unknown): boolean =>
 	value === undefined || isNonNegativeNumber(value);
 
-const isOptionalValidFps = (value: unknown): boolean => value === undefined || isValidFps(value);
+export const isOptionalValidFps = (value: unknown): boolean =>
+	value === undefined || isValidFps(value);
 
 const isOptionalValidResolution = (value: unknown): boolean =>
 	value === undefined || isVideoResolution(value);
@@ -281,6 +282,22 @@ export function assertRouteSupportsVideoOptions(
 ): void {
 	if (options === undefined) {
 		return;
+	}
+	if (route.wire === "openai-responses-video-read") {
+		if (
+			optionNames(options).length === 1 &&
+			(options.fps !== undefined || options.processing === "agentic")
+		) {
+			return;
+		}
+		throw new RouteCapabilityError(
+			"Native Astra supports fps or processing: 'agentic' alone. Omit other video options or use Gemini.",
+		);
+	}
+	if (options.fps !== undefined && options.fps > 24) {
+		throw new RouteCapabilityError(
+			"Sampling above 24 fps requires native Astra. Use at most 24 fps on Gemini.",
+		);
 	}
 	if (route.wire !== "interactions" && route.wire !== "generate-content") {
 		throw new RouteCapabilityError(

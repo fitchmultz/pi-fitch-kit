@@ -183,6 +183,8 @@ await test("Astra measures images in raw bytes and audio in data-URL bytes withi
 	);
 });
 
+const runFFmpeg = (...args: string[]) =>
+	execFileSync("ffmpeg", ["-v", "error", "-nostdin", ...args]);
 const hasFFmpeg = ["ffmpeg", "ffprobe"].every(
 	(program) => spawnSync(program, ["-version"]).status === 0,
 );
@@ -193,10 +195,7 @@ await test(
 		const folder = await mkdtemp(join(tmpdir(), "pi-video-decode-"));
 		try {
 			const path = join(folder, "with-audio.mp4");
-			const silentPath = join(folder, "silent.mkv");
-			const run = (...args: string[]) =>
-				execFileSync("ffmpeg", ["-v", "error", "-nostdin", ...args]);
-			run(
+			runFFmpeg(
 				"-f",
 				"lavfi",
 				"-i",
@@ -212,7 +211,6 @@ await test(
 				"-shortest",
 				path,
 			);
-			run("-i", path, "-c:v", "copy", "-an", silentPath);
 			const source = await probeClientVideo(path, undefined);
 			assert.match(source.videoId, /^video_[a-f0-9]{32}$/u);
 			assert.equal((await probeClientVideo(path, undefined)).videoId, source.videoId);
@@ -241,6 +239,19 @@ await test(
 			};
 			const read = await readClientVideo(source, slice, MiB, undefined);
 			assert.ok(read);
+			const pinned = await probeClientVideo(path, undefined, 120);
+			assert.notEqual(pinned.videoId, source.videoId);
+			assert.notEqual(pinned.videoId, (await probeClientVideo(path, undefined, 60)).videoId);
+			const fullRate = await readClientVideo(
+				pinned,
+				{ ...slice, video_id: pinned.videoId },
+				MiB,
+				undefined,
+			);
+			assert.deepEqual(
+				fullRate?.output.frames.map((frame) => frame.timestamp_seconds),
+				[0.25, 0.375, 0.5, 0.625],
+			);
 			const { output, bytes, audioBytes } = read;
 			assert.deepEqual(
 				await readClientVideo(source, { ...slice, compression: 1 }, MiB, undefined),
@@ -304,21 +315,6 @@ await test(
 				shortPcm.subarray(end).every((byte) => byte === 0),
 				"only silence after end_seconds",
 			);
-			const silent = await probeClientVideo(silentPath, undefined);
-			const silentRead = await readClientVideo(
-				silent,
-				{ ...params, end_seconds: 3, modalities: ["frames", "audio"] },
-				MiB,
-				undefined,
-			);
-			assert.ok(silentRead);
-			assert.equal(silentRead.output.audio, undefined);
-			assert.ok(silentRead.output.frames.length > 0);
-			assert.ok(silentRead.output.frames.every((frame) => frame.timestamp_seconds < 1));
-			assert.equal(
-				await readClientVideo(silent, { ...params, modalities: ["audio"] }, MiB, undefined),
-				undefined,
-			);
 			for (const size of [
 				{ width: 1_000_000, height: 1 },
 				{ width: 8192, height: 8192 },
@@ -359,6 +355,174 @@ await test(
 				probeClientVideo(path, undefined),
 				(error: Error) => !error.message.includes(folder),
 			);
+		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+);
+
+await test(
+	"Astra samples high-rate streams across seeks, audio offsets and variable-rate bursts",
+	{ skip: !hasFFmpeg },
+	async () => {
+		const folder = await mkdtemp(join(tmpdir(), "pi-video-rate-"));
+		try {
+			const silentPath = join(folder, "silent.mkv");
+			// Matroska rounds timestamps to milliseconds, so adjacent source frames can share a bucket.
+			runFFmpeg("-f", "lavfi", "-i", "color=blue:s=80x48:r=120:d=1", "-c:v", "mpeg4", silentPath);
+			const silent = await probeClientVideo(silentPath, undefined, 120);
+			assert.equal(silent.metadata.source_fps, 120);
+			const offsetPath = join(folder, "audio-first.mkv");
+			runFFmpeg(
+				"-f",
+				"lavfi",
+				"-i",
+				"anullsrc=r=48000:d=1.008",
+				"-itsoffset",
+				"0.008",
+				"-i",
+				silentPath,
+				"-map",
+				"1:v",
+				"-map",
+				"0:a",
+				"-c:v",
+				"copy",
+				"-c:a",
+				"pcm_s16le",
+				offsetPath,
+			);
+			const offset = await probeClientVideo(offsetPath, undefined, 120);
+			const delayed = await readClientVideo(
+				offset,
+				{
+					video_id: offset.videoId,
+					start_seconds: 0.008,
+					end_seconds: 1.008,
+					modalities: ["frames"],
+				},
+				MiB,
+				undefined,
+			);
+			assert.ok(delayed);
+			assert.equal(delayed.output.frames.length, 120);
+			assert.equal(delayed.output.frames[0]?.timestamp_seconds, 0.008);
+			const silentParams = { video_id: silent.videoId, start_seconds: 0, end_seconds: 3 };
+			const silentRead = await readClientVideo(
+				silent,
+				{ ...silentParams, modalities: ["frames", "audio"] },
+				MiB,
+				undefined,
+			);
+			assert.ok(silentRead);
+			assert.equal(silentRead.output.audio, undefined);
+			assert.equal(silentRead.output.frames.length, 120);
+			assert.ok(silentRead.output.frames.every((frame) => frame.timestamp_seconds < 1));
+			const seek = await readClientVideo(
+				silent,
+				{
+					video_id: silent.videoId,
+					start_seconds: 0.009,
+					end_seconds: 0.909,
+					modalities: ["frames"],
+				},
+				MiB,
+				undefined,
+			);
+			assert.ok(seek);
+			assert.deepEqual(
+				seek.output.frames,
+				silentRead.output.frames.filter(
+					({ timestamp_seconds }) => timestamp_seconds >= 0.009 && timestamp_seconds < 0.909,
+				),
+			);
+			// Simulate a large variable-rate source with a 120-frame burst but a low clip-wide average.
+			const burst = {
+				...silent,
+				metadata: { ...silent.metadata, width: 1920, height: 1440, source_fps: 12 },
+			};
+			await assert.rejects(
+				readClientVideo(burst, { ...silentParams, modalities: ["frames"] }, MiB, undefined),
+				/shorter interval/u,
+			);
+			const halfRate = await probeClientVideo(silentPath, undefined, 60);
+			const sampled = await readClientVideo(
+				{ ...halfRate, metadata: burst.metadata },
+				{ ...silentParams, video_id: halfRate.videoId, modalities: ["frames"] },
+				MiB,
+				undefined,
+			);
+			assert.ok(sampled);
+			assert.equal(sampled.output.frames.length, 60);
+			assert.equal(
+				await readClientVideo(silent, { ...silentParams, modalities: ["audio"] }, MiB, undefined),
+				undefined,
+			);
+		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+);
+
+await test(
+	"Astra preserves source frames across fractional starts and sub-microsecond ticks",
+	{ skip: !hasFFmpeg },
+	async () => {
+		const folder = await mkdtemp(join(tmpdir(), "pi-video-ticks-"));
+		try {
+			// Start audio just below and above half a millisecond, with video at 25 ms.
+			for (const [audioSamples, firstUs, seek, timescale] of [
+				[19, 24_604, 0.0262, 1000],
+				[29, 24_396, 0.0268, 1000],
+				[19, 24_604, 0.0262, 10_000_000],
+			] as const) {
+				const path = join(folder, `${audioSamples}-${timescale}.mov`);
+				runFFmpeg(
+					"-f",
+					"lavfi",
+					"-i",
+					"color=blue:s=80x48:r=120:d=1",
+					"-f",
+					"lavfi",
+					"-i",
+					"anullsrc=r=48000:d=1",
+					"-vf",
+					"setpts=PTS+3",
+					"-af",
+					`asetpts=PTS+${audioSamples}`,
+					"-c:v",
+					"mpeg4",
+					"-c:a",
+					"pcm_s16le",
+					"-video_track_timescale",
+					String(timescale),
+					"-movie_timescale",
+					"48000",
+					path,
+				);
+				const source = await probeClientVideo(path, undefined, 120);
+				const timestamps = async (start_seconds: number, end_seconds: number) => {
+					const slice = await readClientVideo(
+						source,
+						{ video_id: source.videoId, start_seconds, end_seconds, modalities: ["frames"] },
+						MiB,
+						undefined,
+					);
+					return slice?.output.frames.map((frame) => frame.timestamp_seconds);
+				};
+				// Frame times round to milliseconds on the coarse track and microseconds on the fine one.
+				const unitUs = timescale === 1000 ? 1000 : 1;
+				const expected = Array.from(
+					{ length: 120 },
+					(_, i) => (firstUs + Math.round((i * 1e6) / (120 * unitUs)) * unitUs) / 1e6,
+				);
+				assert.deepEqual(await timestamps(0, 2), expected);
+				assert.deepEqual(await timestamps(seek, 0.7262), expected.slice(1, 85));
+				assert.deepEqual(
+					await timestamps(0.0242, 0.03261),
+					expected.filter((t) => t < 0.03261),
+				);
+			}
 		} finally {
 			await rm(folder, { recursive: true, force: true });
 		}

@@ -1149,7 +1149,7 @@ await test("timestamp parsing, video ingestion option validation, and route capa
 		/must be earlier than end/u,
 	);
 	assert.throws(() => normalizeVideoIngestionOptions({ fps: 0 }), /Invalid fps/u);
-	assert.throws(() => normalizeVideoIngestionOptions({ fps: 25 }), /Invalid fps/u);
+	assert.throws(() => normalizeVideoIngestionOptions({ fps: Infinity }), /Invalid fps/u);
 	assert.throws(() => normalizeVideoIngestionOptions({ layers: [] }), /Invalid layers/u);
 	assert.throws(
 		() => normalizeVideoIngestionOptions({ processing: "agentic", fps: 2 }),
@@ -1192,6 +1192,19 @@ await test("timestamp parsing, video ingestion option validation, and route capa
 	assert.equal(geminiVertex.supportsFilesApi, false);
 	assert.equal(geminiVertex.isVertex, true);
 	assert.equal(geminiGateway.supportsFilesApi, false);
+	for (const context of ["native", "delegated"] as const) {
+		assertRouteSupportsVideoOptions(geminiDirect, "gemini-4-hydrogen", { fps: 24 }, context);
+		assert.throws(
+			() =>
+				assertRouteSupportsVideoOptions(
+					geminiDirect,
+					"gemini-4-hydrogen",
+					normalizeVideoIngestionOptions({ fps: 24.0000001 }),
+					context,
+				),
+			/at most 24 fps/u,
+		);
+	}
 
 	assert.doesNotThrow(() =>
 		assertRouteSupportsVideoOptions(geminiDirect, "gemini-4-hydrogen", normalized, "native"),
