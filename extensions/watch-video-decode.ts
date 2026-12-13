@@ -357,9 +357,11 @@ function frameLimit(
 type FramePlan = { filters: string; maxFrames: number };
 
 function samplingFilter(fps: number, videoStart: number, tick: number): string {
-	// Allow half a container tick for timestamp rounding (e.g. 8 ms for 1/120 s in MKV).
+	// The source can round by half a tick. For fractional-microsecond ticks, both
+	// ffprobe's video start and FFmpeg's AVTB frame time can round by another 0.5 µs each.
+	const tolerance = tick / 2 + (Number.isInteger(tick * 1e6) ? 0 : 1e-6);
 	const bucket = (time: string) =>
-		`floor((${time}-(${videoStart})+${tick / 2})*${Math.min(fps, 1 / tick)}+1e-9)`;
+		`floor((${time}-(${videoStart})+${tolerance})*${Math.min(fps, 1 / tick)}+1e-9)`;
 	return `select='isnan(prev_selected_t)+gt(${bucket("t")},${bucket("prev_selected_t")})'`;
 }
 

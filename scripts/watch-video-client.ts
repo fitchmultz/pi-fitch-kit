@@ -465,17 +465,18 @@ await test(
 );
 
 await test(
-	"Astra preserves source frames when the container starts between video ticks",
+	"Astra preserves source frames across fractional starts and sub-microsecond ticks",
 	{ skip: !hasFFmpeg },
 	async () => {
 		const folder = await mkdtemp(join(tmpdir(), "pi-video-ticks-"));
 		try {
 			// Start audio just below and above half a millisecond, with video at 25 ms.
-			for (const [audioSamples, firstUs, seek] of [
-				[19, 24_604, 0.0262],
-				[29, 24_396, 0.0268],
+			for (const [audioSamples, firstUs, seek, timescale] of [
+				[19, 24_604, 0.0262, 1000],
+				[29, 24_396, 0.0268, 1000],
+				[19, 24_604, 0.0262, 10_000_000],
 			] as const) {
-				const path = join(folder, `${audioSamples}.mov`);
+				const path = join(folder, `${audioSamples}-${timescale}.mov`);
 				runFFmpeg(
 					"-f",
 					"lavfi",
@@ -494,7 +495,7 @@ await test(
 					"-c:a",
 					"pcm_s16le",
 					"-video_track_timescale",
-					"1000",
+					String(timescale),
 					"-movie_timescale",
 					"48000",
 					path,
@@ -509,13 +510,18 @@ await test(
 					);
 					return slice?.output.frames.map((frame) => frame.timestamp_seconds);
 				};
+				// Frame times round to milliseconds on the coarse track and microseconds on the fine one.
+				const unitUs = timescale === 1000 ? 1000 : 1;
 				const expected = Array.from(
 					{ length: 120 },
-					(_, i) => (firstUs + Math.round((i * 1000) / 120) * 1000) / 1e6,
+					(_, i) => (firstUs + Math.round((i * 1e6) / (120 * unitUs)) * unitUs) / 1e6,
 				);
 				assert.deepEqual(await timestamps(0, 2), expected);
 				assert.deepEqual(await timestamps(seek, 0.7262), expected.slice(1, 85));
-				assert.deepEqual(await timestamps(0.0242, 0.03261), expected.slice(0, 2));
+				assert.deepEqual(
+					await timestamps(0.0242, 0.03261),
+					expected.filter((t) => t < 0.03261),
+				);
 			}
 		} finally {
 			await rm(folder, { recursive: true, force: true });
