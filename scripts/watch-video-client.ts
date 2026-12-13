@@ -212,7 +212,8 @@ await test(
 				"-shortest",
 				path,
 			);
-			run("-i", path, "-c:v", "copy", "-an", silentPath);
+			// Matroska rounds timestamps to milliseconds, so adjacent source frames can share a bucket.
+			run("-f", "lavfi", "-i", "color=blue:s=80x48:r=120:d=1", "-c:v", "mpeg4", silentPath);
 			const source = await probeClientVideo(path, undefined);
 			assert.match(source.videoId, /^video_[a-f0-9]{32}$/u);
 			assert.equal((await probeClientVideo(path, undefined)).videoId, source.videoId);
@@ -317,19 +318,21 @@ await test(
 				shortPcm.subarray(end).every((byte) => byte === 0),
 				"only silence after end_seconds",
 			);
-			const silent = await probeClientVideo(silentPath, undefined);
+			const silent = await probeClientVideo(silentPath, undefined, 120);
+			assert.equal(silent.metadata.source_fps, 120);
+			const silentParams = { video_id: silent.videoId, start_seconds: 0, end_seconds: 3 };
 			const silentRead = await readClientVideo(
 				silent,
-				{ ...params, end_seconds: 3, modalities: ["frames", "audio"] },
+				{ ...silentParams, modalities: ["frames", "audio"] },
 				MiB,
 				undefined,
 			);
 			assert.ok(silentRead);
 			assert.equal(silentRead.output.audio, undefined);
-			assert.ok(silentRead.output.frames.length > 0);
+			assert.equal(silentRead.output.frames.length, 120);
 			assert.ok(silentRead.output.frames.every((frame) => frame.timestamp_seconds < 1));
 			assert.equal(
-				await readClientVideo(silent, { ...params, modalities: ["audio"] }, MiB, undefined),
+				await readClientVideo(silent, { ...silentParams, modalities: ["audio"] }, MiB, undefined),
 				undefined,
 			);
 			for (const size of [

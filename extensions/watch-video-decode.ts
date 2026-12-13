@@ -330,17 +330,19 @@ export function clientVideoFrameRate(source: ClientVideoSource, automaticFps?: n
 
 function frameFilters(params: ReadParameters, source: ClientVideoSource, duration: number): string {
 	const { metadata } = source;
-	const fps = clientVideoFrameRate(source, params.frames?.fps);
-	const { crop, size } = params.frames ?? {};
+	const { crop, size, fps: automaticFps } = params.frames ?? {};
+	const fps = clientVideoFrameRate(source, automaticFps);
 	const output = size ?? crop ?? metadata;
-	// The selected frames span at most this many timestamp buckets. Also bound
-	// source decode work, even when the caller asks for a small crop or low FPS.
+	// Bound source decode work even when the caller asks for a small crop or low FPS.
 	checkFramePixels(metadata.width, metadata.height, Math.ceil(duration * metadata.source_fps) + 1);
 	checkFramePixels(output.width, output.height, Math.ceil(duration * fps) + 1);
-	const filters = [
-		`trim=duration=${duration.toFixed(6)}`,
-		`select='isnan(prev_selected_t)+gt(floor(t*${fps}+1e-9),floor(prev_selected_t*${fps}+1e-9))'`,
-	];
+	const filters = [`trim=duration=${duration.toFixed(6)}`];
+	// At source rate, bucketing rounded container timestamps can discard original frames.
+	if (fps < metadata.source_fps) {
+		filters.push(
+			`select='isnan(prev_selected_t)+gt(floor(t*${fps}+1e-9),floor(prev_selected_t*${fps}+1e-9))'`,
+		);
+	}
 	if (crop !== undefined) {
 		if (crop.x + crop.width > metadata.width || crop.y + crop.height > metadata.height) {
 			throw new Error(
