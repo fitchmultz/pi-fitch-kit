@@ -433,6 +433,7 @@ try {
 	Object.assign(astra, { compat: { supportsPersistentMode: true } });
 	session.agent.state.model = astra;
 	assert.ok(render().includes(`(${model.provider}) gpt-6.3-astra • high`));
+	assert.match(render(44).split("\n")[0] ?? "", /^Original  gpt-6\.3-astra • high +[\d.]+%\/200k$/);
 	const setPersistent: unknown = Reflect.get(session, "setPersistent");
 	if (process.env.PI_COMPAT_HOST === "fork") {
 		assert.equal(typeof setPersistent, "function", "Fitch Pi must expose session.setPersistent");
@@ -483,12 +484,21 @@ try {
 	const phone = render(36).split("\n");
 	assert.equal(phone.length, 2);
 	assert.match(phone[0] ?? "", /^claude-fable-5-2 • max +[\d.]+%\/200k$/);
-	assert.equal(phone[1], "CH80.0% • BG: 2 • MCP 0/15");
+	assert.equal(phone[1], "long-se…  CH80.0% • BG: 2 • MCP 0/15");
 	assert.match(render(), /long-session-already-in-the-tab/);
 	assert.doesNotMatch(render(), /cwd:|worktrees|project/);
 	assert.equal(render(36), phone.join("\n"), "Resizing restores the compact layout");
 	statuses.delete("background-command");
-	assert.equal(render(36).split("\n")[1], "CH80.0% • MCP 0/15");
+	assert.equal(render(36).split("\n")[1], "long-session-al…  CH80.0% • MCP 0/15");
+	await session.extensionRunner.emit({
+		type: "session_info_changed",
+		name: "動画レビュー-session",
+	});
+	for (const width of [12, 28, 36, 40, 54, 80]) {
+		const lines = currentFooter().render(width);
+		assert.ok(lines.every((line) => visibleWidth(line) <= width));
+		assert.match(lines.map(stripTerminalSequences).join("\n"), /動画/);
+	}
 	statuses.clear();
 
 	const original = [manager.getHeader(), ...manager.getEntries()];

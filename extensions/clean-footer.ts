@@ -5,7 +5,12 @@ import type {
 	ReadonlyFooterDataProvider,
 	Theme,
 } from "@earendil-works/pi-coding-agent";
-import { replaceControlCharacters, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import {
+	replaceControlCharacters,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
 import { getDeferredEntries } from "./session-entries.ts";
 
 type SessionManager = ExtensionContext["sessionManager"];
@@ -248,6 +253,49 @@ function modelLabels({ ctx, footerData }: FooterFrame): { short: string; full: s
 	return { short: model + thinking, full: provider + model + thinking };
 }
 
+// Prefer the header, then the row with the most room. Leave whole status items intact.
+function nameSlot(lines: string[], needed: number, width: number, reserved: number) {
+	let row = 0;
+	let space = 0;
+	for (const [index, line] of lines.entries()) {
+		const remaining = width - visibleWidth(line) - 2 - (index === 0 ? reserved : 0);
+		if (remaining > space) {
+			row = index;
+			space = remaining;
+		}
+		if (space >= needed) {
+			break;
+		}
+	}
+	return { row, space };
+}
+
+function namedRows(
+	rows: string[],
+	name: string,
+	width: number,
+	theme: Theme,
+	context?: string,
+): string[] {
+	const lines = [...rows];
+	const reserved = context === undefined ? 0 : visibleWidth(context) + 2;
+	const needed = visibleWidth(name);
+	const { row, space } = nameSlot(lines, needed, width, reserved);
+	const ownRow = space < Math.min(4, needed);
+	if (name !== "" && !ownRow) {
+		const text = theme.fg("accent", truncateToWidth(name, space, "…"));
+		lines[row] = `${text}  ${lines[row] ?? ""}`;
+	}
+	if (context !== undefined) {
+		const left = lines[0] ?? "";
+		lines[0] = left + " ".repeat(width - visibleWidth(context) - visibleWidth(left)) + context;
+	}
+	if (ownRow) {
+		lines.unshift(theme.fg("accent", truncateToWidth(name, width, "…")));
+	}
+	return lines;
+}
+
 function renderFooter(frame: FooterFrame, width: number): string[] {
 	const { ctx, theme, footerData, snapshot } = frame;
 	const context = contextSegment(frame, snapshot.read(ctx));
@@ -258,18 +306,15 @@ function renderFooter(frame: FooterFrame, width: number): string[] {
 		items.unshift(theme.fg("dim", `CH${snapshot.latestCacheHitRate.toFixed(1)}%`));
 	}
 
-	// Reserve context space first so optional labels never displace a status.
-	const available = width - visibleWidth(context);
-	if (visibleWidth(short) + 2 > available) {
-		return packItems([theme.fg("dim", short), context, ...items], width, theme);
-	}
-	const label = visibleWidth(full) + 2 <= available ? full : short;
-	const left =
-		name !== "" && visibleWidth(name) + 4 + visibleWidth(label) <= available
-			? `${name}  ${label}`
-			: label;
-	const header = theme.fg("dim", left) + " ".repeat(available - visibleWidth(left)) + context;
-	return [header, ...packItems(items, width, theme)];
+	const reserved = visibleWidth(context) + 2;
+	const header = visibleWidth(short) + reserved <= width;
+	const nameWidth = name !== "" ? visibleWidth(name) + 2 : 0;
+	const label = visibleWidth(full) + nameWidth + reserved <= width ? full : short;
+	const model = theme.fg("dim", label);
+	const lines = header
+		? [model, ...packItems(items, width, theme)]
+		: packItems([model, context, ...items], width, theme);
+	return namedRows(lines, name, width, theme, header ? context : undefined);
 }
 
 function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
