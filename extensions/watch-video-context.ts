@@ -12,9 +12,11 @@
  */
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { ContextEvent, ExtensionAPI, ModelRegistry } from "@earendil-works/pi-coding-agent";
+import type { ClientVideoReference } from "./watch-video-decode.ts";
 import {
 	formatDisplayTimestamp,
 	formatIngestionSummary,
+	isOptionalValidFps,
 	isVideoIngestionOptions,
 	type VideoIngestionOptions,
 } from "./watch-video-options.ts";
@@ -42,17 +44,16 @@ export {
 
 export type ContextMessage = ContextEvent["messages"][number];
 
-export type ClientVideoDetails = {
+export type ClientVideoDetails = ClientVideoReference & {
 	mode: "native";
 	transport: "client_video";
-	path: string;
-	videoId: string;
 };
 
 const isClientVideoDetails = (value: unknown): value is ClientVideoDetails =>
 	isRecord(value) &&
 	value.mode === "native" &&
 	value.transport === "client_video" &&
+	isOptionalValidFps(value.fps) &&
 	typeof value.path === "string" &&
 	typeof value.videoId === "string" &&
 	/^video_[a-f0-9]{32}$/u.test(value.videoId);

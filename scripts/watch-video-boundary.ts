@@ -336,7 +336,7 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 			"-f",
 			"lavfi",
 			"-i",
-			"color=blue:s=80x48:r=4:d=1",
+			"color=blue:s=80x48:r=120:d=1",
 			"-c:v",
 			"mpeg4",
 			join(cwd, "astra.mp4"),
@@ -376,7 +376,7 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 						call_id: "call_watch",
 						id: "fc_watch",
 						status: "completed",
-						arguments: JSON.stringify({ path: native ? "astra.mp4" : filename }),
+						arguments: JSON.stringify(native ? { path: "astra.mp4", fps: 60 } : { path: filename }),
 					});
 				case 2: {
 					if (!native) {
@@ -437,7 +437,7 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 							duration_seconds: 1,
 							width: 80,
 							height: 48,
-							source_fps: 4,
+							source_fps: 120,
 							has_audio: false,
 						},
 					);
@@ -451,6 +451,7 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 						start_seconds: 0,
 						end_seconds: 1,
 						modalities: ["frames", "audio"],
+						frames: { fps: 2 },
 						compression: 0.05,
 					});
 				}
@@ -465,7 +466,7 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 						"read media",
 					);
 					assert.match(JSON.stringify(output), /data:image\/png;base64,/u);
-					assert.equal(jsonList(output.frames, "read frames").length, 4);
+					assert.equal(jsonList(output.frames, "read frames").length, 60);
 					assert.equal(output.audio, undefined);
 					assert.equal(input.find((item) => item.type === "video_read_call")?.compression, 0.05);
 					if (requests.length === 4) {

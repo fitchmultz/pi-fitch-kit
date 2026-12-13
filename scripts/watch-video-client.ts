@@ -241,6 +241,19 @@ await test(
 			};
 			const read = await readClientVideo(source, slice, MiB, undefined);
 			assert.ok(read);
+			const pinned = await probeClientVideo(path, undefined, 120);
+			assert.notEqual(pinned.videoId, source.videoId);
+			assert.notEqual(pinned.videoId, (await probeClientVideo(path, undefined, 60)).videoId);
+			const fullRate = await readClientVideo(
+				pinned,
+				{ ...slice, video_id: pinned.videoId },
+				MiB,
+				undefined,
+			);
+			assert.deepEqual(
+				fullRate?.output.frames.map((frame) => frame.timestamp_seconds),
+				[0.25, 0.375, 0.5, 0.625],
+			);
 			const { output, bytes, audioBytes } = read;
 			assert.deepEqual(
 				await readClientVideo(source, { ...slice, compression: 1 }, MiB, undefined),

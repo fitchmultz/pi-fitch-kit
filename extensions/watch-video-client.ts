@@ -11,6 +11,7 @@ import {
 	assertSameClientVideo,
 	checkClientVideoDecoders,
 	clientVideoAudioBudget,
+	clientVideoFrameRate,
 	type ClientVideoSource,
 	metadataParameters,
 	probeClientVideo,
@@ -20,7 +21,6 @@ import {
 import { videoFormatForPath } from "./watch-video-media.ts";
 import {
 	assertRouteSupportsVideoOptions,
-	hasStaticVideoMetadata,
 	type VideoIngestionOptions,
 } from "./watch-video-options.ts";
 import type { ClientVideoRead } from "./watch-video-parts.ts";
@@ -108,7 +108,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 			await assertSameClientVideo(cached);
 			return cached;
 		}
-		const source = await probeClientVideo(details.path, signal);
+		const source = await probeClientVideo(details.path, signal, details.fps);
 		if (source.videoId !== id) {
 			throw new Error("The local video changed. Call watch_video again.");
 		}
@@ -193,27 +193,27 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 			if (missing !== undefined) {
 				return { delegate: true, reason: missing };
 			}
-			if (
-				options?.processing !== "agentic" ||
-				hasStaticVideoMetadata(options) ||
-				options.resolution !== undefined
-			) {
-				assertRouteSupportsVideoOptions(route, "gpt-6.3-astra", options, "native");
-			}
+			assertRouteSupportsVideoOptions(route, "gpt-6.3-astra", options, "native");
 			try {
 				videoFormatForPath(path, route.formats);
 			} catch {
 				throw new Error(`Unsupported video container. Use ${route.formats.join(", ")}.`);
 			}
-			const source = await probeClientVideo(path, signal);
+			const source = await probeClientVideo(path, signal, options?.fps);
 			sources.set(source.videoId, source);
 			const details: ClientVideoDetails = {
 				mode: "native",
 				transport: "client_video",
 				path: source.path,
 				videoId: source.videoId,
+				...(source.fps !== undefined ? { fps: source.fps } : {}),
 			};
 			const lines = [`Attached video ${source.videoId} for native video inspection.`];
+			if (source.fps !== undefined) {
+				lines.push(
+					`Frame reads use ${clientVideoFrameRate(source)} fps. Use short intervals for high rates.`,
+				);
+			}
 			if (thinkingIgnored) {
 				lines.push(
 					"Note: thinking applies to delegated calls; pass model to run a delegated sub-call.",

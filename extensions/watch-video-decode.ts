@@ -79,7 +79,8 @@ type Metadata = {
 	source_fps: number;
 	has_audio: boolean;
 };
-export type ClientVideoSource = { path: string; videoId: string; metadata: Metadata };
+export type ClientVideoReference = { path: string; videoId: string; fps?: number };
+export type ClientVideoSource = ClientVideoReference & { metadata: Metadata };
 
 class MissingVideoDecoderError extends Error {
 	constructor() {
@@ -158,16 +159,18 @@ export async function checkClientVideoDecoders(
 	return checks.find((check) => check instanceof MissingVideoDecoderError);
 }
 
-async function identifyVideo(path: string): Promise<{ path: string; videoId: string }> {
+async function identifyVideo(path: string, fps?: number): Promise<ClientVideoReference> {
 	try {
 		const canonical = await realpath(path);
 		const info = await stat(canonical, { bigint: true });
 		if (info.isFile()) {
 			const digest = createHash("sha256")
 				.update(JSON.stringify([canonical, String(info.size), String(info.mtimeNs)]))
+				// Keep existing automatic references stable and isolate different rates for the same file.
+				.update(fps === undefined ? "" : String(fps))
 				.digest("hex")
 				.slice(0, 32);
-			return { path: canonical, videoId: `video_${digest}` };
+			return { path: canonical, videoId: `video_${digest}`, ...(fps !== undefined ? { fps } : {}) };
 		}
 	} catch {
 		// Never pass a filesystem or decoder error (which contains a path) to the provider.
@@ -175,10 +178,8 @@ async function identifyVideo(path: string): Promise<{ path: string; videoId: str
 	throw new Error("Local video is unavailable. Call watch_video with a readable video file.");
 }
 
-export async function assertSameClientVideo(
-	source: Pick<ClientVideoSource, "path" | "videoId">,
-): Promise<void> {
-	if ((await identifyVideo(source.path)).videoId !== source.videoId) {
+export async function assertSameClientVideo(source: ClientVideoReference): Promise<void> {
+	if ((await identifyVideo(source.path, source.fps)).videoId !== source.videoId) {
 		throw new Error("The local video changed. Call watch_video again.");
 	}
 }
@@ -195,8 +196,9 @@ const rate = (value: unknown): number | undefined => {
 export async function probeClientVideo(
 	path: string,
 	signal: AbortSignal | undefined,
+	fps?: number,
 ): Promise<ClientVideoSource> {
-	const source = await identifyVideo(path);
+	const source = await identifyVideo(path, fps);
 	const { stdout } = await decode(
 		"ffprobe",
 		[
@@ -321,12 +323,14 @@ function checkFramePixels(width: number, height: number, frames: number): void {
 	}
 }
 
-function frameFilters(
-	params: ReadParameters,
-	{ metadata }: ClientVideoSource,
-	duration: number,
-): string {
-	const fps = Math.min(params.frames?.fps ?? metadata.source_fps, metadata.source_fps);
+export function clientVideoFrameRate(source: ClientVideoSource, automaticFps?: number): number {
+	const { source_fps } = source.metadata;
+	return Math.min(source.fps ?? automaticFps ?? source_fps, source_fps);
+}
+
+function frameFilters(params: ReadParameters, source: ClientVideoSource, duration: number): string {
+	const { metadata } = source;
+	const fps = clientVideoFrameRate(source, params.frames?.fps);
 	const { crop, size } = params.frames ?? {};
 	const output = size ?? crop ?? metadata;
 	// The selected frames span at most this many timestamp buckets. Also bound

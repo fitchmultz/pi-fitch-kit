@@ -100,8 +100,9 @@ const parameters = Type.Object(
 		),
 		fps: Type.Optional(
 			Type.Number({
+				exclusiveMinimum: 0,
 				description:
-					"Frame sampling rate in (0, 24] (default 1). Lower (0.25-0.5) for slow footage/fast checks; higher (2-6) for rapid UI glitches. Gemini routes only; cannot combine with processing: 'agentic'.",
+					"Frames per second. Native Astra: override automatic sampling up to source FPS (e.g. 60 or 120). Gemini static: up to 24 (default 1). Omit with processing: 'agentic'.",
 			}),
 		),
 		resolution: Type.Optional(
@@ -578,7 +579,7 @@ const createTool = (
 	name,
 	label: "Watch video",
 	description:
-		"Inspect a local video in-session on supported routes, including GPT-6.3 Astra over OpenAI API-key or Cloudflare AI Gateway (automatic frame/audio reads). Otherwise delegates to Gemini 4 (default google/gemini-4-hydrogen, thinking 'medium'), including on ChatGPT sign-in and Codex. Gemini supports static clipping (start/end/fps/layers), resolution, agentic processing, and Files API uploads up to 2 GB on direct Google routes. Pass model to delegate explicitly.",
+		"Inspect a local video in-session on supported routes, including GPT-6.3 Astra over OpenAI API-key or Cloudflare AI Gateway (automatic frame/audio reads, optional fps override). Otherwise delegates to Gemini 4 (default google/gemini-4-hydrogen, thinking 'medium'), including on ChatGPT sign-in and Codex. Gemini supports static clipping (start/end/fps/layers), resolution, agentic processing, and Files API uploads up to 2 GB on direct Google routes. Pass model to delegate explicitly.",
 	parameters,
 	async execute(toolCallId, params, signal, _onUpdate, ctx) {
 		const resolvedCwd = resolveExecutionCwd(pi, ctx);
