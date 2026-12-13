@@ -298,6 +298,7 @@ let usageFailure: Error | undefined;
  * ExtensionCommandContext. This regression drives both with partial recorders; the
  * narrowing casts live only at these two boundaries, matching the harness allowance. */
 writePrompt({
+	on: () => undefined,
 	registerCommand: (name: string, config: { handler: RegisteredCommand["handler"] }) => {
 		commands[name] = config;
 	},
@@ -2347,6 +2348,49 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	assert.ok(freshRetargeted.includes(project));
 	assert.ok(!freshRetargeted.includes(sections.persistent_mode));
 	assert.ok(freshRetargeted.endsWith("<reply_style>\nKeep terse.\n</reply_style>"));
+
+	// During agent_start the run options already include later hooks' edits,
+	// but there is no transcript entry to consult yet.
+	const runOptions = {
+		cwd,
+		customPrompt: project,
+		model: fg,
+		host: { platform: "linux", release: "", arch: "arm64", nodeVersion: "v26" },
+		sections: { persistent_mode: "Rolling 24h budget.", reply_style: "Keep terse." },
+	};
+	const snapshot = structuredClone(runOptions);
+	const starting = [
+		project,
+		fgSection,
+		`<cwd>\n${cwd}\n</cwd>`,
+		"<host>\nOS: Linux (linux, arm64)\nNode: v26\n</host>",
+		budget,
+		style,
+	].join("\n\n");
+	const startingContext = {
+		model: fg,
+		sessionManager: freshManager,
+		isIdle: () => false,
+		getSystemPrompt: () => starting,
+	};
+	const run = { options: runOptions, render: () => starting };
+	assert.equal(
+		writerSystemPrompt(startingContext, writer, run),
+		starting.replace(fgSection, writerSection).replace(`\n\n${budget}`, ""),
+	);
+	assert.deepEqual(runOptions, snapshot);
+	assert.equal(
+		writerSystemPrompt(startingContext, writer, {
+			...run,
+			options: { ...runOptions, forceSystemPrompt: starting },
+		}),
+		starting,
+	);
+	const stale = `${starting}\n\nDifferent run`;
+	assert.equal(
+		writerSystemPrompt({ ...startingContext, getSystemPrompt: () => stale }, writer, run),
+		stale,
+	);
 
 	// 3. Forced prompts (both options.forceSystemPrompt and opaque forced transcript system message) stay verbatim.
 	const forcedText = `CUSTOM FORCED PROMPT\n\n${project}\n\n${fgSection}\n\n<cwd>\n${cwd}\n</cwd>`;

@@ -1,5 +1,10 @@
 import * as piAi from "@earendil-works/pi-ai";
-import { BorderedLoader, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import * as codingAgent from "@earendil-works/pi-coding-agent";
+import {
+	BorderedLoader,
+	type BuildSystemPromptOptions,
+	type ExtensionCommandContext,
+} from "@earendil-works/pi-coding-agent";
 import {
 	fitClaudeRequest,
 	prepareClaudeImages,
@@ -179,12 +184,53 @@ function idleWriterPrompt(
 	return prefix + tail;
 }
 
+export type WriterRunPrompt = {
+	options: BuildSystemPromptOptions;
+	render: () => string;
+};
+
+const isPromptBuilder = (value: unknown): value is (options: BuildSystemPromptOptions) => string =>
+	typeof value === "function";
+const buildSystemPrompt: unknown = Reflect.get(codingAgent, "buildSystemPrompt");
+
+function liveWriterPrompt(
+	{ options, render }: WriterRunPrompt,
+	prompt: string,
+	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
+): string | undefined {
+	if (options.forceSystemPrompt !== undefined) {
+		return options.forceSystemPrompt === prompt ? prompt : undefined;
+	}
+	// Official Pi 1.10 exposes the live renderer on the hook context only.
+	if (!isPromptBuilder(buildSystemPrompt)) {
+		if (render() !== prompt) {
+			return undefined;
+		}
+		const current = options.model === undefined ? undefined : modelSection(options.model);
+		return idleWriterPrompt(prompt, options, current, modelSection(model));
+	}
+	if (buildSystemPrompt(options) !== prompt) {
+		return undefined;
+	}
+	const sections = { ...options.sections };
+	delete sections.persistent_mode;
+	const { id, name, provider } = model;
+	return buildSystemPrompt({ ...options, model: { id, name, provider }, sections });
+}
+
 /** Change only verified host sections; quoted examples and opaque prompts stay verbatim. */
 export function writerSystemPrompt(
 	ctx: WriterPromptContext,
 	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
+	run?: WriterRunPrompt,
 ): string {
 	const prompt = ctx.getSystemPrompt();
+	if (run !== undefined) {
+		const live = liveWriterPrompt(run, prompt, model);
+		if (live !== undefined) {
+			return live;
+		}
+	}
 	const options = ctx.getSystemPromptOptions?.();
 	if (options?.forceSystemPrompt !== undefined) {
 		return prompt;

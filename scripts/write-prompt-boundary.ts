@@ -146,6 +146,7 @@ const requestOrigins: string[] = [];
 const replies: string[] = [];
 const failingModelIds = new Set<unknown>();
 let holdNextRequest: HeldRequest | undefined;
+let holdAgentStart: HeldRequest | undefined;
 const originalFetch = globalThis.fetch;
 const originalWebSocket = globalThis.WebSocket;
 // Keep the writer's raw request options unchanged. Native auto transport falls
@@ -472,6 +473,14 @@ try {
 				pi.on("input", (event) => {
 					inputs.push(event);
 				});
+				pi.on("agent_start", async () => {
+					const hold = holdAgentStart;
+					if (hold !== undefined) {
+						holdAgentStart = undefined;
+						hold.started.open();
+						await hold.release.promise;
+					}
+				});
 				pi.on("before_agent_start", (event) => {
 					if (event.messageType !== "user") {
 						return;
@@ -480,6 +489,10 @@ try {
 						const options = event.systemPromptOptions;
 						delete options.customPrompt;
 						options.contextFiles.push({ path: "AGENTS.md", content: quotedPersistent });
+						if (event.prompt === "STYLE_TURN_2" && !("supportsPersistentMode" in ai)) {
+							options.sections.persistent_mode =
+								"Rolling 24h budget. Use clock and background_command.";
+						}
 						options.sections.reply_style = "Keep terse.";
 					}
 					return event.prompt === "BUSY_SENTINEL" ? { systemPrompt: forcedPrompt } : undefined;
@@ -1280,49 +1293,88 @@ try {
 		}
 		await close();
 	}
-	if (api === "openai-codex-responses" && "supportsPersistentMode" in ai) {
+	if (api === "openai-codex-responses") {
 		const astra = registerAstra();
 		// Model guidance first appears on turn 2, before docs in the live prompt
 		// but after the existing reply style in the replayed transcript.
-		const styled: AgentSession & { setPersistent?: (enabled: boolean) => void } = await open(
-			sdk.SessionManager.inMemory(cwd),
-		);
+		const styledManager = sdk.SessionManager.inMemory(cwd);
+		const styled: AgentSession & { setPersistent?: (enabled: boolean) => void } =
+			await open(styledManager);
 		await styled.prompt("STYLE_TURN_1");
 		const first = wirePrompt(requireRecord(requests.at(-1), "first styled turn"));
 		assert.ok(first.includes("<reply_style>\nKeep terse.\n</reply_style>"));
 		assert.ok(first.includes("<docs>"));
 		assert.doesNotMatch(first, /<persistent_mode>\n|<model_guidance>/);
 		await styled.setModel(astra);
-		assert.ok(typeof styled.setPersistent === "function");
-		styled.setPersistent(true);
+		if ("supportsPersistentMode" in ai) {
+			assert.ok(typeof styled.setPersistent === "function");
+			styled.setPersistent(true);
+		}
+		const startGate = { started: gate(), release: gate() };
+		holdAgentStart = startGate;
+		const beforeTurn = requests.length;
 		const pending: HeldRequest = { started: gate(), release: gate() };
-		holdNextRequest = pending;
 		const turn = styled.prompt("STYLE_TURN_2");
 		const config = join(agentDir, "write-prompt.json");
-		try {
-			await Promise.race([pending.started.promise, turn]);
-			const context = styled.extensionRunner.createContext();
-			assert.equal(context.isIdle(), false);
-			const live = context.getSystemPrompt();
-			assert.match(live, /<model_guidance>.*<docs>.*<host>/s);
-			assert.match(live, /<persistent_mode>\n.*24h.*<\/persistent_mode>\n\n<reply_style>/s);
-			assert.ok(live.includes(quotedPersistent));
-			writeFileSync(config, JSON.stringify({ model: "writer-boundary/override" }));
+		const ask = async () => {
 			const start = requests.length;
 			actions.push("Dismiss");
 			await styled.prompt("/side-question BUSY_STYLE_SOURCE");
 			assert.equal(requests.length, start + 1);
 			const body = requireRecord(requests[start], "busy writer");
 			assert.equal(body.model, "override");
-			const prompt = wirePrompt(body);
-			assert.match(prompt, /<model_guidance>.*<docs>.*<host>/s);
+			return wirePrompt(body);
+		};
+		const checkStyled = async () => {
+			const context = styled.extensionRunner.createContext();
+			assert.equal(context.isIdle(), false);
+			const live = context.getSystemPrompt();
+			if ("supportsPersistentMode" in ai) {
+				assert.match(live, /<model_guidance>.*<docs>.*<host>/s);
+			}
+			assert.match(live, /<persistent_mode>\n.*24h.*<\/persistent_mode>\n\n<reply_style>/s);
+			assert.ok(live.includes(quotedPersistent));
+			const prompt = await ask();
 			assert.ok(prompt.includes(quotedPersistent));
 			assert.doesNotMatch(prompt, /<persistent_mode>\n|rolling 24h|Use background_command/);
 			assert.ok(prompt.includes(overrideSection));
 			assert.ok(prompt.includes("<reply_style>\nKeep terse.\n</reply_style>"));
+			assert.equal(context.getSystemPrompt(), live);
+		};
+		writeFileSync(config, JSON.stringify({ model: "writer-boundary/override" }));
+		try {
+			await Promise.race([startGate.started.promise, turn]);
+			assert.equal(requests.length, beforeTurn);
+			assert.ok(
+				!styledManager
+					.getBranch()
+					.some(
+						(entry) =>
+							entry.type === "message" &&
+							entry.message.role === "system" &&
+							entry.message.sections?.persistent_mode !== undefined,
+					),
+			);
+			await checkStyled();
+			holdNextRequest = pending;
+			startGate.release.open();
+			await Promise.race([pending.started.promise, turn]);
+			await checkStyled();
 		} finally {
+			startGate.release.open();
 			pending.release.open();
 			await turn;
+		}
+		const forcedGate = { started: gate(), release: gate() };
+		holdAgentStart = forcedGate;
+		const forcedTurn = styled.prompt("BUSY_SENTINEL");
+		try {
+			await Promise.race([forcedGate.started.promise, forcedTurn]);
+			assert.equal(styled.extensionRunner.createContext().isIdle(), false);
+			assert.equal(await ask(), forcedPrompt);
+		} finally {
+			forcedGate.release.open();
+			await forcedTurn;
 			rmSync(config, { force: true });
 			await close();
 		}

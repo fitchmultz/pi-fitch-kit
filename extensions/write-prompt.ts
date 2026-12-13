@@ -12,10 +12,17 @@ import {
 	writerSessionId,
 } from "./write-prompt-config.ts";
 import { pickAction } from "./write-prompt-dialog.ts";
-import { runWriter, writerSystemPrompt, type WriterRequest } from "./write-prompt-writer.ts";
+import {
+	runWriter,
+	writerSystemPrompt,
+	type WriterRequest,
+	type WriterRunPrompt,
+} from "./write-prompt-writer.ts";
 
 export { WRITE_PROMPT_FILE, parseModelRef } from "./write-prompt-config.ts";
 export { flattenToolHistory } from "./write-prompt-writer.ts";
+
+const runPrompts = new WeakMap<object, WriterRunPrompt>();
 
 const WRITE_PROMPT_ACTIONS = [
 	"Accept",
@@ -116,7 +123,7 @@ function prepare(
 				requestedThinking,
 				announce,
 				prefix,
-				systemPrompt: writerSystemPrompt(ctx, model),
+				systemPrompt: writerSystemPrompt(ctx, model, runPrompts.get(ctx.sessionManager)),
 			};
 		}),
 		history: [],
@@ -367,6 +374,21 @@ function registerSideQuestion(pi: ExtensionAPI): void {
 }
 
 export default function writePrompt(pi: ExtensionAPI): void {
+	// Keep the shared options by reference: later hooks can still add sections
+	// or force the prompt before agent_start, ahead of the transcript write.
+	pi.on("before_agent_start", (event, ctx) => {
+		runPrompts.set(ctx.sessionManager, {
+			options: event.systemPromptOptions,
+			render: () => ctx.getSystemPrompt(),
+		});
+	});
+	pi.on("agent_end", (_event, ctx) => {
+		runPrompts.delete(ctx.sessionManager);
+	});
+	pi.on("session_shutdown", (_event, ctx) => {
+		runPrompts.delete(ctx.sessionManager);
+	});
+
 	registerRewriteCommand(pi, {
 		name: "draft",
 		description:
