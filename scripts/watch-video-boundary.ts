@@ -327,8 +327,9 @@ async function assertVideoRetry(session: AgentSession, videoId: unknown): Promis
 	const reader = runner.getToolDefinition("video_read_call");
 	assert.ok(reader);
 	const input = [];
+	const cancelled = new AbortController();
 	for (const id of ["first", "second"]) {
-		const signal = AbortSignal.timeout(5000);
+		const signal = id === "first" ? cancelled.signal : new AbortController().signal;
 		const args = { video_id: videoId, start_seconds: 0, end_seconds: 1, modalities: ["frames"] };
 		const response = await reader.execute(
 			id,
@@ -357,8 +358,16 @@ async function assertVideoRetry(session: AgentSession, videoId: unknown): Promis
 		message: { ...assistant, stopReason: "error" },
 	});
 	assert.equal(await attempt(), initial);
+	cancelled.abort();
+	await runner.emitMessageEnd({
+		type: "message_end",
+		message: { ...assistant, stopReason: "aborted" },
+	});
+	const replay = await attempt();
+	assert.match(replay, /Video read cancelled\. Retry this region separately/u);
+	assert.equal(replay.match(/shorter interval/gu)?.length, 1);
 	await runner.emitMessageEnd({ type: "message_end", message: assistant });
-	assert.doesNotMatch(await attempt(), /shorter interval/u);
+	assert.doesNotMatch(await attempt(), /shorter interval|Video read cancelled/u);
 }
 
 await test("Astra runs client video end to end on Fitch Pi and delegates on hosts without the protocol", async (t) => {

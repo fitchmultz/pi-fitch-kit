@@ -194,13 +194,17 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 					remember(callId, read, route.maxRequestBytes);
 					pending.set(callId, async (budget) => {
 						try {
+							signal?.throwIfAborted();
 							const fitted = await readClientVideo(source, params, budget, signal);
 							if (fitted !== undefined) {
 								remember(callId, fitted, route.maxRequestBytes);
 							}
 							return fitted ?? noMedia;
 						} catch (error) {
-							signal?.throwIfAborted();
+							// A later turn can replay a read whose original run was cancelled.
+							if (signal?.aborted === true) {
+								return "Video read cancelled. Retry this region separately.";
+							}
 							return error instanceof Error ? error.message : "Could not read the local video.";
 						}
 					});
