@@ -1,32 +1,4 @@
-import * as codingAgent from "@earendil-works/pi-coding-agent";
-import type { BuildSystemPromptOptions, ExtensionContext } from "@earendil-works/pi-coding-agent";
-
-type SystemPromptSectionsBuilder = (input: BuildSystemPromptOptions) => Record<string, string>;
-
-function isSectionsRecord(value: unknown): value is Record<string, string> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
-		return false;
-	}
-	return Object.values(value).every((entry) => typeof entry === "string");
-}
-
-function resolveHostSectionsBuilder(module: unknown): SystemPromptSectionsBuilder | undefined {
-	if (
-		typeof module !== "object" ||
-		module === null ||
-		!("buildSystemPromptSections" in module) ||
-		typeof module.buildSystemPromptSections !== "function"
-	) {
-		return undefined;
-	}
-	const fn = module.buildSystemPromptSections;
-	return (input) => {
-		const built: unknown = Reflect.apply(fn, module, [input]);
-		return isSectionsRecord(built) ? built : {};
-	};
-}
-
-export const hostBuildSystemPromptSections = resolveHostSectionsBuilder(codingAgent);
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export const PREVIEW_SECTIONS_EVENT = "system-prompt:preview-sections";
 

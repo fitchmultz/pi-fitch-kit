@@ -7,11 +7,7 @@ import {
 import { type BreakdownInput, buildBreakdown, sanitizeLabel } from "./ctx-info/breakdown.ts";
 import { activeTools, prepareCodemodePreview, previewTools } from "./ctx-info/loadout.ts";
 import { getDeferredBranch } from "./session-entries.ts";
-import {
-	hostBuildSystemPromptSections,
-	PREVIEW_SECTIONS_EVENT,
-	type PreviewSectionsRequest,
-} from "./system-prompt-preview.ts";
+import { PREVIEW_SECTIONS_EVENT, type PreviewSectionsRequest } from "./system-prompt-preview.ts";
 import {
 	CtxOverlay,
 	type OverlayCustomFactory,
@@ -29,6 +25,7 @@ type ExtensionContext = codingAgent.ExtensionContext;
 type Skill = codingAgent.Skill;
 type SessionEntry = codingAgent.SessionEntry;
 type SystemPromptOptions = ReturnType<CtxCommandContext["getSystemPromptOptions"]>;
+type SystemPromptSectionsBuilder = (input: SystemPromptOptions) => Record<string, string>;
 
 const { buildSessionProjection, estimateTokens, formatSkillsForPrompt } = codingAgent;
 
@@ -51,6 +48,31 @@ type SystemSectionsInput = Pick<
 
 const DEFAULT_SELECTED_TOOLS = ["read", "bash", "edit", "write"] as const;
 const SKILL_READERS = ["read", "bash"] as const;
+
+function isSectionsRecord(value: unknown): value is Record<string, string> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return false;
+	}
+	return Object.values(value).every((entry) => typeof entry === "string");
+}
+
+function resolveHostSectionsBuilder(module: unknown): SystemPromptSectionsBuilder | undefined {
+	if (
+		typeof module !== "object" ||
+		module === null ||
+		!("buildSystemPromptSections" in module) ||
+		typeof module.buildSystemPromptSections !== "function"
+	) {
+		return undefined;
+	}
+	const fn = module.buildSystemPromptSections;
+	return (input) => {
+		const built: unknown = Reflect.apply(fn, module, [input]);
+		return isSectionsRecord(built) ? built : {};
+	};
+}
+
+const hostBuildSystemPromptSections = resolveHostSectionsBuilder(codingAgent);
 
 function promptKey(ctx: CtxSessionContext, tools: ReturnType<typeof activeTools>): string {
 	return JSON.stringify([
