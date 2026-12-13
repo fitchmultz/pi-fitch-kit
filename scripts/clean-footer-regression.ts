@@ -469,6 +469,9 @@ try {
 	for (const line of footer.render(30)) {
 		assert.ok(visibleWidth(line) <= 30);
 	}
+	statuses.clear();
+	statuses.set("fast-mode", "session ultrafast requested");
+	assert.match(render(24), /session ultrafast\nrequested$/);
 
 	// Three PocketMux panes on the unfolded phone leave 36 columns per terminal.
 	statuses.clear();

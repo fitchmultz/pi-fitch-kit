@@ -219,7 +219,7 @@ function statusItems(footerData: ReadonlyFooterDataProvider): string[] {
 		.map(([, text]) => sanitize(text));
 }
 
-// Keep items intact unless a single item is wider than the entire pane.
+// Keep oversized items intact until after name placement so a continuation is never a slot.
 function packItems(items: string[], width: number, theme: Theme): string[] {
 	const lines: string[] = [];
 	const separator = theme.fg("dim", " • ");
@@ -227,14 +227,14 @@ function packItems(items: string[], width: number, theme: Theme): string[] {
 	for (const item of items) {
 		const candidate = current === "" ? item : current + separator + item;
 		if (current !== "" && visibleWidth(candidate) > width) {
-			lines.push(...wrapTextWithAnsi(current, width));
+			lines.push(current);
 			current = item;
 		} else {
 			current = candidate;
 		}
 	}
 	if (current !== "") {
-		lines.push(...wrapTextWithAnsi(current, width));
+		lines.push(current);
 	}
 	return lines;
 }
@@ -293,7 +293,9 @@ function namedRows(
 	if (ownRow) {
 		lines.unshift(theme.fg("accent", truncateToWidth(name, width, "…")));
 	}
-	return lines;
+	return lines.flatMap((line) =>
+		visibleWidth(line) > width ? wrapTextWithAnsi(line, width) : [line],
+	);
 }
 
 function renderFooter(frame: FooterFrame, width: number): string[] {
