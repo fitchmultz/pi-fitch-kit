@@ -98,6 +98,32 @@ function splitIdlePrompt(
 	return { prefix, tail, cwd: `\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>` };
 }
 
+// Transcript patches keep first-insertion order. The live turn rebuilds custom
+// sections after <host> in hook order. Match whole sections, never quoted tags.
+function liveSectionOrder(sections: Record<string, string | null>, prompt: string) {
+	const entries = Object.entries(sections);
+	const host = entries.findIndex(([name]) => name === "host");
+	if (host === -1) {
+		return sections;
+	}
+	const remaining = entries
+		.splice(host + 1)
+		.filter((entry): entry is [string, string] => entry[1] !== null && entry[1] !== "");
+	const tail = [];
+	let end = prompt.length;
+	while (remaining.length > 0) {
+		const index = remaining.findIndex(([, text]) => prompt.endsWith(`\n\n${text}`, end));
+		const entry = remaining[index];
+		if (entry === undefined) {
+			return sections;
+		}
+		remaining.splice(index, 1);
+		tail.push(entry);
+		end -= entry[1].length + 2;
+	}
+	return Object.fromEntries([...entries, ...tail.reverse()]);
+}
+
 function transcriptWriterPrompt(
 	ctx: WriterPromptContext,
 	prompt: string,
@@ -108,7 +134,7 @@ function transcriptWriterPrompt(
 	if (system === undefined) {
 		return undefined;
 	}
-	const sections = { ...system.sections };
+	const sections = liveSectionOrder({ ...system.sections }, prompt);
 	const hasModel = sections.model !== undefined && current !== undefined;
 	if (hasModel) {
 		sections.model = current;

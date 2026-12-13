@@ -2263,6 +2263,43 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		"preserves tool snippet verbatim",
 	);
 
+	// Turn 1 introduced reply_style. Turn 2 adds Persistent before the style hook
+	// runs, but replay appends the new key after the existing custom sections.
+	const busy = SessionManager.inMemory(cwd);
+	const { persistent_mode: budget, ...base } = sections;
+	const builtins = { ...base, host: "<host>\nOS: macOS\n</host>" };
+	const style = "<reply_style>\nKeep terse.\n</reply_style>";
+	const extra = "<extra>\nQuoted </reply_style> inside another section\n</extra>";
+	busy.appendMessage({
+		role: "system",
+		content: "",
+		sections: { ...builtins, reply_style: style, extra },
+		timestamp: 1,
+	});
+	busy.appendMessage({
+		role: "system",
+		content: "",
+		sections: { persistent_mode: budget },
+		timestamp: 2,
+	});
+	const busyPrompt = (prompt: string) =>
+		writerSystemPrompt(
+			{ model: fg, sessionManager: busy, isIdle: () => false, getSystemPrompt: () => prompt },
+			writer,
+		);
+	const live = [...Object.values(builtins), budget, extra, style].join("\n\n");
+	assert.equal(
+		busyPrompt(live),
+		[...Object.values({ ...builtins, model: writerSection }), extra, style].join("\n\n"),
+	);
+	for (const opaque of [
+		live.replace(project, "forced"),
+		live.replace(extra, style),
+		live.replace("Keep terse.", "Changed."),
+	]) {
+		assert.equal(busyPrompt(opaque), opaque);
+	}
+
 	// 2. Fresh unpersisted Turn 0 retargets tail <model>+<cwd> despite quoted </docs> and quoted <model>+<cwd>.
 	const freshManager = SessionManager.inMemory(cwd);
 	const freshPrompt = [
