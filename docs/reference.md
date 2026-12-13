@@ -12,7 +12,7 @@ Requires Pi 1.9.0 or later. Apple Silicon macOS and Linux are actively tested, a
 
 ### Footer
 
-[`clean-footer`](../extensions/clean-footer.ts) shows the model, thinking level, context usage, and latest prompt cache hit rate. The session name and provider appear when space permits. The footer omits the working directory, repository, branch, and cumulative counters. Use `/cwd` to check the current directory with Fitch Pi or the working-directory extension.
+[`clean-footer`](../extensions/clean-footer.ts) highlights the session name alongside the model, thinking level, context usage, and latest prompt cache hit rate. The provider drops out first. In narrow panes the name can move to a status row or shorten with an ellipsis. It gets its own line only when no row has room for a readable name. The footer omits the working directory, repository, branch, and cumulative counters. Use `/cwd` to check the current directory with Fitch Pi or the working-directory extension.
 
 Extension statuses wrap as whole items unless an item exceeds the pane width. Resizing, theme switches, and status changes don't rescan session history. `/clean-footer` switches between this layout and Pi's built-in footer.
 
