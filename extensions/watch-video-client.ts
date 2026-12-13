@@ -85,7 +85,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 	const reads = new Map<string, ClientVideoRead>();
 	let readBytes = 0;
 	let requestRoute: ClientVideoRoute | undefined;
-	let pending = new Map<string, FitVideoRead>();
+	const pending = new Map<string, FitVideoRead>();
 
 	const routeFor = async (ctx: ExtensionContext): Promise<ClientVideoRoute | undefined> => {
 		const model = ctx.model;
@@ -139,6 +139,16 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 	};
 
 	if (supported) {
+		// A failed continuation rebuilds the payload. Constructing it is not delivery.
+		pi.on("message_end", ({ message }) => {
+			if (
+				message.role === "assistant" &&
+				message.stopReason !== "error" &&
+				message.stopReason !== "aborted"
+			) {
+				pending.clear();
+			}
+		});
 		const hidden = {
 			exposure: "model-only" as const,
 			callers: ["model"] as const,
@@ -270,8 +280,6 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 			return requestRoute === undefined ? omitClientVideo(messages, attached) : undefined;
 		},
 		async inject(payload: unknown): Promise<Record<string, unknown> | undefined> {
-			const batch = pending;
-			pending = new Map();
 			return requestRoute === undefined
 				? undefined
 				: await injectOpenAIClientVideo(
@@ -279,7 +287,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 						references,
 						reads,
 						{ bytes: requestRoute.maxRequestBytes, audio: clientVideoAudioBudget },
-						batch,
+						pending,
 					);
 		},
 	};
