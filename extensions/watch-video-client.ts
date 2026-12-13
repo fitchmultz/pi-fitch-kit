@@ -61,6 +61,7 @@ const readNotice =
 	"Video slice decoded. If its media has rolled out of context, use your observations. Do not reread just to keep all tiles in context.";
 const tileReplay =
 	"This partial tile is no longer attached. Combine its recorded observations and coverage with subsequent tiles. Do not alternate between crops to get them in context together; they cannot fit together. Report any unverified gaps.";
+const noMedia = "No requested video media is available in this interval.";
 const result = (text: string): TextResult => ({
 	content: [{ type: "text" as const, text }],
 	details: undefined,
@@ -177,7 +178,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 					const source = await sourceFor(params.video_id, signal);
 					const read = await readClientVideo(source, params, route.maxRequestBytes, signal);
 					if (read === undefined) {
-						return result("No requested video media is available in this interval.");
+						return result(noMedia);
 					}
 					const callId = clientVideoCallId(id);
 					remember(callId, read, route.maxRequestBytes);
@@ -189,10 +190,10 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 								if (fitted !== undefined) {
 									remember(callId, fitted, route.maxRequestBytes);
 								}
-								return fitted;
-							} catch {
+								return fitted ?? noMedia;
+							} catch (error) {
 								signal?.throwIfAborted();
-								return;
+								return error instanceof Error ? error.message : "Could not read the local video.";
 							}
 						},
 					};

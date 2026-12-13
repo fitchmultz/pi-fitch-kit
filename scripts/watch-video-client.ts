@@ -165,6 +165,19 @@ await test("Responses injection places references after their tool outputs and r
 	});
 	assert.ok(Array.isArray(limited?.input));
 	assert.deepEqual(limited.input.at(-1), read);
+	const freshFailure = await injectOpenAIClientVideo(
+		payload,
+		references,
+		reads,
+		{ bytes: 500, audio: 64 },
+		{ callId: "read", fit: () => Promise.resolve("Too many frames. Request a shorter interval.") },
+	);
+	assert.ok(Array.isArray(freshFailure?.input));
+	assert.deepEqual(freshFailure.input.at(-1), {
+		...read,
+		output: "Too many frames. Request a shorter interval.",
+	});
+	assert.ok(Buffer.byteLength(JSON.stringify(freshFailure)) <= 500);
 	const audioLimited = await injectOpenAIClientVideo(payload, references, reads, {
 		bytes: 2048,
 		audio: 29,
@@ -553,6 +566,11 @@ await test(
 			assert.equal(first.tileNotice?.includes(JSON.stringify(next)), true);
 			const second = await read(budget, next);
 			assert.equal(second.tileNotice, undefined);
+			const nested = await read(Math.floor(second.bytes * 0.8), next);
+			assert.equal(
+				nested.tileNotice?.includes(`within the requested crop ${JSON.stringify(next)}`),
+				true,
+			);
 			for (let row = 0; row < 161; row++) {
 				const left = row * 176 * 6;
 				const right = (row * 179 + 16) * 6;

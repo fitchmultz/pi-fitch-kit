@@ -72,10 +72,11 @@ const appendClientVideoReferences = (
 
 export type FreshVideoRead = {
 	callId: string;
-	fit: (budget: number) => Promise<ClientVideoRead | undefined>;
+	fit: (budget: number) => Promise<ClientVideoRead | string>;
 };
 
-const readSize = (read: ClientVideoRead) => read.bytes + tileMessageBytes(read.tileNotice);
+type WireRead = Omit<ClientVideoRead, "output"> & { output: ClientVideoRead["output"] | string };
+const readSize = (read: WireRead) => read.bytes + tileMessageBytes(read.tileNotice);
 
 type ReadBudget = { bytes: number; audio: number };
 
@@ -84,11 +85,19 @@ async function fitRead(
 	cached: ClientVideoRead | undefined,
 	available: number,
 	fresh: FreshVideoRead | undefined,
-): Promise<ClientVideoRead | undefined> {
+): Promise<WireRead | undefined> {
 	if (cached === undefined || readSize(cached) <= available) {
 		return cached;
 	}
-	return await fresh?.fit(available);
+	const fitted = await fresh?.fit(available);
+	if (typeof fitted !== "string") {
+		return fitted;
+	}
+	const output =
+		Buffer.byteLength(JSON.stringify(fitted)) <= available
+			? fitted
+			: "Video omitted. Request a shorter interval.";
+	return { output, bytes: Buffer.byteLength(JSON.stringify(output)), audioBytes: 0 };
 }
 
 function isReadOutput(item: unknown): item is Record<string, unknown> & { call_id: string } {

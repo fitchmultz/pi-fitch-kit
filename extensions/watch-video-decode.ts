@@ -585,6 +585,10 @@ async function readFrameRegion(
 	slice: DecodeSlice,
 ): Promise<Pick<ClientVideoRead, "tileNotice"> & Pick<ClientVideoRead["output"], "frames">> {
 	let crop = nativeRegion(source, params);
+	const target =
+		params.frames?.crop === undefined
+			? "the full frame"
+			: `the requested crop ${JSON.stringify(params.frames.crop)}`;
 	const pending: Crop[] = [];
 	let current = slice;
 	let tileNotice: string | undefined;
@@ -599,7 +603,7 @@ async function readFrameRegion(
 			const [first, next] = splitCrop(crop);
 			pending.unshift(next);
 			crop = first;
-			tileNotice = `Partial video read: frames.crop ${JSON.stringify(crop)} of ${source.metadata.width}×${source.metadata.height} is shown. This image can disappear on the next read. Before calling video_read again, record the covered coordinates and your observation in one short assistant text sentence. For full coverage read each remaining frames.crop in order, one per turn, same interval and FPS, frames only, no size: ${JSON.stringify(pending)}. Combine observations across tiles, counting the 32-pixel overlap once.`;
+			tileNotice = `Partial video read: frames.crop ${JSON.stringify(crop)} of ${source.metadata.width}×${source.metadata.height} is shown. This image can disappear on the next read. Before calling video_read again, record the covered coordinates and your observation in one short assistant text sentence. Remaining frames.crop within ${target}: ${JSON.stringify(pending)}. Read one per turn, same interval and FPS, frames only, no size. Then resume any outstanding crops from earlier reads. Count the 32-pixel overlap once.`;
 			const frames = { ...params.frames, crop };
 			delete frames.size;
 			current = {
