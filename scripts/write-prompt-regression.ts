@@ -2392,6 +2392,31 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		stale,
 	);
 
+	// A tool continuation replaces the run options before journaling the new
+	// deadline. Accept only the original slot or a newly appended section.
+	const clean = starting.replace(`\n\n${budget}`, "");
+	const expectedWriter = clean.replace(fgSection, writerSection);
+	const renewed = "<persistent_mode>\nUpdated 24h budget. Use clock.\n</persistent_mode>";
+	const initiallyOff = {
+		options: { ...runOptions, sections: { reply_style: "Keep terse." } },
+		render: () => clean,
+		activeTools: () => ["clock"],
+	};
+	const continuing = (prompt: string, tracked: Parameters<typeof writerSystemPrompt>[2] = run) =>
+		writerSystemPrompt({ ...startingContext, getSystemPrompt: () => prompt }, writer, tracked);
+	assert.equal(continuing(`${clean}\n\n${renewed}`, initiallyOff), expectedWriter);
+	assert.equal(continuing(starting.replace(budget, renewed)), expectedWriter);
+	assert.equal(continuing(clean), expectedWriter);
+	for (const opaque of [
+		starting.replace(budget, renewed).replace(project, "Edited project instructions"),
+		starting.replace(budget, `${budget}\n\n${renewed}`),
+		starting.replace(budget, `${renewed}\n\nUnrelated instructions`),
+		starting.replace(budget, renewed).replace(style, "Changed style"),
+	]) {
+		assert.equal(continuing(opaque), opaque);
+	}
+	assert.deepEqual(runOptions, snapshot);
+
 	// 3. Forced prompts (both options.forceSystemPrompt and opaque forced transcript system message) stay verbatim.
 	const forcedText = `CUSTOM FORCED PROMPT\n\n${project}\n\n${fgSection}\n\n<cwd>\n${cwd}\n</cwd>`;
 	const forcedManager = SessionManager.inMemory(cwd);

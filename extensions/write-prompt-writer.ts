@@ -11,6 +11,7 @@ import {
 	sharedImageCache,
 } from "./anthropic-image-guard.ts";
 import { getDeferredSystemMessages } from "./session-entries.ts";
+import { hostBuildSystemPromptSections } from "./system-prompt-preview.ts";
 import type { WriterCandidate } from "./write-prompt-config.ts";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -69,6 +70,10 @@ type WriterPromptContext = {
 	readonly sessionManager: Parameters<typeof getDeferredSystemMessages>[0];
 };
 
+function customSection(name: string, content: string): string {
+	return `\n\n<${name}>\n${content}\n</${name}>`;
+}
+
 function splitIdlePrompt(
 	prompt: string,
 	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]> | undefined,
@@ -84,7 +89,7 @@ function splitIdlePrompt(
 		if (content === "") {
 			continue;
 		}
-		const suffix = `\n\n<${name}>\n${content}\n</${name}>`;
+		const suffix = customSection(name, content);
 		if (!prefix.endsWith(suffix)) {
 			return undefined;
 		}
@@ -187,30 +192,128 @@ function idleWriterPrompt(
 export type WriterRunPrompt = {
 	options: BuildSystemPromptOptions;
 	render: () => string;
+	activeTools?: () => string[];
 };
 
 const isPromptBuilder = (value: unknown): value is (options: BuildSystemPromptOptions) => string =>
 	typeof value === "function";
 const buildSystemPrompt: unknown = Reflect.get(codingAgent, "buildSystemPrompt");
 
-function liveWriterPrompt(
-	{ options, render }: WriterRunPrompt,
+function effectiveOptions(ctx: WriterPromptContext): BuildSystemPromptOptions | undefined {
+	const get: unknown = Reflect.get(ctx, "getEffectiveSystemPromptOptions");
+	if (typeof get !== "function") {
+		return undefined;
+	}
+	const options: unknown = Reflect.apply(get, ctx, []);
+	return isRecord(options) && typeof options.cwd === "string"
+		? { ...options, cwd: options.cwd }
+		: undefined;
+}
+
+function continuationOptions(
+	ctx: WriterPromptContext,
+	run: WriterRunPrompt,
+): BuildSystemPromptOptions {
+	const base = ctx.getSystemPromptOptions?.();
+	const { options } = run;
+	const sections = { ...options.sections };
+	delete sections.persistent_mode;
+	const tools = run.activeTools?.();
+	return {
+		...options,
+		...(ctx.model === undefined ? {} : { model: ctx.model }),
+		...(tools === undefined ? {} : { selectedTools: tools }),
+		toolSnippets: { ...base?.toolSnippets, ...options.toolSnippets },
+		toolGuidelines: { ...base?.toolGuidelines, ...options.toolGuidelines },
+		sections,
+	};
+}
+
+// The host either refreshes the existing slot or appends it on activation.
+// Every byte outside the one new block must match the clean host rendering.
+function matchesBudget(prompt: string, clean: string, tail: string): boolean {
+	const open = "\n\n<persistent_mode>\n";
+	const close = "\n</persistent_mode>";
+	const offset = clean.length - tail.length;
+	if (
+		!clean.endsWith(tail) ||
+		!prompt.startsWith(clean.slice(0, offset) + open) ||
+		!prompt.endsWith(close + tail)
+	) {
+		return false;
+	}
+	const content = prompt.slice(offset + open.length, -close.length - tail.length);
+	return (
+		content !== "" &&
+		!content.includes("</persistent_mode>") &&
+		!content.includes("<persistent_mode>")
+	);
+}
+
+function matchesContinuation(
+	prompt: string,
+	rendered: string | Record<string, string>,
+	sections: BuildSystemPromptOptions["sections"],
+): boolean {
+	const clean =
+		typeof rendered === "string"
+			? rendered
+			: Object.values(rendered)
+					.filter((text) => text !== "")
+					.join("\n\n");
+	if (prompt === clean || matchesBudget(prompt, clean, "")) {
+		return true;
+	}
+	let tail = "";
+	for (const [name, text] of Object.entries(sections ?? {}).reverse()) {
+		if (name === "persistent_mode") {
+			return matchesBudget(prompt, clean, tail);
+		}
+		if (text !== "") {
+			tail = customSection(name, text) + tail;
+		}
+	}
+	return false;
+}
+
+// Official Pi 1.10 exposes the live renderer on the hook context only.
+function hookWriterPrompt(
+	options: BuildSystemPromptOptions,
+	rendered: string,
 	prompt: string,
 	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
 ): string | undefined {
+	const parts = splitIdlePrompt(rendered, options);
+	if (
+		parts === undefined ||
+		!matchesContinuation(prompt, parts.prefix + parts.tail, options.sections)
+	) {
+		return undefined;
+	}
+	const current = options.model === undefined ? undefined : modelSection(options.model);
+	return idleWriterPrompt(rendered, options, current, modelSection(model));
+}
+
+function liveWriterPrompt(
+	ctx: WriterPromptContext,
+	run: WriterRunPrompt,
+	prompt: string,
+	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
+): string | undefined {
+	let options = effectiveOptions(ctx) ?? run.options;
 	if (options.forceSystemPrompt !== undefined) {
 		return options.forceSystemPrompt === prompt ? prompt : undefined;
 	}
-	// Official Pi 1.10 exposes the live renderer on the hook context only.
 	if (!isPromptBuilder(buildSystemPrompt)) {
-		if (render() !== prompt) {
-			return undefined;
-		}
-		const current = options.model === undefined ? undefined : modelSection(options.model);
-		return idleWriterPrompt(prompt, options, current, modelSection(model));
+		return hookWriterPrompt(options, run.render(), prompt, model);
 	}
 	if (buildSystemPrompt(options) !== prompt) {
-		return undefined;
+		const refreshed = continuationOptions(ctx, run);
+		const clean = hostBuildSystemPromptSections?.(refreshed) ?? buildSystemPrompt(refreshed);
+		if (!matchesContinuation(prompt, clean, run.options.sections)) {
+			return undefined;
+		}
+		options = refreshed;
 	}
 	const sections = { ...options.sections };
 	delete sections.persistent_mode;
@@ -226,7 +329,7 @@ export function writerSystemPrompt(
 ): string {
 	const prompt = ctx.getSystemPrompt();
 	if (run !== undefined) {
-		const live = liveWriterPrompt(run, prompt, model);
+		const live = liveWriterPrompt(ctx, run, prompt, model);
 		if (live !== undefined) {
 			return live;
 		}

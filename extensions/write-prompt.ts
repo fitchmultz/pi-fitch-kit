@@ -380,6 +380,7 @@ export default function writePrompt(pi: ExtensionAPI): void {
 		runPrompts.set(ctx.sessionManager, {
 			options: event.systemPromptOptions,
 			render: () => ctx.getSystemPrompt(),
+			activeTools: () => pi.getActiveTools(),
 		});
 	});
 	pi.on("agent_end", (_event, ctx) => {
