@@ -20,6 +20,7 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { gate, type DrivenCommand } from "./test-harness.ts";
+import { hostBuildSystemPromptSections } from "../extensions/system-prompt-preview.ts";
 
 const agentDir = mkdtempSync(join(tmpdir(), "pi-kit-write-prompt-"));
 process.on("exit", () => rmSync(agentDir, { recursive: true, force: true }));
@@ -2407,6 +2408,49 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	assert.equal(continuing(`${clean}\n\n${renewed}`, initiallyOff), expectedWriter);
 	assert.equal(continuing(starting.replace(budget, renewed)), expectedWriter);
 	assert.equal(continuing(clean), expectedWriter);
+	if (hostBuildSystemPromptSections !== undefined) {
+		const initial = {
+			cwd,
+			model: fg,
+			selectedTools: ["read"],
+			hiddenTools: [],
+			toolSnippets: { read: "Read a file" },
+			sections: { reply_style: "Keep terse." },
+		};
+		const baseOptions = { ...initial, hiddenTools: ["read"] };
+		const effective = {
+			...baseOptions,
+			sections: { ...initial.sections, persistent_mode: "Updated 24h budget. Use clock." },
+		};
+		const before = structuredClone(effective);
+		const visible = hostBuildSystemPromptSections(initial);
+		const hidden = hostBuildSystemPromptSections(effective);
+		assert.match(visible.tools ?? "", /- read:/);
+		assert.doesNotMatch(hidden.tools ?? "", /- read:/);
+		const tracked = {
+			options: initial,
+			render: () => Object.values(visible).join("\n\n"),
+			activeTools: () => ["read"],
+		};
+		const context = {
+			...startingContext,
+			getSystemPrompt: () => Object.values(hidden).join("\n\n"),
+		};
+		const expected = Object.values(
+			hostBuildSystemPromptSections({ ...baseOptions, model: writer }),
+		).join("\n\n");
+		assert.equal(
+			writerSystemPrompt(
+				{ ...context, getSystemPromptOptions: () => baseOptions },
+				writer,
+				tracked,
+			),
+			expected,
+		);
+		const withEffective = { ...context, getEffectiveSystemPromptOptions: () => effective };
+		assert.equal(writerSystemPrompt(withEffective, writer, tracked), expected);
+		assert.deepEqual(effective, before);
+	}
 	for (const opaque of [
 		starting.replace(budget, renewed).replace(project, "Edited project instructions"),
 		starting.replace(budget, `${budget}\n\n${renewed}`),

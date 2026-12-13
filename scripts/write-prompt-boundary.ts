@@ -476,6 +476,7 @@ try {
 		appendSystemPromptOverride: () => [appendInstructions],
 		extensionFactories: [
 			(pi) => {
+				let hideReader = false;
 				pi.registerTool({
 					...historicalTool,
 					label: "Historical tool",
@@ -492,8 +493,10 @@ try {
 					label: "Enable Persistent",
 					description: "Enable Persistent for the next assistant turn",
 					parameters: historicalTool.parameters,
+					prepareLoadout: () => (hideReader ? { hiddenDeclarations: ["read"] } : undefined),
 					execute: async () => {
 						assert.ok(enablePersistent);
+						hideReader = true;
 						enablePersistent();
 						return { content: [{ type: "text", text: "Enabled" }], details: {} };
 					},
@@ -533,6 +536,8 @@ try {
 						options.sections.reply_style = "Keep terse.";
 						if (event.prompt === "STYLE_TURN_TOOL" && !("supportsPersistentMode" in ai)) {
 							enablePersistent = () => {
+								// Official Pi only exposes the hook renderer, not the updated base mask.
+								options.hiddenTools = ["read"];
 								options.sections.persistent_mode = simulatedBudget;
 							};
 						}
@@ -1399,6 +1404,7 @@ try {
 			assert.ok(prompt.includes(overrideSection));
 			assert.ok(prompt.includes("<reply_style>\nKeep terse.\n</reply_style>"));
 			assert.equal(context.getSystemPrompt(), live);
+			return prompt;
 		};
 		writeFileSync(config, JSON.stringify({ model: "writer-boundary/override" }));
 		try {
@@ -1431,7 +1437,7 @@ try {
 		const continuation: AgentSession & { setPersistent?: (enabled: boolean) => void } = await open(
 			continuationManager,
 			astra,
-			["enable_persistent"],
+			["read", "enable_persistent"],
 		);
 		if ("supportsPersistentMode" in ai) {
 			enablePersistent = () => {
@@ -1449,12 +1455,17 @@ try {
 			assert.equal(requests.length, beforeTool + 1);
 			const initial = wirePrompt(requireRecord(requests[beforeTool], "before tool call"));
 			assert.doesNotMatch(initial, /<persistent_mode>\n/);
+			assert.match(initial, /<tools>\n[^<]*- read:/);
 			const result = continuationManager
 				.buildSessionContext()
 				.messages.find((message) => message.role === "toolResult");
 			assert.ok(result && !result.isError, JSON.stringify(result));
 			assertBeforeBudgetPatch(continuationManager);
-			await checkStyled(continuation);
+			assert.ok(continuation.getActiveToolNames().includes("read"));
+			const live = continuation.extensionRunner.createContext().getSystemPrompt();
+			assert.doesNotMatch(live, /<tools>\n[^<]*- read:/);
+			const writer = await checkStyled(continuation);
+			assert.doesNotMatch(writer, /<tools>\n[^<]*- read:/);
 		} finally {
 			nextTurn.release.open();
 			await run;

@@ -223,6 +223,8 @@ function continuationOptions(
 		...options,
 		...(ctx.model === undefined ? {} : { model: ctx.model }),
 		...(tools === undefined ? {} : { selectedTools: tools }),
+		// prepareLoadout can hide a declaration without deactivating the tool.
+		...(base === undefined ? {} : { hiddenTools: base.hiddenTools ?? [] }),
 		toolSnippets: { ...base?.toolSnippets, ...options.toolSnippets },
 		toolGuidelines: { ...base?.toolGuidelines, ...options.toolGuidelines },
 		sections,
