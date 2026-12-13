@@ -1,5 +1,10 @@
 import * as piAi from "@earendil-works/pi-ai";
-import { BorderedLoader, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import * as codingAgent from "@earendil-works/pi-coding-agent";
+import {
+	BorderedLoader,
+	type BuildSystemPromptOptions,
+	type ExtensionCommandContext,
+} from "@earendil-works/pi-coding-agent";
 import {
 	fitClaudeRequest,
 	prepareClaudeImages,
@@ -56,30 +61,6 @@ function modelSection({
 	return `<model>\nYou are powered by the model ${identity}.\n</model>`;
 }
 
-function stripTrailingHostAndSections(
-	prompt: string,
-	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]>,
-): string | undefined {
-	let prefix = prompt;
-	for (const [name, content] of Object.entries(options.sections ?? {}).reverse()) {
-		if (content === "") {
-			continue;
-		}
-		const suffix = `\n\n<${name}>\n${content}\n</${name}>`;
-		if (!prefix.endsWith(suffix)) {
-			return undefined;
-		}
-		prefix = prefix.slice(0, -suffix.length);
-	}
-	if (prefix.endsWith("\n</host>")) {
-		const hostOpen = prefix.lastIndexOf("\n\n<host>\n");
-		if (hostOpen !== -1 && prefix.indexOf("\n</host>", hostOpen + 9) === prefix.length - 8) {
-			prefix = prefix.slice(0, hostOpen);
-		}
-	}
-	return prefix;
-}
-
 type WriterPromptContext = {
 	readonly getSystemPrompt: () => string;
 	readonly getSystemPromptOptions?: ExtensionCommandContext["getSystemPromptOptions"];
@@ -88,78 +69,297 @@ type WriterPromptContext = {
 	readonly sessionManager: Parameters<typeof getDeferredSystemMessages>[0];
 };
 
-function retargetFromTranscript(
+function customSection(name: string, content: string): string {
+	return `\n\n<${name}>\n${content}\n</${name}>`;
+}
+
+function splitIdlePrompt(
+	prompt: string,
+	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]> | undefined,
+): { prefix: string; tail: string; cwd: string } | undefined {
+	if (options === undefined) {
+		return { prefix: prompt, tail: "", cwd: "" };
+	}
+	// Verify the complete custom-section tail before removing just the host's
+	// Persistent instructions. Earlier sections can quote identical tags.
+	let prefix = prompt;
+	let tail = "";
+	for (const [name, content] of Object.entries(options.sections ?? {}).reverse()) {
+		if (content === "") {
+			continue;
+		}
+		const suffix = customSection(name, content);
+		if (!prefix.endsWith(suffix)) {
+			return undefined;
+		}
+		prefix = prefix.slice(0, -suffix.length);
+		if (name !== "persistent_mode") {
+			tail = suffix + tail;
+		}
+	}
+	if (prefix.endsWith("\n</host>")) {
+		const hostOpen = prefix.lastIndexOf("\n\n<host>\n");
+		if (hostOpen !== -1 && prefix.indexOf("\n</host>", hostOpen + 9) === prefix.length - 8) {
+			tail = prefix.slice(hostOpen) + tail;
+			prefix = prefix.slice(0, hostOpen);
+		}
+	}
+	return { prefix, tail, cwd: `\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>` };
+}
+
+// Replay keeps first-insertion order, but a new built-in or extension section
+// can appear anywhere in the live prompt. Match whole values, never quoted tags.
+type PromptSection = [string, string];
+
+function liveSectionOrder(
+	prompt: string,
+	remaining: PromptSection[],
+	offset = 0,
+): PromptSection[] | undefined {
+	if (remaining.length === 0) {
+		return offset === prompt.length ? [] : undefined;
+	}
+	for (const entry of remaining) {
+		const text = offset === 0 ? entry[1] : `\n\n${entry[1]}`;
+		if (!prompt.startsWith(text, offset)) {
+			continue;
+		}
+		const rest = liveSectionOrder(
+			prompt,
+			remaining.filter((other) => other !== entry),
+			offset + text.length,
+		);
+		if (rest !== undefined) {
+			return [entry, ...rest];
+		}
+	}
+	return undefined;
+}
+
+function transcriptWriterPrompt(
 	ctx: WriterPromptContext,
 	prompt: string,
-	current: string,
+	current: string | undefined,
 	replacement: string,
-): { matched: true; value: string } | { matched: false } {
+): string | undefined {
 	const system = piAi.getCurrentSystemMessage(getDeferredSystemMessages(ctx.sessionManager));
 	if (system === undefined) {
-		return { matched: false };
+		return undefined;
 	}
-	if (system.sections?.model === undefined) {
-		return system.content === prompt ? { matched: true, value: prompt } : { matched: false };
+	let sections = { ...system.sections };
+	const hasModel = sections.model !== undefined && current !== undefined;
+	if (hasModel) {
+		sections.model = current;
 	}
-	const expected = piAi.getSystemMessageText({
-		...system,
-		sections: { ...system.sections, model: current },
-	});
-	if (expected !== prompt) {
-		return { matched: false };
+	if (piAi.getSystemMessageText({ ...system, sections }) !== prompt) {
+		if (system.content !== "") {
+			return undefined;
+		}
+		const entries = Object.entries(sections).filter(
+			(entry): entry is PromptSection => entry[1] !== null && entry[1] !== "",
+		);
+		const ordered = liveSectionOrder(prompt, entries);
+		if (ordered === undefined) {
+			return undefined;
+		}
+		sections = Object.fromEntries(ordered);
 	}
+	if (hasModel) {
+		sections.model = replacement;
+	}
+	delete sections.persistent_mode;
+	return piAi.getSystemMessageText({ ...system, sections });
+}
+
+function idleWriterPrompt(
+	prompt: string,
+	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]> | undefined,
+	current: string | undefined,
+	replacement: string,
+): string {
+	const parts = splitIdlePrompt(prompt, options);
+	if (parts === undefined) {
+		return prompt;
+	}
+	const { prefix, tail, cwd } = parts;
+	if (current !== undefined && prefix.endsWith(`\n\n${current}${cwd}`)) {
+		return prefix.slice(0, -current.length - cwd.length) + replacement + cwd + tail;
+	}
+	return prefix + tail;
+}
+
+export type WriterRunPrompt = {
+	options: BuildSystemPromptOptions;
+	render: () => string;
+	activeTools?: () => string[];
+};
+
+const isPromptBuilder = (value: unknown): value is (options: BuildSystemPromptOptions) => string =>
+	typeof value === "function";
+const hostBuilder: unknown = Reflect.get(codingAgent, "buildSystemPrompt");
+export const buildSystemPrompt = isPromptBuilder(hostBuilder) ? hostBuilder : undefined;
+
+function effectiveOptions(ctx: WriterPromptContext): BuildSystemPromptOptions | undefined {
+	const get: unknown = Reflect.get(ctx, "getEffectiveSystemPromptOptions");
+	if (typeof get !== "function") {
+		return undefined;
+	}
+	const options: unknown = Reflect.apply(get, ctx, []);
+	return isRecord(options) && typeof options.cwd === "string"
+		? { ...options, cwd: options.cwd }
+		: undefined;
+}
+
+function continuationOptions(
+	ctx: WriterPromptContext,
+	run: WriterRunPrompt,
+): BuildSystemPromptOptions {
+	const base = ctx.getSystemPromptOptions?.();
+	const { options } = run;
+	const sections = { ...options.sections };
+	delete sections.persistent_mode;
+	const tools = run.activeTools?.();
 	return {
-		matched: true,
-		value: piAi.getSystemMessageText({
-			...system,
-			sections: { ...system.sections, model: replacement },
-		}),
+		...options,
+		...(ctx.model === undefined ? {} : { model: ctx.model }),
+		...(tools === undefined ? {} : { selectedTools: tools }),
+		// prepareLoadout can hide a declaration without deactivating the tool.
+		...(base === undefined ? {} : { hiddenTools: base.hiddenTools ?? [] }),
+		toolSnippets: { ...base?.toolSnippets, ...options.toolSnippets },
+		toolGuidelines: { ...base?.toolGuidelines, ...options.toolGuidelines },
+		sections,
 	};
 }
 
-function retargetIdlePrompt(
-	ctx: WriterPromptContext,
-	prompt: string,
-	current: string,
-	replacement: string,
-): string {
-	if (typeof ctx.getSystemPromptOptions !== "function") {
-		const trailing = `\n\n${current}`;
-		return prompt.endsWith(trailing) ? `${prompt.slice(0, -current.length)}${replacement}` : prompt;
+// The host either refreshes the existing slot or appends it on activation.
+// Every byte outside the one new block must match the clean host rendering.
+function matchesBudget(prompt: string, clean: string, tail: string): boolean {
+	const open = "\n\n<persistent_mode>\n";
+	const close = "\n</persistent_mode>";
+	const offset = clean.length - tail.length;
+	if (
+		!clean.endsWith(tail) ||
+		!prompt.startsWith(clean.slice(0, offset) + open) ||
+		!prompt.endsWith(close + tail)
+	) {
+		return false;
 	}
-	const options = ctx.getSystemPromptOptions();
-	if (options.forceSystemPrompt !== undefined) {
-		return prompt;
-	}
-	const beforeTail = stripTrailingHostAndSections(prompt, options);
-	const modelAndCwd = `\n\n${current}\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>`;
-	if (beforeTail === undefined || !beforeTail.endsWith(modelAndCwd)) {
-		return prompt;
-	}
-	const modelStart = beforeTail.length - modelAndCwd.length + 2;
-	return `${prompt.slice(0, modelStart)}${replacement}${prompt.slice(modelStart + current.length)}`;
+	const content = prompt.slice(offset + open.length, -close.length - tail.length);
+	return (
+		content !== "" &&
+		!content.includes("</persistent_mode>") &&
+		!content.includes("<persistent_mode>")
+	);
 }
 
-/** Retarget Pi's host-owned `<model>` section without touching quoted examples or forced prompts. */
+function matchesContinuation(
+	prompt: string,
+	clean: string,
+	sections: BuildSystemPromptOptions["sections"],
+): boolean {
+	if (prompt === clean || matchesBudget(prompt, clean, "")) {
+		return true;
+	}
+	let tail = "";
+	for (const [name, text] of Object.entries(sections ?? {}).reverse()) {
+		if (name === "persistent_mode") {
+			return matchesBudget(prompt, clean, tail);
+		}
+		if (text !== "") {
+			tail = customSection(name, text) + tail;
+		}
+	}
+	return false;
+}
+
+// Official Pi 1.10 exposes the live renderer on the hook context only.
+function hookWriterPrompt(
+	options: BuildSystemPromptOptions,
+	rendered: string,
+	prompt: string,
+	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
+): string | undefined {
+	const parts = splitIdlePrompt(rendered, options);
+	if (
+		parts === undefined ||
+		!matchesContinuation(prompt, parts.prefix + parts.tail, options.sections)
+	) {
+		return undefined;
+	}
+	const current = options.model === undefined ? undefined : modelSection(options.model);
+	return idleWriterPrompt(rendered, options, current, modelSection(model));
+}
+
+function liveWriterPrompt(
+	ctx: WriterPromptContext,
+	run: WriterRunPrompt,
+	prompt: string,
+	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
+): string | undefined {
+	let options = effectiveOptions(ctx) ?? run.options;
+	if (options.forceSystemPrompt !== undefined) {
+		return options.forceSystemPrompt === prompt ? prompt : undefined;
+	}
+	if (buildSystemPrompt === undefined) {
+		return hookWriterPrompt(options, run.render(), prompt, model);
+	}
+	if (buildSystemPrompt(options) !== prompt) {
+		const refreshed = continuationOptions(ctx, run);
+		if (
+			refreshed.forceSystemPrompt !== undefined ||
+			!matchesContinuation(prompt, buildSystemPrompt(refreshed), run.options.sections)
+		) {
+			return undefined;
+		}
+		options = refreshed;
+	}
+	const sections = { ...options.sections };
+	delete sections.persistent_mode;
+	const { id, name, provider } = model;
+	return buildSystemPrompt({ ...options, model: { id, name, provider }, sections });
+}
+
+/** Change only verified host sections; quoted examples and opaque prompts stay verbatim. */
 export function writerSystemPrompt(
 	ctx: WriterPromptContext,
 	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
+	run?: WriterRunPrompt,
 ): string {
 	const prompt = ctx.getSystemPrompt();
-	if (ctx.model === undefined || ctx.model === model) {
+	if (run !== undefined) {
+		const live = liveWriterPrompt(ctx, run, prompt, model);
+		if (live !== undefined) {
+			return live;
+		}
+	}
+	const options = ctx.getSystemPromptOptions?.();
+	if (options?.forceSystemPrompt !== undefined) {
 		return prompt;
 	}
-	const current = modelSection(ctx.model);
+	const current = ctx.model === undefined ? undefined : modelSection(ctx.model);
 	const replacement = modelSection(model);
-	const fromTranscript = retargetFromTranscript(ctx, prompt, current, replacement);
-	if (fromTranscript.matched) {
-		return fromTranscript.value;
+	const transcript = transcriptWriterPrompt(ctx, prompt, current, replacement);
+	if (transcript !== undefined) {
+		return transcript;
 	}
-	return ctx.isIdle?.() === false ? prompt : retargetIdlePrompt(ctx, prompt, current, replacement);
+	return ctx.isIdle?.() === false
+		? prompt
+		: idleWriterPrompt(prompt, options, current, replacement);
+}
+
+function userMessage({ content, timestamp }: piAi.UserMessage): piAi.UserMessage {
+	return { role: "user", content, timestamp };
 }
 
 /** Flattens one assistant message to plain text, dropping thinking blocks and tool calls. */
-function assistantMessage(message: piAi.Message & { role: "assistant" }): piAi.Message {
+function assistantMessage(message: piAi.AssistantMessage): piAi.AssistantMessage {
+	// Responses infers hosted Persistent mode from replay/deadline fields even
+	// with fixed effort. Only carry portable fields into the private request.
+	const { role, api, provider, model, usage, stopReason, timestamp } = message;
+	const base = { role, api, provider, model, usage, stopReason, timestamp };
+	if (!Array.isArray(message.content)) {
+		return { ...base, content: message.content };
+	}
 	const parts: piAi.TextContent[] = [];
 	const calls: string[] = [];
 	for (const part of message.content) {
@@ -181,7 +381,7 @@ function assistantMessage(message: piAi.Message & { role: "assistant" }): piAi.M
 		parts.push({ type: "text", text: `[called ${calls.join(", ")}]` });
 	}
 	return {
-		...message,
+		...base,
 		content: parts.length > 0 ? parts : [{ type: "text", text: "[empty]" }],
 	};
 }
@@ -190,7 +390,7 @@ export function flattenToolHistory(messages: piAi.Message[]): piAi.Message[] {
 	const out: piAi.Message[] = [];
 	const standIn = providerSummaryStandIn(messages);
 	if (standIn !== undefined) {
-		out.push(standIn);
+		out.push(userMessage(standIn));
 	}
 	for (const message of messages) {
 		// Current instructions come from getSystemPrompt(), once. Transcript hosts
@@ -198,15 +398,11 @@ export function flattenToolHistory(messages: piAi.Message[]): piAi.Message[] {
 		// not conversation and must not enable tools in this off-transcript writer.
 		if (message.role === "user") {
 			// Image preparation replaces only message.content; a shallow copy keeps history intact.
-			out.push({ ...message });
+			out.push(userMessage(message));
 			continue;
 		}
 		if (message.role === "assistant") {
-			if (Array.isArray(message.content)) {
-				out.push(assistantMessage(message));
-				continue;
-			}
-			out.push({ ...message });
+			out.push(assistantMessage(message));
 			continue;
 		}
 		if (message.role === "toolResult") {

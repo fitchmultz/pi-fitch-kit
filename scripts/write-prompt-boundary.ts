@@ -146,6 +146,9 @@ const requestOrigins: string[] = [];
 const replies: string[] = [];
 const failingModelIds = new Set<unknown>();
 let holdNextRequest: HeldRequest | undefined;
+let holdAgentStart: HeldRequest | undefined;
+let holdContinuation: HeldRequest | undefined;
+let enablePersistent: (() => void) | undefined;
 const originalFetch = globalThis.fetch;
 const originalWebSocket = globalThis.WebSocket;
 // Keep the writer's raw request options unchanged. Native auto transport falls
@@ -160,6 +163,46 @@ const encrypted = {
 	summary: [],
 	encrypted_content: "SYNTHETIC_ENCRYPTED_REASONING",
 };
+function responsesReply(reply: string): Response {
+	const item =
+		reply === "CALL_ENABLE_PERSISTENT"
+			? {
+					type: "function_call",
+					id: "fc_enable",
+					call_id: "call_enable",
+					name: "enable_persistent",
+					arguments: "{}",
+					status: "completed",
+				}
+			: {
+					id: "msg_writer",
+					type: "message",
+					role: "assistant",
+					status: "completed",
+					content: [{ type: "output_text", text: reply, annotations: [] }],
+				};
+	const events = [
+		{
+			type: "response.output_item.added",
+			output_index: 0,
+			item: { ...item, ...(item.type === "message" ? { content: [] } : { arguments: "" }) },
+		},
+		{ type: "response.output_item.done", output_index: 0, item },
+		{
+			type: "response.completed",
+			response: {
+				id: "resp_writer",
+				status: "completed",
+				output: [item],
+				usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+			},
+		},
+	];
+	return new Response(
+		events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+		{ headers: { "content-type": "text/event-stream" } },
+	);
+}
 // No request can leave the process. Only the fake endpoint is accepted.
 globalThis.fetch = async (
 	url: Parameters<typeof fetch>[0],
@@ -216,30 +259,7 @@ globalThis.fetch = async (
 	}
 	const reply = replies.shift() ?? "WRITER_REPLY";
 	if (responses) {
-		const item = {
-			id: "msg_writer",
-			type: "message",
-			role: "assistant",
-			status: "completed",
-			content: [{ type: "output_text", text: reply, annotations: [] }],
-		};
-		const events = [
-			{ type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } },
-			{ type: "response.output_item.done", output_index: 0, item },
-			{
-				type: "response.completed",
-				response: {
-					id: "resp_writer",
-					status: "completed",
-					output: [item],
-					usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
-				},
-			},
-		];
-		return new Response(
-			events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
-			{ headers: { "content-type": "text/event-stream" } },
-		);
+		return responsesReply(reply);
 	}
 	const chunk = {
 		id: "writer-response",
@@ -265,6 +285,8 @@ let expectedDraft = "WRITER_REPLY";
 const sentinel = "CURRENT_WRITER_INSTRUCTIONS";
 const systemInstructions = `${sentinel}\nDefault to 1–3 short sentences in chat.`;
 const forcedPrompt = "FORCED_WRITER_INSTRUCTIONS";
+const quotedPersistent = "Quoted <persistent_mode>example</persistent_mode>";
+const simulatedBudget = "Rolling 24h budget. Use clock and background_command.";
 const foregroundSection =
 	"<model>\nYou are powered by the model writer (provider: writer-boundary).\n</model>";
 const overrideSection =
@@ -454,6 +476,7 @@ try {
 		appendSystemPromptOverride: () => [appendInstructions],
 		extensionFactories: [
 			(pi) => {
+				let hideReader = false;
 				pi.registerTool({
 					...historicalTool,
 					label: "Historical tool",
@@ -465,17 +488,62 @@ try {
 				pi.on("session_start", (event) => {
 					lifecycle.push(event.reason);
 				});
+				pi.registerTool({
+					name: "enable_persistent",
+					label: "Enable Persistent",
+					description: "Enable Persistent for the next assistant turn",
+					parameters: historicalTool.parameters,
+					prepareLoadout: () => (hideReader ? { hiddenDeclarations: ["read"] } : undefined),
+					execute: async () => {
+						assert.ok(enablePersistent);
+						hideReader = true;
+						enablePersistent();
+						return { content: [{ type: "text", text: "Enabled" }], details: {} };
+					},
+				});
+				pi.on("turn_start", async (event) => {
+					const hold = holdContinuation;
+					if (hold !== undefined && event.turnIndex === 1) {
+						hold.started.open();
+						await hold.release.promise;
+					}
+				});
 				pi.on("session_shutdown", (event) => {
 					lifecycle.push(`shutdown:${event.reason}`);
 				});
 				pi.on("input", (event) => {
 					inputs.push(event);
 				});
-				pi.on("before_agent_start", (event) =>
-					event.messageType === "user" && event.prompt === "BUSY_SENTINEL"
-						? { systemPrompt: forcedPrompt }
-						: undefined,
-				);
+				pi.on("agent_start", async () => {
+					const hold = holdAgentStart;
+					if (hold !== undefined) {
+						holdAgentStart = undefined;
+						hold.started.open();
+						await hold.release.promise;
+					}
+				});
+				pi.on("before_agent_start", (event) => {
+					if (event.messageType !== "user") {
+						return;
+					}
+					if (event.prompt.startsWith("STYLE_TURN_")) {
+						const options = event.systemPromptOptions;
+						delete options.customPrompt;
+						options.contextFiles.push({ path: "AGENTS.md", content: quotedPersistent });
+						if (event.prompt === "STYLE_TURN_2" && !("supportsPersistentMode" in ai)) {
+							options.sections.persistent_mode = simulatedBudget;
+						}
+						options.sections.reply_style = "Keep terse.";
+						if (event.prompt === "STYLE_TURN_TOOL" && !("supportsPersistentMode" in ai)) {
+							enablePersistent = () => {
+								// Official Pi only exposes the hook renderer, not the updated base mask.
+								options.hiddenTools = ["read"];
+								options.sections.persistent_mode = simulatedBudget;
+							};
+						}
+					}
+					return event.prompt === "BUSY_SENTINEL" ? { systemPrompt: forcedPrompt } : undefined;
+				});
 				pi.on("session_before_compact", (event) => ({
 					compaction: {
 						summary: "HANDOFF_SENTINEL",
@@ -492,7 +560,11 @@ try {
 			},
 		],
 	});
-	const open = async (sm: SessionManager): Promise<AgentSession> => {
+	const open = async (
+		sm: SessionManager,
+		selectedModel = model,
+		tools: string[] = [],
+	): Promise<AgentSession> => {
 		if (loader === undefined) {
 			throw new Error("loader not constructed");
 		}
@@ -502,12 +574,12 @@ try {
 			await sdk.createAgentSession({
 				cwd,
 				agentDir,
-				model,
+				model: selectedModel,
 				modelRuntime: runtime,
 				resourceLoader: loader,
 				settingsManager,
 				sessionManager: sm,
-				tools: [],
+				tools,
 			})
 		).session;
 		session = created;
@@ -1215,6 +1287,194 @@ try {
 		`PASS ${api}: one writer provider session per session across resume, cwd override and compaction, separate from forks, new or same-ID sessions, and the main agent`,
 	);
 	await close();
+	const registerAstra = () => {
+		const id = "gpt-6.3-astra";
+		const template = writerModels[0];
+		assert.ok(template);
+		const compat = { supportsDeveloperRole: true, supportsPersistentMode: true };
+		registry.registerProvider("hosted-writer", {
+			...providerConfig,
+			models: [{ ...template, id, name: id, compat }],
+		});
+		const astra = registry.find("hosted-writer", id);
+		assert.ok(astra);
+		return astra;
+	};
+	if (api === "openai-responses") {
+		const astra = registerAstra();
+		const hosted = sdk.SessionManager.inMemory(cwd);
+		const reply = {
+			...ai.fauxAssistantMessage("HOSTED_HISTORY"),
+			api: astra.api,
+			provider: astra.provider,
+			model: astra.id,
+			persistentDeadline: { deadline: "2026-01-02T00:00:00Z", reason: "activated" as const },
+			providerThinkingLevel: "persistent",
+		};
+		hosted.appendMessage(reply);
+		// Fitch Pi infers a hosted clock from the reply even with fixed high effort.
+		if ("supportsPersistentMode" in ai) {
+			const result = await runtime.completeSimple(
+				astra,
+				{
+					messages: [reply, { role: "user", content: "control", timestamp: Date.now() }],
+				},
+				summaryControlOptions,
+			);
+			assert.equal(result.stopReason, "stop");
+			const raw = requireRecord(requests.at(-1), "hosted control");
+			const reasoning = requireRecord(raw.reasoning, "hosted reasoning");
+			assert.ok(
+				isRecord(requireRecord(reasoning.experimental, "experimental reasoning").persistent),
+			);
+			assert.deepEqual(raw.tools, [{ type: "clock" }]);
+		}
+		const active = await open(hosted, astra);
+		for (const command of ["draft", "side-question"]) {
+			const start = requests.length;
+			actions.push(command === "draft" ? "Deny" : "Dismiss");
+			await active.prompt(`/${command} HOSTED_SOURCE`);
+			assert.equal(requests.length, start + 1);
+			const body = requireRecord(requests[start], "hosted writer");
+			assert.equal(body.model, astra.id);
+			assert.match(JSON.stringify(body.input), /HOSTED_HISTORY/);
+			assert.equal(effortOf(body), "high");
+			assert.equal(requireRecord(body.reasoning, "writer reasoning").experimental, undefined);
+			assert.deepEqual(body.tools ?? [], []);
+		}
+		await close();
+	}
+	if (api === "openai-codex-responses") {
+		const astra = registerAstra();
+		// Model guidance first appears on turn 2, before docs in the live prompt
+		// but after the existing reply style in the replayed transcript.
+		const styledManager = sdk.SessionManager.inMemory(cwd);
+		const styled: AgentSession & { setPersistent?: (enabled: boolean) => void } =
+			await open(styledManager);
+		await styled.prompt("STYLE_TURN_1");
+		const first = wirePrompt(requireRecord(requests.at(-1), "first styled turn"));
+		assert.ok(first.includes("<reply_style>\nKeep terse.\n</reply_style>"));
+		assert.ok(first.includes("<docs>"));
+		assert.doesNotMatch(first, /<persistent_mode>\n|<model_guidance>/);
+		await styled.setModel(astra);
+		if ("supportsPersistentMode" in ai) {
+			assert.ok(typeof styled.setPersistent === "function");
+			styled.setPersistent(true);
+		}
+		const startGate = { started: gate(), release: gate() };
+		holdAgentStart = startGate;
+		const beforeTurn = requests.length;
+		const pending: HeldRequest = { started: gate(), release: gate() };
+		const turn = styled.prompt("STYLE_TURN_2");
+		const config = join(agentDir, "write-prompt.json");
+		const ask = async (active: AgentSession) => {
+			const start = requests.length;
+			actions.push("Dismiss");
+			await active.prompt("/side-question BUSY_STYLE_SOURCE");
+			assert.equal(requests.length, start + 1);
+			const body = requireRecord(requests[start], "busy writer");
+			assert.equal(body.model, "override");
+			return wirePrompt(body);
+		};
+		const assertBeforeBudgetPatch = (sm: SessionManager) => {
+			assert.ok(
+				!sm
+					.getBranch()
+					.some(
+						(entry) =>
+							entry.type === "message" &&
+							entry.message.role === "system" &&
+							entry.message.sections?.persistent_mode !== undefined,
+					),
+			);
+		};
+		const checkStyled = async (active: AgentSession) => {
+			const context = active.extensionRunner.createContext();
+			assert.equal(context.isIdle(), false);
+			const live = context.getSystemPrompt();
+			if ("supportsPersistentMode" in ai) {
+				assert.match(live, /<model_guidance>.*<docs>.*<host>/s);
+			}
+			assert.match(live, /<persistent_mode>\n.*24h.*<\/persistent_mode>/s);
+			assert.ok(live.includes("<reply_style>"));
+			assert.ok(live.includes(quotedPersistent));
+			const prompt = await ask(active);
+			assert.ok(prompt.includes(quotedPersistent));
+			assert.doesNotMatch(prompt, /<persistent_mode>\n|rolling 24h|Use background_command/);
+			assert.ok(prompt.includes(overrideSection));
+			assert.ok(prompt.includes("<reply_style>\nKeep terse.\n</reply_style>"));
+			assert.equal(context.getSystemPrompt(), live);
+			return prompt;
+		};
+		writeFileSync(config, JSON.stringify({ model: "writer-boundary/override" }));
+		try {
+			await Promise.race([startGate.started.promise, turn]);
+			assert.equal(requests.length, beforeTurn);
+			assertBeforeBudgetPatch(styledManager);
+			await checkStyled(styled);
+			holdNextRequest = pending;
+			startGate.release.open();
+			await Promise.race([pending.started.promise, turn]);
+			await checkStyled(styled);
+		} finally {
+			startGate.release.open();
+			pending.release.open();
+			await turn;
+		}
+		const forcedGate = { started: gate(), release: gate() };
+		holdAgentStart = forcedGate;
+		const forcedTurn = styled.prompt("BUSY_SENTINEL");
+		try {
+			await Promise.race([forcedGate.started.promise, forcedTurn]);
+			assert.equal(styled.extensionRunner.createContext().isIdle(), false);
+			assert.equal(await ask(styled), forcedPrompt);
+		} finally {
+			forcedGate.release.open();
+			await forcedTurn;
+			await close();
+		}
+		const continuationManager = sdk.SessionManager.inMemory(cwd);
+		const continuation: AgentSession & { setPersistent?: (enabled: boolean) => void } = await open(
+			continuationManager,
+			astra,
+			["read", "enable_persistent"],
+		);
+		if ("supportsPersistentMode" in ai) {
+			enablePersistent = () => {
+				assert.ok(typeof continuation.setPersistent === "function");
+				continuation.setPersistent(true);
+			};
+		}
+		const nextTurn = { started: gate(), release: gate() };
+		holdContinuation = nextTurn;
+		replies.push("CALL_ENABLE_PERSISTENT");
+		const beforeTool = requests.length;
+		const run = continuation.prompt("STYLE_TURN_TOOL");
+		try {
+			await Promise.race([nextTurn.started.promise, run]);
+			assert.equal(requests.length, beforeTool + 1);
+			const initial = wirePrompt(requireRecord(requests[beforeTool], "before tool call"));
+			assert.doesNotMatch(initial, /<persistent_mode>\n/);
+			assert.match(initial, /<tools>\n[^<]*- read:/);
+			const result = continuationManager
+				.buildSessionContext()
+				.messages.find((message) => message.role === "toolResult");
+			assert.ok(result && !result.isError, JSON.stringify(result));
+			assertBeforeBudgetPatch(continuationManager);
+			assert.ok(continuation.getActiveToolNames().includes("read"));
+			const live = continuation.extensionRunner.createContext().getSystemPrompt();
+			assert.doesNotMatch(live, /<tools>\n[^<]*- read:/);
+			const writer = await checkStyled(continuation);
+			assert.doesNotMatch(writer, /<tools>\n[^<]*- read:/);
+		} finally {
+			nextTurn.release.open();
+			await run;
+			holdContinuation = undefined;
+			enablePersistent = undefined;
+			rmSync(config, { force: true });
+			await close();
+		}
+	}
 	const neon = "gemini-4-neon";
 	const opus = "claude-opus-5-5";
 	const defaultProviders = new Map([

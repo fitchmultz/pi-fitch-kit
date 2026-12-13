@@ -298,6 +298,7 @@ let usageFailure: Error | undefined;
  * ExtensionCommandContext. This regression drives both with partial recorders; the
  * narrowing casts live only at these two boundaries, matching the harness allowance. */
 writePrompt({
+	on: () => undefined,
 	registerCommand: (name: string, config: { handler: RegisteredCommand["handler"] }) => {
 		commands[name] = config;
 	},
@@ -1481,6 +1482,76 @@ assert.equal(notices[0], "Using anthropic/claude-opus-5 (high thinking)");
 assert.equal(sent, "claude-opus-5");
 rmSync(join(agentDir, WRITE_PROMPT_FILE));
 
+for (const command of ["draft", "side-question"]) {
+	const model = {
+		provider: "openai",
+		api: "openai-responses",
+		id: "gpt-6.3-astra",
+		reasoning: true,
+	};
+	const deadline = { deadline: "2026-01-02T00:00:00Z", reason: "activated" as const };
+	const reply = {
+		...assistantBase,
+		model: model.id,
+		stopReason: "stop" as const,
+		content: [{ type: "text" as const, text: "Earlier reply" }],
+	};
+	const history = [
+		{ role: "user" as const, content: "Earlier question", timestamp: 1 },
+		{
+			...reply,
+			persistent: true,
+			providerThinkingLevel: "persistent",
+			persistentDeadline: deadline,
+			reasoningDeadline: deadline,
+			openaiResponsesReplay: {
+				contentLength: 1,
+				timingItems: [{ beforeContentIndex: 0, item: { type: "reasoning_deadline", ...deadline } }],
+			},
+		},
+	];
+	const before = structuredClone(history);
+	const requests: { context: piAi.Context; options: piAi.SimpleStreamOptions }[] = [];
+	await writerCommand(command).handler(
+		"Follow up",
+		ctx({
+			model,
+			getSystemPrompt: () =>
+				"Session\n\n<persistent_mode>\nRolling 24h budget.\nUse clock and background_command.\n</persistent_mode>\n\n<style>\nTerse\n</style>",
+			getSystemPromptOptions: () => ({
+				cwd: "/repo",
+				sections: {
+					persistent_mode: "Rolling 24h budget.\nUse clock and background_command.",
+					style: "Terse",
+				},
+			}),
+			sessionManager: {
+				getBranch: () => [],
+				buildSessionProjection: () => ({ messages: history }),
+			},
+			modelRegistry: {
+				complete: async (
+					_model: unknown,
+					context: piAi.Context,
+					options: piAi.SimpleStreamOptions,
+				) => {
+					requests.push({ context, options });
+					return reply;
+				},
+			},
+		}),
+	);
+	assert.equal(requests.length, 1);
+	const request = requests[0];
+	assert.ok(request);
+	assert.deepEqual(request.context.messages.slice(0, 2), [before[0], reply]);
+	assert.equal(request.context.systemPrompt, "Session\n\n<style>\nTerse\n</style>");
+	assert.equal(request.context.tools, undefined);
+	assert.equal(request.options.reasoning, "high");
+	assert.equal("persistent" in request.options, false);
+	assert.deepEqual(history, before);
+}
+
 const captured: Array<{
 	systemPrompt: string | undefined;
 	messages: Array<{ role?: string; content?: unknown }>;
@@ -2139,7 +2210,8 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 }
 
 {
-	const { writerSystemPrompt } = await import("../extensions/write-prompt-writer.ts");
+	const { buildSystemPrompt, writerSystemPrompt } =
+		await import("../extensions/write-prompt-writer.ts");
 	const fg = { id: "fg-model", name: "Foreground", provider: "test" };
 	const writer = { id: "writer-model", name: "Writer", provider: "test" };
 	const fgSection =
@@ -2150,12 +2222,16 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 
 	// 1. Persisted transcript sections retarget natively even when tool/guideline text contains </docs>.
 	const manager = SessionManager.inMemory(cwd);
+	const project =
+		"<project_context>\nQuoted <persistent_mode>example</persistent_mode>\n</project_context>";
 	const sections = {
 		preamble: "You are pi.",
+		project_context: project,
 		tools: "<tools>\n- doc_tool: prints\n</docs>\non its own line\n</tools>",
 		docs: "<docs>\nReal docs\n</docs>",
 		model: fgSection,
 		cwd: `<cwd>\n${cwd}\n</cwd>`,
+		persistent_mode: "<persistent_mode>\nRolling 24h budget.\n</persistent_mode>",
 	};
 	manager.appendMessage({ role: "system", content: "", sections, timestamp: 1 });
 	const persistedPrompt = piAi.getSystemMessageText({
@@ -2177,20 +2253,83 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		persistedRetargeted.includes(writerSection),
 		"retargets persisted section despite quoted </docs>",
 	);
+	assert.equal(
+		persistedRetargeted,
+		persistedPrompt
+			.replace(fgSection, writerSection)
+			.replace(`\n\n${sections.persistent_mode}`, ""),
+	);
+	assert.ok(persistedRetargeted.includes(project));
 	assert.ok(
 		persistedRetargeted.includes("- doc_tool: prints\n</docs>\n"),
 		"preserves tool snippet verbatim",
 	);
 
+	// Turn 1 introduced reply_style. Turn 2 adds Persistent before the style hook
+	// runs, but replay appends the new key after the existing custom sections.
+	const busy = SessionManager.inMemory(cwd);
+	const { persistent_mode: budget, ...base } = sections;
+	const builtins = { ...base, host: "<host>\nOS: macOS\n</host>" };
+	const style = "<reply_style>\nKeep terse.\n</reply_style>";
+	const extra = "<extra>\nQuoted </reply_style> inside another section\n</extra>";
+	busy.appendMessage({
+		role: "system",
+		content: "",
+		sections: { ...builtins, reply_style: style, extra },
+		timestamp: 1,
+	});
+	busy.appendMessage({
+		role: "system",
+		content: "",
+		sections: { persistent_mode: budget },
+		timestamp: 2,
+	});
+	const busyPrompt = (prompt: string) =>
+		writerSystemPrompt(
+			{ model: fg, sessionManager: busy, isIdle: () => false, getSystemPrompt: () => prompt },
+			writer,
+		);
+	const live = [...Object.values(builtins), budget, extra, style].join("\n\n");
+	assert.equal(
+		busyPrompt(live),
+		[...Object.values({ ...builtins, model: writerSection }), extra, style].join("\n\n"),
+	);
+	for (const opaque of [
+		live.replace(project, "forced"),
+		live.replace(extra, style),
+		live.replace("Keep terse.", "Changed."),
+	]) {
+		assert.equal(busyPrompt(opaque), opaque);
+	}
+	// A model switch adds guidance before docs, not after host where replay
+	// first encounters the key. Use the current model even if replay is stale.
+	const guidance = "<model_guidance>\nBe direct.\n</model_guidance>";
+	busy.appendMessage({
+		role: "system",
+		content: "",
+		sections: { model_guidance: guidance, model: "<model>\nPrevious model\n</model>" },
+		timestamp: 3,
+	});
+	const switched = live.replace(sections.docs, `${guidance}\n\n${sections.docs}`);
+	assert.equal(
+		busyPrompt(switched),
+		switched.replace(fgSection, writerSection).replace(`\n\n${budget}`, ""),
+	);
+	for (const opaque of [switched.replace(guidance, "different guidance"), `${switched}\n\nextra`]) {
+		assert.equal(busyPrompt(opaque), opaque);
+	}
+
 	// 2. Fresh unpersisted Turn 0 retargets tail <model>+<cwd> despite quoted </docs> and quoted <model>+<cwd>.
 	const freshManager = SessionManager.inMemory(cwd);
 	const freshPrompt = [
 		"You are pi.",
+		project,
 		`<tools>\n- doc_tool: prints\n</docs>\n${fgSection}\n\n<cwd>\n${cwd}\n</cwd>\n</tools>`,
 		"<docs>\nReal docs\n</docs>",
 		fgSection,
 		`<cwd>\n${cwd}\n</cwd>`,
 		"<host>\nOS: macOS\n</host>",
+		sections.persistent_mode,
 		"<reply_style>\nKeep terse.\n</reply_style>",
 	].join("\n\n");
 	const freshRetargeted = writerSystemPrompt(
@@ -2198,15 +2337,130 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 			model: fg,
 			sessionManager: freshManager,
 			getSystemPrompt: () => freshPrompt,
-			getSystemPromptOptions: () => ({ cwd, sections: { reply_style: "Keep terse." } }),
+			getSystemPromptOptions: () => ({
+				cwd,
+				sections: { persistent_mode: "Rolling 24h budget.", reply_style: "Keep terse." },
+			}),
 		},
 		writer,
 	);
 	assert.equal(freshRetargeted.split(fgSection).length - 1, 1, "quoted example stays verbatim");
 	assert.equal(freshRetargeted.split(writerSection).length - 1, 1, "host model section updates");
+	assert.ok(freshRetargeted.includes(project));
+	assert.ok(!freshRetargeted.includes(sections.persistent_mode));
+	assert.ok(freshRetargeted.endsWith("<reply_style>\nKeep terse.\n</reply_style>"));
+
+	// During agent_start the run options already include later hooks' edits,
+	// but there is no transcript entry to consult yet.
+	const runOptions = {
+		cwd,
+		customPrompt: project,
+		model: fg,
+		host: { platform: "linux", release: "", arch: "arm64", nodeVersion: "v26" },
+		sections: { persistent_mode: "Rolling 24h budget.", reply_style: "Keep terse." },
+	};
+	const snapshot = structuredClone(runOptions);
+	const starting = [
+		project,
+		fgSection,
+		`<cwd>\n${cwd}\n</cwd>`,
+		"<host>\nOS: Linux (linux, arm64)\nNode: v26\n</host>",
+		budget,
+		style,
+	].join("\n\n");
+	const startingContext = {
+		model: fg,
+		sessionManager: freshManager,
+		isIdle: () => false,
+		getSystemPrompt: () => starting,
+	};
+	const run = { options: runOptions, render: () => starting };
+	assert.equal(
+		writerSystemPrompt(startingContext, writer, run),
+		starting.replace(fgSection, writerSection).replace(`\n\n${budget}`, ""),
+	);
+	assert.deepEqual(runOptions, snapshot);
+	assert.equal(
+		writerSystemPrompt(startingContext, writer, {
+			...run,
+			options: { ...runOptions, forceSystemPrompt: starting },
+		}),
+		starting,
+	);
+	const stale = `${starting}\n\nDifferent run`;
+	assert.equal(
+		writerSystemPrompt({ ...startingContext, getSystemPrompt: () => stale }, writer, run),
+		stale,
+	);
+
+	// A tool continuation replaces the run options before journaling the new
+	// deadline. Accept only the original slot or a newly appended section.
+	const clean = starting.replace(`\n\n${budget}`, "");
+	const expectedWriter = clean.replace(fgSection, writerSection);
+	const renewed = "<persistent_mode>\nUpdated 24h budget. Use clock.\n</persistent_mode>";
+	const initiallyOff = {
+		options: { ...runOptions, sections: { reply_style: "Keep terse." } },
+		render: () => clean,
+		activeTools: () => ["clock"],
+	};
+	const continuing = (prompt: string, tracked: Parameters<typeof writerSystemPrompt>[2] = run) =>
+		writerSystemPrompt({ ...startingContext, getSystemPrompt: () => prompt }, writer, tracked);
+	assert.equal(continuing(`${clean}\n\n${renewed}`, initiallyOff), expectedWriter);
+	assert.equal(continuing(starting.replace(budget, renewed)), expectedWriter);
+	assert.equal(continuing(clean), expectedWriter);
+	if (buildSystemPrompt !== undefined) {
+		const initial = {
+			cwd,
+			model: fg,
+			selectedTools: ["read"],
+			hiddenTools: [],
+			toolSnippets: { read: "Read a file" },
+			sections: { reply_style: "Keep terse." },
+		};
+		const baseOptions = { ...initial, hiddenTools: ["read"] };
+		const effective = {
+			...baseOptions,
+			sections: { ...initial.sections, persistent_mode: "Updated 24h budget. Use clock." },
+		};
+		const before = structuredClone(effective);
+		const visible = buildSystemPrompt(initial);
+		const hidden = buildSystemPrompt(effective);
+		assert.match(visible, /^- read:/m);
+		assert.doesNotMatch(hidden, /^- read:/m);
+		const tracked = {
+			options: initial,
+			render: () => visible,
+			activeTools: () => ["read"],
+		};
+		const context = {
+			...startingContext,
+			getSystemPrompt: () => hidden,
+		};
+		const expected = buildSystemPrompt({ ...baseOptions, model: writer });
+		assert.equal(
+			writerSystemPrompt(
+				{ ...context, getSystemPromptOptions: () => baseOptions },
+				writer,
+				tracked,
+			),
+			expected,
+		);
+		const withEffective = { ...context, getEffectiveSystemPromptOptions: () => effective };
+		assert.equal(writerSystemPrompt(withEffective, writer, tracked), expected);
+		assert.deepEqual(effective, before);
+	}
+	for (const opaque of [
+		starting.replace(budget, renewed).replace(project, "Edited project instructions"),
+		starting.replace(budget, `${budget}\n\n${renewed}`),
+		starting.replace(budget, `${renewed}\n\nUnrelated instructions`),
+		starting.replace(budget, renewed).replace(style, "Changed style"),
+	]) {
+		assert.equal(continuing(opaque), opaque);
+	}
+	assert.deepEqual(runOptions, snapshot);
 
 	// 3. Forced prompts (both options.forceSystemPrompt and opaque forced transcript system message) stay verbatim.
-	const forcedText = `CUSTOM FORCED PROMPT\n\n${fgSection}\n\n<cwd>\n${cwd}\n</cwd>`;
+	const forcedText = `CUSTOM FORCED PROMPT\n\n${project}\n\n${fgSection}\n\n<cwd>\n${cwd}\n</cwd>`;
 	const forcedManager = SessionManager.inMemory(cwd);
 	forcedManager.appendMessage({ role: "system", content: forcedText, timestamp: 1 });
 	assert.equal(
