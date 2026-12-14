@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Show the preferred video route’s size limit in `watch_video` even when a later fallback rejects the requested options.
+
 - Preserve the selected Claude effort when Pi hides thinking, with or without Fast mode. (PFK-237)
 
 - Show `• persistent` instead of the thinking level while Persistent mode is active on reasoning models. (PFK-232)
