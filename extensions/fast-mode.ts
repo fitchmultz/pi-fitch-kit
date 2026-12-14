@@ -31,29 +31,14 @@ import { GOOGLE_TIER_STATE_PATH, registerGoogleTier } from "./google-tier.ts";
 
 export { fastRates } from "./fast-mode-policy.ts";
 
-const STARTUP_STATE = Symbol.for("pi-fitch-kit.openai-startup");
-
-/**
- * Process-wide startup validation state. Session replacement and reload
- * recreate factories, so this lives on globalThis, not the module.
- */
-const startupGlobals: Record<symbol, unknown> = globalThis;
-
-const readStartupError = (): string | undefined => {
-	const value: unknown = startupGlobals[STARTUP_STATE];
-	if (typeof value !== "object" || value === null || !("error" in value)) {
-		return undefined;
-	}
-	return typeof value.error === "string" ? value.error : undefined;
-};
-
-const setStartupError = (message: string): void => {
-	startupGlobals[STARTUP_STATE] = { error: message };
-};
-
-const clearStartupError = (): void => {
-	startupGlobals[STARTUP_STATE] = {};
-};
+// /reload replaces the extension module but keeps the same session manager.
+// Hand off only that manager's unresolved launch error to its next factory.
+const RELOAD_ERRORS = Symbol.for("pi-fitch-kit.openai-reload-errors");
+const reloadGlobals: typeof globalThis & {
+	[RELOAD_ERRORS]?: WeakMap<ExtensionContext["sessionManager"], string>;
+} = globalThis;
+reloadGlobals[RELOAD_ERRORS] ??= new WeakMap();
+const reloadErrors = reloadGlobals[RELOAD_ERRORS];
 
 /** The startup validation error implied by the --fast/--ultrafast flags, if any. */
 const startupFlagError = (
@@ -71,43 +56,46 @@ const startupFlagError = (
 };
 
 /** Applies --fast/--ultrafast startup flags once, on the cold startup event. */
-const applyStartupFlags = (pi: ExtensionAPI, ctx: ExtensionContext): void => {
+const applyStartupFlags = (pi: ExtensionAPI, ctx: ExtensionContext): string | undefined => {
 	const fast = pi.getFlag("fast") === true;
 	const ultrafast = pi.getFlag("ultrafast") === true;
 	const error = startupFlagError(ctx, fast, ultrafast);
-	if (error === undefined) {
-		clearStartupError();
-	} else {
-		setStartupError(error);
-	}
 	if (error !== undefined) {
 		notify(ctx, error, "error");
 		if (!ctx.hasUI) {
 			process.exitCode = 1;
 			ctx.shutdown();
 		}
-		return;
+		return error;
 	}
 	if (fast || ultrafast) {
 		const tier = ultrafast ? "ultrafast" : undefined;
 		writeEnabled(OPENAI_TOGGLE.statePath, true, tier);
 	}
+	return undefined;
 };
 
 /** Startup gate: resolve flags, surface validation, and notify ultrafast status. */
 const handleSessionStart = (
 	pi: ExtensionAPI,
 	session: FastModeSession,
-	event: SessionStartEvent,
+	event: SessionStartEvent & { restoredFromWorkingSession?: true },
 	ctx: ExtensionContext,
 ): void => {
-	session.adoptSession(ctx);
-	if (event.reason === "startup") {
-		applyStartupFlags(pi, ctx);
+	let error: string | undefined;
+	// Fitch Pi restores the original flags on restart, even after a later /fast off.
+	if (event.restoredFromWorkingSession !== true) {
+		if (event.reason === "startup") {
+			error = applyStartupFlags(pi, ctx);
+		} else if (event.reason === "reload") {
+			error = reloadErrors.get(ctx.sessionManager);
+		}
 	}
+	reloadErrors.delete(ctx.sessionManager);
+	session.adoptSession(ctx, error);
 	const policy = session.policy(ctx);
 	if (
-		readStartupError() === undefined &&
+		error === undefined &&
 		(policy.local === "ultrafast" || (policy.shared === "ultrafast" && !policy.delegated))
 	) {
 		notify(ctx, openAIStatus(ctx, policy));
@@ -217,8 +205,7 @@ const applyTierState = (
 		writeEnabled(request.toggle.statePath, next);
 	}
 	if (openai) {
-		clearStartupError();
-		session.clearRejections(ctx);
+		session.clearModeErrors(ctx);
 	}
 };
 
@@ -414,8 +401,7 @@ const runUltrafastCommand = async (
 		} else {
 			writeEnabled(OPENAI_TOGGLE.statePath, false);
 		}
-		clearStartupError();
-		session.clearRejections(ctx);
+		session.clearModeErrors(ctx);
 	}
 	const policy = session.policy(ctx);
 	session.updateFooter(ctx, policy);
@@ -438,8 +424,8 @@ export default function fastMode(pi: ExtensionAPI): void {
 		default: false,
 	});
 	pi.on("input", (event, ctx) => {
-		const error = readStartupError();
-		if (error === undefined || event.source === "extension") {
+		const error = session.startupError;
+		if (error === undefined || event.source === "extension" || !OPENAI_TOGGLE.eligible(ctx.model)) {
 			return;
 		}
 		notify(ctx, error, "error");
@@ -481,7 +467,10 @@ export default function fastMode(pi: ExtensionAPI): void {
 		handleSessionStart(pi, session, event, ctx);
 		stateWatcher.start(ctx.hasUI);
 	});
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (event, ctx) => {
+		if (event.reason === "reload" && session.startupError !== undefined) {
+			reloadErrors.set(ctx.sessionManager, session.startupError);
+		}
 		stateWatcher.stop();
 		session.release();
 	});

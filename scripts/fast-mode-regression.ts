@@ -68,7 +68,6 @@ import {
 	handlerFor,
 	requireRecord,
 	soleExtension,
-	type DrivenHandler,
 } from "./test-harness.ts";
 const { discoverAndLoadExtensions, SessionManager } =
 	await import("@earendil-works/pi-coding-agent");
@@ -1173,22 +1172,37 @@ assert.equal(
 await commandFor(commands, "ultrafast").handler("toggle", uiCtx(astra));
 assert.equal((await openaiWireRequest(astra)).service_tier, undefined);
 
-// Startup validation refuses ambiguous or unsupported activation and blocks
-// prompts until an explicit mode command recovers, without changing shared state.
+// An invalid launch blocks only interactive OpenAI input in the affected session.
 await commandFor(commands, "codex-fast").handler("ultrafast", uiCtx(astra));
 const ultraState = readFileSync(statePath, "utf8");
+const restoredStartup = { reason: "startup", restoredFromWorkingSession: true };
+const startupInput = handlerFor(handlers, "input");
 flags.set("fast", true);
 flags.set("ultrafast", true);
 await runHandlers("session_start", { reason: "startup" }, uiCtx(astra));
 assert.equal(readFileSync(statePath, "utf8"), ultraState);
-assert.deepEqual(await handlerFor(handlers, "input")({}, uiCtx(astra)), { action: "handled" });
+assert.match(notices.at(-1) ?? "", /Use either --fast or --ultrafast, not both/);
+assert.deepEqual(await startupInput({}, uiCtx(astra)), { action: "handled" });
 assert.equal(
-	await handlerFor(handlers, "input")({ source: "extension" }, uiCtx(astra)),
+	await startupInput({ source: "extension" }, uiCtx(astra)),
 	undefined,
 	"startup recovery must not swallow intercom or extension-delivered input",
 );
-const recreatedInputs: DrivenHandler[] = [];
-for (const reason of ["reload", "new", "resume", "fork"] as const) {
+for (const model of [MODELS.anthropicOpus, MODELS.gatewayGrok, MODELS.xai]) {
+	assert.equal(await startupInput({ source: "interactive" }, uiCtx(model)), undefined);
+}
+assert.deepEqual(await startupInput({}, uiCtx(MODELS.gatewayGpt)), { action: "handled" });
+
+// Historical working sessions can contain both flags set to true. Neither a
+// restore nor another SDK session may inherit or resolve this launch's error.
+const subsequentStarts = [
+	restoredStartup,
+	{ reason: "new" },
+	{ reason: "resume" },
+	{ reason: "fork" },
+	{ reason: "reload" },
+];
+for (const event of subsequentStarts) {
 	const fresh = await discoverAndLoadExtensions(
 		[join(import.meta.dirname, "../extensions/fast-mode.ts")],
 		agentDir,
@@ -1198,25 +1212,44 @@ for (const reason of ["reload", "new", "resume", "fork"] as const) {
 	for (const [name, value] of flags) {
 		fresh.runtime.flagValues.set(name, value);
 	}
-	const freshHandlers = drivenHandlers(soleExtension(fresh));
-	await handlerFor(freshHandlers, "session_start")({ reason }, uiCtx(astra));
+	const freshExtension = soleExtension(fresh);
+	const freshHandlers = drivenHandlers(freshExtension);
+	const isReload = event.reason === "reload";
+	const manager = isReload ? defaultSession : SessionManager.inMemory(agentDir);
+	fresh.runtime.appendEntry = (type, data) => {
+		manager.appendCustomEntry(type, data);
+	};
+	if (isReload) {
+		await runHandlers("session_shutdown", event, uiCtx(astra));
+	}
+	const freshInput = handlerFor(freshHandlers, "input");
+	const ctx = uiCtx(astra, manager);
+	await handlerFor(freshHandlers, "session_start")(event, ctx);
 	assert.deepEqual(
-		await handlerFor(freshHandlers, "input")({ source: "interactive" }, uiCtx(astra)),
-		{ action: "handled" },
-		`${reason} must not bypass unresolved startup validation`,
+		await freshInput({ source: "interactive" }, ctx),
+		isReload ? { action: "handled" } : undefined,
 	);
-	recreatedInputs.push(handlerFor(freshHandlers, "input"));
-	await handlerFor(freshHandlers, "session_shutdown")({}, uiCtx(astra));
-}
-await commandFor(commands, "codex-fast").handler("off", uiCtx(astra));
-assert.equal(await handlerFor(handlers, "input")({}, uiCtx(astra)), undefined);
-for (const input of recreatedInputs) {
 	assert.equal(
-		await input({ source: "interactive" }, uiCtx(astra)),
+		await freshInput({ source: "interactive" }, uiCtx(MODELS.anthropicOpus, manager)),
 		undefined,
-		"an explicit mode command resolves the process-wide startup error",
 	);
+	assert.equal(readFileSync(statePath, "utf8"), ultraState);
+	await commandFor(drivenCommands(freshExtension), "ultrafast").handler("off --session", ctx);
+	assert.equal(await freshInput({}, ctx), undefined);
+	assert.equal(
+		await handlerFor(freshHandlers, "before_provider_request")(
+			{ payload: { model: astra.id } },
+			ctx,
+		),
+		undefined,
+	);
+	if (!isReload) {
+		assert.deepEqual(await startupInput({}, uiCtx(astra)), { action: "handled" });
+	}
+	await handlerFor(freshHandlers, "session_shutdown")({ reason: "quit" }, ctx);
 }
+await commandFor(commands, "ultrafast").handler("reset --session", uiCtx(astra));
+await commandFor(commands, "codex-fast").handler("off", uiCtx(astra));
 flags.set("fast", false);
 const offState = readFileSync(statePath, "utf8");
 for (const model of [MODELS.openai, codexAstra]) {
@@ -1265,14 +1298,17 @@ assert.match(
 );
 await localCommand("reset --session");
 await commandFor(commands, "codex-fast").handler("off", uiCtx(astra));
-for (const reason of ["reload", "new", "resume", "fork"]) {
-	await runHandlers("session_start", { reason }, uiCtx(astra));
+for (const event of subsequentStarts) {
+	await runHandlers("session_start", event, uiCtx(astra));
 	assert.equal(
 		(await openaiWireRequest(astra)).service_tier,
 		undefined,
-		`${reason} must not reapply --ultrafast`,
+		`${event.reason} must not reapply --ultrafast`,
 	);
 }
+// The restored model need not be the one that originally accepted --ultrafast.
+await runHandlers("session_start", restoredStartup, uiCtx(codexAstra));
+assert.equal(await handlerFor(handlers, "input")({}, uiCtx(codexAstra)), undefined);
 flags.set("ultrafast", false);
 
 const gatewayOpus = {
@@ -1291,19 +1327,23 @@ assert.equal(
 	"--fast must enable shared OpenAI fast state",
 );
 await commandFor(commands, "codex-fast").handler("off", uiCtx(gatewayOpus));
-for (const reason of ["reload", "new", "resume", "fork"]) {
-	await runHandlers("session_start", { reason }, uiCtx(MODELS.openai));
+for (const event of subsequentStarts) {
+	await runHandlers("session_start", event, uiCtx(MODELS.openai));
 	assert.equal(
 		requireRecord(JSON.parse(readFileSync(statePath, "utf8")), "fast state").enabled,
 		false,
-		`${reason} must preserve explicit fast off despite --fast`,
+		`${event.reason} must preserve explicit fast off despite --fast`,
 	);
 	assert.equal(
 		await requestPayload(MODELS.openai),
 		undefined,
-		`${reason} must not restore priority requests`,
+		`${event.reason} must not restore priority requests`,
 	);
-	assert.equal(status.get("codex-fast"), undefined, `${reason} must leave the fast footer off`);
+	assert.equal(
+		status.get("codex-fast"),
+		undefined,
+		`${event.reason} must leave the fast footer off`,
+	);
 }
 flags.set("fast", false);
 
