@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { constants } from "node:buffer";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
@@ -815,6 +815,49 @@ await test("native execute rejects upfront on full context, context rewrites mis
 		{ type: "text", text: "MKV analyzed via MiniMax fallback" },
 	]);
 	assert.equal(fallbackUsage.length, 1);
+});
+
+await test("exhausted video fallback keeps Hydrogen's size limit when Robotics rejects layers", async (t) => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-oversize-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	const path = join(cwd, "clip.mp4");
+	await writeFile(path, Buffer.from("000000186674797069736f6dfbffffff69736f6d6d703431", "hex"));
+	await truncate(path, 26 * 1024 * 1024);
+	const loaded = await discoverAndLoadExtensions(
+		[join(import.meta.dirname, "../extensions/watch-video.ts")],
+		cwd,
+		cwd,
+	);
+	assert.deepEqual(loaded.errors, []);
+	const tool = soleExtension(loaded).tools.get("watch_video")?.definition;
+	assert.ok(tool);
+
+	const hydrogen = {
+		provider: "cloudflare-ai-gateway",
+		api: "google-interactions",
+		baseUrl: gateway,
+		id: "google/gemini-4-hydrogen",
+	};
+	const robotics = {
+		provider: "google",
+		api: "google-generative-ai",
+		baseUrl: google,
+		id: "gemini-robotics-er-2-preview",
+	};
+	const streamSimple = t.mock.fn();
+	const ctx = toolContextFrom({
+		cwd,
+		model: { provider: "openai", api: "openai-completions", id: "gpt-4o" },
+		modelRegistry: { getAvailable: () => [robotics, hydrogen], streamSimple },
+	});
+	const params = { path, fps: 24, resolution: "high", layers: ["frames"] };
+	const watch = (model?: string) =>
+		tool.execute("watch", { ...params, model }, undefined, undefined, ctx);
+	const sizeLimit = /can fit at most [\d,]+ file bytes inline/u;
+	await assert.rejects(watch(robotics.id), /layers.*gemini-robotics/u);
+	await assert.rejects(watch("gemini-4-hydrogen"), sizeLimit);
+	await assert.rejects(watch(), sizeLimit);
+	assert.equal(streamSimple.mock.callCount(), 0);
 });
 
 await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated completeVideo defaults to reasoning: medium (overridable via thinking), and native Gemini 4 Carbon/Hydrogen/Neon stay in-context", async (t) => {

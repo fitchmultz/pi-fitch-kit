@@ -374,14 +374,14 @@ const runDelegatedVideo = async (
 	request: DelegatedVideoRequest,
 ): Promise<DelegatedVideoResult> => {
 	let lastRuntimeError: Error | undefined;
-	let lastCapabilityError: RouteCapabilityError | undefined;
+	let firstCapabilityError: RouteCapabilityError | undefined;
 	for (const entry of candidates) {
 		try {
 			return await runDelegatedCandidate(pi, ctx, entry, request);
 		} catch (error) {
 			request.signal?.throwIfAborted();
 			if (error instanceof RouteCapabilityError) {
-				lastCapabilityError = error;
+				firstCapabilityError ??= error;
 			} else if (error instanceof TransientVideoError) {
 				lastRuntimeError = error;
 			} else {
@@ -391,7 +391,7 @@ const runDelegatedVideo = async (
 	}
 	throw (
 		lastRuntimeError ??
-		lastCapabilityError ??
+		firstCapabilityError ??
 		new Error(
 			"The active model does not support native video and no configured video-capable fallback route (such as google/gemini-4-hydrogen) is available.",
 		)
