@@ -291,6 +291,8 @@ const foregroundSection =
 	"<model>\nYou are powered by the model writer (provider: writer-boundary).\n</model>";
 const overrideSection =
 	"<model>\nYou are powered by the model Override Writer (id: override, provider: writer-boundary).\n</model>";
+const astraSection =
+	"<model>\nYou are powered by the model gpt-6.3-astra (provider: hosted-writer).\n</model>";
 const appendInstructions = `ADDED_WRITER_INSTRUCTIONS\n\nExample identity:\n${foregroundSection}\n\n<cwd>\n${cwd.replaceAll("\\", "/")}\n</cwd>`;
 const historicalTool = {
 	name: "historical_tool",
@@ -639,20 +641,30 @@ try {
 	const check = (body: Record<string, unknown>, expectedModel: string, history: boolean): void => {
 		assert.equal(body.model, expectedModel, "writer uses the resolved model on the wire");
 		const prompt = wirePrompt(body);
-		const expectedSection = expectedModel === "writer" ? foregroundSection : overrideSection;
 		assert.ok(
 			prompt.startsWith(`${systemInstructions}\n\n<addendum>\n${appendInstructions}\n</addendum>`),
 		);
 		const hostMatches = [...prompt.matchAll(/<model>\n[^\n]+\n<\/model>(?=\n\n<cwd>\n)/g)];
 		assert.equal(
 			hostMatches.at(-1)?.[0],
-			expectedSection,
-			"the host's model identity agrees with the writer route",
+			foregroundSection,
+			"the host's <model> identity always preserves the active session model",
 		);
 		assert.equal(
 			hostMatches[0]?.[0],
 			foregroundSection,
 			"a quoted <model>+<cwd> example in custom instructions stays verbatim",
+		);
+		assert.ok(
+			!prompt.includes(overrideSection),
+			"override writer must never overwrite the session <model> section",
+		);
+		assert.match(
+			prompt,
+			new RegExp(
+				`<writer_context>\\nYou are an off-transcript (?:prompt|side-question) writer \\(writer-boundary/${expectedModel}\\), NOT the session agent\\. The active session agent being addressed is writer-boundary/writer\\.\\n</writer_context>$`,
+			),
+			"writer identity is declared separately in <writer_context>",
 		);
 		const serialized = JSON.stringify(body);
 		assert.equal(
@@ -1401,7 +1413,12 @@ try {
 			const prompt = await ask(active);
 			assert.ok(prompt.includes(quotedPersistent));
 			assert.doesNotMatch(prompt, /<persistent_mode>\n|rolling 24h|Use background_command/);
-			assert.ok(prompt.includes(overrideSection));
+			assert.ok(prompt.includes(astraSection), "preserves active session <model> during busy run");
+			assert.ok(!prompt.includes(overrideSection), "never overwrites <model> with writer model");
+			assert.match(
+				prompt,
+				/<writer_context>\nYou are an off-transcript side-question writer \(writer-boundary\/override\), NOT the session agent\. The active session agent being addressed is hosted-writer\/gpt-6\.3-astra\.\n<\/writer_context>$/,
+			);
 			assert.ok(prompt.includes("<reply_style>\nKeep terse.\n</reply_style>"));
 			assert.equal(context.getSystemPrompt(), live);
 			return prompt;
@@ -1519,11 +1536,16 @@ try {
 			const provider = defaultProviders.get(id);
 			assert.ok(provider !== undefined);
 			const prompt = wirePrompt(body);
+			assert.ok(
+				prompt.includes(`${foregroundSection}\n\n<cwd>`),
+				"default chain keeps active session model in <model>",
+			);
 			assert.match(
 				prompt,
 				new RegExp(
-					`You are powered by the model ${id} \\(provider: ${provider}\\).\\n</model>\\n\\n<cwd>`,
+					`<writer_context>\\nYou are an off-transcript prompt writer \\(${provider}/${id}\\), NOT the session agent\\. The active session agent being addressed is writer-boundary/writer\\.\\n</writer_context>$`,
 				),
+				"default chain declares each writer candidate in <writer_context>",
 			);
 			assert.equal(effortOf(body), "high");
 			const serialized = JSON.stringify(body);
@@ -1569,6 +1591,85 @@ try {
 		false,
 		JSON.stringify(notices),
 	);
+	await close();
+	// Large-session wire boundary: prompt rewriters bound the conversation prefix and
+	// truncate giant tool outputs while /side-question keeps full session history.
+	const hugeManager = sdk.SessionManager.inMemory(cwd);
+	hugeManager.appendMessage({
+		role: "user",
+		content: "BOUNDARY_EARLY_SENTINEL see .pi/notes/perf-2x.md",
+		timestamp: 1,
+	});
+	hugeManager.appendMessage({
+		...assistant,
+		content: [
+			{ type: "text", text: "Checking huge output." },
+			{
+				type: "toolCall",
+				id: "huge-call",
+				name: "historical_tool",
+				arguments: { blob: "Z".repeat(2000) },
+			},
+		],
+		stopReason: "toolUse",
+		timestamp: 2,
+	});
+	hugeManager.appendMessage({
+		role: "toolResult",
+		toolName: "historical_tool",
+		toolCallId: "huge-call",
+		content: [{ type: "text", text: `GIANT_TOOL_HEAD_${"Q".repeat(6000)}_GIANT_TOOL_TAIL` }],
+		isError: false,
+		timestamp: 3,
+	});
+	for (let i = 0; i < 45; i += 1) {
+		hugeManager.appendMessage({
+			role: "user",
+			content: `BOUNDARY_BULK_U_${i} ${"u".repeat(2500)}`,
+			timestamp: 10 + i * 2,
+		});
+		hugeManager.appendMessage({
+			...assistant,
+			content: [{ type: "text", text: `BOUNDARY_BULK_A_${i} ${"a".repeat(2500)}` }],
+			stopReason: "stop",
+			timestamp: 11 + i * 2,
+		});
+	}
+	hugeManager.appendMessage({
+		role: "user",
+		content: "BOUNDARY_RECENT_SENTINEL",
+		timestamp: 500,
+	});
+	failingModelIds.clear();
+	const hugeActive = await open(hugeManager);
+	const hugeStart = requests.length;
+	actions.push("Deny", "Deny", "Dismiss");
+	await hugeActive.prompt("/draft BOUNDARY_DRAFT_SOURCE");
+	await hugeActive.prompt("/xqc BOUNDARY_XQC_SOURCE");
+	await hugeActive.prompt("/side-question BOUNDARY_SIDE_SOURCE");
+	const draftWire = JSON.stringify(requests[hugeStart]);
+	const xqcPass1Wire = JSON.stringify(requests[hugeStart + 1]);
+	const sideWire = JSON.stringify(requests[hugeStart + 3]);
+	for (const rewriterWire of [draftWire, xqcPass1Wire]) {
+		assert.ok(rewriterWire.includes("BOUNDARY_RECENT_SENTINEL"), "rewriter keeps recent tail");
+		assert.ok(
+			rewriterWire.includes(".pi/notes/perf-2x.md"),
+			"rewriter preserves dropped note pointer",
+		);
+		assert.ok(
+			!rewriterWire.includes("BOUNDARY_EARLY_SENTINEL"),
+			"rewriter omits early bulky history",
+		);
+		assert.ok(
+			rewriterWire.length < sideWire.length / 2,
+			`rewriter wire payload (${rewriterWire.length}) must be much smaller than full /side-question (${sideWire.length})`,
+		);
+	}
+	assert.ok(
+		sideWire.includes("BOUNDARY_EARLY_SENTINEL") && sideWire.includes("GIANT_TOOL_HEAD_"),
+		"/side-question preserves full-session history on the wire",
+	);
+	console.log(`PASS ${api}: bounded rewriter prefix vs full /side-question wire payload`);
 	assert.ok(lifecycle.includes("startup"));
 	console.log(
 		JSON.stringify({

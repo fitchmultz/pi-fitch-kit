@@ -233,17 +233,42 @@ export function savedDraft(
 	return undefined;
 }
 
-export function sessionPrefix(
+export type SessionPrefixSnapshot = {
+	messages: Message[];
+	/** Index in `messages` of Pi's typed `compactionSummary` entry, when present. */
+	compactionIndex?: number;
+};
+
+export function sessionPrefixSnapshot(
 	ctx: Pick<ExtensionCommandContext, "sessionManager">,
 	includeImages = true,
-): Message[] {
+): SessionPrefixSnapshot {
 	const manager = ctx.sessionManager;
-	const messages = includeImages
+	const raw = includeImages
 		? manager.buildSessionProjection().messages
 		: buildSessionContext(getDeferredBranch(manager), manager.getLeafId()).messages;
 	// Pi's provider conversion handles images on text-only routes, including
 	// preserving a placeholder for a user message that contained only an image.
-	return convertToLlm(messages);
+	// Track Pi's typed compactionSummary entry before convertToLlm turns it into user text.
+	const messages: Message[] = [];
+	let compactionIndex: number | undefined;
+	for (const entry of raw) {
+		const converted = convertToLlm([entry]);
+		for (const item of converted) {
+			if (entry.role === "compactionSummary") {
+				compactionIndex = messages.length;
+			}
+			messages.push(item);
+		}
+	}
+	return compactionIndex === undefined ? { messages } : { messages, compactionIndex };
+}
+
+export function sessionPrefix(
+	ctx: Pick<ExtensionCommandContext, "sessionManager">,
+	includeImages = true,
+): Message[] {
+	return sessionPrefixSnapshot(ctx, includeImages).messages;
 }
 
 // One provider session per Pi session keeps prompt-cache affinity and accounting
