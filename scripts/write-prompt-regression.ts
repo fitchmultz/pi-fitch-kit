@@ -2918,6 +2918,44 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		`omission marker must keep exact dropped path .pi/notes/plan.md despite .pi/notes/plan.md.review.md in tail, got: ${markerText}`,
 	);
 
+	// On Fitch Pi, note paths in the clipped middle of an oversized Anthropic providerSummary
+	// stand-in are recovered into the shared omission marker without scanning system prompts.
+	const oversizedProviderSummarySystem = {
+		role: "system" as const,
+		content: "system prompt with .pi/notes/system-ignored.md",
+		providerSummary: {
+			provider: "anthropic",
+			api: "anthropic-messages",
+			model: "claude-opus-5",
+			block: {
+				type: "compaction",
+				content: `PROVIDER_HEAD ${"S".repeat(15_000)} see .pi/notes/provider-summary-middle.md ${"S".repeat(15_000)} PROVIDER_TAIL`,
+			},
+			timestamp: 42,
+		},
+		timestamp: 1,
+	};
+	const providerCompacted = compactRewriterPrefix(
+		[
+			oversizedProviderSummarySystem,
+			{ role: "user", content: `MIDDLE_DROP ${"M".repeat(12_000)}`, timestamp: 2 },
+			{ role: "user", content: "LATEST_AFTER_PROVIDER_SUMMARY", timestamp: 3 },
+		],
+		4_000,
+	);
+	const providerCompactedText = JSON.stringify(providerCompacted);
+	assert.ok(
+		!providerCompactedText.includes(".pi/notes/system-ignored.md"),
+		"historical system prompt text must never be scanned for note pointers",
+	);
+	if (hasProviderSummaryStandIn) {
+		assert.ok(
+			providerCompactedText.includes("PROVIDER_HEAD") &&
+				providerCompactedText.includes(".pi/notes/provider-summary-middle.md"),
+			"clipped Anthropic providerSummary stand-in recovers its middle note path into the shared marker",
+		);
+	}
+
 	// Text-only writers price deferred image blocks as short placeholders instead of 1,200 vision
 	// tokens each, so 25 recent screenshots do not evict the preceding text request.
 	const screenshotSession = SessionManager.inMemory(agentDir);

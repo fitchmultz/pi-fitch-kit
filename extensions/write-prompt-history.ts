@@ -143,6 +143,7 @@ function toolResultMessage(
 type FlattenedHistory = {
 	messages: piAi.Message[];
 	anchorIndex: number;
+	standIn: piAi.UserMessage | undefined;
 };
 
 function flattenMessages(
@@ -177,7 +178,7 @@ function flattenMessages(
 			out.push(toolResultMessage(message, caps?.toolResultChars));
 		}
 	}
-	return { messages: out, anchorIndex };
+	return { messages: out, anchorIndex, standIn };
 }
 
 export function flattenToolHistory(messages: readonly piAi.Message[]): piAi.Message[] {
@@ -419,6 +420,13 @@ function assembleCompactedPrefix(
 	return result;
 }
 
+function markerTimestampOf(
+	primary: readonly piAi.Message[],
+	fallback: readonly piAi.Message[],
+): number {
+	return (primary[0] ?? fallback.at(-1))?.timestamp ?? Date.now();
+}
+
 /**
  * Compacts a prompt-rewriter conversation prefix to a bounded recent tail while
  * preserving Pi's typed compaction summary (or provider summary stand-in),
@@ -430,7 +438,11 @@ export function compactRewriterPrefix(
 	compactionIndex?: number,
 	includeImages = true,
 ): piAi.Message[] {
-	const { messages: flattened, anchorIndex } = flattenMessages(
+	const {
+		messages: flattened,
+		anchorIndex,
+		standIn,
+	} = flattenMessages(
 		messages,
 		{
 			toolCallArgsChars: REWRITER_MAX_TOOL_CALL_ARGS_CHARS,
@@ -438,12 +450,17 @@ export function compactRewriterPrefix(
 		},
 		compactionIndex,
 	);
+	const noteSources = standIn === undefined ? messages : [standIn, ...messages];
 	const costs = flattened.map((message) => estimateRouteMessageTokens(message, includeImages));
 	const totalTokens = costs.reduce((sum, cost) => sum + cost, 0);
 	if (totalTokens <= maxTokens) {
-		const markerTimestamp = flattened[0]?.timestamp ?? Date.now();
-		const marker = buildOmissionMarker(0, messages, flattened, markerTimestamp);
-		return marker === undefined ? flattened : [marker, ...flattened];
+		const marker = buildOmissionMarker(
+			0,
+			noteSources,
+			flattened,
+			markerTimestampOf(flattened, flattened),
+		);
+		return assembleCompactedPrefix(undefined, marker, flattened);
 	}
 	const { anchor, anchorTokens } = selectCompactionAnchor(
 		flattened,
@@ -466,7 +483,11 @@ export function compactRewriterPrefix(
 		.slice(0, tailStart)
 		.filter((_, index) => index !== anchorIndex).length;
 	const preserved = assembleCompactedPrefix(anchor, undefined, tail);
-	const markerTimestamp = (tail[0] ?? flattened.at(-1))?.timestamp ?? Date.now();
-	const marker = buildOmissionMarker(droppedCount, messages, preserved, markerTimestamp);
+	const marker = buildOmissionMarker(
+		droppedCount,
+		noteSources,
+		preserved,
+		markerTimestampOf(tail, flattened),
+	);
 	return assembleCompactedPrefix(anchor, marker, tail);
 }
