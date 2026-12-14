@@ -12,62 +12,79 @@ import {
 } from "./anthropic-image-guard.ts";
 import { getDeferredSystemMessages } from "./session-entries.ts";
 import type { WriterCandidate } from "./write-prompt-config.ts";
+import {
+	compactRewriterPrefix,
+	estimateContextTokens,
+	flattenToolHistory,
+} from "./write-prompt-history.ts";
+
+export { compactRewriterPrefix, estimateContextTokens, flattenToolHistory };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 
-const isUserMessage = (value: unknown): value is piAi.UserMessage =>
-	isRecord(value) &&
-	value.role === "user" &&
-	(typeof value.content === "string" || Array.isArray(value.content)) &&
-	typeof value.timestamp === "number";
-
-type StandInResolver = (messages: readonly piAi.Message[]) => unknown;
-
-const isStandInResolver = (value: unknown): value is StandInResolver => typeof value === "function";
-
-/**
- * Returns the stand-in user message for a leading system message's provider summary
- * when the host exports `getProviderSummaryStandIn`.
- */
-function providerSummaryStandIn(messages: readonly piAi.Message[]): piAi.UserMessage | undefined {
-	const resolver: unknown = Reflect.get(piAi, "getProviderSummaryStandIn");
-	if (!isStandInResolver(resolver)) {
-		return undefined;
-	}
-	const standIn = resolver(messages);
-	return isUserMessage(standIn) ? standIn : undefined;
-}
+export type WriterKind = "write_prompt" | "side_question";
 
 export type WriterRoute = WriterCandidate & { systemPrompt: string; prefix: piAi.Message[] };
+
+/** Metadata captured from the completed writer call for draft preview display. */
+export type WriterRunMeta = {
+	writer: Pick<WriterCandidate["model"], "provider" | "id">;
+	estimatedInputTokens: number;
+};
 
 /** The session snapshot and private follow-up history for one command invocation. */
 export type WriterRequest = {
 	routes: WriterRoute[];
 	history: piAi.Message[];
 	sessionId: string;
+	boundPrefix: boolean;
 	recordUsage: (response: piAi.AssistantMessage) => void;
+	recordRun?: (meta: WriterRunMeta) => void;
 };
 
-function modelSection({
-	name,
-	id,
-	provider,
-}: Pick<WriterCandidate["model"], "name" | "id" | "provider">): string {
+type ModelRef = Pick<WriterCandidate["model"], "id" | "name" | "provider">;
+
+function modelSection({ name, id, provider }: ModelRef): string {
 	const identity =
-		name !== "" && name !== id
+		typeof name === "string" && name !== "" && name !== id
 			? `${name} (id: ${id}, provider: ${provider})`
 			: `${id} (provider: ${provider})`;
 	return `<model>\nYou are powered by the model ${identity}.\n</model>`;
+}
+
+function formatModelIdentity({ name, id, provider }: ModelRef): string {
+	const ref = `${provider}/${id}`;
+	return typeof name === "string" && name !== "" && name !== id ? `${name} (${ref})` : ref;
+}
+
+/** Explicit off-transcript writer identity kept separate from the session's `<model>` section. */
+export function writerContextSection(
+	writer: ModelRef,
+	sessionModel: ModelRef | undefined,
+	kind: WriterKind = "write_prompt",
+): string {
+	const writerRef = `${writer.provider}/${writer.id}`;
+	const role =
+		kind === "side_question"
+			? `You are an off-transcript side-question writer (${writerRef}), NOT the session agent.`
+			: `You are an off-transcript prompt writer (${writerRef}), NOT the session agent.`;
+	const sessionLine =
+		sessionModel === undefined
+			? "No active session model is selected."
+			: `The active session agent being addressed is ${formatModelIdentity(sessionModel)}.`;
+	return `<writer_context>\n${role} ${sessionLine}\n</writer_context>`;
 }
 
 type WriterPromptContext = {
 	readonly getSystemPrompt: () => string;
 	readonly getSystemPromptOptions?: ExtensionCommandContext["getSystemPromptOptions"];
 	readonly isIdle?: () => boolean;
-	readonly model: Pick<WriterCandidate["model"], "id" | "name" | "provider"> | undefined;
+	readonly model: ModelRef | undefined;
 	readonly sessionManager: Parameters<typeof getDeferredSystemMessages>[0];
 };
+
+type CleanedPrompt = { prompt: string; forced: boolean };
 
 function customSection(name: string, content: string): string {
 	return `\n\n<${name}>\n${content}\n</${name}>`;
@@ -76,9 +93,9 @@ function customSection(name: string, content: string): string {
 function splitIdlePrompt(
 	prompt: string,
 	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]> | undefined,
-): { prefix: string; tail: string; cwd: string } | undefined {
+): { prefix: string; tail: string } | undefined {
 	if (options === undefined) {
-		return { prefix: prompt, tail: "", cwd: "" };
+		return { prefix: prompt, tail: "" };
 	}
 	// Verify the complete custom-section tail before removing just the host's
 	// Persistent instructions. Earlier sections can quote identical tags.
@@ -97,14 +114,7 @@ function splitIdlePrompt(
 			tail = suffix + tail;
 		}
 	}
-	if (prefix.endsWith("\n</host>")) {
-		const hostOpen = prefix.lastIndexOf("\n\n<host>\n");
-		if (hostOpen !== -1 && prefix.indexOf("\n</host>", hostOpen + 9) === prefix.length - 8) {
-			tail = prefix.slice(hostOpen) + tail;
-			prefix = prefix.slice(0, hostOpen);
-		}
-	}
-	return { prefix, tail, cwd: `\n\n<cwd>\n${options.cwd.replaceAll("\\", "/")}\n</cwd>` };
+	return { prefix, tail };
 }
 
 // Replay keeps first-insertion order, but a new built-in or extension section
@@ -140,21 +150,21 @@ function transcriptWriterPrompt(
 	ctx: WriterPromptContext,
 	prompt: string,
 	current: string | undefined,
-	replacement: string,
-): string | undefined {
+): CleanedPrompt | undefined {
 	const system = piAi.getCurrentSystemMessage(getDeferredSystemMessages(ctx.sessionManager));
 	if (system === undefined) {
 		return undefined;
 	}
+	if (system.content !== "") {
+		return system.content === prompt ? { prompt, forced: true } : undefined;
+	}
 	let sections = { ...system.sections };
-	const hasModel = sections.model !== undefined && current !== undefined;
-	if (hasModel) {
+	// Refresh only to the active session model so replay matches after a model switch;
+	// never overwrite <model> with the off-transcript writer model.
+	if (sections.model !== undefined && current !== undefined) {
 		sections.model = current;
 	}
 	if (piAi.getSystemMessageText({ ...system, sections }) !== prompt) {
-		if (system.content !== "") {
-			return undefined;
-		}
 		const entries = Object.entries(sections).filter(
 			(entry): entry is PromptSection => entry[1] !== null && entry[1] !== "",
 		);
@@ -164,28 +174,19 @@ function transcriptWriterPrompt(
 		}
 		sections = Object.fromEntries(ordered);
 	}
-	if (hasModel) {
-		sections.model = replacement;
-	}
 	delete sections.persistent_mode;
-	return piAi.getSystemMessageText({ ...system, sections });
+	return { prompt: piAi.getSystemMessageText({ ...system, sections }), forced: false };
 }
 
 function idleWriterPrompt(
 	prompt: string,
 	options: ReturnType<ExtensionCommandContext["getSystemPromptOptions"]> | undefined,
-	current: string | undefined,
-	replacement: string,
-): string {
+): CleanedPrompt {
 	const parts = splitIdlePrompt(prompt, options);
 	if (parts === undefined) {
-		return prompt;
+		return { prompt, forced: true };
 	}
-	const { prefix, tail, cwd } = parts;
-	if (current !== undefined && prefix.endsWith(`\n\n${current}${cwd}`)) {
-		return prefix.slice(0, -current.length - cwd.length) + replacement + cwd + tail;
-	}
-	return prefix + tail;
+	return { prompt: parts.prefix + parts.tail, forced: false };
 }
 
 export type WriterRunPrompt = {
@@ -277,8 +278,7 @@ function hookWriterPrompt(
 	options: BuildSystemPromptOptions,
 	rendered: string,
 	prompt: string,
-	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
-): string | undefined {
+): CleanedPrompt | undefined {
 	const parts = splitIdlePrompt(rendered, options);
 	if (
 		parts === undefined ||
@@ -286,22 +286,20 @@ function hookWriterPrompt(
 	) {
 		return undefined;
 	}
-	const current = options.model === undefined ? undefined : modelSection(options.model);
-	return idleWriterPrompt(rendered, options, current, modelSection(model));
+	return { prompt: parts.prefix + parts.tail, forced: false };
 }
 
 function liveWriterPrompt(
 	ctx: WriterPromptContext,
 	run: WriterRunPrompt,
 	prompt: string,
-	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
-): string | undefined {
+): CleanedPrompt | undefined {
 	let options = effectiveOptions(ctx) ?? run.options;
 	if (options.forceSystemPrompt !== undefined) {
-		return options.forceSystemPrompt === prompt ? prompt : undefined;
+		return options.forceSystemPrompt === prompt ? { prompt, forced: true } : undefined;
 	}
 	if (buildSystemPrompt === undefined) {
-		return hookWriterPrompt(options, run.render(), prompt, model);
+		return hookWriterPrompt(options, run.render(), prompt);
 	}
 	if (buildSystemPrompt(options) !== prompt) {
 		const refreshed = continuationOptions(ctx, run);
@@ -315,106 +313,50 @@ function liveWriterPrompt(
 	}
 	const sections = { ...options.sections };
 	delete sections.persistent_mode;
-	const { id, name, provider } = model;
-	return buildSystemPrompt({ ...options, model: { id, name, provider }, sections });
+	// Preserve options.model (the active session model) inside <model>.
+	return { prompt: buildSystemPrompt({ ...options, sections }), forced: false };
 }
 
-/** Change only verified host sections; quoted examples and opaque prompts stay verbatim. */
-export function writerSystemPrompt(
-	ctx: WriterPromptContext,
-	model: Pick<WriterCandidate["model"], "id" | "name" | "provider">,
-	run?: WriterRunPrompt,
-): string {
+function stripPersistentSection(ctx: WriterPromptContext, run?: WriterRunPrompt): CleanedPrompt {
 	const prompt = ctx.getSystemPrompt();
 	if (run !== undefined) {
-		const live = liveWriterPrompt(ctx, run, prompt, model);
+		const live = liveWriterPrompt(ctx, run, prompt);
 		if (live !== undefined) {
 			return live;
 		}
 	}
 	const options = ctx.getSystemPromptOptions?.();
 	if (options?.forceSystemPrompt !== undefined) {
-		return prompt;
+		return { prompt, forced: true };
 	}
 	const current = ctx.model === undefined ? undefined : modelSection(ctx.model);
-	const replacement = modelSection(model);
-	const transcript = transcriptWriterPrompt(ctx, prompt, current, replacement);
+	const transcript = transcriptWriterPrompt(ctx, prompt, current);
 	if (transcript !== undefined) {
 		return transcript;
 	}
-	return ctx.isIdle?.() === false
-		? prompt
-		: idleWriterPrompt(prompt, options, current, replacement);
+	if (ctx.isIdle?.() === false) {
+		return { prompt, forced: true };
+	}
+	return idleWriterPrompt(prompt, options);
 }
 
-function userMessage({ content, timestamp }: piAi.UserMessage): piAi.UserMessage {
-	return { role: "user", content, timestamp };
-}
-
-/** Flattens one assistant message to plain text, dropping thinking blocks and tool calls. */
-function assistantMessage(message: piAi.AssistantMessage): piAi.AssistantMessage {
-	// Responses infers hosted Persistent mode from replay/deadline fields even
-	// with fixed effort. Only carry portable fields into the private request.
-	const { role, api, provider, model, usage, stopReason, timestamp } = message;
-	const base = { role, api, provider, model, usage, stopReason, timestamp };
-	if (!Array.isArray(message.content)) {
-		return { ...base, content: message.content };
+/**
+ * Strip host Persistent instructions while preserving the session's active `<model>` section
+ * and declaring the off-transcript writer separately in `<writer_context>`.
+ * Forced and opaque prompts stay verbatim.
+ */
+export function writerSystemPrompt(
+	ctx: WriterPromptContext,
+	model: ModelRef,
+	run?: WriterRunPrompt,
+	kind: WriterKind = "write_prompt",
+): string {
+	const { prompt, forced } = stripPersistentSection(ctx, run);
+	if (forced) {
+		return prompt;
 	}
-	const parts: piAi.TextContent[] = [];
-	const calls: string[] = [];
-	for (const part of message.content) {
-		switch (part.type) {
-			case "thinking":
-				break;
-			case "toolCall": {
-				const args = part.arguments;
-				const extra = Object.keys(args).length > 0 ? ` ${JSON.stringify(args)}` : "";
-				calls.push(`${part.name}${extra}`);
-				break;
-			}
-			case "text":
-				parts.push({ type: "text", text: part.text });
-				break;
-		}
-	}
-	if (calls.length > 0) {
-		parts.push({ type: "text", text: `[called ${calls.join(", ")}]` });
-	}
-	return {
-		...base,
-		content: parts.length > 0 ? parts : [{ type: "text", text: "[empty]" }],
-	};
-}
-
-export function flattenToolHistory(messages: piAi.Message[]): piAi.Message[] {
-	const out: piAi.Message[] = [];
-	const standIn = providerSummaryStandIn(messages);
-	if (standIn !== undefined) {
-		out.push(userMessage(standIn));
-	}
-	for (const message of messages) {
-		// Current instructions come from getSystemPrompt(), once. Transcript hosts
-		// also retain historical system messages with tool declarations; those are
-		// not conversation and must not enable tools in this off-transcript writer.
-		if (message.role === "user") {
-			// Image preparation replaces only message.content; a shallow copy keeps history intact.
-			out.push(userMessage(message));
-			continue;
-		}
-		if (message.role === "assistant") {
-			out.push(assistantMessage(message));
-			continue;
-		}
-		if (message.role === "toolResult") {
-			const label = message.isError ? `${message.toolName} error` : `${message.toolName} result`;
-			out.push({
-				role: "user",
-				content: [{ type: "text", text: `[${label}]` }, ...message.content],
-				timestamp: message.timestamp,
-			});
-		}
-	}
-	return out;
+	const contextTag = writerContextSection(model, ctx.model, kind);
+	return prompt === "" ? contextTag : `${prompt}\n\n${contextTag}`;
 }
 
 function writerThinking(ctx: ExtensionCommandContext, route: WriterRoute) {
@@ -435,15 +377,24 @@ function writerThinking(ctx: ExtensionCommandContext, route: WriterRoute) {
 
 const isAborted = (signal: AbortSignal | undefined): boolean => signal?.aborted === true;
 
+type CandidateCompletion = {
+	response: piAi.AssistantMessage;
+	estimatedInputTokens: number;
+};
+
 async function completeCandidate(
 	ctx: ExtensionCommandContext,
 	request: WriterRequest,
 	route: WriterRoute,
 	pending: piAi.UserMessage,
 	signal?: AbortSignal,
-): Promise<piAi.AssistantMessage | undefined> {
+): Promise<CandidateCompletion | undefined> {
 	const thinkingLevel = writerThinking(ctx, route);
-	const outgoing = flattenToolHistory([...route.prefix, ...request.history, pending]);
+	const prefixMessages = request.boundPrefix
+		? compactRewriterPrefix(route.prefix)
+		: flattenToolHistory(route.prefix);
+	const outgoing = [...prefixMessages, ...flattenToolHistory([...request.history, pending])];
+	const estimatedInputTokens = estimateContextTokens(route.systemPrompt, outgoing);
 	await prepareClaudeImages(route.model, outgoing, sharedImageCache());
 	if (isAborted(signal)) {
 		return undefined;
@@ -457,7 +408,8 @@ async function completeCandidate(
 		...(signal !== undefined ? { signal } : {}),
 		...(thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {}),
 	};
-	return await ctx.modelRegistry.streamSimple(route.model, context, options).result();
+	const response = await ctx.modelRegistry.streamSimple(route.model, context, options).result();
+	return { response, estimatedInputTokens };
 }
 
 /** Failed or cancelled responses may still report tokens even for zero-priced subscriptions. */
@@ -473,20 +425,29 @@ function hasUsage(response: piAi.AssistantMessage): boolean {
 	);
 }
 
+type CandidateOutcome = { text: string; estimatedInputTokens: number };
+
 async function runCandidate(
 	ctx: ExtensionCommandContext,
 	request: WriterRequest,
 	route: WriterRoute,
 	pending: piAi.UserMessage,
 	signal?: AbortSignal,
-): Promise<string | Error | undefined> {
-	let response: piAi.AssistantMessage | undefined;
+): Promise<CandidateOutcome | Error | undefined> {
+	let completion: CandidateCompletion | undefined;
 	try {
-		response = await completeCandidate(ctx, request, route, pending, signal);
+		completion = await completeCandidate(ctx, request, route, pending, signal);
 	} catch (error) {
 		return error instanceof Error ? error : new Error(String(error));
 	}
-	return response === undefined ? undefined : acceptResponse(request, pending, response, signal);
+	if (completion === undefined) {
+		return undefined;
+	}
+	const accepted = acceptResponse(request, pending, completion.response, signal);
+	if (accepted === undefined || accepted instanceof Error) {
+		return accepted;
+	}
+	return { text: accepted, estimatedInputTokens: completion.estimatedInputTokens };
 }
 
 function acceptResponse(
@@ -518,12 +479,18 @@ function acceptResponse(
 /** Loader and failure labels for one writer run. */
 type WriterStatus = { loader: string; failure: string };
 
+type CompletedWriter = {
+	text: string;
+	route: WriterRoute;
+	estimatedInputTokens: number;
+};
+
 async function completeWriter(
 	ctx: ExtensionCommandContext,
 	request: WriterRequest,
 	userText: string,
 	signal?: AbortSignal,
-): Promise<{ text: string; route: WriterRoute } | undefined> {
+): Promise<CompletedWriter | undefined> {
 	const pending: piAi.UserMessage = {
 		role: "user",
 		content: [{ type: "text", text: userText }],
@@ -534,14 +501,11 @@ async function completeWriter(
 			return undefined;
 		}
 		const result = await runCandidate(ctx, request, route, pending, signal);
-		if (isAborted(signal)) {
-			return undefined;
-		}
-		if (result === undefined) {
+		if (isAborted(signal) || result === undefined) {
 			return undefined;
 		}
 		if (!(result instanceof Error)) {
-			return { text: result, route };
+			return { text: result.text, route, estimatedInputTokens: result.estimatedInputTokens };
 		}
 		const next = request.routes[index + 1];
 		if (next === undefined) {
@@ -581,9 +545,30 @@ export async function runWriter(
 					return undefined;
 				}
 				const composition = compositionRequest(request, brief.route);
-				return (await completeWriter(ctx, composition, composeFromBrief(brief.text), signal))?.text;
+				const composed = await completeWriter(
+					ctx,
+					composition,
+					composeFromBrief(brief.text),
+					signal,
+				);
+				if (composed === undefined) {
+					return undefined;
+				}
+				request.recordRun?.({
+					writer: composed.route.model,
+					estimatedInputTokens: brief.estimatedInputTokens + composed.estimatedInputTokens,
+				});
+				return composed.text;
 			}
-			return (await completeWriter(ctx, request, userText, signal))?.text;
+			const completed = await completeWriter(ctx, request, userText, signal);
+			if (completed === undefined) {
+				return undefined;
+			}
+			request.recordRun?.({
+				writer: completed.route.model,
+				estimatedInputTokens: completed.estimatedInputTokens,
+			});
+			return completed.text;
 		} catch (error) {
 			// completeWriter already suppresses cancelled provider errors. A usage write can still fail.
 			ctx.ui.notify(error instanceof Error ? error.message : status.failure, "error");

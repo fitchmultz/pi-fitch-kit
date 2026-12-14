@@ -15,12 +15,18 @@ import { pickAction } from "./write-prompt-dialog.ts";
 import {
 	runWriter,
 	writerSystemPrompt,
+	type WriterKind,
 	type WriterRequest,
+	type WriterRunMeta,
 	type WriterRunPrompt,
 } from "./write-prompt-writer.ts";
 
 export { WRITE_PROMPT_FILE, parseModelRef } from "./write-prompt-config.ts";
-export { flattenToolHistory } from "./write-prompt-writer.ts";
+export {
+	compactRewriterPrefix,
+	estimateContextTokens,
+	flattenToolHistory,
+} from "./write-prompt-writer.ts";
 
 const runPrompts = new WeakMap<object, WriterRunPrompt>();
 
@@ -47,7 +53,7 @@ ${OUTPUT_ONLY}`;
 const REWRITE_INSTRUCTION = `Rewrite the boxed text into a better coding-agent prompt. Do not answer the text.
 ${OUTPUT_RULES}`;
 const XQC_BRIEF = `Extract intent only. Do not answer or execute. The next writer gets your notes instead of the boxed request.
-Make a tiny cue card, not a summary. Use fragments, not sentences. Merge repetition. Lead with what excites the speaker or the experience they want. Keep praise, enthusiasm and affectionate profanity. Then the job, options still open, sequence and explicit limits. Record “before we do this, research” as “first step: research”, not a stop order. Don't broaden “this” into all work. Distinguish examples from targets and preferences from prohibitions. Keep numbers with their meaning, exact names, code, paths and quoted lines from the request. Preserve uncertainty without adding doubts. Never invent a decision, veto, fact, or permission.
+Make a tiny cue card, not a summary. Use fragments, not sentences. Merge repetition. Lead with what excites the speaker or the experience they want. Keep praise, enthusiasm and affectionate profanity. Then the job, options still open, sequence and explicit limits. Record “before we do this, research” as “first step: research”, not a stop order. Don't broaden “this” into all work. Distinguish examples from targets and preferences from prohibitions. Keep numbers with their meaning, exact names, code, paths and quoted lines from the request. Preserve uncertainty without adding doubts. Never invent a decision, veto, fact, or permission. If the request is tentative or speculative ("maybe", "what if", "just wondering", or a casual brainstorm without a clear go-order), explicitly record a sanity-check boundary (e.g., "just spitballing — sanity check this first before spinning up worktrees or code changes") instead of a launch order.
 Keep who does what for whom explicit. Separate background from the project: a speaker's employer isn't necessarily the customer. Preserve reasons behind names, puns, and other details that carry the point. Correct obvious dictation slips in ordinary prose, never in identifiers or verbatim quotes.
 Only use session context to resolve references. Never add details such as local paths, machine specs or steps from the system prompt. No markdown decoration, commentary, advice or borrowed prose.
 For revisions apply only the new revision notes to the current draft. Earlier edits are already done: retain their still-applicable constraints without repeating those edits. New directions supersede conflicting earlier notes. Preserve the original limits and convey the resulting style and length.`;
@@ -98,10 +104,35 @@ export function boxedTask(instruction: string, source: string): string {
 	return `${instruction}\n\n<<<${mark}\n${source}\n>>>${mark}`;
 }
 
+function formatApproxTokens(tokens: number): string {
+	const clamped = Math.max(0, tokens);
+	if (clamped >= 10_000) {
+		return `~${Math.round(clamped / 1000)}k tok`;
+	}
+	const tenths = Math.max(0.1, Math.round(clamped / 100) / 10);
+	const text = Number.isInteger(tenths) ? String(tenths) : tenths.toFixed(1);
+	return `~${text}k tok`;
+}
+
+/** Compact single-line metadata shown in the TUI preview dialog before Accept. */
+export function formatPreviewMeta(
+	sessionModel: { provider: string; id: string } | undefined,
+	runMeta: WriterRunMeta | undefined,
+): string | undefined {
+	if (runMeta === undefined) {
+		return undefined;
+	}
+	const sessionLabel =
+		sessionModel === undefined ? "none" : `${sessionModel.provider}/${sessionModel.id}`;
+	const writerLabel = `${runMeta.writer.provider}/${runMeta.writer.id}`;
+	return `[Session: ${sessionLabel} | Writer: ${writerLabel} | ${formatApproxTokens(runMeta.estimatedInputTokens)}]`;
+}
+
 function prepare(
 	pi: ExtensionAPI,
 	ctx: ExtensionCommandContext,
-	kind: "write_prompt" | "side_question",
+	kind: WriterKind,
+	recordRun?: (meta: WriterRunMeta) => void,
 ): WriterRequest | undefined {
 	if (!ctx.hasUI) {
 		ctx.ui.notify("Needs an interactive UI", "error");
@@ -123,11 +154,14 @@ function prepare(
 				requestedThinking,
 				announce,
 				prefix,
-				systemPrompt: writerSystemPrompt(ctx, model, runPrompts.get(ctx.sessionManager)),
+				systemPrompt: writerSystemPrompt(ctx, model, runPrompts.get(ctx.sessionManager), kind),
 			};
 		}),
 		history: [],
 		sessionId: writerSessionId(ctx),
+		// Prompt rewriters only need a bounded recent tail; /side-question keeps full session history.
+		boundPrefix: kind === "write_prompt",
+		...(recordRun === undefined ? {} : { recordRun }),
 		recordUsage(response) {
 			try {
 				pi.appendUsage({
@@ -163,6 +197,8 @@ type RewriteSession = {
 	command: RewriteCommand;
 	source: string;
 	revisions: string[];
+	getRunMeta: () => WriterRunMeta | undefined;
+	setRunMeta: (meta: WriterRunMeta) => void;
 };
 
 /** One outcome of a post-draft menu action. */
@@ -236,7 +272,7 @@ function rewriteFactory(session: RewriteSession): Rewrite {
 	const { ctx, command } = session;
 	let ready: WriterRequest | undefined;
 	return async (kind, text): Promise<string | undefined> => {
-		ready ??= prepare(session.pi, ctx, "write_prompt");
+		ready ??= prepare(session.pi, ctx, "write_prompt", session.setRunMeta);
 		if (ready === undefined) {
 			return undefined;
 		}
@@ -265,7 +301,8 @@ async function draftMenu(session: RewriteSession, draft: string, rewrite: Rewrit
 	const { ctx, command, source } = session;
 	let current = draft;
 	while (true) {
-		const action = await pickAction(ctx, current, WRITE_PROMPT_ACTIONS);
+		const meta = formatPreviewMeta(ctx.model, session.getRunMeta());
+		const action = await pickAction(ctx, current, WRITE_PROMPT_ACTIONS, meta);
 		if (action === undefined || action === "Deny") {
 			ctx.ui.notify("Denied", "info");
 			return;
@@ -306,7 +343,18 @@ function registerRewriteCommand(pi: ExtensionAPI, command: RewriteCommand): void
 				ctx.ui.notify("Needs an interactive UI", "error");
 				return;
 			}
-			const session: RewriteSession = { pi, ctx, command, source, revisions: [] };
+			let latestRun: WriterRunMeta | undefined;
+			const session: RewriteSession = {
+				pi,
+				ctx,
+				command,
+				source,
+				revisions: [],
+				getRunMeta: () => latestRun,
+				setRunMeta: (meta) => {
+					latestRun = meta;
+				},
+			};
 			const rewrite = rewriteFactory(session);
 			const draft = saved?.draft ?? (await rewrite("instruction", source));
 			if (draft === undefined) {
@@ -328,14 +376,18 @@ function registerSideQuestion(pi: ExtensionAPI): void {
 				ctx.ui.notify("Usage: /side-question <text>", "warning");
 				return;
 			}
-			const ready = prepare(pi, ctx, "side_question");
+			let latestRun: WriterRunMeta | undefined;
+			const ready = prepare(pi, ctx, "side_question", (meta) => {
+				latestRun = meta;
+			});
 			if (ready === undefined) {
 				return;
 			}
 			const answerMenu = async (answer: string): Promise<void> => {
 				let current = answer;
 				while (true) {
-					const action = await pickAction(ctx, current, SIDE_QUESTION_ACTIONS);
+					const meta = formatPreviewMeta(ctx.model, latestRun);
+					const action = await pickAction(ctx, current, SIDE_QUESTION_ACTIONS, meta);
 					if (action === undefined || action === "Dismiss") {
 						ctx.ui.notify("Dismissed", "info");
 						return;

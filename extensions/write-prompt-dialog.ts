@@ -38,6 +38,7 @@ type DialogOptions = {
 	draft: string;
 	actions: readonly string[];
 	done: (result: string | undefined) => void;
+	meta?: string | undefined;
 };
 
 /** The writer's draft dialog: full draft text in a scrolling viewport plus the action list. */
@@ -45,6 +46,8 @@ class DraftDialog implements Component {
 	private readonly topBorder: DynamicBorder;
 	private readonly draftText: Text;
 	private readonly scrollHint: Text;
+	private readonly rawMeta: string | undefined;
+	private readonly metaText: Text | undefined;
 	private readonly spacer: Spacer;
 	private readonly list: SelectList;
 	private readonly hints: Text;
@@ -79,6 +82,11 @@ class DraftDialog implements Component {
 			0,
 		);
 		this.scrollHint = new Text(theme.fg("muted", ""), 1, 0);
+		this.rawMeta =
+			options.meta !== undefined && options.meta.trim() !== ""
+				? stripTerminalSequences(stripVTControlCharacters(options.meta))
+				: undefined;
+		this.metaText = this.rawMeta !== undefined ? new Text("", 1, 0) : undefined;
 		this.spacer = new Spacer(1);
 		this.list = new SelectList(
 			options.actions.map((value) => ({ value, label: value })),
@@ -121,6 +129,7 @@ class DraftDialog implements Component {
 			this.topBorder,
 			this.draftText,
 			this.scrollHint,
+			...(this.metaText === undefined ? [] : [this.metaText]),
 			this.spacer,
 			this.list,
 			this.hints,
@@ -133,16 +142,27 @@ class DraftDialog implements Component {
 			? this.tui.terminal.rows
 			: Number.POSITIVE_INFINITY;
 		const top = this.topBorder.render(width);
+		const meta = this.renderMeta(width);
 		const spacer = this.spacer.render(width);
 		const actions = this.list.render(width);
 		const hints = this.hints.render(width);
 		const bottom = this.bottomBorder.render(width);
 		const chromeHeight =
-			top.length + 2 * spacer.length + actions.length + hints.length + bottom.length;
+			top.length + meta.length + 2 * spacer.length + actions.length + hints.length + bottom.length;
 		const draft = this.renderDraft(width, rows - chromeHeight - DraftDialog.DOCK_RESERVE);
-		this.listTop = top.length + draft.length + spacer.length;
+		this.listTop = top.length + draft.length + meta.length + spacer.length;
 		this.listHeight = actions.length;
-		return [...top, ...draft, ...spacer, ...actions, ...spacer, ...hints, ...bottom];
+		return [...top, ...draft, ...meta, ...spacer, ...actions, ...spacer, ...hints, ...bottom];
+	}
+
+	private renderMeta(width: number): readonly string[] {
+		if (this.metaText === undefined || this.rawMeta === undefined) {
+			return [];
+		}
+		this.metaText.setText(
+			this.theme.fg("muted", truncateToWidth(this.rawMeta, Math.max(1, width - 2), "…")),
+		);
+		return this.metaText.render(width);
 	}
 
 	private renderDraft(width: number, free: number): readonly string[] {
@@ -223,6 +243,7 @@ export function pickAction(
 	ctx: ExtensionCommandContext,
 	draft: string,
 	actions: readonly string[],
+	meta?: string,
 ): Promise<string | undefined> {
 	if (ctx.mode !== "tui") {
 		return ctx.ui.select(draft, [...actions]);
@@ -235,6 +256,6 @@ export function pickAction(
 			theme: Theme,
 			keybindings: KeybindingsManager,
 			done: (result: string | undefined) => void,
-		) => new DraftDialog(tui, theme, keybindings, { draft, actions, done }),
+		) => new DraftDialog(tui, theme, keybindings, { draft, actions, done, meta }),
 	);
 }

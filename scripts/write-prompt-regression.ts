@@ -29,7 +29,10 @@ const {
 	default: writePrompt,
 	parseModelRef,
 	boxedTask,
+	compactRewriterPrefix,
+	estimateContextTokens,
 	flattenToolHistory,
+	formatPreviewMeta,
 	WRITE_PROMPT_FILE,
 } = await import("../extensions/write-prompt.ts");
 
@@ -1545,7 +1548,12 @@ for (const command of ["draft", "side-question"]) {
 	const request = requests[0];
 	assert.ok(request);
 	assert.deepEqual(request.context.messages.slice(0, 2), [before[0], reply]);
-	assert.equal(request.context.systemPrompt, "Session\n\n<style>\nTerse\n</style>");
+	assert.equal(
+		request.context.systemPrompt,
+		`Session\n\n<style>\nTerse\n</style>\n\n<writer_context>\nYou are an off-transcript ${
+			command === "side-question" ? "side-question" : "prompt"
+		} writer (openai/gpt-6.3-astra), NOT the session agent. The active session agent being addressed is openai/gpt-6.3-astra.\n</writer_context>`,
+	);
 	assert.equal(request.context.tools, undefined);
 	assert.equal(request.options.reasoning, "high");
 	assert.equal("persistent" in request.options, false);
@@ -1615,7 +1623,10 @@ const firstCapture = captured[0];
 if (firstCapture === undefined) {
 	assert.fail("expected one captured completion request");
 }
-assert.equal(firstCapture.systemPrompt, "session system");
+assert.equal(
+	firstCapture.systemPrompt,
+	"session system\n\n<writer_context>\nYou are an off-transcript prompt writer (xai/grok-4.6), NOT the session agent. The active session agent being addressed is xai/grok-4.6.\n</writer_context>",
+);
 assert.equal(firstCapture.cacheRetention, "short");
 assert.equal(firstCapture.reasoningSummary, null);
 assert.equal(firstCapture.messages.length, 3);
@@ -2210,7 +2221,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 }
 
 {
-	const { buildSystemPrompt, writerSystemPrompt } =
+	const { buildSystemPrompt, writerContextSection, writerSystemPrompt } =
 		await import("../extensions/write-prompt-writer.ts");
 	const fg = { id: "fg-model", name: "Foreground", provider: "test" };
 	const writer = { id: "writer-model", name: "Writer", provider: "test" };
@@ -2218,9 +2229,25 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		"<model>\nYou are powered by the model Foreground (id: fg-model, provider: test).\n</model>";
 	const writerSection =
 		"<model>\nYou are powered by the model Writer (id: writer-model, provider: test).\n</model>";
+	const expectedContext = writerContextSection(writer, fg, "write_prompt");
+	const expectedSideContext = writerContextSection(writer, fg, "side_question");
 	const cwd = "/repo/work";
 
-	// 1. Persisted transcript sections retarget natively even when tool/guideline text contains </docs>.
+	assert.equal(
+		expectedContext,
+		"<writer_context>\nYou are an off-transcript prompt writer (test/writer-model), NOT the session agent. The active session agent being addressed is Foreground (test/fg-model).\n</writer_context>",
+	);
+	assert.equal(
+		expectedSideContext,
+		"<writer_context>\nYou are an off-transcript side-question writer (test/writer-model), NOT the session agent. The active session agent being addressed is Foreground (test/fg-model).\n</writer_context>",
+	);
+	assert.equal(
+		writerContextSection(writer, undefined),
+		"<writer_context>\nYou are an off-transcript prompt writer (test/writer-model), NOT the session agent. No active session model is selected.\n</writer_context>",
+	);
+
+	// 1. Persisted transcript sections preserve the session's <model> while stripping
+	// <persistent_mode> and appending <writer_context>, even when tool text contains </docs>.
 	const manager = SessionManager.inMemory(cwd);
 	const project =
 		"<project_context>\nQuoted <persistent_mode>example</persistent_mode>\n</project_context>";
@@ -2250,14 +2277,16 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		writer,
 	);
 	assert.ok(
-		persistedRetargeted.includes(writerSection),
-		"retargets persisted section despite quoted </docs>",
+		persistedRetargeted.includes(fgSection),
+		"preserves session <model> section instead of overwriting with writer",
+	);
+	assert.ok(
+		!persistedRetargeted.includes(writerSection),
+		"never overwrites <model> with the off-transcript writer identity",
 	);
 	assert.equal(
 		persistedRetargeted,
-		persistedPrompt
-			.replace(fgSection, writerSection)
-			.replace(`\n\n${sections.persistent_mode}`, ""),
+		`${persistedPrompt.replace(`\n\n${sections.persistent_mode}`, "")}\n\n${expectedContext}`,
 	);
 	assert.ok(persistedRetargeted.includes(project));
 	assert.ok(
@@ -2292,7 +2321,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	const live = [...Object.values(builtins), budget, extra, style].join("\n\n");
 	assert.equal(
 		busyPrompt(live),
-		[...Object.values({ ...builtins, model: writerSection }), extra, style].join("\n\n"),
+		`${[...Object.values(builtins), extra, style].join("\n\n")}\n\n${expectedContext}`,
 	);
 	for (const opaque of [
 		live.replace(project, "forced"),
@@ -2302,7 +2331,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		assert.equal(busyPrompt(opaque), opaque);
 	}
 	// A model switch adds guidance before docs, not after host where replay
-	// first encounters the key. Use the current model even if replay is stale.
+	// first encounters the key. Use the current session model even if replay is stale.
 	const guidance = "<model_guidance>\nBe direct.\n</model_guidance>";
 	busy.appendMessage({
 		role: "system",
@@ -2313,13 +2342,13 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	const switched = live.replace(sections.docs, `${guidance}\n\n${sections.docs}`);
 	assert.equal(
 		busyPrompt(switched),
-		switched.replace(fgSection, writerSection).replace(`\n\n${budget}`, ""),
+		`${switched.replace(`\n\n${budget}`, "")}\n\n${expectedContext}`,
 	);
 	for (const opaque of [switched.replace(guidance, "different guidance"), `${switched}\n\nextra`]) {
 		assert.equal(busyPrompt(opaque), opaque);
 	}
 
-	// 2. Fresh unpersisted Turn 0 retargets tail <model>+<cwd> despite quoted </docs> and quoted <model>+<cwd>.
+	// 2. Fresh unpersisted Turn 0 preserves session <model> and strips <persistent_mode>.
 	const freshManager = SessionManager.inMemory(cwd);
 	const freshPrompt = [
 		"You are pi.",
@@ -2344,11 +2373,20 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		},
 		writer,
 	);
-	assert.equal(freshRetargeted.split(fgSection).length - 1, 1, "quoted example stays verbatim");
-	assert.equal(freshRetargeted.split(writerSection).length - 1, 1, "host model section updates");
+	assert.equal(
+		freshRetargeted.split(fgSection).length - 1,
+		2,
+		"both quoted example and host session <model> stay intact",
+	);
+	assert.equal(
+		freshRetargeted.split(writerSection).length - 1,
+		0,
+		"writer never overwrites <model>",
+	);
 	assert.ok(freshRetargeted.includes(project));
 	assert.ok(!freshRetargeted.includes(sections.persistent_mode));
-	assert.ok(freshRetargeted.endsWith("<reply_style>\nKeep terse.\n</reply_style>"));
+	assert.ok(freshRetargeted.includes("<reply_style>\nKeep terse.\n</reply_style>"));
+	assert.ok(freshRetargeted.endsWith(expectedContext));
 
 	// During agent_start the run options already include later hooks' edits,
 	// but there is no transcript entry to consult yet.
@@ -2377,7 +2415,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	const run = { options: runOptions, render: () => starting };
 	assert.equal(
 		writerSystemPrompt(startingContext, writer, run),
-		starting.replace(fgSection, writerSection).replace(`\n\n${budget}`, ""),
+		`${starting.replace(`\n\n${budget}`, "")}\n\n${expectedContext}`,
 	);
 	assert.deepEqual(runOptions, snapshot);
 	assert.equal(
@@ -2396,7 +2434,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	// A tool continuation replaces the run options before journaling the new
 	// deadline. Accept only the original slot or a newly appended section.
 	const clean = starting.replace(`\n\n${budget}`, "");
-	const expectedWriter = clean.replace(fgSection, writerSection);
+	const expectedWriter = `${clean}\n\n${expectedContext}`;
 	const renewed = "<persistent_mode>\nUpdated 24h budget. Use clock.\n</persistent_mode>";
 	const initiallyOff = {
 		options: { ...runOptions, sections: { reply_style: "Keep terse." } },
@@ -2436,7 +2474,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 			...startingContext,
 			getSystemPrompt: () => hidden,
 		};
-		const expected = buildSystemPrompt({ ...baseOptions, model: writer });
+		const expected = `${buildSystemPrompt(baseOptions)}\n\n${expectedContext}`;
 		assert.equal(
 			writerSystemPrompt(
 				{ ...context, getSystemPromptOptions: () => baseOptions },
@@ -2502,6 +2540,497 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		),
 		forcedText,
 		"active run forced prompt stays verbatim even with an ordinary transcript and no base forceSystemPrompt",
+	);
+}
+
+// 4A: All rewrite commands and /side-question preserve the active session model in <model>
+// and explicitly separate the off-transcript fallback writer in <writer_context>.
+{
+	const astraModel = {
+		id: "gpt-6.3-astra",
+		name: "GPT-6.3 Astra",
+		provider: "chatgpt-rotate",
+		reasoning: true,
+	};
+	const astraSection =
+		"<model>\nYou are powered by the model GPT-6.3 Astra (id: gpt-6.3-astra, provider: chatgpt-rotate).\n</model>";
+	const sessionSystem = `You are pi.\n\n${astraSection}\n\n<cwd>\n/repo\n</cwd>`;
+	for (const command of ["xqc", "side-question", "draft", "ambitious", "unreasonable", "ste"]) {
+		const capturedPrompts: Array<{ model: string; systemPrompt: string }> = [];
+		await writerCommand(command).handler(
+			"are you not aware of what model you are?",
+			ctx({
+				model: astraModel,
+				getSystemPrompt: () => sessionSystem,
+				getSystemPromptOptions: () => ({ cwd: "/repo", sections: {} }),
+				modelRegistry: {
+					find: (provider: string, id: string) =>
+						[googleWriter, claudeWriter].find(
+							(candidate) => candidate.provider === provider && candidate.id === id,
+						),
+					hasConfiguredAuth: () => true,
+					complete: async (
+						model: { provider: string; id: string },
+						context: { systemPrompt?: string },
+					) => {
+						capturedPrompts.push({
+							model: `${model.provider}/${model.id}`,
+							systemPrompt: context.systemPrompt ?? "",
+						});
+						if (model.provider === "google") {
+							return {
+								...piAi.fauxAssistantMessage("", { stopReason: "error" }),
+								provider: model.provider,
+								model: model.id,
+								errorMessage: "429 rate limited",
+							};
+						}
+						return {
+							...piAi.fauxAssistantMessage(`reply from ${model.id}`, { stopReason: "stop" }),
+							provider: model.provider,
+							model: model.id,
+						};
+					},
+				},
+				ui: {
+					...baseUi,
+					select: async () => (command === "side-question" ? "Dismiss" : "Deny"),
+				},
+			}),
+		);
+		const opusPrompts = capturedPrompts.filter(
+			(entry) => entry.model === "anthropic/claude-opus-5-5",
+		);
+		assert.ok(opusPrompts.length >= 1, `${command} fell back to anthropic/claude-opus-5-5`);
+		for (const entry of opusPrompts) {
+			assert.ok(
+				entry.systemPrompt.includes(astraSection),
+				`${command} must keep active session model inside <model>`,
+			);
+			assert.ok(
+				!entry.systemPrompt.includes("<model>\nYou are powered by the model claude-opus-5-5"),
+				`${command} must never overwrite <model> with claude-opus-5-5`,
+			);
+			assert.match(
+				entry.systemPrompt,
+				/<writer_context>\nYou are an off-transcript (?:prompt|side-question) writer \(anthropic\/claude-opus-5-5\), NOT the session agent\. The active session agent being addressed is GPT-6\.3 Astra \(chatgpt-rotate\/gpt-6\.3-astra\)\.\n<\/writer_context>/,
+				`${command} must declare writer vs session agent in <writer_context>`,
+			);
+		}
+	}
+}
+
+// 4B: compactRewriterPrefix truncates giant tool outputs/args, preserves latest compaction
+// summary + dropped note pointers, and bounds prompt-rewriter prefix tokens while
+// /side-question retains full session history.
+{
+	const giantToolResult = {
+		role: "toolResult" as const,
+		toolCallId: "big_bash",
+		toolName: "bash",
+		content: [
+			{ type: "text" as const, text: `HEAD_MARKER_${"A".repeat(4000)}_TAIL_MARKER` },
+			{ type: "image" as const, data: "img-bytes", mimeType: "image/png" },
+		],
+		isError: false,
+		timestamp: 10,
+	};
+	const giantToolCall = {
+		...assistantBase,
+		content: [
+			{
+				type: "toolCall" as const,
+				id: "big_write",
+				name: "write",
+				arguments: { path: "big.ts", content: "B".repeat(2000) },
+			},
+		],
+		timestamp: 9,
+	};
+	const rawSnapshot = structuredClone([giantToolCall, giantToolResult]);
+	const compactedSmall = compactRewriterPrefix([giantToolCall, giantToolResult]);
+	assert.deepEqual(
+		[giantToolCall, giantToolResult],
+		rawSnapshot,
+		"compactRewriterPrefix must not mutate source history",
+	);
+	assert.match(JSON.stringify(compactedSmall[0]), /\[truncated\]/);
+	assert.match(JSON.stringify(compactedSmall[1]), /HEAD_MARKER/);
+	assert.match(JSON.stringify(compactedSmall[1]), /TAIL_MARKER/);
+	assert.match(JSON.stringify(compactedSmall[1]), /truncated \d+ chars of bash output/);
+	assert.match(JSON.stringify(compactedSmall[1]), /img-bytes/);
+
+	// Build a synthetic ~50k-token session with a compaction summary, an early note pointer,
+	// many bulky middle turns, and recent turns.
+	const hugeMessages: piAi.Message[] = [
+		{
+			role: "user",
+			content: [
+				{
+					type: "text",
+					text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\nCOMPACTION_ANCHOR_SENTINEL: active goal is GPU frame pacing.\n</summary>",
+				},
+			],
+			timestamp: 1,
+		},
+		{
+			role: "user",
+			content: "EARLY_TURN_SENTINEL check .pi/notes/frame-throughput.md for numbers",
+			timestamp: 2,
+		},
+	];
+	for (let i = 0; i < 60; i += 1) {
+		hugeMessages.push({
+			role: "user",
+			content: `MIDDLE_TURN_${i} ${"x".repeat(2000)}`,
+			timestamp: 10 + i * 2,
+		});
+		hugeMessages.push({
+			...assistantBase,
+			stopReason: "stop",
+			content: [{ type: "text", text: `MIDDLE_REPLY_${i} ${"y".repeat(2000)}` }],
+			timestamp: 11 + i * 2,
+		});
+	}
+	hugeMessages.push({
+		role: "user",
+		content: "RECENT_USER_SENTINEL keep this tail turn",
+		timestamp: 500,
+	});
+	hugeMessages.push({
+		...assistantBase,
+		stopReason: "stop",
+		content: [{ type: "text", text: "RECENT_ASSISTANT_SENTINEL latest answer" }],
+		timestamp: 501,
+	});
+
+	const fullTokens = estimateContextTokens("", flattenToolHistory(hugeMessages));
+	assert.ok(fullTokens > 50_000, `expected >50k full tokens, got ${fullTokens}`);
+	const bounded = compactRewriterPrefix(hugeMessages, 8_000);
+	const boundedTokens = estimateContextTokens("", bounded);
+	assert.ok(
+		boundedTokens <= 8_100,
+		`bounded rewriter prefix must stay within budget, got ${boundedTokens}`,
+	);
+	assert.equal(bounded[0]?.role, "user", "bounded prefix starts with user role");
+	const boundedText = JSON.stringify(bounded);
+	assert.ok(
+		boundedText.includes("COMPACTION_ANCHOR_SENTINEL"),
+		"preserves latest compaction summary",
+	);
+	assert.ok(
+		boundedText.includes(".pi/notes/frame-throughput.md"),
+		"preserves note pointer from dropped earlier turns",
+	);
+	assert.ok(boundedText.includes("Earlier conversation omitted for prompt rewriting"));
+	assert.ok(boundedText.includes("RECENT_USER_SENTINEL"), "preserves recent user turn");
+	assert.ok(boundedText.includes("RECENT_ASSISTANT_SENTINEL"), "preserves recent assistant turn");
+	assert.ok(!boundedText.includes("EARLY_TURN_SENTINEL"), "drops bulky earlier turns");
+
+	// Oversized compaction summary and single giant newest message both stay bounded
+	// without starving the recent tail or returning an empty tail.
+	const oversizedAnchorAndTail = compactRewriterPrefix(
+		[
+			{
+				role: "user",
+				content: `The conversation history before this point was compacted into the following summary:\n\n<summary>\nANCHOR_HEAD ${"S".repeat(30_000)} ANCHOR_TAIL\n</summary>`,
+				timestamp: 1,
+			},
+			{ role: "user", content: `DROPPED_MIDDLE ${"M".repeat(20_000)}`, timestamp: 2 },
+			{
+				role: "user",
+				content: `GIANT_NEWEST_HEAD ${"N".repeat(40_000)} GIANT_NEWEST_TAIL`,
+				timestamp: 3,
+			},
+		],
+		4_000,
+	);
+	assert.ok(
+		estimateContextTokens("", oversizedAnchorAndTail) <= 4_150,
+		"oversized anchor + single giant newest turn stay within budget",
+	);
+	const oversizedText = JSON.stringify(oversizedAnchorAndTail);
+	assert.ok(oversizedText.includes("ANCHOR_HEAD"), "keeps anchor head");
+	assert.ok(oversizedText.includes("GIANT_NEWEST_HEAD"), "keeps newest turn head");
+	assert.ok(oversizedText.includes("GIANT_NEWEST_TAIL"), "keeps newest turn tail");
+	assert.ok(!oversizedText.includes("DROPPED_MIDDLE"), "omits middle turn");
+
+	// End-to-end command check: prompt rewriters bound the 60k-token session while
+	// /side-question preserves the entire session history.
+	const hugeEntries: SessionEntry[] = hugeMessages.map((message, index) => ({
+		type: "message",
+		id: `m${index}`,
+		parentId: index === 0 ? null : `m${index - 1}`,
+		timestamp: new Date(1_700_000_000_000 + index * 1000).toISOString(),
+		message,
+	}));
+	const hugeLeaf = `m${hugeEntries.length - 1}`;
+	for (const command of ["xqc", "draft", "ambitious", "unreasonable", "ste", "side-question"]) {
+		const seenPayloads: piAi.Message[][] = [];
+		await writerCommand(command).handler(
+			"fix that bottleneck",
+			ctx({
+				sessionManager: journalFixture(hugeEntries, hugeLeaf),
+				modelRegistry: {
+					find: () => undefined,
+					hasConfiguredAuth: () => true,
+					complete: async (_model: unknown, context: { messages: piAi.Message[] }) => {
+						seenPayloads.push(context.messages);
+						return {
+							...piAi.fauxAssistantMessage("ok draft", { stopReason: "stop" }),
+							provider: "xai",
+							model: "grok-4.6",
+						};
+					},
+				},
+				ui: {
+					...baseUi,
+					select: async () => (command === "side-question" ? "Dismiss" : "Deny"),
+				},
+			}),
+		);
+		const firstCall = seenPayloads[0];
+		assert.ok(firstCall !== undefined, `${command} made a completion request`);
+		const tokens = estimateContextTokens("", firstCall);
+		const serialized = JSON.stringify(firstCall);
+		if (command === "side-question") {
+			assert.ok(
+				tokens > 50_000 && serialized.includes("EARLY_TURN_SENTINEL"),
+				"/side-question must retain full-session history",
+			);
+		} else {
+			assert.ok(tokens <= 26_000, `/${command} must bound rewriter prefix tokens, got ${tokens}`);
+			assert.ok(serialized.includes("COMPACTION_ANCHOR_SENTINEL"), `/${command} keeps summary`);
+			assert.ok(serialized.includes("RECENT_ASSISTANT_SENTINEL"), `/${command} keeps tail`);
+			assert.ok(!serialized.includes("EARLY_TURN_SENTINEL"), `/${command} omits old turns`);
+		}
+	}
+}
+
+// 4C: Speculative brainstorm guardrail in XQC_BRIEF & SKILL.md, plus compact preview
+// metadata line `[Session: ... | Writer: ... | ~Nk tok]` in the TUI dialog before Accept.
+{
+	assert.equal(formatPreviewMeta({ provider: "xai", id: "grok-4.6" }, undefined), undefined);
+	assert.equal(
+		formatPreviewMeta(
+			{ provider: "chatgpt-rotate", id: "gpt-6.3-astra" },
+			{ writer: { provider: "anthropic", id: "claude-opus-5-5" }, estimatedInputTokens: 24_400 },
+		),
+		"[Session: chatgpt-rotate/gpt-6.3-astra | Writer: anthropic/claude-opus-5-5 | ~24k tok]",
+	);
+	assert.equal(
+		formatPreviewMeta(
+			{ provider: "chatgpt-rotate", id: "gpt-6.3-astra" },
+			{ writer: { provider: "google", id: "gemini-4-neon" }, estimatedInputTokens: 1_540 },
+		),
+		"[Session: chatgpt-rotate/gpt-6.3-astra | Writer: google/gemini-4-neon | ~1.5k tok]",
+	);
+	assert.equal(
+		formatPreviewMeta(undefined, {
+			writer: { provider: "google", id: "gemini-4-neon" },
+			estimatedInputTokens: 420,
+		}),
+		"[Session: none | Writer: google/gemini-4-neon | ~0.4k tok]",
+	);
+
+	// Verify XQC_BRIEF (Pass 1) and SKILL.md (Pass 2) include the speculative sanity-check guardrail.
+	const xqcStages: string[] = [];
+	await writerCommand("xqc").handler(
+		"maybe we say fuck it and write our own kernel",
+		ctx({
+			modelRegistry: {
+				find: () => undefined,
+				hasConfiguredAuth: () => true,
+				complete: async (_model: unknown, context: { messages: piAi.Message[] }) => {
+					xqcStages.push(JSON.stringify(context.messages));
+					return {
+						...piAi.fauxAssistantMessage("cue card or take", { stopReason: "stop" }),
+						provider: "xai",
+						model: "grok-4.6",
+					};
+				},
+			},
+			ui: { ...baseUi, select: async () => "Deny" },
+		}),
+	);
+	assert.equal(xqcStages.length, 2);
+	assert.match(xqcStages[0] ?? "", /tentative or speculative.*sanity-check boundary/s);
+	assert.match(xqcStages[1] ?? "", /sanity-check boundary.*before spinning up worktrees/s);
+
+	// Drive real runWriter + DraftDialog in TUI mode (including fallback to claude-opus-5-5)
+	// and verify the compact metadata line renders before Accept within the 20-row dock reserve.
+	const astraModel = {
+		id: "gpt-6.3-astra",
+		name: "GPT-6.3 Astra",
+		provider: "chatgpt-rotate",
+		reasoning: true,
+	};
+	const renderedScreens: string[][] = [];
+	let tuiPhase = 0;
+	await writerCommand("xqc").handler(
+		"what if we try a custom transport?",
+		ctx({
+			mode: "tui",
+			model: astraModel,
+			modelRegistry: {
+				find: (provider: string, id: string) =>
+					[googleWriter, claudeWriter].find(
+						(candidate) => candidate.provider === provider && candidate.id === id,
+					),
+				hasConfiguredAuth: () => true,
+				complete: async (model: { provider: string; id: string }) => {
+					if (model.provider === "google") {
+						return {
+							...piAi.fauxAssistantMessage("", { stopReason: "error" }),
+							provider: model.provider,
+							model: model.id,
+							errorMessage: "429",
+						};
+					}
+					return {
+						...piAi.fauxAssistantMessage(
+							Array.from({ length: 30 }, (_, i) => `Draft body line ${i + 1}`).join("\n"),
+							{ stopReason: "stop" },
+						),
+						provider: model.provider,
+						model: model.id,
+					};
+				},
+			},
+			ui: {
+				...baseUi,
+				custom: (factory: WidgetFactory) =>
+					new Promise((resolve) => {
+						tuiPhase += 1;
+						const widget = factory(
+							{
+								requestRender() {
+									return;
+								},
+								terminal: { rows: 20 },
+							},
+							{ fg: (_color: string, text: string) => text },
+							bindings,
+							(value: unknown) => {
+								if (typeof widget.dispose === "function") {
+									widget.dispose();
+								}
+								resolve(value);
+							},
+						);
+						if (tuiPhase === 2) {
+							const wide = widget.render(100);
+							const narrow = widget.render(50);
+							renderedScreens.push(wide, narrow);
+							assert.ok(
+								narrow.length <= 15,
+								`dialog with metadata must fit 20-row viewport minus dock reserve, got ${narrow.length}`,
+							);
+							resolve("Deny");
+						}
+					}),
+			},
+		}),
+	);
+	assert.equal(renderedScreens.length, 2);
+	const wideScreen = renderedScreens[0]?.join("\n") ?? "";
+	assert.match(
+		wideScreen,
+		/\[Session: chatgpt-rotate\/gpt-6\.3-astra \| Writer: anthropic\/claude-opus-5-5 \| ~[\d.]+k tok\]/,
+		"TUI draft preview shows session model, fallback writer model, and estimated token count",
+	);
+	const metaRow = (renderedScreens[0] ?? []).findIndex((line) => line.includes("[Session:"));
+	const acceptRow = (renderedScreens[0] ?? []).findIndex((line) => line.includes("Accept"));
+	assert.ok(metaRow >= 0 && acceptRow > metaRow, "metadata line appears before Accept");
+
+	// Verify Tweak updates preview metadata and a failed Tweak retains the prior metadata.
+	let tweakAttempt = 0;
+	let dialogCount = 0;
+	const tweakMetaLines: string[] = [];
+	await writerCommand("draft").handler(
+		"check tweak metadata",
+		ctx({
+			mode: "tui",
+			model: astraModel,
+			modelRegistry: {
+				find: (provider: string, id: string) =>
+					[googleWriter, claudeWriter].find(
+						(candidate) => candidate.provider === provider && candidate.id === id,
+					),
+				hasConfiguredAuth: () => true,
+				complete: async (model: { provider: string; id: string }) => {
+					tweakAttempt += 1;
+					// Round 1 succeeds on google; Round 2 fails google and falls back to anthropic;
+					// Round 3 fails every candidate.
+					if (tweakAttempt === 1) {
+						return {
+							...piAi.fauxAssistantMessage("draft v1", { stopReason: "stop" }),
+							provider: model.provider,
+							model: model.id,
+						};
+					}
+					if (tweakAttempt === 2) {
+						return {
+							...piAi.fauxAssistantMessage("", { stopReason: "error" }),
+							provider: model.provider,
+							model: model.id,
+							errorMessage: "429",
+						};
+					}
+					if (tweakAttempt === 3) {
+						return {
+							...piAi.fauxAssistantMessage("draft v2", { stopReason: "stop" }),
+							provider: model.provider,
+							model: model.id,
+						};
+					}
+					return {
+						...piAi.fauxAssistantMessage("", { stopReason: "error" }),
+						provider: model.provider,
+						model: model.id,
+						errorMessage: "temporary outage",
+					};
+				},
+			},
+			ui: {
+				...baseUi,
+				editor: async () => "tighten wording",
+				custom: (factory: WidgetFactory) =>
+					new Promise((resolve) => {
+						const widget = factory(
+							{
+								requestRender() {
+									return;
+								},
+								terminal: { rows: 30 },
+							},
+							{ fg: (_color: string, text: string) => text },
+							bindings,
+							(value: unknown) => {
+								if (typeof widget.dispose === "function") {
+									widget.dispose();
+								}
+								resolve(value);
+							},
+						);
+						const rendered = widget.render(100);
+						if (rendered.some((row) => row.includes("Accept"))) {
+							dialogCount += 1;
+							const line = rendered.find((row) => row.includes("[Session:")) ?? "";
+							tweakMetaLines.push(line.trim());
+							resolve(dialogCount < 3 ? "Tweak" : "Deny");
+						}
+					}),
+			},
+		}),
+	);
+	assert.equal(tweakMetaLines.length, 3);
+	assert.match(tweakMetaLines[0] ?? "", /Writer: google\/gemini-4-neon/);
+	assert.match(tweakMetaLines[1] ?? "", /Writer: anthropic\/claude-opus-5-5/);
+	assert.equal(
+		tweakMetaLines[2],
+		tweakMetaLines[1],
+		"failed Tweak preserves the previous draft metadata",
 	);
 }
 
