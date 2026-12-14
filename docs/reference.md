@@ -147,7 +147,9 @@ An override takes precedence until cleared. It is saved in native session metada
 
 The startup-only `--ultrafast` flag selects the **shared** mode; `--fast` selects shared priority. Both apply on a fresh launch, not again on reload, new, resume, or fork. When Fitch Pi marks a working session as restored (including `/restart`), the kit keeps the current shared setting. For example, if you launch with `--fast` and then run `/fast off`, restarting keeps Fast off.
 
-Combining the flags, or requesting Ultrafast on an unsupported startup route, leaves state unchanged. Interactive Pi blocks requests until an explicit mode-changing command resolves the error; headless Pi reports the error on stderr and exits orderly with a nonzero status before making paid requests. Extension-sourced input is left unchanged, so recovery does not swallow queued extension messages. Startup and restored-Ultrafast notices disclose cost and entitlement requirements.
+Combining the flags, or requesting Ultrafast on an unsupported startup route, leaves state unchanged. In interactive Pi, the error blocks your messages only on OpenAI tier routes in that session. You can still send messages on other providers. The error survives `/reload` in the same session. Run `/codex-fast off` to turn off shared tiers or `/ultrafast off --session` to keep the shared setting and turn off tiers just here. New, resumed, forked and restored sessions do not inherit the error.
+
+On an invalid fresh launch, headless Pi reports the error on stderr and exits with a nonzero status before making paid requests. Extension-sourced input is left unchanged, so recovery does not swallow queued extension messages. Startup and restored-Ultrafast notices disclose cost and entitlement requirements.
 
 Non-interactive children launched by [pi-subagents](https://github.com/fitchmultz/pi-subagents) follow the delegated-child tier policy under [Fast modes](#fast-modes): shared OpenAI tiers remain suppressed (a child can still use its own explicit `--session` override); interactive child panes and ordinary headless Pi sessions still honor the shared settings and the startup flags.
 

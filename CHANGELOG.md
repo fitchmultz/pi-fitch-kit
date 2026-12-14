@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Fitch Pi restarts keep the latest shared Fast or Ultrafast setting instead of reapplying `--fast` or `--ultrafast`. (PIF-362)
+- Fitch Pi restarts keep the latest shared Fast or Ultrafast setting. A conflict between `--fast` and `--ultrafast` no longer blocks messages on other providers or in other sessions. (PIF-362)
 
 - Show the preferred video route’s size limit in `watch_video` even when a later fallback rejects the requested options.
 

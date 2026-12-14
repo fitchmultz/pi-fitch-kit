@@ -134,6 +134,7 @@ function tierWasRejected(
 export class FastModeSession {
 	private readonly appendEntry: ExtensionAPI["appendEntry"];
 	private sessionId: string | undefined;
+	private launchError: string | undefined;
 	private localMode: SessionOpenAIMode | undefined;
 	private lastContext: ExtensionContext | undefined;
 	private lastReply: { model: NonNullable<ExtensionContext["model"]>; status: string } | undefined;
@@ -144,8 +145,9 @@ export class FastModeSession {
 		this.appendEntry = appendEntry;
 	}
 
-	adoptSession(ctx: ExtensionContext): void {
+	adoptSession(ctx: ExtensionContext, startupError?: string): void {
 		this.sessionId = ctx.sessionManager.getSessionId();
+		this.launchError = startupError;
 		this.localMode = restoreSessionOpenAIMode(ctx);
 		this.lastReply = undefined;
 		this.adoptBranch(ctx);
@@ -163,6 +165,10 @@ export class FastModeSession {
 
 	get requestContext(): ExtensionContext | undefined {
 		return this.lastContext;
+	}
+
+	get startupError(): string | undefined {
+		return this.launchError;
 	}
 
 	policy(ctx: ExtensionContext): OpenAIRequestPolicy {
@@ -278,8 +284,9 @@ export class FastModeSession {
 		this.appendEntry(PAUSE_ENTRY, { sessionId: ctx.sessionManager.getSessionId(), ...action });
 	}
 
-	clearRejections(ctx: ExtensionContext): void {
+	clearModeErrors(ctx: ExtensionContext): void {
 		this.recordPauseAction(ctx, { action: "clear" });
+		this.launchError = undefined;
 		this.rejected.clear();
 		this.pending = undefined;
 	}
