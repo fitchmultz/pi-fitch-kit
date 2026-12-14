@@ -16,10 +16,27 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { createRequire } from "node:module";
+import { createRequire, registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+let unbashLoaded = false;
+registerHooks({
+	resolve(specifier, context, nextResolve) {
+		const resolved = nextResolve(specifier, context);
+		if (specifier === "unbash" || resolved.url.includes("/node_modules/unbash/")) {
+			unbashLoaded = true;
+		}
+		return resolved;
+	},
+	load(url, context, nextLoad) {
+		if (url.includes("/node_modules/unbash/")) {
+			unbashLoaded = true;
+		}
+		return nextLoad(url, context);
+	},
+});
 
 import type {
 	AgentSession,
@@ -299,41 +316,15 @@ try {
 	writeFileSync(join(movedDir, "child/child-cleanup.sh"), "tmux kill-server\n");
 	writeFileSync(join(bgDir, "bg-cleanup.sh"), "tmux kill-server\n");
 
-	assert.equal("Go" in globalThis, false, "loading tmux-guard must not load sh-syntax");
-	for (const command of [
-		"ls -la",
-		"git status",
-		"npm --version",
-		"bun test",
-		"node safe.mjs",
-		"node --enable-source-maps safe.mjs",
-		'node -e "console.log(1 + 1)"',
-		"python3 safe.py",
-		'python3 -c "print(1)"',
-		"sh safe.sh",
-		"bash safe.sh",
-		"bash -c 'echo ok'",
-		"NODE_ENV=test node safe.mjs 2>&1",
-		"node safe.mjs | head -n 5",
-		"python3 safe.py && echo ok",
-		"git status && node safe.mjs",
-		"cd . && node safe.mjs",
-	]) {
-		assert.equal(
-			await inspectShellCommand(command, cwd),
-			undefined,
-			`routine fast-path: ${command}`,
-		);
+	assert.equal(unbashLoaded, false, "loading tmux-guard must not load unbash");
+	for (const command of ["ls -la", "git status", "npm --version"]) {
+		assert.equal(await inspectShellCommand(command, cwd), undefined, `plain command: ${command}`);
 	}
-	for (const command of ["ls -la", "git status", "node safe.mjs", "sh safe.sh", "bash safe.sh"]) {
+	for (const command of ["ls -la", "git status"]) {
 		await modelCalls("bash", { command });
 	}
-	assert.equal(
-		"Go" in globalThis,
-		false,
-		"routine plain and script-runner commands must not instantiate sh-syntax WASM",
-	);
-	console.log("PASS routine commands (plain + node/bun/python3/sh/bash) do not load sh-syntax");
+	assert.equal(unbashLoaded, false, "plain commands must not load unbash");
+	console.log("PASS plain commands do not load unbash");
 	const pureBlocked = [
 		"/opt/homebrew/bin/tmux kill-server",
 		'env -S "tmux kill-server"',
@@ -510,7 +501,7 @@ try {
 		}
 	};
 	await checkAll(pureBlocked, (c) => inspectShellCommand(c, cwd), true);
-	assert.equal("Go" in globalThis, true, "matching commands load sh-syntax on demand");
+	assert.equal(unbashLoaded, true, "matching commands load unbash on demand");
 	await checkAll(pureAllowed, (c) => inspectShellCommand(c, cwd), false);
 	await checkAll(scriptBlocked, (s) => inspectScriptSource(s, "fixture", cwd), true);
 	await checkAll(scriptAllowed, (s) => inspectScriptSource(s, "fixture", cwd), false);

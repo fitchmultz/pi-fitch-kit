@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
 	type BeforeProviderRequestEvent,
 	type ExtensionAPI,
@@ -7,13 +8,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
-import {
-	completeCommandOptions,
-	type FastModel,
-	notify,
-	readCachedJson,
-	writeCachedJson,
-} from "./fast-mode-policy.ts";
+import { completeCommandOptions, type FastModel, notify } from "./fast-mode-policy.ts";
 
 type GoogleTier = "standard" | "flex" | "priority";
 export const GOOGLE_TIER_STATE_PATH = join(getAgentDir(), "google-tier.json");
@@ -45,8 +40,14 @@ const eligible = (model: FastModel): boolean =>
 	(model.api === "google-generative-ai" || model.api === "google-interactions");
 
 const selectedTier = (): GoogleTier | undefined => {
-	const state = readCachedJson(join(getAgentDir(), "google-tier.json"));
-	return isRecord(state) && isGoogleTier(state.tier) ? state.tier : undefined;
+	try {
+		const state: unknown = JSON.parse(
+			readFileSync(join(getAgentDir(), "google-tier.json"), "utf8"),
+		);
+		return isRecord(state) && isGoogleTier(state.tier) ? state.tier : undefined;
+	} catch {
+		return undefined;
+	}
 };
 
 /** Apply the shared Google request tier to a provider payload when eligible. */
@@ -118,7 +119,8 @@ export function registerGoogleTier(pi: ExtensionAPI): () => void {
 			context = ctx;
 			const command = args.trim().toLowerCase();
 			if (isGoogleTier(command)) {
-				writeCachedJson(GOOGLE_TIER_STATE_PATH, { tier: command });
+				mkdirSync(dirname(GOOGLE_TIER_STATE_PATH), { recursive: true });
+				writeFileSync(GOOGLE_TIER_STATE_PATH, `${JSON.stringify({ tier: command })}\n`);
 			} else if (command !== "" && command !== "status") {
 				notify(ctx, USAGE, "warning");
 				return;

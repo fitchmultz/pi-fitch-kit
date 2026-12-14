@@ -273,8 +273,8 @@ const { result: offOpus, reads: defaultOffReads } = await countToggleReads(() =>
 );
 assert.equal(
 	defaultOffReads,
-	0,
-	"missing toggle file must default off via stat cache without calling readFileSync",
+	1,
+	"an eligible request reads the missing toggle once and defaults off",
 );
 assert.equal(offOpus.payload?.speed, undefined);
 assert.deepEqual(offOpus.beta, ["pi-existing-beta"], "no fast beta while disabled");
@@ -402,11 +402,11 @@ assert.equal(
 	"high",
 );
 assert.deepEqual(fastReasoned.payload.tool_choice, { type: "none" });
-// Direct route and gateway route get identical fast treatment without re-reading unchanged state.
+// Direct route and gateway route get identical fast treatment.
 for (const provider of ["anthropic", "cloudflare-ai-gateway"]) {
 	for (const id of ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"]) {
 		const { result: fast, reads } = await countToggleReads(() => fastRequest(provider, id));
-		assert.equal(reads, 0, "cached toggle state must avoid redundant readFileSync calls");
+		assert.equal(reads, 1, "each eligible request must read one current toggle snapshot");
 		assert.equal(fast.payload?.speed, "fast", `${provider}/${id} must request fast mode`);
 		assert.deepEqual(
 			fast.beta,
@@ -503,13 +503,13 @@ const { result: freshOff, reads: freshOffReads } = await countToggleReads(() =>
 );
 assert.equal(
 	freshOffReads,
-	0,
-	"local toggle writes refresh the cache without a redundant follow-up readFileSync",
+	1,
+	"the next eligible request must read current off state, not cache on",
 );
 assert.equal(freshOff.payload?.speed, undefined);
 assert.deepEqual(freshOff.beta, ["pi-existing-beta"]);
 
-// A toggle changed externally invalidates via stat stamp and only affects the next request.
+// A toggle changed by the caller's payload hook only affects the next request.
 writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled: true }));
 const { result: snapshot, reads: snapshotReads } = await countToggleReads(() =>
 	fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
@@ -521,16 +521,7 @@ const { result: snapshot, reads: snapshotReads } = await countToggleReads(() =>
 assert.equal(snapshotReads, 1);
 assert.equal(snapshot.payload?.speed, "fast");
 assert.deepEqual(snapshot.beta, ["pi-existing-beta", "fast-mode-2026-02-01"]);
-const { result: afterExternalOff, reads: afterExternalOffReads } = await countToggleReads(() =>
-	fastRequest("anthropic", "claude-opus-5"),
-);
-assert.equal(afterExternalOffReads, 1, "external write must reload once on stamp change");
-assert.equal(afterExternalOff.payload?.speed, undefined);
-const { result: cachedOff, reads: cachedOffReads } = await countToggleReads(() =>
-	fastRequest("anthropic", "claude-opus-5"),
-);
-assert.equal(cachedOffReads, 0, "subsequent request on unchanged toggle must hit memory cache");
-assert.equal(cachedOff.payload?.speed, undefined);
+assert.equal((await fastRequest("anthropic", "claude-opus-5")).payload?.speed, undefined);
 
 const gatewayO3 = gatewayProvider.getModels().find(({ id }) => id === "o3");
 assert.ok(gatewayO3, "the native gateway catalog must include o3");
@@ -1937,17 +1928,6 @@ assert.equal(
 	statsBeforeUnrelated,
 	"unrelated agentDir writes must not stat shared tier files",
 );
-const readsBeforeRepeatFooter = toggleFileReads.mock.callCount();
-for (let i = 0; i < 10; i++) {
-	await runHandlers("model_select", {}, uiCtx(gatewayOpus));
-	await runHandlers("model_select", {}, uiCtx(gatewayGoogle));
-}
-assert.equal(
-	toggleFileReads.mock.callCount(),
-	readsBeforeRepeatFooter,
-	"repeated footer refreshes on unchanged tier files must do zero readFileSync calls",
-);
-await runHandlers("model_select", {}, uiCtx(gatewayOpus));
 const externalState = join(agentDir, ".external-state");
 writeFileSync(externalState, JSON.stringify({ enabled: true }));
 renameSync(externalState, join(agentDir, "anthropic-fast.json"));
