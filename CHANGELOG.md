@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep working while a decision is pending. Press F8 or use `/answer` to reply, even after a restart. Manual steps still wait for you to confirm what happened. (PFK-239)
+
 - Fitch Pi restarts keep the latest shared Fast or Ultrafast setting. A conflict between `--fast` and `--ultrafast` no longer blocks messages on other providers or in other sessions. (PIF-362)
 
 - Show the preferred video route’s size limit in `watch_video` even when a later fallback rejects the requested options.

@@ -379,6 +379,154 @@ await test("ask_question opens without the selected cwd and generates an ID when
 	}
 });
 
+await test("pending questions survive reload, follow the active branch and close only on delivered replies", async (t) => {
+	const journal = SessionManager.inMemory(cwd);
+	const before = journal.appendCustomEntry("before-question");
+	const { session } = await makeSession(journal, ["ask-question"]);
+	const ui = session.extensionRunner.createContext().ui;
+	const dialogs: string[] = [];
+	let widget = "";
+	let choice: string | undefined = "JSON";
+	let hold: Promise<string | undefined> | undefined;
+	const send = t.mock.method(session, "sendCustomMessage", async () => {
+		/* delivered below */
+	});
+	try {
+		await session.bindExtensions({
+			mode: "rpc",
+			uiContext: {
+				...ui,
+				setWidget: (_key, content) => {
+					widget = Array.isArray(content) ? content.join("\n") : "";
+				},
+				select: async (title) => {
+					dialogs.push(title);
+					return hold ?? choice;
+				},
+			},
+			onError: ({ error }) => assert.fail(error),
+		});
+		const answer = async () => {
+			const runner = session.extensionRunner;
+			const command = runner.getCommand("answer");
+			assert.ok(command);
+			await command.handler("", runner.createCommandContext());
+		};
+		const tool = session.extensionRunner.getToolDefinition("ask_question");
+		assert.ok(tool);
+		const context = toolContextFrom({ ...session.extensionRunner.createCommandContext() });
+		const result = await tool.execute(
+			"steer",
+			{ delivery: "steer", question: "Format?", options: ["CSV", "JSON"] },
+			undefined,
+			undefined,
+			context,
+		);
+		assert.equal(requireRecord(result.details, "pending").pending, true);
+		assert.match(widget, /Format\?/);
+		assert.deepEqual(dialogs, []);
+		const pending = journal.getLeafId();
+		assert.ok(pending !== null);
+		await session.reload();
+		assert.match(widget, /Format\?/);
+		const deferred = Promise.withResolvers<string | undefined>();
+		hold = deferred.promise;
+		const stale = answer();
+		journal.branch(before);
+		await session.extensionRunner.emit({
+			type: "session_tree",
+			oldLeafId: pending,
+			newLeafId: before,
+		});
+		deferred.resolve("CSV");
+		await stale;
+		assert.equal(send.mock.callCount(), 0);
+		assert.equal(widget, "");
+		journal.branch(pending);
+		await session.extensionRunner.emit({
+			type: "session_tree",
+			oldLeafId: before,
+			newLeafId: pending,
+		});
+		assert.match(widget, /Format\?/);
+		hold = undefined;
+		await answer();
+		await answer();
+		assert.equal(send.mock.callCount(), 1);
+		const first = send.mock.calls[0];
+		assert.ok(first);
+		const [reply, options] = first.arguments;
+		assert.ok(reply);
+		assert.deepEqual(options, { deliverAs: "steer", triggerTurn: true });
+		assert.match(jsonString(reply.content, "answer"), /Format\?\nJSON/);
+		await session.extensionRunner.emit({ type: "agent_settled", aborted: true });
+		assert.match(widget, /Format\?/, "aborting before delivery restores the question");
+		await session.reload();
+		assert.match(widget, /Format\?/, "queue admission alone is not proof of delivery");
+		choice = undefined;
+		await answer();
+		const cancel = send.mock.calls[1]?.arguments[0];
+		assert.ok(cancel);
+		assert.match(jsonString(cancel.content, "cancellation"), /cancelled.*No answer or approval/);
+		journal.appendCustomMessageEntry(
+			cancel.customType,
+			cancel.content,
+			cancel.display,
+			cancel.details,
+		);
+		await session.reload();
+		assert.equal(widget, "");
+		await answer();
+		assert.equal(send.mock.callCount(), 2);
+	} finally {
+		session.dispose();
+	}
+});
+
+await test("only an explicit manual handoff response completes the step", async () => {
+	const { session } = await makeSession(SessionManager.inMemory(cwd), ["ask-question"]);
+	try {
+		const ui = session.extensionRunner.createContext().ui;
+		let selected = 0;
+		let note: string | undefined = "";
+		await session.bindExtensions({
+			mode: "rpc",
+			uiContext: {
+				...ui,
+				select: async (_title, options) => {
+					assert.deepEqual(options, ["Done", "Unable to complete"]);
+					return options[selected];
+				},
+				input: async () => note,
+			},
+		});
+		const tool = session.extensionRunner.getToolDefinition("ask_question");
+		assert.ok(tool);
+		const ask = async (extra: Record<string, unknown> = {}) =>
+			tool.execute(
+				"manual",
+				{ question: "Sign in", handoff: true, ...extra },
+				undefined,
+				undefined,
+				toolContextFrom({ ...session.extensionRunner.createCommandContext() }),
+			);
+		await assert.rejects(ask({ delivery: "steer" }), /delivery wait/);
+		await assert.rejects(ask({ options: ["Yes"] }), /without options/);
+		assert.equal(requireRecord((await ask()).details, "done").handoff, "done");
+		selected = 1;
+		note = "Device is offline";
+		const failure = await ask();
+		assert.equal(requireRecord(failure.details, "unable").handoff, "unable");
+		assert.match(JSON.stringify(failure.content), /Unable to complete: Device is offline/);
+		note = undefined;
+		const cancelled = requireRecord((await ask()).details, "cancelled");
+		assert.equal(cancelled.cancelled, true);
+		assert.equal(cancelled.handoff, undefined);
+	} finally {
+		session.dispose();
+	}
+});
+
 async function readOverlay(loader: DefaultResourceLoader, session: AgentSession): Promise<string> {
 	const extension = loader.getExtensions().extensions.find(({ commands }) => commands.has("ctx"));
 	assert.ok(extension);
@@ -747,6 +895,38 @@ await test(
 			const result = await answer;
 			assert.equal(result.isError, undefined);
 			assert.match(JSON.stringify(result.content), /Accept/);
+			device.clear();
+			const pending = await tool.execute("later", {
+				question: "Choose format",
+				options: ["CSV", "JSON"],
+				delivery: "steer",
+			});
+			assert.equal(requireRecord(pending.details, "pending").pending, true);
+			await delay(35);
+			assert.match(device.output(), /Pending question · \/answer/);
+			const send = t.mock.method(runtime.session, "sendCustomMessage", async () => {
+				/* inspect submission below */
+			});
+			device.clear();
+			device.send("\x1b[19~");
+			await delay(35);
+			assert.match(device.output(), /Ready · question pending · f8 later/);
+			device.clear();
+			device.send("\x1b[19~");
+			await delay(35);
+			assert.equal(send.mock.callCount(), 0);
+			assert.match(device.output(), /Pending question · \/answer/);
+			device.send("\x1b[19~");
+			await delay(35);
+			// JSON is the sixth row from the bottom of the 24-line terminal.
+			device.send("\x1b[<0;6;19M");
+			device.send("\x1b[<0;6;19m");
+			await delay(35);
+			assert.equal(send.mock.callCount(), 1);
+			assert.match(
+				jsonString(send.mock.calls[0]?.arguments[0]?.content, "submitted answer"),
+				/Choose format\nJSON/,
+			);
 		} finally {
 			await stopInteractive(mode);
 			await runtime.dispose();

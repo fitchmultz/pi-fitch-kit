@@ -1,5 +1,6 @@
 /** Tool parameter schemas for ask_question. */
 
+import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static, type TObject } from "typebox";
 import { Check, Convert } from "typebox/value";
 import { isRecord } from "./validate.ts";
@@ -28,6 +29,18 @@ const QuestionSchema = Type.Object(
 
 export const AskQuestionParams = Type.Object(
 	{
+		delivery: Type.Optional(
+			StringEnum(["wait", "steer"], {
+				description:
+					"Wait by default. Use steer only to continue authorized, independent work while the user decides. The reply arrives separately.",
+			}),
+		),
+		handoff: Type.Optional(
+			Type.Boolean({
+				description:
+					"Wait for the user to complete a manual step. Send only question with the instructions, no choices. Done or unable, with an optional note.",
+			}),
+		),
 		question: Type.Optional(Type.String({ minLength: 1, description: "Single question to ask." })),
 		options: Type.Optional(
 			Type.Array(Type.String({ minLength: 1 }), {

@@ -575,6 +575,7 @@ try {
 	const commandNames = extensions.extensions.flatMap(({ commands }) => [...commands.keys()]).sort();
 	const expectedCommands = [
 		"ambitious",
+		"answer",
 		"anthropic-fast",
 		"clean-footer",
 		"codex-fast",

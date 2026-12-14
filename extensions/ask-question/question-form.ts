@@ -28,7 +28,7 @@ import {
 	type FormView,
 } from "./form-page.ts";
 import { FormScrolls } from "./form-scrolls.ts";
-import { clean, uniqueOptionLabel } from "./normalize.ts";
+import { clean, handoffAnswer, uniqueOptionLabel } from "./normalize.ts";
 import { PromptChannel, type ChannelHost } from "./prompt-channel.ts";
 import type { ValidatedRemoteAnswer } from "./remote-answers.ts";
 import type { QuestionObserver } from "./question-observer.ts";
@@ -36,12 +36,15 @@ import {
 	CUSTOM_OPTION,
 	type Answer,
 	type NormalizedQuestion,
+	type QuestionMode,
+	type Presentation,
 	type QuestionResult,
 	type QuestionTimeout,
 } from "./types.ts";
 
 /** Wiring the form needs from the registering ask flow. */
 export type QuestionFormDeps = {
+	presentation: Presentation;
 	questions: NormalizedQuestion[];
 	promptId: string;
 	ui: ExtensionContext["ui"];
@@ -68,7 +71,9 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 	private readonly widgetKey: string;
 	private readonly unsubscribeInput: () => void;
 	private readonly unsubscribeShutdown: () => void;
-	private readonly channel: PromptChannel;
+	private readonly channel: PromptChannel | undefined;
+	private readonly optionAt = new Map<number, number>();
+	private pressedOption: number | undefined;
 	readonly abort = (): void => this.finish(true);
 
 	tab = 0;
@@ -80,6 +85,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 	private reservedRows = 0;
 	private cachedWidth: number | undefined;
 	private cachedHeight: number | undefined;
+	private cachedWorking = false;
 	private cachedLines: string[] | undefined;
 
 	constructor(deps: QuestionFormDeps, tui: TUI, theme: Theme, keys: KeybindingsManager) {
@@ -99,6 +105,9 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		reserveWidgetRows(deps.ui, this.widgetKey, () => this.reservedRows);
 
 		this.unsubscribeInput = tui.addInputListener((data) => {
+			if (this.postpone(data)) {
+				return { consume: true };
+			}
 			if (
 				matchesKey(data, Key.ctrl("o")) &&
 				(this.context.reading || this.overlayHandle?.isFocused() === true)
@@ -121,16 +130,20 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 			}
 			return;
 		});
-		this.channel = new PromptChannel(
-			{
-				pi: deps.pi,
-				observer: deps.observer,
-				timeout: deps.timeout,
-				signal: deps.signal,
-				promptId: deps.promptId,
-			},
-			this,
-		);
+		// A manual step must be confirmed by the user in the active UI, never by the answer bus.
+		this.channel =
+			deps.presentation.mode === "handoff"
+				? undefined
+				: new PromptChannel(
+						{
+							pi: deps.pi,
+							observer: deps.observer,
+							timeout: deps.timeout,
+							signal: deps.signal,
+							promptId: deps.promptId,
+						},
+						this,
+					);
 		this.unsubscribeShutdown = deps.pi.on("session_shutdown", this.abort);
 
 		deps.signal?.addEventListener("abort", this.abort, { once: true });
@@ -170,6 +183,32 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		return this.deps.timeout.active;
 	}
 
+	get mode(): QuestionMode {
+		return this.deps.presentation.mode;
+	}
+
+	get working(): boolean {
+		const view = this.deps.presentation;
+		return view.mode === "steer" && !view.isIdle();
+	}
+
+	get laterKey(): string | undefined {
+		const view = this.deps.presentation;
+		return view.mode === "steer" ? view.laterKey : undefined;
+	}
+
+	private postpone(data: string): boolean {
+		const view = this.deps.presentation;
+		if (view.mode !== "steer" || view.laterKey === undefined || !matchesKey(data, view.laterKey)) {
+			return false;
+		}
+		if (this.context.reading || this.overlayHandle?.isFocused() === true) {
+			view.later();
+			return true;
+		}
+		return false;
+	}
+
 	invalidate(): void {
 		this.cachedLines = undefined;
 	}
@@ -185,7 +224,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		}
 		this.finished = true;
 		this.deps.signal?.removeEventListener("abort", this.abort);
-		this.channel.release();
+		this.channel?.release();
 		this.unsubscribeShutdown();
 		this.unsubscribeInput();
 		this.deps.ui.setWidget(this.widgetKey, undefined);
@@ -193,7 +232,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 
 	attachOverlay(handle: OverlayHandle): void {
 		this.overlayHandle = handle;
-		this.channel.announce();
+		this.channel?.announce();
 	}
 
 	finish(cancelled: boolean): void {
@@ -216,6 +255,9 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 	}
 
 	choices(): string[] {
+		if (this.mode === "handoff") {
+			return this.current()?.options ?? [];
+		}
 		return [...(this.current()?.options ?? []), this.customOption()];
 	}
 
@@ -245,7 +287,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 			return false;
 		}
 		this.refresh();
-		this.channel.publishState();
+		this.channel?.publishState();
 		return true;
 	}
 
@@ -270,14 +312,14 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		this.scrolls.reviewScroll = undefined;
 		this.editing = false;
 		this.editor.setText("");
-		this.channel.stateChanged();
+		this.channel?.stateChanged();
 		this.refresh();
 	}
 
 	private toggleMultiChoice(question: NormalizedQuestion, choice: string): void {
 		this.sheet.toggleMultiChoice(question, choice);
 		this.sheet.syncMultiAnswer(question);
-		this.channel.stateChanged();
+		this.channel?.stateChanged();
 		this.scrolls.labelScroll = 0;
 		this.refresh();
 	}
@@ -293,14 +335,14 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		this.editor.setText(currentCustom ?? "");
 		this.editing = true;
 		this.scrolls.resetForWidth();
-		this.channel.stateChanged();
+		this.channel?.stateChanged();
 		this.refresh();
 	}
 
 	private saveMultiCustomAnswer(question: NormalizedQuestion, answer: string): void {
 		this.sheet.setMultiCustom(question, answer);
 		this.sheet.syncMultiAnswer(question);
-		this.channel.stateChanged();
+		this.channel?.stateChanged();
 		this.refresh();
 	}
 
@@ -318,7 +360,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 			return;
 		}
 		this.sheet.setSingle(question, answer, wasCustom);
-		this.channel.stateChanged();
+		this.channel?.stateChanged();
 		if (this.deps.questions.length === 1) {
 			this.finish(false);
 		} else {
@@ -331,8 +373,16 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		const question = this.current();
 		this.editing = false;
 		this.editor.setText("");
+		if (this.mode === "handoff" && question) {
+			this.answers.set(
+				question.id,
+				handoffAnswer(question, question.options[this.option] ?? "", value),
+			);
+			this.finish(false);
+			return;
+		}
 		if (answer === undefined || question === undefined) {
-			this.channel.stateChanged();
+			this.channel?.stateChanged();
 			this.refresh();
 			return;
 		}
@@ -356,7 +406,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		}
 		this.sheet.applyOptions(question, validated.options);
 		this.sheet.syncMultiAnswer(question);
-		this.channel.stateChanged();
+		this.channel?.stateChanged();
 		this.moveForwardIfAnswered(question);
 	}
 
@@ -393,7 +443,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		if (this.keys.matches(data, "tui.select.cancel")) {
 			this.editing = false;
 			this.editor.setText("");
-			this.channel.stateChanged();
+			this.channel?.stateChanged();
 			this.refresh();
 			return;
 		}
@@ -431,7 +481,14 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		if (question === undefined) {
 			return;
 		}
-		this.selectOption(data, question);
+		this.activateOption(data, question);
+	}
+
+	private activateOption(data: string, question: NormalizedQuestion): void {
+		const toggle = question.multiSelect && matchesKey(data, Key.space);
+		if (toggle || this.keys.matches(data, "tui.select.confirm")) {
+			this.selectOption(toggle, question);
+		}
 	}
 
 	private pageDirection(data: string, shiftOnly = false): number {
@@ -475,14 +532,10 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		return true;
 	}
 
-	private selectOption(data: string, question: NormalizedQuestion): void {
+	private selectOption(toggle: boolean, question: NormalizedQuestion): void {
 		const options = this.choices();
-		const toggle = question.multiSelect && matchesKey(data, Key.space);
-		if (!toggle && !this.keys.matches(data, "tui.select.confirm")) {
-			return;
-		}
 		const picked = options[this.option];
-		if (picked === this.customOption()) {
+		if (this.mode === "handoff" || picked === this.customOption()) {
 			this.startCustomEdit(question);
 			return;
 		}
@@ -507,6 +560,28 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 			this.toggleContext();
 			return { handled: true };
 		}
+		return this.handleOptionMouse(event);
+	}
+
+	private handleOptionMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		const question = this.current();
+		if (event.button !== "left" || this.context.reading || this.editing || question === undefined) {
+			return;
+		}
+		if (event.type === "press") {
+			this.pressedOption = this.optionAt.get(event.y);
+			if (this.pressedOption !== undefined) {
+				this.option = this.pressedOption;
+				this.scrolls.labelScroll = 0;
+				this.refresh();
+				return { handled: true, focus: true };
+			}
+		} else if (event.type === "click" && this.pressedOption !== undefined) {
+			this.option = this.pressedOption;
+			this.pressedOption = undefined;
+			this.selectOption(question.multiSelect, question);
+			return { handled: true };
+		}
 		return;
 	}
 
@@ -529,13 +604,25 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 			this.scrolls.resetForWidth();
 		}
 		const page = buildFormPage(this, width);
+		this.optionAt.clear();
 		if (this.tab === this.submitTab) {
 			this.scrolls.applyReviewScrolling(page, this, height);
 		} else {
+			const footerRows = page.lines.length - page.optionEnd;
 			this.scrolls.applyQuestionScrolling(page, this, height);
+			const offset =
+				(page.optionRows[this.scrolls.optionScroll]?.start ?? 0) + this.scrolls.labelScroll;
+			for (let y = page.optionStart; y < page.lines.length - footerRows; y++) {
+				const row = y - page.optionStart + offset;
+				const index = page.optionRows.findIndex(({ end }) => row < end);
+				if (index >= 0) {
+					this.optionAt.set(y, index);
+				}
+			}
 		}
 		this.cachedWidth = width;
 		this.cachedHeight = height;
+		this.cachedWorking = this.working;
 		this.cachedLines = page.lines;
 		this.context.trackHint(page);
 		return page.lines;
@@ -551,11 +638,14 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 
 	render(width: number): readonly string[] {
 		if (this.context.reading) {
-			return this.context.renderHint(this.theme, width);
+			return this.context.renderHint(this.theme, width, this.mode);
 		}
 		const height = this.tui.terminal.rows;
 		const lines =
-			this.cachedLines !== undefined && this.cachedWidth === width && this.cachedHeight === height
+			this.cachedLines !== undefined &&
+			this.cachedWidth === width &&
+			this.cachedHeight === height &&
+			this.cachedWorking === this.working
 				? this.cachedLines
 				: this.measureLayout(width, height);
 		if (this.reservedRows !== lines.length) {

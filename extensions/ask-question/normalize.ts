@@ -1,12 +1,30 @@
 /** Question normalization and answer summarizing. */
 
 import {
+	HANDOFF_OPTIONS,
 	QUESTION_TIMEOUT_MINUTES,
 	TIMEOUT_MESSAGE,
 	type Answer,
 	type NormalizedQuestion,
 } from "./types.ts";
 import { isRecord } from "./validate.ts";
+
+export function handoffAnswer(
+	question: NormalizedQuestion,
+	selection: string,
+	note: string,
+): Answer {
+	if (selection !== HANDOFF_OPTIONS[0] && selection !== HANDOFF_OPTIONS[1]) {
+		throw new Error("Choose Done or Unable to complete.");
+	}
+	return {
+		id: question.id,
+		question: question.question,
+		answer: clean(note) === undefined ? selection : `${selection}: ${note.trim()}`,
+		wasCustom: false,
+		handoff: selection === HANDOFF_OPTIONS[0] ? "done" : "unable",
+	};
+}
 
 /** Trim a string value and drop empty results; non-strings and blanks return undefined. */
 export function clean(value: unknown): string | undefined {

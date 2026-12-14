@@ -48,7 +48,15 @@ In the picker, search or filter (`Ctrl+U`, `Ctrl+A`, `Ctrl+T`, `Alt+C`), peek (`
 
 ### Questions and grill mode
 
-[`ask-question`](../extensions/ask-question.ts) provides the `ask_question` tool in the TUI and RPC clients. The first option is the recommendation, and the dialog provides a custom answer field. In the TUI, use Page Up, Page Down, or the mouse wheel to scroll the form. Press Ctrl+O to read the conversation. In that view, Ctrl+O or Esc returns to the question, while a separately bound tool-output shortcut still passes through. After 10 minutes without interaction, the tool reports that the user is away. The timeout does not answer a question, change scope, or grant approval. Codemode scripts and other nested callers can invoke `ask_question` (falling back to the headless error path when no interactive UI is available).
+[`ask-question`](../extensions/ask-question.ts) provides `ask_question` in the TUI and RPC clients. It accepts one `question` or a `questions` list, with optional `options` and `multiSelect`. The first option is the recommendation, and you can type a custom answer. Codemode can also call it. Without a UI it returns an error.
+
+- **Wait** (default, `delivery: "wait"`): Pi opens the form and waits. After 10 minutes without interaction, Pi reports that you’re away. Silence or cancellation never answers a question or grants approval.
+- **Answer later** (`delivery: "steer"`): Pi leaves your editor free and can continue independent, authorized work. Click the pending question in fullscreen mode, press F8, or run `/answer` (also available in RPC). F8 puts the form away without sending anything. Esc on the choices cancels the question. A reply or cancellation steers Pi at the next opportunity or starts a turn if Pi is idle.
+- **Manual step** (`handoff: true`): Pi waits for you to do something, such as signing in on another device. Send a single `question` with the instructions, without choices or `steer`. Choose **Done** or **Unable to complete**, then press Enter to send an optional note or leave it blank. The normal wait timeout applies. The remote answer bus cannot complete this step.
+
+Pending questions have no timer. `/answer` opens the oldest one on the current session branch. Returning to a branch, resuming Pi or reloading restores unanswered questions from the journal. A fork does not inherit them. An interrupted reply that never reached the conversation leaves the question open. Set `PI_ANSWER_KEY` to `f1` through `f12` to change the shortcut, or `off` to use only the command and mouse. PocketMux’s Answer action uses the default F8.
+
+In the TUI, use Page Up, Page Down, or the mouse wheel to scroll. Click an option or use the arrow keys and Enter. Ctrl+O lets you read the conversation. In that view, Ctrl+O or Esc returns to the question and a separately bound tool-output shortcut still works.
 
 Remote answers retain the [standalone protocol limits](https://github.com/fitchmultz/pi-ask-question/blob/d4ffe19e75c9dadaf2210b0ceba50d00daf92313/extensions/lib/types.ts#L49-L57): 16,384 UTF-16 code units per answer and 1,024 accepted requests per prompt. The runtime retains the [latest 1,024 receipts](https://github.com/fitchmultz/pi-ask-question/blob/d4ffe19e75c9dadaf2210b0ceba50d00daf92313/extensions/lib/question-observer.ts#L136-L141) for lookup.
 

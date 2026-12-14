@@ -1,10 +1,11 @@
 /** Dialog-mode ask flow for RPC UIs. */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { clean, orderedAnswers, uniqueOptionLabel } from "./normalize.ts";
+import { clean, handoffAnswer, orderedAnswers, uniqueOptionLabel } from "./normalize.ts";
 import {
 	CUSTOM_OPTION,
 	DONE_OPTION,
+	HANDOFF_OPTIONS,
 	type Answer,
 	type NormalizedQuestion,
 	type QuestionResult,
@@ -35,18 +36,40 @@ export async function askWithDialogs(
 	ui: ExtensionContext["ui"],
 	timeout: QuestionTimeout,
 	signal: AbortSignal | undefined,
+	handoff = false,
 ): Promise<QuestionResult> {
 	const answers = new Map<string, Answer>();
 	for (const question of questions) {
 		if (signal?.aborted === true) {
 			return { answers: orderedAnswers(questions, answers), cancelled: true };
 		}
-		const cancelled = await askOneByDialog(question, answers, { ui, timeout, signal });
+		const cancelled = handoff
+			? await askHandoff(question, answers, { ui, timeout, signal })
+			: await askOneByDialog(question, answers, { ui, timeout, signal });
 		if (cancelled) {
 			return { answers: orderedAnswers(questions, answers), cancelled: true };
 		}
 	}
 	return { answers: orderedAnswers(questions, answers), cancelled: false };
+}
+
+async function askHandoff(
+	question: NormalizedQuestion,
+	answers: Map<string, Answer>,
+	{ ui, timeout, signal }: DialogContext,
+): Promise<boolean> {
+	const options = signal ? { signal } : {};
+	const picked = await ui.select(question.question, [...HANDOFF_OPTIONS], options);
+	if (picked === undefined) {
+		return true;
+	}
+	timeout.stop();
+	const note = await ui.input(`${picked} · Optional note`, "Leave blank to submit", options);
+	if (note === undefined) {
+		return true;
+	}
+	answers.set(question.id, handoffAnswer(question, picked, note));
+	return false;
 }
 
 async function askOneByDialog(

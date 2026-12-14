@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { QuestionForm } from "./question-form.ts";
 import type { QuestionObserver } from "./question-observer.ts";
-import type { NormalizedQuestion, QuestionResult, QuestionTimeout } from "./types.ts";
+import type { NormalizedQuestion, Presentation, QuestionResult, QuestionTimeout } from "./types.ts";
 
 /** Ask through the full-screen keyboard UI with cooperative-bus support. */
 export async function askWithKeyboard(params: {
@@ -12,6 +12,7 @@ export async function askWithKeyboard(params: {
 	ui: ExtensionContext["ui"];
 	pi: ExtensionAPI;
 	observer: QuestionObserver;
+	presentation: Presentation;
 	timeout: QuestionTimeout;
 	signal: AbortSignal | undefined;
 }): Promise<QuestionResult> {
@@ -31,6 +32,7 @@ export async function askWithKeyboard(params: {
 						ui: params.ui,
 						pi: params.pi,
 						observer: params.observer,
+						presentation: params.presentation,
 						timeout: params.timeout,
 						signal,
 						onDone: done,
