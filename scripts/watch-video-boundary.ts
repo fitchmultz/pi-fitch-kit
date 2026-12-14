@@ -1117,8 +1117,65 @@ await test("HTTP 200 video streams use provider codes before error prose", async
 		});
 	const invalid = "Invalid input: upstream returned HTTP 503";
 	const deadline = "Deadline expired before operation could complete.";
+	const interrupted =
+		neon === undefined
+			? "Google stream ended before interaction.completed"
+			: "Google Interactions stream ended before a terminal response event";
+	for (const pinned of [false, true]) {
+		await t.test(`Interactions EOF with ${pinned ? "pinned" : "automatic"} model`, async (sub) => {
+			sub.mock.method(ctx.modelRegistry, "getAvailable", () => [interactions, google]);
+			const requests: Wire[] = [];
+			sub.mock.method(
+				globalThis,
+				"fetch",
+				captureFetch((request) => {
+					requests.push(request);
+					return request.url.pathname.includes("/interactions")
+						? sse([{ event_type: "interaction.created", interaction: { id: "cut" } }])
+						: sse([
+								{
+									candidates: [
+										{ content: { role: "model", parts: [{ text: answer }] }, finishReason: "STOP" },
+									],
+								},
+							]);
+				}),
+			);
+			const result = toolOf(session).execute(
+				"cut",
+				{
+					path: filename,
+					processing: "agentic",
+					...(pinned ? { model: `${interactions.provider}/${interactions.id}` } : {}),
+				},
+				AbortSignal.timeout(5000),
+				undefined,
+				ctx,
+			);
+			if (pinned) {
+				await assert.rejects(result, (error: Error) => {
+					assert.match(error.message, /interrupted/iu);
+					assert.ok(error.message.includes(interactions.id));
+					assert.doesNotMatch(error.message, /access|limits/iu);
+					return true;
+				});
+			} else {
+				assert.deepEqual((await result).content, [{ type: "text", text: answer }]);
+				const backup = requests[1];
+				assert.ok(backup);
+				assert.deepEqual(userParts(backup.body, "contents", "parts")[1], {
+					inlineData: { mimeType: "video/mp4", data },
+					mediaProcessing: "AGENTIC",
+				});
+			}
+			assert.equal(requests.length, pinned ? 1 : 2);
+			assert.match(JSON.stringify(requests[0]?.body), /"processing":"agentic"/u);
+		});
+	}
 	for (const [code, message, retry] of [
 		["invalid_request", invalid, false],
+		["invalid_request", interrupted, false],
+		[undefined, interrupted, false],
 		["bad_gateway", "Proxy error", true],
 		["gateway_timeout", deadline, true],
 		["service_unavailable", "Overloaded", true],
@@ -1126,7 +1183,7 @@ await test("HTTP 200 video streams use provider codes before error prose", async
 	] as const) {
 		const frame = { event_type: "error", error: { message, code } };
 		await check(
-			`Interactions error: ${code ?? "text only"}`,
+			`Interactions error: ${code ?? "text only"}${message === interrupted ? " quoting EOF" : ""}`,
 			interactions,
 			sse([frame], frame.event_type),
 			retry,

@@ -90,6 +90,8 @@ When the active model does not natively support video, when called from a nested
 
 If every delegated route rejects the file or its options, `watch_video` reports the highest-priority route’s reason. For example, if the clip exceeds Hydrogen’s inline limit and a later route lacks `layers` support, you’ll see the size limit and can trim or compress the clip.
 
+If Gemini Interactions closes the stream before completion, delegated analysis moves to the next eligible route with the same video options. An exact `provider/id` pins the route. If no eligible route remains, `watch_video` reports the interruption.
+
 Verified native-video model and endpoint pairs:
 
 | Route                                                                                                                                                                                                         | Models                                                                                                                                                                   | Default inline request cap                                                                                                                                                                                                                                                                                                                                |
