@@ -145,6 +145,7 @@ function prepare(
 				requestedThinking,
 				announce,
 				prefix: snapshot.messages,
+				includeImages,
 				prefixCompactionIndex: snapshot.compactionIndex,
 				systemPrompt: writerSystemPrompt(ctx, model, runPrompts.get(ctx.sessionManager), kind),
 			};

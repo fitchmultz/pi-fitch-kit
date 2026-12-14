@@ -2812,6 +2812,70 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	);
 	assert.ok(!pairText.includes("OLD_SKIPPED"), "still omits earlier turns");
 
+	// Text-only writers price deferred image blocks as short placeholders instead of 1,200 vision
+	// tokens each, so 25 recent screenshots do not evict the preceding text request.
+	const screenshotSession = SessionManager.inMemory(agentDir);
+	screenshotSession.appendMessage({
+		role: "user",
+		content: "PRE_SCREENSHOT_REQUEST_SENTINEL fix the flaky viewport resize",
+		timestamp: 1,
+	});
+	for (let i = 0; i < 25; i += 1) {
+		screenshotSession.appendMessage({
+			role: "user",
+			content: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }],
+			timestamp: 10 + i,
+		});
+	}
+	screenshotSession.appendMessage({
+		...assistantBase,
+		stopReason: "stop",
+		content: [{ type: "text", text: "Looks like the dock reserve is off by one." }],
+		timestamp: 100,
+	});
+	const screenshotLeaf = screenshotSession.getLeafId();
+	assert.ok(screenshotLeaf !== null);
+	let textOnlyMessages: piAi.Message[] | undefined;
+	await writerCommand("xqc").handler(
+		"fix that",
+		ctx({
+			model: { id: "text-only-writer", provider: "test", input: ["text"], reasoning: true },
+			sessionManager: journalFixture(screenshotSession.getBranch(), screenshotLeaf),
+			modelRegistry: {
+				find: () => undefined,
+				hasConfiguredAuth: () => true,
+				complete: async (_model: unknown, context: { messages: piAi.Message[] }) => {
+					textOnlyMessages ??= context.messages;
+					return {
+						...piAi.fauxAssistantMessage("ok", { stopReason: "stop" }),
+						provider: "test",
+						model: "text-only-writer",
+					};
+				},
+			},
+			ui: { ...baseUi, select: async () => "Deny" },
+		}),
+	);
+	assert.ok(textOnlyMessages !== undefined);
+	assert.ok(
+		JSON.stringify(textOnlyMessages).includes("PRE_SCREENSHOT_REQUEST_SENTINEL"),
+		"text-only writer must not evict the preceding text request because of deferred screenshots",
+	);
+	assert.equal(
+		textOnlyMessages.filter(
+			(msg) =>
+				msg.role === "user" &&
+				Array.isArray(msg.content) &&
+				msg.content.some((part) => part.type === "image"),
+		).length,
+		25,
+		"image-only turns stay intact for Pi's native text-only placeholder conversion",
+	);
+	assert.ok(
+		estimateContextTokens("", textOnlyMessages, false) < 2_000,
+		"text-only token estimate prices deferred images as placeholders, not vision tiles",
+	);
+
 	// End-to-end command check: prompt rewriters bound the 60k-token session while
 	// /side-question preserves the entire session history.
 	const hugeLeaf = hugeSession.getLeafId();

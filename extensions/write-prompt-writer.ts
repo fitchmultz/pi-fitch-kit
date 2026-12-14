@@ -29,6 +29,7 @@ export type WriterKind = "write_prompt" | "side_question";
 export type WriterRoute = WriterCandidate & {
 	systemPrompt: string;
 	prefix: piAi.Message[];
+	includeImages?: boolean;
 	prefixCompactionIndex?: number | undefined;
 };
 
@@ -411,11 +412,17 @@ async function completeCandidate(
 	signal?: AbortSignal,
 ): Promise<CandidateCompletion | undefined> {
 	const thinkingLevel = writerThinking(ctx, route);
+	const includeImages = route.includeImages ?? true;
 	const prefixMessages = request.boundPrefix
-		? compactRewriterPrefix(route.prefix, REWRITER_MAX_PREFIX_TOKENS, route.prefixCompactionIndex)
+		? compactRewriterPrefix(
+				route.prefix,
+				REWRITER_MAX_PREFIX_TOKENS,
+				route.prefixCompactionIndex,
+				includeImages,
+			)
 		: flattenToolHistory(route.prefix);
 	const outgoing = [...prefixMessages, ...flattenToolHistory([...request.history, pending])];
-	const estimatedInputTokens = estimateContextTokens(route.systemPrompt, outgoing);
+	const estimatedInputTokens = estimateContextTokens(route.systemPrompt, outgoing, includeImages);
 	await prepareClaudeImages(route.model, outgoing, sharedImageCache());
 	if (isAborted(signal)) {
 		return undefined;
@@ -550,6 +557,7 @@ function compositionRequest(request: WriterRequest, winner: WriterRoute): Writer
 		requestedThinking: route.requestedThinking,
 		announce: route.announce,
 		systemPrompt: route.systemPrompt,
+		includeImages: route.includeImages ?? true,
 		prefix: [],
 	});
 	const routes: WriterRoute[] = [stripPrefix(winner)];

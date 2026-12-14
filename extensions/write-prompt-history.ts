@@ -196,17 +196,36 @@ function messageText(message: piAi.Message): string {
 	return parts.join("\n");
 }
 
+const TEXT_ONLY_IMAGE_PLACEHOLDER: piAi.TextContent = { type: "text", text: "[image omitted]" };
+
+function estimateRouteMessageTokens(message: piAi.Message, includeImages: boolean): number {
+	if (
+		includeImages ||
+		(message.role !== "user" && message.role !== "toolResult") ||
+		!Array.isArray(message.content) ||
+		!message.content.some((part) => part.type === "image")
+	) {
+		return estimateTokens(message);
+	}
+	const textOnlyContent = message.content.map((part) =>
+		part.type === "image" ? TEXT_ONLY_IMAGE_PLACEHOLDER : part,
+	);
+	return estimateTokens({ ...message, content: textOnlyContent });
+}
+
 /**
  * Estimates total tokens for a writer request using Pi's native `estimateTokens`.
  * Writer messages are already flattened without `thinking` blocks or `thinkingSignature`.
+ * Text-only routes price image blocks as short placeholders since Pi downgrades them at send time.
  */
 export function estimateContextTokens(
 	systemPrompt: string,
 	messages: readonly piAi.Message[],
+	includeImages = true,
 ): number {
 	let total = Math.ceil(systemPrompt.length / 4);
 	for (const message of messages) {
-		total += estimateTokens(message);
+		total += estimateRouteMessageTokens(message, includeImages);
 	}
 	return total;
 }
@@ -215,8 +234,9 @@ function truncateMessageToTokens(
 	message: piAi.Message,
 	maxTokens: number,
 	label: string,
+	includeImages = true,
 ): piAi.Message {
-	if (estimateTokens(message) <= maxTokens) {
+	if (estimateRouteMessageTokens(message, includeImages) <= maxTokens) {
 		return message;
 	}
 	const maxChars = Math.max(200, maxTokens * 4);
@@ -265,6 +285,7 @@ function collectRecentTail(
 	costs: readonly number[],
 	anchorIndex: number,
 	tailBudget: number,
+	includeImages: boolean,
 ): { tail: piAi.Message[]; tailStart: number; clippedSources: piAi.Message[] } {
 	const reversed: piAi.Message[] = [];
 	const clippedSources: piAi.Message[] = [];
@@ -282,7 +303,7 @@ function collectRecentTail(
 		if (used + cost > tailBudget) {
 			const remaining = tailBudget - used;
 			if (remaining >= MIN_CLIPPED_BOUNDARY_TOKENS || reversed.length === 0) {
-				reversed.push(truncateMessageToTokens(message, remaining, "recent message"));
+				reversed.push(truncateMessageToTokens(message, remaining, "recent message", includeImages));
 				clippedSources.push(message);
 				tailStart = index;
 			}
@@ -326,19 +347,41 @@ function selectCompactionAnchor(
 	flattened: readonly piAi.Message[],
 	anchorIndex: number,
 	maxTokens: number,
+	includeImages: boolean,
 ): { anchor: piAi.Message | undefined; anchorTokens: number; clippedAnchor?: piAi.Message } {
 	const rawAnchor = flattened[anchorIndex];
 	if (rawAnchor === undefined) {
 		return { anchor: undefined, anchorTokens: 0 };
 	}
 	const anchorLimit = Math.min(REWRITER_MAX_ANCHOR_TOKENS, Math.floor(maxTokens * 0.25));
-	const anchor = truncateMessageToTokens(rawAnchor, anchorLimit, "compaction summary");
+	const anchor = truncateMessageToTokens(
+		rawAnchor,
+		anchorLimit,
+		"compaction summary",
+		includeImages,
+	);
 	const clippedAnchor = anchor === rawAnchor ? undefined : rawAnchor;
 	return {
 		anchor,
-		anchorTokens: estimateTokens(anchor),
+		anchorTokens: estimateRouteMessageTokens(anchor, includeImages),
 		...(clippedAnchor === undefined ? {} : { clippedAnchor }),
 	};
+}
+
+function assembleCompactedPrefix(
+	anchor: piAi.Message | undefined,
+	marker: piAi.UserMessage | undefined,
+	tail: readonly piAi.Message[],
+): piAi.Message[] {
+	const result: piAi.Message[] = [];
+	if (anchor !== undefined) {
+		result.push(anchor);
+	}
+	if (marker !== undefined) {
+		result.push(marker);
+	}
+	result.push(...tail);
+	return result;
 }
 
 /**
@@ -350,6 +393,7 @@ export function compactRewriterPrefix(
 	messages: readonly piAi.Message[],
 	maxTokens: number = REWRITER_MAX_PREFIX_TOKENS,
 	compactionIndex?: number,
+	includeImages = true,
 ): piAi.Message[] {
 	const { messages: flattened, anchorIndex } = flattenMessages(
 		messages,
@@ -359,7 +403,7 @@ export function compactRewriterPrefix(
 		},
 		compactionIndex,
 	);
-	const costs = flattened.map((message) => estimateTokens(message));
+	const costs = flattened.map((message) => estimateRouteMessageTokens(message, includeImages));
 	const totalTokens = costs.reduce((sum, cost) => sum + cost, 0);
 	if (totalTokens <= maxTokens) {
 		return flattened;
@@ -368,6 +412,7 @@ export function compactRewriterPrefix(
 		flattened,
 		anchorIndex,
 		maxTokens,
+		includeImages,
 	);
 	const tailBudget = Math.max(
 		MIN_CLIPPED_BOUNDARY_TOKENS,
@@ -378,9 +423,10 @@ export function compactRewriterPrefix(
 		costs,
 		anchorIndex,
 		tailBudget,
+		includeImages,
 	);
 	const dropped = flattened.slice(0, tailStart).filter((_, index) => index !== anchorIndex);
-	const preserved = anchor === undefined ? tail : [anchor, ...tail];
+	const preserved = assembleCompactedPrefix(anchor, undefined, tail);
 	const noteSources = [
 		...(clippedAnchor === undefined ? [] : [clippedAnchor]),
 		...dropped,
@@ -388,8 +434,5 @@ export function compactRewriterPrefix(
 	];
 	const markerTimestamp = (tail[0] ?? flattened.at(-1))?.timestamp ?? Date.now();
 	const marker = buildOmissionMarker(dropped.length, noteSources, preserved, markerTimestamp);
-	if (marker === undefined) {
-		return preserved;
-	}
-	return anchor === undefined ? [marker, ...tail] : [anchor, marker, ...tail];
+	return assembleCompactedPrefix(anchor, marker, tail);
 }
