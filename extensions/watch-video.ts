@@ -26,6 +26,7 @@ import {
 	analysisErrorType,
 	ExpiredFileUriError,
 	formatProviderErrorDetail,
+	isInterruptedVideoStream,
 	streamFailureCode,
 	TransientVideoError,
 } from "./watch-video-errors.ts";
@@ -150,6 +151,11 @@ function videoAnalysisError(
 	response: AssistantMessage,
 	reportedCode: string | undefined,
 ): Error {
+	if (isInterruptedVideoStream(response, reportedCode)) {
+		return new TransientVideoError(
+			`Video analysis on ${model.provider}/${model.id} was interrupted before completion. Retry watch_video or choose another model.`,
+		);
+	}
 	const Failure = analysisErrorType(response, reportedCode);
 	const detail = formatProviderErrorDetail(
 		response.errorMessage,

@@ -9,6 +9,24 @@ const minClipSubstringChars = 12;
 export class TransientVideoError extends Error {}
 export class ExpiredFileUriError extends Error {}
 
+// Pi emits these diagnostics locally when the body ends without interaction.completed.
+const isInteractionsEof = (message: unknown): boolean =>
+	message === "Google Interactions stream ended before a terminal response event" ||
+	message === "Google stream ended before interaction.completed";
+
+export function isInterruptedVideoStream(
+	response: AssistantMessage,
+	reportedCode: string | undefined,
+): boolean {
+	return (
+		response.api === "google-interactions" &&
+		response.stopReason === "error" &&
+		reportedCode === undefined &&
+		response.rawStopReason === undefined &&
+		isInteractionsEof(response.errorMessage)
+	);
+}
+
 // Interactions uses snake_case HTTP names and deadline_exceeded for a 504.
 // https://aistudio.google.com/docs/api-errors
 const transientCodes = new Set([
@@ -43,6 +61,13 @@ function modelStreamCode({ originalStatusCode }: Record<string, unknown>): strin
 	return typeof originalStatusCode === "number" ? String(originalStatusCode) : "";
 }
 
+function interactionErrorCode(error: unknown): string | undefined {
+	// An explicit error frame isn't EOF, even if its text matches Pi's diagnostic.
+	return (
+		errorCode(error) ?? (isRecord(error) && isInteractionsEof(error.message) ? "error" : undefined)
+	);
+}
+
 /** Capture failures before Pi converts stream events into display messages. */
 export function streamFailureCode(wire: VideoRoute["wire"], event: unknown): string | undefined {
 	if (!isRecord(event)) {
@@ -53,11 +78,11 @@ export function streamFailureCode(wire: VideoRoute["wire"], event: unknown): str
 	}
 	if (wire === "interactions") {
 		if (event.event_type === "error") {
-			return errorCode(event.error);
+			return interactionErrorCode(event.error);
 		}
 		if (event.event_type === "interaction.completed" && isRecord(event.interaction)) {
 			const { errors } = event.interaction;
-			return isUnknownArray(errors) ? errorCode(errors[0]) : undefined;
+			return isUnknownArray(errors) ? interactionErrorCode(errors[0]) : undefined;
 		}
 	}
 	return undefined;

@@ -4,6 +4,8 @@
 
 - Show the preferred video route’s size limit in `watch_video` even when a later fallback rejects the requested options.
 
+- `watch_video` tries the next eligible route when a Gemini Interactions stream cuts out. If none remains, it reports the interruption instead of suggesting an access or size problem. (PIF-360)
+
 - Preserve the selected Claude effort when Pi hides thinking, with or without Fast mode. (PFK-237)
 
 - Show `• persistent` instead of the thinking level while Persistent mode is active on reasoning models. (PFK-232)
