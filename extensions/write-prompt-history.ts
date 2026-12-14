@@ -1,12 +1,11 @@
 import * as piAi from "@earendil-works/pi-ai";
+import { estimateTokens } from "@earendil-works/pi-coding-agent";
 
 export const REWRITER_MAX_PREFIX_TOKENS = 24_000;
 export const REWRITER_MAX_ANCHOR_TOKENS = 4_000;
 export const REWRITER_MAX_TOOL_RESULT_CHARS = 2_000;
 export const REWRITER_MAX_TOOL_CALL_ARGS_CHARS = 500;
 
-const MESSAGE_OVERHEAD_TOKENS = 4;
-const IMAGE_TOKEN_ESTIMATE = 1_600;
 const MARKER_RESERVE_TOKENS = 80;
 const MIN_CLIPPED_BOUNDARY_TOKENS = 256;
 const MAX_NOTE_POINTERS = 8;
@@ -197,42 +196,17 @@ function messageText(message: piAi.Message): string {
 	return parts.join("\n");
 }
 
-function estimateContentTokens(content: piAi.Message["content"]): number {
-	if (typeof content === "string") {
-		return Math.ceil(content.length / 4);
-	}
-	let chars = 0;
-	let tokens = 0;
-	for (const part of content) {
-		switch (part.type) {
-			case "text":
-				chars += part.text.length;
-				break;
-			case "image":
-				tokens += IMAGE_TOKEN_ESTIMATE;
-				break;
-			case "thinking":
-				chars += part.thinking.length;
-				break;
-			case "toolCall":
-				chars += part.name.length + JSON.stringify(part.arguments).length;
-				break;
-		}
-	}
-	return tokens + Math.ceil(chars / 4);
-}
-
-export function estimateMessageTokens(message: piAi.Message): number {
-	return MESSAGE_OVERHEAD_TOKENS + estimateContentTokens(message.content);
-}
-
+/**
+ * Estimates total tokens for a writer request using Pi's native `estimateTokens`.
+ * Writer messages are already flattened without `thinking` blocks or `thinkingSignature`.
+ */
 export function estimateContextTokens(
 	systemPrompt: string,
 	messages: readonly piAi.Message[],
 ): number {
 	let total = Math.ceil(systemPrompt.length / 4);
 	for (const message of messages) {
-		total += estimateMessageTokens(message);
+		total += estimateTokens(message);
 	}
 	return total;
 }
@@ -242,10 +216,10 @@ function truncateMessageToTokens(
 	maxTokens: number,
 	label: string,
 ): piAi.Message {
-	if (estimateMessageTokens(message) <= maxTokens) {
+	if (estimateTokens(message) <= maxTokens) {
 		return message;
 	}
-	const maxChars = Math.max(200, (maxTokens - MESSAGE_OVERHEAD_TOKENS) * 4);
+	const maxChars = Math.max(200, maxTokens * 4);
 	const text = truncateMiddle(messageText(message), maxChars, label);
 	if (message.role === "user") {
 		return { role: "user", content: [{ type: "text", text }], timestamp: message.timestamp };
@@ -354,7 +328,7 @@ function selectCompactionAnchor(
 	}
 	const anchorLimit = Math.min(REWRITER_MAX_ANCHOR_TOKENS, Math.floor(maxTokens * 0.25));
 	const anchor = truncateMessageToTokens(rawAnchor, anchorLimit, "compaction summary");
-	return { anchor, anchorTokens: estimateMessageTokens(anchor) };
+	return { anchor, anchorTokens: estimateTokens(anchor) };
 }
 
 /**
@@ -375,7 +349,7 @@ export function compactRewriterPrefix(
 		},
 		compactionIndex,
 	);
-	const costs = flattened.map(estimateMessageTokens);
+	const costs = flattened.map((message) => estimateTokens(message));
 	const totalTokens = costs.reduce((sum, cost) => sum + cost, 0);
 	if (totalTokens <= maxTokens) {
 		return flattened;
