@@ -250,10 +250,15 @@ function truncateMessageToTokens(
 	return message;
 }
 
-function collectNotesFromText(text: string, seen: Set<string>, ordered: string[]): void {
+function collectMissingNotesFromText(
+	text: string,
+	preservedText: string,
+	seen: Set<string>,
+	ordered: string[],
+): void {
 	for (const match of text.matchAll(NOTE_PATH_PATTERN)) {
 		const notePath = match[1];
-		if (notePath === undefined || seen.has(notePath)) {
+		if (notePath === undefined || seen.has(notePath) || preservedText.includes(notePath)) {
 			continue;
 		}
 		seen.add(notePath);
@@ -264,7 +269,10 @@ function collectNotesFromText(text: string, seen: Set<string>, ordered: string[]
 	}
 }
 
-function extractNotePointers(messages: readonly piAi.Message[]): string[] {
+function extractMissingNotePointers(
+	messages: readonly piAi.Message[],
+	preservedText: string,
+): string[] {
 	const seen = new Set<string>();
 	const ordered: string[] = [];
 	for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -272,7 +280,7 @@ function extractNotePointers(messages: readonly piAi.Message[]): string[] {
 		if (message === undefined) {
 			continue;
 		}
-		collectNotesFromText(messageText(message), seen, ordered);
+		collectMissingNotesFromText(messageText(message), preservedText, seen, ordered);
 		if (ordered.length >= MAX_NOTE_POINTERS) {
 			return ordered;
 		}
@@ -323,9 +331,7 @@ function buildOmissionMarker(
 	timestamp: number,
 ): piAi.UserMessage | undefined {
 	const preservedText = preserved.map(messageText).join("\n");
-	const missingNotes = extractNotePointers(noteSources).filter(
-		(notePath) => !preservedText.includes(notePath),
-	);
+	const missingNotes = extractMissingNotePointers(noteSources, preservedText);
 	if (skippedCount === 0 && missingNotes.length === 0) {
 		return undefined;
 	}

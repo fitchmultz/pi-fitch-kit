@@ -2780,13 +2780,22 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 
 	// Oversized user request followed by a short assistant reply ("I found it"):
 	// remaining tail budget keeps a clipped slice of the user request alongside the reply,
-	// and preserves note pointers removed from the clipped middle.
+	// and preserves missing note pointers from both the clipped middle and dropped turns
+	// even when the retained head already mentions eight other note paths.
+	const retainedHeadNotes = Array.from(
+		{ length: 8 },
+		(_, idx) => `.pi/notes/retained-head-${idx + 1}.md`,
+	).join(" ");
 	const oversizedUserThenShortReply = compactRewriterPrefix(
 		[
-			{ role: "user", content: `OLD_SKIPPED ${"O".repeat(20_000)}`, timestamp: 1 },
 			{
 				role: "user",
-				content: `BIG_REQUEST_HEAD ${"R".repeat(15_000)} see .pi/notes/boundary-middle.md ${"R".repeat(15_000)} BIG_REQUEST_TAIL`,
+				content: `OLD_SKIPPED see .pi/notes/dropped-earlier.md ${"O".repeat(20_000)}`,
+				timestamp: 1,
+			},
+			{
+				role: "user",
+				content: `BIG_REQUEST_HEAD ${retainedHeadNotes} ${"R".repeat(15_000)} see .pi/notes/boundary-middle.md ${"R".repeat(15_000)} BIG_REQUEST_TAIL`,
 				timestamp: 2,
 			},
 			{
@@ -2809,6 +2818,10 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	assert.ok(
 		pairText.includes(".pi/notes/boundary-middle.md"),
 		"preserves note pointer removed from the clipped middle of the boundary user turn",
+	);
+	assert.ok(
+		pairText.includes(".pi/notes/dropped-earlier.md"),
+		"preserves dropped-turn note pointer instead of spending the cap on retained head notes",
 	);
 	assert.ok(!pairText.includes("OLD_SKIPPED"), "still omits earlier turns");
 
