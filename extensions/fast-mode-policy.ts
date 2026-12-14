@@ -179,21 +179,27 @@ type CachedJsonEntry = {
 	readonly value: unknown;
 };
 
+const MISSING_STAMP: FileStamp = { exists: false };
+
 const jsonStateCache = new Map<string, CachedJsonEntry>();
 
 function readFileStamp(statePath: string): FileStamp {
-	const stat = statSync(statePath, { bigint: true, throwIfNoEntry: false });
-	if (stat === undefined) {
-		return { exists: false };
+	try {
+		const stat = statSync(statePath, { bigint: true, throwIfNoEntry: false });
+		if (stat === undefined) {
+			return MISSING_STAMP;
+		}
+		return {
+			exists: true,
+			isFile: stat.isFile(),
+			ino: stat.ino,
+			mtimeNs: stat.mtimeNs,
+			ctimeNs: stat.ctimeNs,
+			size: stat.size,
+		};
+	} catch {
+		return MISSING_STAMP;
 	}
-	return {
-		exists: true,
-		isFile: stat.isFile(),
-		ino: stat.ino,
-		mtimeNs: stat.mtimeNs,
-		ctimeNs: stat.ctimeNs,
-		size: stat.size,
-	};
 }
 
 function sameFileStamp(a: FileStamp, b: FileStamp): boolean {

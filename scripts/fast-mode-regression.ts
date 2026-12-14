@@ -5,6 +5,7 @@ import fs, {
 	readFileSync,
 	renameSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -1963,6 +1964,63 @@ assert.equal(openStateWatchers.size, 1, "UI session_start must open one FSWatche
 await runHandlers("session_shutdown", {}, uiCtx(gatewayOpus));
 assert.equal(openStateWatchers.size, 0, "session_shutdown must close the active FSWatcher handle");
 assert.equal(statWatchers(), watcherBaseline, "session shutdown must release state-file watchers");
+
+// statSync errors such as ELOOP symlink loops must preserve toggle defaults without throwing,
+// including on unnamed watcher callbacks, and recover once valid files replace the broken links.
+await test("stat failures (ELOOP) preserve toggle defaults and recover once accessible", async () => {
+	const anthropicPath = join(agentDir, "anthropic-fast.json");
+	const openaiPath = join(agentDir, "openai-codex-fast.json");
+	const brokenPaths = [anthropicPath, openaiPath, googleStatePath];
+	const backup = new Map<string, string>();
+	for (const file of brokenPaths) {
+		try {
+			backup.set(file, readFileSync(file, "utf8"));
+		} catch {
+			// File did not exist before the ELOOP check.
+		}
+		rmSync(file, { force: true });
+		symlinkSync(file, file);
+	}
+	try {
+		await runHandlers("session_start", {}, uiCtx(gatewayOpus));
+		const [activeWatcher] = openStateWatchers;
+		assert.ok(activeWatcher);
+		// Trigger the unnamed-filename watcher path (`filename === null`) while statSync throws ELOOP.
+		activeWatcher.emit("change", "change", null);
+		assert.equal((await fastRequest("anthropic", "claude-opus-5")).payload?.speed, undefined);
+		assert.equal(
+			await requestPayload(MODELS.openai, { model: MODELS.openai.id }, defaultSession),
+			undefined,
+		);
+		assert.equal((await googleWireRequest(gatewayGoogle)).serviceTier, undefined);
+
+		// Replacing broken symlinks with valid JSON must recover on the next read without restart.
+		for (const file of brokenPaths) {
+			rmSync(file, { force: true });
+		}
+		writeFileSync(anthropicPath, JSON.stringify({ enabled: true }));
+		writeFileSync(openaiPath, JSON.stringify({ enabled: true }));
+		writeFileSync(googleStatePath, JSON.stringify({ tier: "flex" }));
+		assert.equal((await fastRequest("anthropic", "claude-opus-5")).payload?.speed, "fast");
+		assert.equal(
+			requireRecord(
+				await requestPayload(MODELS.openai, { model: MODELS.openai.id }, defaultSession),
+				"recovered openai payload",
+			).service_tier,
+			"priority",
+		);
+		assert.equal((await googleWireRequest(gatewayGoogle)).serviceTier, "flex");
+	} finally {
+		await runHandlers("session_shutdown", {}, uiCtx(gatewayOpus));
+		for (const file of brokenPaths) {
+			rmSync(file, { force: true });
+			const prior = backup.get(file);
+			if (prior !== undefined) {
+				writeFileSync(file, prior);
+			}
+		}
+	}
+});
 
 await test("gpt-6.3-astra supports Fast (priority) but not Ultrafast", async () => {
 	const manager = SessionManager.inMemory(agentDir);

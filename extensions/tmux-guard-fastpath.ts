@@ -48,11 +48,11 @@ type RedirStep = {
 
 /** Reads a regular file (following symlinks) from disk up to MAX_SCRIPT_BYTES. */
 export const readDiskScript = (fullPath: string): string | undefined => {
-	const stat = statSync(fullPath, { throwIfNoEntry: false });
-	if (stat === undefined || !stat.isFile() || stat.size > MAX_SCRIPT_BYTES) {
-		return undefined;
-	}
 	try {
+		const stat = statSync(fullPath, { throwIfNoEntry: false });
+		if (stat === undefined || !stat.isFile() || stat.size > MAX_SCRIPT_BYTES) {
+			return undefined;
+		}
 		return readFileSync(fullPath, "utf8");
 	} catch {
 		return undefined;
@@ -129,7 +129,62 @@ const skipInlineSpaces = (source: string, start: number): number => {
 };
 
 const FD_DIGITS = new Set(["0", "1", "2"]);
-const UNSAFE_COMMANDS = new Set(["tmux", "pkill", "killall", "eval", "trap", "xargs"]);
+/**
+ * Positively recognized simple non-exec utilities allowed on the fast path alongside
+ * `SCRIPT_RUNNERS`, `SHELL_RUNNERS`, and `cd`/`pushd`. Every shell reserved word
+ * (`if`/`then`/`for`/`while`/`case`/`time`/`!`/`[[`, etc.), unknown wrapper, or
+ * unrecognized command head falls through to full `sh-syntax` AST parsing.
+ */
+const SAFE_SIMPLE_COMMANDS: ReadonlySet<string> = new Set([
+	"basename",
+	"cargo",
+	"cat",
+	"cmp",
+	"cut",
+	"date",
+	"df",
+	"diff",
+	"dirname",
+	"du",
+	"echo",
+	"egrep",
+	"false",
+	"fgrep",
+	"file",
+	"git",
+	"go",
+	"grep",
+	"head",
+	"id",
+	"jq",
+	"ls",
+	"md5sum",
+	"mkdir",
+	"npm",
+	"pnpm",
+	"printenv",
+	"printf",
+	"pwd",
+	"readlink",
+	"realpath",
+	"rg",
+	"rm",
+	"sha256sum",
+	"shasum",
+	"sleep",
+	"sort",
+	"stat",
+	"tail",
+	"touch",
+	"tr",
+	"true",
+	"uname",
+	"uniq",
+	"wc",
+	"which",
+	"whoami",
+	"yarn",
+]);
 
 const skipRedirPrefix = (source: string, start: number): number => {
 	const ch = source[start];
@@ -466,21 +521,19 @@ type FastPathScope = {
 };
 
 const isSafeCommand = (
-	cmd: string,
+	rawCmd: string,
 	args: readonly string[],
 	stmt: SimpleStatement,
 	scope: FastPathScope,
 ): boolean => {
-	if (UNSAFE_COMMANDS.has(cmd)) {
-		return false;
-	}
+	const cmd = basename(rawCmd);
 	if (SCRIPT_RUNNERS.has(cmd)) {
 		return isSafeScriptRunner(cmd, args, stmt, scope.cwds, scope.onRelativeLookup);
 	}
 	if (SHELL_RUNNERS.has(cmd)) {
 		return isSafeShellRunner(args, stmt, scope.cwds, scope.depth, scope.onRelativeLookup);
 	}
-	return true;
+	return rawCmd === cmd && SAFE_SIMPLE_COMMANDS.has(cmd);
 };
 
 const isSafeStatement = (
@@ -509,7 +562,7 @@ const isSafeStatement = (
 			: { safe: true, nextCwds };
 	}
 	return {
-		safe: isSafeCommand(cmd, args, stmt, { ...scope, cwds: callCwds }),
+		safe: isSafeCommand(rawCmd, args, stmt, { ...scope, cwds: callCwds }),
 		nextCwds: scope.cwds,
 	};
 };

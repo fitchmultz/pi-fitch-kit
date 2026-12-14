@@ -314,6 +314,9 @@ try {
 		"bash safe.sh",
 		"bash -c 'echo ok'",
 		"NODE_ENV=test node safe.mjs 2>&1",
+		"node safe.mjs | head -n 5",
+		"python3 safe.py && echo ok",
+		"git status && node safe.mjs",
 		"cd . && node safe.mjs",
 	]) {
 		assert.equal(
@@ -415,6 +418,12 @@ try {
 		"bash link-danger.sh",
 		"node link-danger.mjs",
 		"node < link-danger.mjs",
+		"if true; then bash existing-danger.sh; fi",
+		"for x in 1; do bash existing-danger.sh; done",
+		"while true; do bash existing-danger.sh; break; done",
+		"time bash existing-danger.sh",
+		"! bash existing-danger.sh",
+		"if true; then node existing-danger.mjs; fi",
 		"bash -O extglob <<'EOF'\ntmux kill-server\nEOF",
 		"printf 'tmux kill-server\\n' | bash -O extglob",
 		"bash --rcfile /dev/null < existing-danger.sh",
