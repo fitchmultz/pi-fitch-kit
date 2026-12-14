@@ -903,7 +903,7 @@ await test(
 			});
 			assert.equal(requireRecord(pending.details, "pending").pending, true);
 			await delay(35);
-			assert.match(device.output(), /Pending question · \/answer/);
+			assert.match(device.output(), /Pending question · \/answer · F8 · Choose format/);
 			const send = t.mock.method(runtime.session, "sendCustomMessage", async () => {
 				/* inspect submission below */
 			});
@@ -911,15 +911,38 @@ await test(
 			device.send("\x1b[19~");
 			await delay(35);
 			assert.match(device.output(), /Ready · question pending · f8 later/);
+			device.send("\x1b[B");
+			device.send("\x1b[B");
+			device.send("\r");
+			device.send("draft");
 			device.clear();
 			device.send("\x1b[19~");
 			await delay(35);
 			assert.equal(send.mock.callCount(), 0);
 			assert.match(device.output(), /Pending question · \/answer/);
+			device.clear();
 			device.send("\x1b[19~");
+			await delay(35);
+			assert.match(device.output(), /draft/);
+			const interrupt = tool.execute("blocking", {
+				question: "Destination?",
+				options: ["Local", "Cloud"],
+			});
+			await delay(35);
+			assert.match(device.output(), /Destination\?/);
+			device.send("\r");
+			assert.match(JSON.stringify((await interrupt).content), /Local/);
+			device.clear();
+			device.send("\x1b[19~");
+			await delay(35);
+			assert.match(device.output(), /draft/);
+			device.send("\x1b");
 			await delay(35);
 			// JSON is the sixth row from the bottom of the 24-line terminal.
 			device.send("\x1b[<0;6;19M");
+			device.send("\x1b[<64;6;19M");
+			device.resize(75);
+			await delay(35);
 			device.send("\x1b[<0;6;19m");
 			await delay(35);
 			assert.equal(send.mock.callCount(), 1);

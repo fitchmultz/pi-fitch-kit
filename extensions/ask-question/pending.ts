@@ -9,6 +9,7 @@ import {
 import { getDeferredBranch } from "../session-entries.ts";
 import { askWithDialogs } from "./ask-dialogs.ts";
 import { askWithKeyboard } from "./ask-keyboard.ts";
+import type { QuestionDraft } from "./form-answers.ts";
 import { formatAnswer } from "./normalize.ts";
 import type { QuestionObserver } from "./question-observer.ts";
 import { exactText } from "./text.ts";
@@ -83,6 +84,7 @@ export function registerPendingQuestions(
 	observer: QuestionObserver,
 ): PendingQuestions {
 	let pending = new Map<string, Pending>();
+	const drafts = new Map<string, QuestionDraft>();
 	let active: AbortController | undefined;
 	let blocking = false;
 	let sending: string | undefined;
@@ -103,7 +105,8 @@ export function registerPendingQuestions(
 			request.questions[0]?.question.replace(/\s+/g, " ") ?? "",
 		);
 		const label = shortcut === "f8" ? "Pending question" : "Question";
-		const line = `${label} · /answer · ${question}`;
+		const hint = ctx.mode === "tui" && shortcut !== undefined ? ` · ${shortcut.toUpperCase()}` : "";
+		const line = `${label} · /answer${hint} · ${question}`;
 		if (ctx.mode !== "tui") {
 			ctx.ui.setWidget(PENDING, [line]);
 			return;
@@ -153,6 +156,10 @@ export function registerPendingQuestions(
 							observer,
 							presentation: {
 								mode: "steer",
+								draft: drafts.get(request.id),
+								saveDraft: (draft) => {
+									drafts.set(request.id, draft);
+								},
 								isIdle: () => ctx.isIdle(),
 								laterKey: shortcut,
 								later: () => controller.abort(),
@@ -193,6 +200,7 @@ export function registerPendingQuestions(
 
 	function reset(ctx: ExtensionContext, restore: boolean): void {
 		active?.abort();
+		drafts.clear();
 		active = undefined;
 		sending = undefined;
 		blocking = false;
@@ -216,6 +224,7 @@ export function registerPendingQuestions(
 			validId(message.details.id)
 		) {
 			pending.delete(message.details.id);
+			drafts.delete(message.details.id);
 			if (sending === message.details.id) {
 				sending = undefined;
 			}

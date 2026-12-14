@@ -54,7 +54,9 @@ In the picker, search or filter (`Ctrl+U`, `Ctrl+A`, `Ctrl+T`, `Alt+C`), peek (`
 - **Answer later** (`delivery: "steer"`): Pi leaves your editor free and can continue independent, authorized work. Click the pending question in fullscreen mode, press F8, or run `/answer` (also available in RPC). F8 puts the form away without sending anything. Esc on the choices cancels the question. A reply or cancellation steers Pi at the next opportunity or starts a turn if Pi is idle.
 - **Manual step** (`handoff: true`): Pi waits for you to do something, such as signing in on another device. Send a single `question` with the instructions, without choices or `steer`. Choose **Done** or **Unable to complete**, then press Enter to send an optional note or leave it blank. The normal wait timeout applies. The remote answer bus cannot complete this step.
 
-Pending questions have no timer. `/answer` opens the oldest one on the current session branch. Returning to a branch, resuming Pi or reloading restores unanswered questions from the journal. A fork does not inherit them. An interrupted reply that never reached the conversation leaves the question open. Set `PI_ANSWER_KEY` to `f1` through `f12` to change the shortcut, or `off` to use only the command and mouse. PocketMux’s Answer action uses the default F8.
+Pending questions have no timer. `/answer` opens the oldest one on the current session branch. F8 and intervening blocking questions preserve unfinished answers in memory. Returning to a branch, resuming Pi or reloading restores unanswered questions from the journal, without unsent drafts. A fork does not inherit them. An interrupted reply that never reached the conversation leaves the question open.
+
+Set `PI_ANSWER_KEY` to `f1` through `f12` to change the shortcut, or `off` to use only the command and mouse. PocketMux’s Answer action uses the default F8.
 
 In the TUI, use Page Up, Page Down, or the mouse wheel to scroll. Click an option or use the arrow keys and Enter. Ctrl+O lets you read the conversation. In that view, Ctrl+O or Esc returns to the question and a separately bound tool-output shortcut still works.
 

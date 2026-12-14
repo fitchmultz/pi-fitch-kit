@@ -12,14 +12,10 @@ import {
 	type OverlayHandle,
 	type TUI,
 } from "@earendil-works/pi-tui";
+import type { QuestionMode } from "./form-answers.ts";
 import { formatAnswer } from "./normalize.ts";
 import { wrapByColumn } from "./text.ts";
-import {
-	QUESTION_TIMEOUT_MINUTES,
-	type Answer,
-	type NormalizedQuestion,
-	type QuestionMode,
-} from "./types.ts";
+import { QUESTION_TIMEOUT_MINUTES, type Answer, type NormalizedQuestion } from "./types.ts";
 
 /** Read-only form surface the page builders render from. */
 export type FormView = {

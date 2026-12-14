@@ -19,7 +19,7 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import { AnswerSheet } from "./form-answers.ts";
+import { AnswerSheet, type Presentation, type QuestionMode } from "./form-answers.ts";
 import {
 	buildFormPage,
 	ContextReader,
@@ -36,8 +36,6 @@ import {
 	CUSTOM_OPTION,
 	type Answer,
 	type NormalizedQuestion,
-	type QuestionMode,
-	type Presentation,
 	type QuestionResult,
 	type QuestionTimeout,
 } from "./types.ts";
@@ -62,7 +60,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 	readonly theme: Theme;
 	private readonly keys: KeybindingsManager;
 	readonly capturesViewportInput = true;
-	private readonly sheet = new AnswerSheet();
+	private readonly sheet: AnswerSheet;
 	private readonly scrolls = new FormScrolls();
 	private readonly context = new ContextReader();
 	private readonly editor: Editor;
@@ -73,7 +71,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 	private readonly unsubscribeShutdown: () => void;
 	private readonly channel: PromptChannel | undefined;
 	private readonly optionAt = new Map<number, number>();
-	private pressedOption: number | undefined;
+	private pressedOption: { question: NormalizedQuestion; index: number } | undefined;
 	readonly abort = (): void => this.finish(true);
 
 	tab = 0;
@@ -98,6 +96,16 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 			deps.questions.length > 1 || deps.questions.some((question) => question.multiSelect);
 		this.widgetKey = `ask-question.${deps.promptId}`;
 		this.editor = createPromptEditor(tui, theme);
+		const draft = deps.presentation.mode === "steer" ? deps.presentation.draft : undefined;
+		if (draft === undefined) {
+			this.sheet = new AnswerSheet();
+		} else {
+			this.sheet = draft.sheet;
+			this.tab = draft.tab;
+			this.option = draft.option;
+			this.editing = draft.text !== undefined;
+			this.editor.setText(draft.text ?? "");
+		}
 		this.editor.onSubmit = (value) => {
 			this.submitCustomAnswer(value);
 		};
@@ -223,6 +231,14 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 			return;
 		}
 		this.finished = true;
+		if (this.deps.presentation.mode === "steer" && this.deps.signal?.aborted === true) {
+			this.deps.presentation.saveDraft({
+				sheet: this.sheet,
+				tab: this.tab,
+				option: this.option,
+				...(this.editing ? { text: this.editor.getExpandedText() } : {}),
+			});
+		}
 		this.deps.signal?.removeEventListener("abort", this.abort);
 		this.channel?.release();
 		this.unsubscribeShutdown();
@@ -305,6 +321,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 	}
 
 	private moveTab(next: number): void {
+		this.pressedOption = undefined;
 		const count = this.deps.questions.length + 1;
 		this.tab = (next + count) % count;
 		this.option = 0;
@@ -569,15 +586,17 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 			return;
 		}
 		if (event.type === "press") {
-			this.pressedOption = this.optionAt.get(event.y);
-			if (this.pressedOption !== undefined) {
-				this.option = this.pressedOption;
+			const index = this.optionAt.get(event.y);
+			this.pressedOption = undefined;
+			if (index !== undefined) {
+				this.pressedOption = { question, index };
+				this.option = index;
 				this.scrolls.labelScroll = 0;
 				this.refresh();
 				return { handled: true, focus: true };
 			}
-		} else if (event.type === "click" && this.pressedOption !== undefined) {
-			this.option = this.pressedOption;
+		} else if (event.type === "click" && this.pressedOption?.question === question) {
+			this.option = this.pressedOption.index;
 			this.pressedOption = undefined;
 			this.selectOption(question.multiSelect, question);
 			return { handled: true };

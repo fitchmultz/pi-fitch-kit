@@ -1,7 +1,27 @@
 /** Answer bookkeeping for the question form: single, multi-select, and custom answers. */
 
+import type { KeyId } from "@earendil-works/pi-tui";
 import { orderedAnswers } from "./normalize.ts";
 import type { Answer, NormalizedQuestion } from "./types.ts";
+
+/** Unsaved edits stay local to the open session, never in the journal or model context. */
+export type QuestionDraft = {
+	sheet: AnswerSheet;
+	tab: number;
+	option: number;
+	text?: string;
+};
+export type Presentation =
+	| { mode: "wait" | "handoff" }
+	| {
+			mode: "steer";
+			isIdle: () => boolean;
+			laterKey: KeyId | undefined;
+			later: () => void;
+			draft: QuestionDraft | undefined;
+			saveDraft: (draft: QuestionDraft) => void;
+	  };
+export type QuestionMode = Presentation["mode"];
 
 /** The answer model for one prompt; the form orchestrates view updates around it. */
 export class AnswerSheet {

@@ -1,5 +1,4 @@
 /** Shared domain types and constants for the ask_question extension. */
-import type { KeyId } from "@earendil-works/pi-tui";
 
 /** A single question as received through the tool schema. */
 export type Question = {
@@ -56,10 +55,6 @@ export const TIMEOUT_MESSAGE =
 	"Mitch is currently AFK. A timeout does not answer a material scope, safety, or acceptance question or grant approval. Continue already-authorized work and use your best judgement for routine choices.";
 export const CUSTOM_OPTION = "Type a custom answer";
 export const HANDOFF_OPTIONS = ["Done", "Unable to complete"] as const;
-export type QuestionMode = "wait" | "steer" | "handoff";
-export type Presentation =
-	| { mode: "wait" | "handoff" }
-	| { mode: "steer"; isIdle: () => boolean; laterKey: KeyId | undefined; later: () => void };
 export const DONE_OPTION = "Done selecting";
 export const MAX_REMOTE_ANSWER_LENGTH = 16_384;
 // ponytail: bound deduplication to 1024 commits per prompt; raise with a higher-volume client.
