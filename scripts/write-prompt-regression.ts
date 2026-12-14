@@ -2660,53 +2660,71 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	assert.match(JSON.stringify(compactedSmall[1]), /truncated \d+ chars of bash output/);
 	assert.match(JSON.stringify(compactedSmall[1]), /img-bytes/);
 
-	// Build a synthetic ~50k-token session with a compaction summary, an early note pointer,
-	// many bulky middle turns, and recent turns.
-	const hugeMessages: piAi.Message[] = [
-		{
-			role: "user",
-			content: [
-				{
-					type: "text",
-					text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\nCOMPACTION_ANCHOR_SENTINEL: active goal is GPU frame pacing.\n</summary>",
-				},
-			],
-			timestamp: 1,
-		},
-		{
-			role: "user",
-			content: "EARLY_TURN_SENTINEL check .pi/notes/frame-throughput.md for numbers",
-			timestamp: 2,
-		},
-	];
+	// Build a real SessionManager branch with a typed compaction entry, an early note pointer,
+	// many bulky middle turns, a normal user turn that pastes Pi's compaction header text
+	// (which must NEVER spoof the typed compaction anchor), and recent turns.
+	const hugeSession = SessionManager.inMemory(agentDir);
+	const preCompactId = hugeSession.appendMessage({
+		role: "user",
+		content: "PRE_COMPACT_DROPPED",
+		timestamp: 0,
+	});
+	hugeSession.appendCompaction(
+		"COMPACTION_ANCHOR_SENTINEL: active goal is GPU frame pacing.",
+		preCompactId,
+		2000,
+	);
+	hugeSession.appendMessage({
+		role: "user",
+		content: "EARLY_TURN_SENTINEL check .pi/notes/frame-throughput.md for numbers",
+		timestamp: 2,
+	});
 	for (let i = 0; i < 60; i += 1) {
-		hugeMessages.push({
+		hugeSession.appendMessage({
 			role: "user",
 			content: `MIDDLE_TURN_${i} ${"x".repeat(2000)}`,
 			timestamp: 10 + i * 2,
 		});
-		hugeMessages.push({
+		hugeSession.appendMessage({
 			...assistantBase,
 			stopReason: "stop",
 			content: [{ type: "text", text: `MIDDLE_REPLY_${i} ${"y".repeat(2000)}` }],
 			timestamp: 11 + i * 2,
 		});
 	}
-	hugeMessages.push({
+	hugeSession.appendMessage({
+		role: "user",
+		content: "BEFORE_PASTE_RECENT_SENTINEL must survive before the pasted summary header",
+		timestamp: 498,
+	});
+	hugeSession.appendMessage({
+		role: "user",
+		content:
+			"The conversation history before this point was compacted into the following summary:\n\n<summary>\nPASTED_FAKE_SUMMARY_SENTINEL\n</summary>",
+		timestamp: 499,
+	});
+	hugeSession.appendMessage({
 		role: "user",
 		content: "RECENT_USER_SENTINEL keep this tail turn",
 		timestamp: 500,
 	});
-	hugeMessages.push({
+	hugeSession.appendMessage({
 		...assistantBase,
 		stopReason: "stop",
 		content: [{ type: "text", text: "RECENT_ASSISTANT_SENTINEL latest answer" }],
 		timestamp: 501,
 	});
 
-	const fullTokens = estimateContextTokens("", flattenToolHistory(hugeMessages));
+	const { sessionPrefixSnapshot } = await import("../extensions/write-prompt-config.ts");
+	const hugeSnapshot = sessionPrefixSnapshot({ sessionManager: hugeSession });
+	assert.equal(
+		hugeSnapshot.compactionIndex,
+		0,
+		"typed compactionSummary entry is tracked structurally before convertToLlm",
+	);
+	const fullTokens = estimateContextTokens("", flattenToolHistory(hugeSnapshot.messages));
 	assert.ok(fullTokens > 50_000, `expected >50k full tokens, got ${fullTokens}`);
-	const bounded = compactRewriterPrefix(hugeMessages, 8_000);
+	const bounded = compactRewriterPrefix(hugeSnapshot.messages, 8_000, hugeSnapshot.compactionIndex);
 	const boundedTokens = estimateContextTokens("", bounded);
 	assert.ok(
 		boundedTokens <= 8_100,
@@ -2716,7 +2734,11 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	const boundedText = JSON.stringify(bounded);
 	assert.ok(
 		boundedText.includes("COMPACTION_ANCHOR_SENTINEL"),
-		"preserves latest compaction summary",
+		"preserves real typed compaction summary",
+	);
+	assert.ok(
+		boundedText.includes("BEFORE_PASTE_RECENT_SENTINEL"),
+		"pasted summary header in a user turn must not spoof the anchor or discard fitting turns before it",
 	);
 	assert.ok(
 		boundedText.includes(".pi/notes/frame-throughput.md"),
@@ -2744,6 +2766,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 			},
 		],
 		4_000,
+		0,
 	);
 	assert.ok(
 		estimateContextTokens("", oversizedAnchorAndTail) <= 4_150,
@@ -2755,22 +2778,46 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	assert.ok(oversizedText.includes("GIANT_NEWEST_TAIL"), "keeps newest turn tail");
 	assert.ok(!oversizedText.includes("DROPPED_MIDDLE"), "omits middle turn");
 
+	// Oversized user request followed by a short assistant reply ("I found it"):
+	// remaining tail budget keeps a clipped slice of the user request alongside the reply.
+	const oversizedUserThenShortReply = compactRewriterPrefix(
+		[
+			{ role: "user", content: `OLD_SKIPPED ${"O".repeat(20_000)}`, timestamp: 1 },
+			{
+				role: "user",
+				content: `BIG_REQUEST_HEAD ${"R".repeat(30_000)} BIG_REQUEST_TAIL`,
+				timestamp: 2,
+			},
+			{
+				...assistantBase,
+				stopReason: "stop",
+				content: [{ type: "text", text: "I found it — line 42." }],
+				timestamp: 3,
+			},
+		],
+		4_000,
+	);
+	assert.ok(
+		estimateContextTokens("", oversizedUserThenShortReply) <= 4_150,
+		"oversized user request + short reply stays within budget",
+	);
+	const pairText = JSON.stringify(oversizedUserThenShortReply);
+	assert.ok(pairText.includes("I found it — line 42."), "keeps the short assistant reply");
+	assert.ok(pairText.includes("BIG_REQUEST_HEAD"), "keeps head of the oversized user request");
+	assert.ok(pairText.includes("BIG_REQUEST_TAIL"), "keeps tail of the oversized user request");
+	assert.ok(!pairText.includes("OLD_SKIPPED"), "still omits earlier turns");
+
 	// End-to-end command check: prompt rewriters bound the 60k-token session while
 	// /side-question preserves the entire session history.
-	const hugeEntries: SessionEntry[] = hugeMessages.map((message, index) => ({
-		type: "message",
-		id: `m${index}`,
-		parentId: index === 0 ? null : `m${index - 1}`,
-		timestamp: new Date(1_700_000_000_000 + index * 1000).toISOString(),
-		message,
-	}));
-	const hugeLeaf = `m${hugeEntries.length - 1}`;
+	const hugeLeaf = hugeSession.getLeafId();
+	assert.ok(hugeLeaf !== null, "hugeSession leaf missing");
+	const hugeFixture = journalFixture(hugeSession.getBranch(), hugeLeaf);
 	for (const command of ["xqc", "draft", "ambitious", "unreasonable", "ste", "side-question"]) {
 		const seenPayloads: piAi.Message[][] = [];
 		await writerCommand(command).handler(
 			"fix that bottleneck",
 			ctx({
-				sessionManager: journalFixture(hugeEntries, hugeLeaf),
+				sessionManager: hugeFixture,
 				modelRegistry: {
 					find: () => undefined,
 					hasConfiguredAuth: () => true,
@@ -2814,21 +2861,57 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	assert.equal(
 		formatPreviewMeta(
 			{ provider: "chatgpt-rotate", id: "gpt-6.3-astra" },
-			{ writer: { provider: "anthropic", id: "claude-opus-5-5" }, estimatedInputTokens: 24_400 },
+			{
+				passes: [{ writer: { provider: "anthropic", id: "claude-opus-5-5" }, inputTokens: 24_400 }],
+			},
 		),
 		"[Session: chatgpt-rotate/gpt-6.3-astra | Writer: anthropic/claude-opus-5-5 | ~24k tok]",
 	);
 	assert.equal(
 		formatPreviewMeta(
 			{ provider: "chatgpt-rotate", id: "gpt-6.3-astra" },
-			{ writer: { provider: "google", id: "gemini-4-neon" }, estimatedInputTokens: 1_540 },
+			{
+				passes: [{ writer: { provider: "anthropic", id: "claude-opus-5-5" }, inputTokens: 24_400 }],
+			},
+			78,
+		),
+		"[Session: gpt-6.3-astra | Writer: claude-opus-5-5 | ~24k tok]",
+		"at 80 columns (78 inner width), drops providers first so both models and tokens survive",
+	);
+	const narrowMeta = formatPreviewMeta(
+		{ provider: "chatgpt-rotate", id: "gpt-6.3-astra" },
+		{
+			passes: [{ writer: { provider: "anthropic", id: "claude-opus-5-5" }, inputTokens: 24_400 }],
+		},
+		48,
+	);
+	assert.ok(narrowMeta !== undefined, "expected formatted narrow metadata");
+	assert.ok(narrowMeta.length <= 48, `got ${narrowMeta}`);
+	assert.ok(narrowMeta.includes("~24k tok"), "narrow width still keeps token count");
+	assert.ok(narrowMeta.includes("Session:") && narrowMeta.includes("Writer:"));
+	assert.equal(
+		formatPreviewMeta(
+			{ provider: "chatgpt-rotate", id: "gpt-6.3-astra" },
+			{
+				passes: [
+					{ writer: { provider: "google", id: "gemini-4-neon" }, inputTokens: 22_000 },
+					{ writer: { provider: "anthropic", id: "claude-opus-5-5" }, inputTokens: 2_000 },
+				],
+			},
+		),
+		"[Session: chatgpt-rotate/gpt-6.3-astra | Writer: google/gemini-4-neon (~22k)→anthropic/claude-opus-5-5 (~2k) | ~24k tok total]",
+		"split-writer /xqc passes attribute each pass instead of blaming the composition writer for both",
+	);
+	assert.equal(
+		formatPreviewMeta(
+			{ provider: "chatgpt-rotate", id: "gpt-6.3-astra" },
+			{ passes: [{ writer: { provider: "google", id: "gemini-4-neon" }, inputTokens: 1_540 }] },
 		),
 		"[Session: chatgpt-rotate/gpt-6.3-astra | Writer: google/gemini-4-neon | ~1.5k tok]",
 	);
 	assert.equal(
 		formatPreviewMeta(undefined, {
-			writer: { provider: "google", id: "gemini-4-neon" },
-			estimatedInputTokens: 420,
+			passes: [{ writer: { provider: "google", id: "gemini-4-neon" }, inputTokens: 420 }],
 		}),
 		"[Session: none | Writer: google/gemini-4-neon | ~0.4k tok]",
 	);
@@ -2858,7 +2941,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	assert.match(xqcStages[1] ?? "", /sanity-check boundary.*before spinning up worktrees/s);
 
 	// Drive real runWriter + DraftDialog in TUI mode (including fallback to claude-opus-5-5)
-	// and verify the compact metadata line renders before Accept within the 20-row dock reserve.
+	// and verify the compact metadata line renders before Accept at 100, 80, and 50 columns.
 	const astraModel = {
 		id: "gpt-6.3-astra",
 		name: "GPT-6.3 Astra",
@@ -2920,8 +3003,9 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 						);
 						if (tuiPhase === 2) {
 							const wide = widget.render(100);
+							const standard = widget.render(80);
 							const narrow = widget.render(50);
-							renderedScreens.push(wide, narrow);
+							renderedScreens.push(wide, standard, narrow);
 							assert.ok(
 								narrow.length <= 15,
 								`dialog with metadata must fit 20-row viewport minus dock reserve, got ${narrow.length}`,
@@ -2932,16 +3016,127 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 			},
 		}),
 	);
-	assert.equal(renderedScreens.length, 2);
+	assert.equal(renderedScreens.length, 3);
 	const wideScreen = renderedScreens[0]?.join("\n") ?? "";
+	const standardScreen = renderedScreens[1]?.join("\n") ?? "";
+	const narrowScreen = renderedScreens[2]?.join("\n") ?? "";
 	assert.match(
 		wideScreen,
 		/\[Session: chatgpt-rotate\/gpt-6\.3-astra \| Writer: anthropic\/claude-opus-5-5 \| ~[\d.]+k tok\]/,
-		"TUI draft preview shows session model, fallback writer model, and estimated token count",
+		"wide TUI draft preview shows full provider/id and token count",
+	);
+	assert.match(
+		standardScreen,
+		/\[Session: gpt-6\.3-astra \| Writer: claude-opus-5-5 \| ~[\d.]+k tok\]/,
+		"80-col TUI preview preserves both model labels and token count without clipping",
+	);
+	assert.match(
+		narrowScreen,
+		/\[Session: .* \| Writer: .* \| ~[\d.]+k tok\]/,
+		"50-col TUI preview still keeps the token count visible",
 	);
 	const metaRow = (renderedScreens[0] ?? []).findIndex((line) => line.includes("[Session:"));
 	const acceptRow = (renderedScreens[0] ?? []).findIndex((line) => line.includes("Accept"));
 	assert.ok(metaRow >= 0 && acceptRow > metaRow, "metadata line appears before Accept");
+
+	// Verify /xqc split-writer pass attribution: extraction on gemini-4-neon (22k measured)
+	// + composition fallback on claude-opus-5-5 (2k measured).
+	let splitCalls = 0;
+	let splitWideLine = "";
+	let splitStandardLine = "";
+	await writerCommand("xqc").handler(
+		"split pass check",
+		ctx({
+			mode: "tui",
+			model: astraModel,
+			modelRegistry: {
+				find: (provider: string, id: string) =>
+					[googleWriter, claudeWriter].find(
+						(candidate) => candidate.provider === provider && candidate.id === id,
+					),
+				hasConfiguredAuth: () => true,
+				complete: async (model: { provider: string; id: string }) => {
+					splitCalls += 1;
+					if (splitCalls === 1) {
+						return {
+							...piAi.fauxAssistantMessage("brief cues", { stopReason: "stop" }),
+							provider: model.provider,
+							model: model.id,
+							usage: {
+								...writerUsage,
+								input: 22_000,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 22_020,
+							},
+						};
+					}
+					if (splitCalls === 2) {
+						return {
+							...piAi.fauxAssistantMessage("", { stopReason: "error" }),
+							provider: model.provider,
+							model: model.id,
+							errorMessage: "429 on pass 2",
+						};
+					}
+					return {
+						...piAi.fauxAssistantMessage("final voice take", { stopReason: "stop" }),
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							...writerUsage,
+							input: 2_000,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 2_020,
+						},
+					};
+				},
+			},
+			ui: {
+				...baseUi,
+				custom: (factory: WidgetFactory) =>
+					new Promise((resolve) => {
+						const widget = factory(
+							{
+								requestRender() {
+									return;
+								},
+								terminal: { rows: 24 },
+							},
+							{ fg: (_color: string, text: string) => text },
+							bindings,
+							(value: unknown) => {
+								if (typeof widget.dispose === "function") {
+									widget.dispose();
+								}
+								resolve(value);
+							},
+						);
+						const renderedWide = widget.render(140);
+						if (renderedWide.some((row) => row.includes("Accept"))) {
+							splitWideLine = (renderedWide.find((row) => row.includes("[Session:")) ?? "").trim();
+							splitStandardLine = (
+								widget.render(80).find((row) => row.includes("[Session:")) ?? ""
+							).trim();
+							resolve("Deny");
+						}
+					}),
+			},
+		}),
+	);
+	assert.equal(
+		splitWideLine,
+		"[Session: chatgpt-rotate/gpt-6.3-astra | Writer: google/gemini-4-neon (~22k)→anthropic/claude-opus-5-5 (~2k) | ~24k tok total]",
+	);
+	assert.ok(
+		splitStandardLine.length <= 78 &&
+			splitStandardLine.includes("~24k tok total") &&
+			splitStandardLine.includes("gpt-6.3-astra") &&
+			splitStandardLine.includes("gemini-4-neon") &&
+			splitStandardLine.includes("claude-opus"),
+		`80-col split preview must keep both writers and total tokens within 78 cols, got: ${splitStandardLine}`,
+	);
 
 	// Verify Tweak updates preview metadata and a failed Tweak retains the prior metadata.
 	let tweakAttempt = 0;

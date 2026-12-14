@@ -8,6 +8,7 @@ export const REWRITER_MAX_TOOL_CALL_ARGS_CHARS = 500;
 const MESSAGE_OVERHEAD_TOKENS = 4;
 const IMAGE_TOKEN_ESTIMATE = 1_600;
 const MARKER_RESERVE_TOKENS = 80;
+const MIN_CLIPPED_BOUNDARY_TOKENS = 256;
 const MAX_NOTE_POINTERS = 8;
 const NOTE_PATH_PATTERN = /(?:^|[\s("'`])((?:[^\s"'`()]*\/)?\.pi\/notes\/[^\s)"'`,;:\]]+\.md)/g;
 
@@ -139,20 +140,31 @@ function toolResultMessage(
 	};
 }
 
+type FlattenedHistory = {
+	messages: piAi.Message[];
+	anchorIndex: number;
+};
+
 function flattenMessages(
 	messages: readonly piAi.Message[],
 	caps?: { toolCallArgsChars: number; toolResultChars: number },
-): piAi.Message[] {
+	compactionIndex?: number,
+): FlattenedHistory {
 	const out: piAi.Message[] = [];
+	let anchorIndex = -1;
 	const standIn = providerSummaryStandIn(messages);
 	if (standIn !== undefined) {
+		anchorIndex = 0;
 		out.push(userMessage(standIn));
 	}
-	for (const message of messages) {
+	for (const [sourceIndex, message] of messages.entries()) {
 		// Current instructions come from getSystemPrompt(), once. Transcript hosts
 		// also retain historical system messages with tool declarations; those are
 		// not conversation and must not enable tools in this off-transcript writer.
 		if (message.role === "user") {
+			if (sourceIndex === compactionIndex) {
+				anchorIndex = out.length;
+			}
 			// Image preparation replaces only message.content; a shallow copy keeps history intact.
 			out.push(userMessage(message));
 			continue;
@@ -165,11 +177,11 @@ function flattenMessages(
 			out.push(toolResultMessage(message, caps?.toolResultChars));
 		}
 	}
-	return out;
+	return { messages: out, anchorIndex };
 }
 
 export function flattenToolHistory(messages: readonly piAi.Message[]): piAi.Message[] {
-	return flattenMessages(messages);
+	return flattenMessages(messages).messages;
 }
 
 function messageText(message: piAi.Message): string {
@@ -225,20 +237,6 @@ export function estimateContextTokens(
 	return total;
 }
 
-function isCompactionSummaryMessage(message: piAi.Message): boolean {
-	if (message.role !== "user") {
-		return false;
-	}
-	const text = messageText(message);
-	return (
-		text.startsWith(
-			"The conversation history before this point was compacted into the following summary:",
-		) ||
-		text.startsWith("Summary of the earlier conversation:\n\n") ||
-		text === "The earlier conversation was summarized. Its summary is not available to this model."
-	);
-}
-
 function truncateMessageToTokens(
 	message: piAi.Message,
 	maxTokens: number,
@@ -288,16 +286,6 @@ function extractNotePointers(messages: readonly piAi.Message[]): string[] {
 	return ordered;
 }
 
-function latestCompactionIndex(messages: readonly piAi.Message[]): number {
-	for (let index = messages.length - 1; index >= 0; index -= 1) {
-		const message = messages[index];
-		if (message !== undefined && isCompactionSummaryMessage(message)) {
-			return index;
-		}
-	}
-	return -1;
-}
-
 function collectRecentTail(
 	flattened: readonly piAi.Message[],
 	costs: readonly number[],
@@ -317,19 +305,16 @@ function collectRecentTail(
 			continue;
 		}
 		if (used + cost > tailBudget) {
+			const remaining = tailBudget - used;
+			if (remaining >= MIN_CLIPPED_BOUNDARY_TOKENS || reversed.length === 0) {
+				reversed.push(truncateMessageToTokens(message, remaining, "recent message"));
+				tailStart = index;
+			}
 			break;
 		}
 		reversed.push(message);
 		used += cost;
 		tailStart = index;
-	}
-	if (reversed.length === 0) {
-		const lastIndex = flattened.length - 1;
-		const newest = flattened[lastIndex];
-		if (newest !== undefined && lastIndex !== anchorIndex) {
-			reversed.push(truncateMessageToTokens(newest, tailBudget, "recent message"));
-			tailStart = lastIndex;
-		}
 	}
 	return { tail: reversed.reverse(), tailStart };
 }
@@ -360,37 +345,46 @@ function buildOmissionMarker(
 
 function selectCompactionAnchor(
 	flattened: readonly piAi.Message[],
+	anchorIndex: number,
 	maxTokens: number,
-): { anchorIndex: number; anchor: piAi.Message | undefined; anchorTokens: number } {
-	const anchorIndex = latestCompactionIndex(flattened);
+): { anchor: piAi.Message | undefined; anchorTokens: number } {
 	const rawAnchor = flattened[anchorIndex];
 	if (rawAnchor === undefined) {
-		return { anchorIndex, anchor: undefined, anchorTokens: 0 };
+		return { anchor: undefined, anchorTokens: 0 };
 	}
 	const anchorLimit = Math.min(REWRITER_MAX_ANCHOR_TOKENS, Math.floor(maxTokens * 0.25));
 	const anchor = truncateMessageToTokens(rawAnchor, anchorLimit, "compaction summary");
-	return { anchorIndex, anchor, anchorTokens: estimateMessageTokens(anchor) };
+	return { anchor, anchorTokens: estimateMessageTokens(anchor) };
 }
 
 /**
  * Compacts a prompt-rewriter conversation prefix to a bounded recent tail while
- * preserving the latest compaction summary/note pointers and truncating huge tool outputs.
+ * preserving Pi's typed compaction summary (or provider summary stand-in),
+ * dropped note pointers, and truncating huge tool outputs.
  */
 export function compactRewriterPrefix(
 	messages: readonly piAi.Message[],
 	maxTokens: number = REWRITER_MAX_PREFIX_TOKENS,
+	compactionIndex?: number,
 ): piAi.Message[] {
-	const flattened = flattenMessages(messages, {
-		toolCallArgsChars: REWRITER_MAX_TOOL_CALL_ARGS_CHARS,
-		toolResultChars: REWRITER_MAX_TOOL_RESULT_CHARS,
-	});
+	const { messages: flattened, anchorIndex } = flattenMessages(
+		messages,
+		{
+			toolCallArgsChars: REWRITER_MAX_TOOL_CALL_ARGS_CHARS,
+			toolResultChars: REWRITER_MAX_TOOL_RESULT_CHARS,
+		},
+		compactionIndex,
+	);
 	const costs = flattened.map(estimateMessageTokens);
 	const totalTokens = costs.reduce((sum, cost) => sum + cost, 0);
 	if (totalTokens <= maxTokens) {
 		return flattened;
 	}
-	const { anchorIndex, anchor, anchorTokens } = selectCompactionAnchor(flattened, maxTokens);
-	const tailBudget = Math.max(256, maxTokens - anchorTokens - MARKER_RESERVE_TOKENS);
+	const { anchor, anchorTokens } = selectCompactionAnchor(flattened, anchorIndex, maxTokens);
+	const tailBudget = Math.max(
+		MIN_CLIPPED_BOUNDARY_TOKENS,
+		maxTokens - anchorTokens - MARKER_RESERVE_TOKENS,
+	);
 	const { tail, tailStart } = collectRecentTail(flattened, costs, anchorIndex, tailBudget);
 	const dropped = flattened.slice(0, tailStart).filter((_, index) => index !== anchorIndex);
 	const preserved = anchor === undefined ? tail : [anchor, ...tail];

@@ -16,6 +16,7 @@ import {
 	compactRewriterPrefix,
 	estimateContextTokens,
 	flattenToolHistory,
+	REWRITER_MAX_PREFIX_TOKENS,
 } from "./write-prompt-history.ts";
 
 export { compactRewriterPrefix, estimateContextTokens, flattenToolHistory };
@@ -25,12 +26,21 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 export type WriterKind = "write_prompt" | "side_question";
 
-export type WriterRoute = WriterCandidate & { systemPrompt: string; prefix: piAi.Message[] };
+export type WriterRoute = WriterCandidate & {
+	systemPrompt: string;
+	prefix: piAi.Message[];
+	prefixCompactionIndex?: number | undefined;
+};
 
-/** Metadata captured from the completed writer call for draft preview display. */
-export type WriterRunMeta = {
+/** One completed writer pass (model + provider-reported or estimated input tokens). */
+export type WriterPassMeta = {
 	writer: Pick<WriterCandidate["model"], "provider" | "id">;
-	estimatedInputTokens: number;
+	inputTokens: number;
+};
+
+/** Metadata captured from the completed writer run for draft preview display. */
+export type WriterRunMeta = {
+	passes: readonly WriterPassMeta[];
 };
 
 /** The session snapshot and private follow-up history for one command invocation. */
@@ -382,6 +392,17 @@ type CandidateCompletion = {
 	estimatedInputTokens: number;
 };
 
+function reportedInputTokens(response: piAi.AssistantMessage): number {
+	const usage: unknown = Reflect.get(response, "usage");
+	if (!isRecord(usage)) {
+		return 0;
+	}
+	const input = typeof usage.input === "number" ? usage.input : 0;
+	const cacheRead = typeof usage.cacheRead === "number" ? usage.cacheRead : 0;
+	const cacheWrite = typeof usage.cacheWrite === "number" ? usage.cacheWrite : 0;
+	return input + cacheRead + cacheWrite;
+}
+
 async function completeCandidate(
 	ctx: ExtensionCommandContext,
 	request: WriterRequest,
@@ -391,7 +412,7 @@ async function completeCandidate(
 ): Promise<CandidateCompletion | undefined> {
 	const thinkingLevel = writerThinking(ctx, route);
 	const prefixMessages = request.boundPrefix
-		? compactRewriterPrefix(route.prefix)
+		? compactRewriterPrefix(route.prefix, REWRITER_MAX_PREFIX_TOKENS, route.prefixCompactionIndex)
 		: flattenToolHistory(route.prefix);
 	const outgoing = [...prefixMessages, ...flattenToolHistory([...request.history, pending])];
 	const estimatedInputTokens = estimateContextTokens(route.systemPrompt, outgoing);
@@ -409,7 +430,11 @@ async function completeCandidate(
 		...(thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {}),
 	};
 	const response = await ctx.modelRegistry.streamSimple(route.model, context, options).result();
-	return { response, estimatedInputTokens };
+	const reportedInput = reportedInputTokens(response);
+	return {
+		response,
+		estimatedInputTokens: reportedInput > 0 ? reportedInput : estimatedInputTokens,
+	};
 }
 
 /** Failed or cancelled responses may still report tokens even for zero-priced subscriptions. */
@@ -520,10 +545,17 @@ async function completeWriter(
 }
 
 function compositionRequest(request: WriterRequest, winner: WriterRoute): WriterRequest {
-	const routes: WriterRoute[] = [{ ...winner, prefix: [] }];
+	const stripPrefix = (route: WriterRoute): WriterRoute => ({
+		model: route.model,
+		requestedThinking: route.requestedThinking,
+		announce: route.announce,
+		systemPrompt: route.systemPrompt,
+		prefix: [],
+	});
+	const routes: WriterRoute[] = [stripPrefix(winner)];
 	for (const route of request.routes) {
 		if (route !== winner) {
-			routes.push({ ...route, prefix: [] });
+			routes.push(stripPrefix(route));
 		}
 	}
 	return { ...request, routes, history: [] };
@@ -555,8 +587,10 @@ export async function runWriter(
 					return undefined;
 				}
 				request.recordRun?.({
-					writer: composed.route.model,
-					estimatedInputTokens: brief.estimatedInputTokens + composed.estimatedInputTokens,
+					passes: [
+						{ writer: brief.route.model, inputTokens: brief.estimatedInputTokens },
+						{ writer: composed.route.model, inputTokens: composed.estimatedInputTokens },
+					],
 				});
 				return composed.text;
 			}
@@ -565,8 +599,7 @@ export async function runWriter(
 				return undefined;
 			}
 			request.recordRun?.({
-				writer: completed.route.model,
-				estimatedInputTokens: completed.estimatedInputTokens,
+				passes: [{ writer: completed.route.model, inputTokens: completed.estimatedInputTokens }],
 			});
 			return completed.text;
 		} catch (error) {

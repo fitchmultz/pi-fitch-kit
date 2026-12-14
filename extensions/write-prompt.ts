@@ -8,10 +8,10 @@ import {
 import {
 	resolveWriterCandidates,
 	savedDraft,
-	sessionPrefix,
+	sessionPrefixSnapshot,
 	writerSessionId,
 } from "./write-prompt-config.ts";
-import { pickAction } from "./write-prompt-dialog.ts";
+import { pickAction, type PreviewMeta } from "./write-prompt-dialog.ts";
 import {
 	runWriter,
 	writerSystemPrompt,
@@ -22,6 +22,7 @@ import {
 } from "./write-prompt-writer.ts";
 
 export { WRITE_PROMPT_FILE, parseModelRef } from "./write-prompt-config.ts";
+export { formatPreviewMeta } from "./write-prompt-dialog.ts";
 export {
 	compactRewriterPrefix,
 	estimateContextTokens,
@@ -104,28 +105,18 @@ export function boxedTask(instruction: string, source: string): string {
 	return `${instruction}\n\n<<<${mark}\n${source}\n>>>${mark}`;
 }
 
-function formatApproxTokens(tokens: number): string {
-	const clamped = Math.max(0, tokens);
-	if (clamped >= 10_000) {
-		return `~${Math.round(clamped / 1000)}k tok`;
-	}
-	const tenths = Math.max(0.1, Math.round(clamped / 100) / 10);
-	const text = Number.isInteger(tenths) ? String(tenths) : tenths.toFixed(1);
-	return `~${text}k tok`;
-}
-
-/** Compact single-line metadata shown in the TUI preview dialog before Accept. */
-export function formatPreviewMeta(
-	sessionModel: { provider: string; id: string } | undefined,
-	runMeta: WriterRunMeta | undefined,
-): string | undefined {
-	if (runMeta === undefined) {
+function previewMetaFor(
+	ctx: ExtensionCommandContext,
+	run: WriterRunMeta | undefined,
+): PreviewMeta | undefined {
+	if (run === undefined) {
 		return undefined;
 	}
-	const sessionLabel =
-		sessionModel === undefined ? "none" : `${sessionModel.provider}/${sessionModel.id}`;
-	const writerLabel = `${runMeta.writer.provider}/${runMeta.writer.id}`;
-	return `[Session: ${sessionLabel} | Writer: ${writerLabel} | ${formatApproxTokens(runMeta.estimatedInputTokens)}]`;
+	return {
+		sessionModel:
+			ctx.model === undefined ? undefined : { provider: ctx.model.provider, id: ctx.model.id },
+		run,
+	};
 }
 
 function prepare(
@@ -143,17 +134,18 @@ function prepare(
 		return undefined;
 	}
 	// Snapshot both needed projections before streaming; the main turn can advance during a retry.
-	const prefixes = new Map<boolean, ReturnType<typeof sessionPrefix>>();
+	const snapshots = new Map<boolean, ReturnType<typeof sessionPrefixSnapshot>>();
 	return {
 		routes: candidates.map(({ model, requestedThinking, announce }) => {
 			const includeImages = !Array.isArray(model.input) || model.input.includes("image");
-			const prefix = prefixes.get(includeImages) ?? sessionPrefix(ctx, includeImages);
-			prefixes.set(includeImages, prefix);
+			const snapshot = snapshots.get(includeImages) ?? sessionPrefixSnapshot(ctx, includeImages);
+			snapshots.set(includeImages, snapshot);
 			return {
 				model,
 				requestedThinking,
 				announce,
-				prefix,
+				prefix: snapshot.messages,
+				prefixCompactionIndex: snapshot.compactionIndex,
 				systemPrompt: writerSystemPrompt(ctx, model, runPrompts.get(ctx.sessionManager), kind),
 			};
 		}),
@@ -301,7 +293,7 @@ async function draftMenu(session: RewriteSession, draft: string, rewrite: Rewrit
 	const { ctx, command, source } = session;
 	let current = draft;
 	while (true) {
-		const meta = formatPreviewMeta(ctx.model, session.getRunMeta());
+		const meta = previewMetaFor(ctx, session.getRunMeta());
 		const action = await pickAction(ctx, current, WRITE_PROMPT_ACTIONS, meta);
 		if (action === undefined || action === "Deny") {
 			ctx.ui.notify("Denied", "info");
@@ -386,7 +378,7 @@ function registerSideQuestion(pi: ExtensionAPI): void {
 			const answerMenu = async (answer: string): Promise<void> => {
 				let current = answer;
 				while (true) {
-					const meta = formatPreviewMeta(ctx.model, latestRun);
+					const meta = previewMetaFor(ctx, latestRun);
 					const action = await pickAction(ctx, current, SIDE_QUESTION_ACTIONS, meta);
 					if (action === undefined || action === "Dismiss") {
 						ctx.ui.notify("Dismissed", "info");

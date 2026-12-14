@@ -20,6 +20,131 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 
+import type { WriterPassMeta, WriterRunMeta } from "./write-prompt-writer.ts";
+
+/** Structured preview metadata so narrow terminals shorten model labels before dropping tokens. */
+export type PreviewMeta = {
+	sessionModel: { provider: string; id: string } | undefined;
+	run: WriterRunMeta;
+};
+
+function formatApproxK(tokens: number): string {
+	const clamped = Math.max(0, tokens);
+	if (clamped >= 10_000) {
+		return `~${Math.round(clamped / 1000)}k`;
+	}
+	const tenths = Math.max(0.1, Math.round(clamped / 100) / 10);
+	const text = Number.isInteger(tenths) ? String(tenths) : tenths.toFixed(1);
+	return `~${text}k`;
+}
+
+function sameWriter(left: WriterPassMeta["writer"], right: WriterPassMeta["writer"]): boolean {
+	return left.provider === right.provider && left.id === right.id;
+}
+
+function modelLabel(
+	model: { provider: string; id: string } | undefined,
+	includeProvider: boolean,
+): string {
+	if (model === undefined) {
+		return "none";
+	}
+	return includeProvider ? `${model.provider}/${model.id}` : model.id;
+}
+
+function writerLabel(
+	passes: readonly WriterPassMeta[],
+	includeProvider: boolean,
+	includePerPassTokens: boolean,
+): { label: string; split: boolean } {
+	const first = passes[0];
+	if (first === undefined) {
+		return { label: "none", split: false };
+	}
+	const allSame = passes.every((pass) => sameWriter(pass.writer, first.writer));
+	if (allSame) {
+		return { label: modelLabel(first.writer, includeProvider), split: false };
+	}
+	const parts = passes.map((pass) => {
+		const name = modelLabel(pass.writer, includeProvider);
+		return includePerPassTokens ? `${name} (${formatApproxK(pass.inputTokens)})` : name;
+	});
+	return { label: parts.join("→"), split: true };
+}
+
+function assembleMeta(session: string, writer: string, tokenSuffix: string): string {
+	return `[Session: ${session} | Writer: ${writer} | ${tokenSuffix}]`;
+}
+
+function clipPlain(text: string, maxChars: number): string {
+	if (text.length <= maxChars) {
+		return text;
+	}
+	if (maxChars <= 1) {
+		return text.slice(0, Math.max(0, maxChars));
+	}
+	return `${text.slice(0, maxChars - 1)}…`;
+}
+
+function fitNarrowMeta(
+	session: string,
+	writer: string,
+	tokenSuffix: string,
+	maxWidth: number,
+): string {
+	const chrome = assembleMeta("", "", tokenSuffix).length;
+	const available = maxWidth - chrome;
+	if (available < 8) {
+		return clipPlain(assembleMeta(session, writer, tokenSuffix), maxWidth);
+	}
+	const half = Math.floor(available / 2);
+	let sessionShare = Math.min(session.length, half);
+	const writerShare = Math.min(writer.length, available - sessionShare);
+	sessionShare = Math.min(session.length, available - writerShare);
+	const shortSession = clipPlain(session, Math.max(4, sessionShare));
+	const shortWriter = clipPlain(writer, Math.max(4, writerShare));
+	return assembleMeta(shortSession, shortWriter, tokenSuffix);
+}
+
+/**
+ * Formats the compact TUI preview metadata line. When `maxWidth` is given, drops
+ * provider prefixes first and shortens model fields separately so both model labels
+ * and the token count remain visible at 80 columns and narrower splits.
+ */
+export function formatPreviewMeta(
+	sessionModel: { provider: string; id: string } | undefined,
+	run: WriterRunMeta | undefined,
+	maxWidth?: number,
+): string | undefined {
+	if (run === undefined || run.passes.length === 0) {
+		return undefined;
+	}
+	const totalTokens = run.passes.reduce((sum, pass) => sum + pass.inputTokens, 0);
+	const fullWriter = writerLabel(run.passes, true, true);
+	const tokenSuffix = fullWriter.split
+		? `${formatApproxK(totalTokens)} tok total`
+		: `${formatApproxK(totalTokens)} tok`;
+	const full = assembleMeta(modelLabel(sessionModel, true), fullWriter.label, tokenSuffix);
+	if (maxWidth === undefined || full.length <= maxWidth) {
+		return full;
+	}
+	const compactSession = modelLabel(sessionModel, false);
+	const compactWithCounts = assembleMeta(
+		compactSession,
+		writerLabel(run.passes, false, true).label,
+		tokenSuffix,
+	);
+	if (compactWithCounts.length <= maxWidth) {
+		return compactWithCounts;
+	}
+	const compactWriter = writerLabel(run.passes, false, false).label;
+	const compact = assembleMeta(compactSession, compactWriter, tokenSuffix);
+	if (compact.length <= maxWidth) {
+		return compact;
+	}
+	return fitNarrowMeta(compactSession, compactWriter, tokenSuffix, maxWidth);
+}
+
 /** One-line scroll position indicator, truncated so it can never wrap. */
 const positionIndicator = (above: number, below: number, scrollHint: string): string =>
 	[
@@ -38,7 +163,7 @@ type DialogOptions = {
 	draft: string;
 	actions: readonly string[];
 	done: (result: string | undefined) => void;
-	meta?: string | undefined;
+	meta?: PreviewMeta | undefined;
 };
 
 /** The writer's draft dialog: full draft text in a scrolling viewport plus the action list. */
@@ -46,7 +171,7 @@ class DraftDialog implements Component {
 	private readonly topBorder: DynamicBorder;
 	private readonly draftText: Text;
 	private readonly scrollHint: Text;
-	private readonly rawMeta: string | undefined;
+	private readonly previewMeta: PreviewMeta | undefined;
 	private readonly metaText: Text | undefined;
 	private readonly spacer: Spacer;
 	private readonly list: SelectList;
@@ -82,11 +207,9 @@ class DraftDialog implements Component {
 			0,
 		);
 		this.scrollHint = new Text(theme.fg("muted", ""), 1, 0);
-		this.rawMeta =
-			options.meta !== undefined && options.meta.trim() !== ""
-				? stripTerminalSequences(stripVTControlCharacters(options.meta))
-				: undefined;
-		this.metaText = this.rawMeta !== undefined ? new Text("", 1, 0) : undefined;
+		this.previewMeta =
+			options.meta !== undefined && options.meta.run.passes.length > 0 ? options.meta : undefined;
+		this.metaText = this.previewMeta !== undefined ? new Text("", 1, 0) : undefined;
 		this.spacer = new Spacer(1);
 		this.list = new SelectList(
 			options.actions.map((value) => ({ value, label: value })),
@@ -156,12 +279,20 @@ class DraftDialog implements Component {
 	}
 
 	private renderMeta(width: number): readonly string[] {
-		if (this.metaText === undefined || this.rawMeta === undefined) {
+		if (this.metaText === undefined || this.previewMeta === undefined) {
 			return [];
 		}
-		this.metaText.setText(
-			this.theme.fg("muted", truncateToWidth(this.rawMeta, Math.max(1, width - 2), "…")),
+		const maxWidth = Math.max(1, width - 2);
+		const formatted = formatPreviewMeta(
+			this.previewMeta.sessionModel,
+			this.previewMeta.run,
+			maxWidth,
 		);
+		if (formatted === undefined) {
+			return [];
+		}
+		const sanitized = stripTerminalSequences(stripVTControlCharacters(formatted));
+		this.metaText.setText(this.theme.fg("muted", truncateToWidth(sanitized, maxWidth, "…")));
 		return this.metaText.render(width);
 	}
 
@@ -243,7 +374,7 @@ export function pickAction(
 	ctx: ExtensionCommandContext,
 	draft: string,
 	actions: readonly string[],
-	meta?: string,
+	meta?: PreviewMeta,
 ): Promise<string | undefined> {
 	if (ctx.mode !== "tui") {
 		return ctx.ui.select(draft, [...actions]);
