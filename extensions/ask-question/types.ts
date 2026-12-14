@@ -23,6 +23,7 @@ export type Answer = {
 	answer: string;
 	selectedOptions?: string[];
 	wasCustom: boolean;
+	handoff?: "done" | "unable";
 };
 
 /** Structured details attached to a finished ask_question tool result. */
@@ -31,6 +32,8 @@ export type AskQuestionDetails = {
 	answers: Answer[];
 	cancelled: boolean;
 	timedOut: boolean;
+	pending?: boolean;
+	handoff?: "done" | "unable";
 };
 
 /** Outcome of asking one question set through any UI mode. */
@@ -51,6 +54,7 @@ export const QUESTION_TIMEOUT_MS = QUESTION_TIMEOUT_MINUTES * 60 * 1000;
 export const TIMEOUT_MESSAGE =
 	"Mitch is currently AFK. A timeout does not answer a material scope, safety, or acceptance question or grant approval. Continue already-authorized work and use your best judgement for routine choices.";
 export const CUSTOM_OPTION = "Type a custom answer";
+export const HANDOFF_OPTIONS = ["Done", "Unable to complete"] as const;
 export const DONE_OPTION = "Done selecting";
 export const MAX_REMOTE_ANSWER_LENGTH = 16_384;
 // ponytail: bound deduplication to 1024 commits per prompt; raise with a higher-volume client.

@@ -12,6 +12,7 @@ import {
 	type OverlayHandle,
 	type TUI,
 } from "@earendil-works/pi-tui";
+import type { QuestionMode } from "./form-answers.ts";
 import { formatAnswer } from "./normalize.ts";
 import { wrapByColumn } from "./text.ts";
 import { QUESTION_TIMEOUT_MINUTES, type Answer, type NormalizedQuestion } from "./types.ts";
@@ -27,6 +28,9 @@ export type FormView = {
 	readonly showTabs: boolean;
 	readonly submitTab: number;
 	readonly timeoutActive: boolean;
+	readonly mode: QuestionMode;
+	readonly working: boolean;
+	readonly laterKey: string | undefined;
 	readonly theme: Theme;
 	keyText: (binding: Keybinding) => string;
 	current: () => NormalizedQuestion | undefined;
@@ -176,8 +180,16 @@ export function buildFormPage(view: FormView, width: number): PageBuilder {
 }
 
 /** The single-line hint shown while the user reads the conversation. */
-export function contextHint(theme: Theme, width: number): { line: string; width: number } {
-	const hint = truncateToWidth("ctrl+o / esc return to question • scroll conversation", width, "…");
+export function contextHint(
+	theme: Theme,
+	width: number,
+	mode: QuestionMode,
+): { line: string; width: number } {
+	const hint = truncateToWidth(
+		`${mode === "steer" ? "/answer · " : ""}ctrl+o / esc return to question • scroll conversation`,
+		width,
+		"…",
+	);
 	return { line: theme.fg("dim", hint), width: visibleWidth(hint) };
 }
 
@@ -205,8 +217,8 @@ export class ContextReader {
 		}
 	}
 
-	renderHint(theme: Theme, width: number): string[] {
-		const hint = contextHint(theme, width);
+	renderHint(theme: Theme, width: number, mode: QuestionMode): string[] {
+		const hint = contextHint(theme, width, mode);
 		this.hintStart = 0;
 		this.hintEnd = 1;
 		this.hintWidth = hint.width;
@@ -362,7 +374,14 @@ function addAnswerPreview(
 }
 
 function addEditorLines(page: PageBuilder, view: FormView): void {
-	addWrapped(page, view, view.theme.fg("muted", "Your answer:"));
+	addWrapped(
+		page,
+		view,
+		view.theme.fg(
+			"muted",
+			view.mode === "handoff" ? "Optional note (leave blank to submit):" : "Your answer:",
+		),
+	);
 	const indent = page.width > 1 ? " " : "";
 	const editorWidth = Math.max(1, page.width - visibleWidth(indent));
 	for (const line of view.renderEditor(Math.max(3, editorWidth))) {
@@ -383,24 +402,31 @@ function footerHints(view: FormView): string {
 	return `${view.keyText("tui.select.up")}/${view.keyText("tui.select.down")} options • ${view.keyText("tui.select.confirm")} select • ${view.keyText("tui.select.cancel")} cancel`;
 }
 
+function formStatus(view: FormView): string {
+	if (view.mode === "steer") {
+		const hint = view.laterKey === undefined ? "" : ` · ${view.laterKey} later`;
+		return `${view.working ? "Working" : "Ready"} · question pending${hint}`;
+	}
+	return view.timeoutActive
+		? `Auto-continues after ${QUESTION_TIMEOUT_MINUTES} minutes without interaction.`
+		: "No time limit while you answer.";
+}
+
 function addFooter(page: PageBuilder, view: FormView): void {
 	if (!view.editing) {
 		page.add();
 	}
-	addWrapped(
-		page,
-		view,
-		view.timeoutActive
-			? `Auto-continues after ${QUESTION_TIMEOUT_MINUTES} minutes without interaction.`
-			: "No time limit while you answer.",
-		{
-			style: (text) => view.theme.fg("dim", text),
-		},
-	);
+	addWrapped(page, view, formStatus(view), {
+		style: (text) => view.theme.fg("dim", text),
+	});
 	addWrapped(page, view, footerHints(view), {
 		style: (text) => view.theme.fg("dim", text),
 	});
-	const hint = truncateToWidth("ctrl+o read context", page.width, "…");
+	const hint = truncateToWidth(
+		`${view.mode === "steer" ? "/answer · " : ""}ctrl+o read context`,
+		page.width,
+		"…",
+	);
 	page.add(
 		`${view.theme.fg("dim", hint)}${view.theme.fg(
 			"accent",

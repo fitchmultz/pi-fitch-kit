@@ -8,19 +8,23 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, Text, type Component } from "@earendil-works/pi-tui";
+import type { Static } from "typebox";
 import { askWithDialogs } from "./ask-dialogs.ts";
 import { askWithKeyboard } from "./ask-keyboard.ts";
 import { formatAnswer, normalize, summarize } from "./normalize.ts";
+import { registerPendingQuestions } from "./pending.ts";
 import type { QuestionObserver } from "./question-observer.ts";
 import { AskQuestionParams, prepareAskQuestionArguments } from "./schema.ts";
 import { exactText } from "./text.ts";
 import {
+	HANDOFF_OPTIONS,
 	QUESTION_TIMEOUT_MINUTES,
 	QUESTION_TIMEOUT_MS,
 	TIMEOUT_MESSAGE,
 	type Answer,
 	type AskQuestionDetails,
 	type NormalizedQuestion,
+	type QuestionResult,
 	type QuestionTimeout,
 } from "./types.ts";
 import { isRecord, isStringArray } from "./validate.ts";
@@ -73,6 +77,7 @@ type RenderableDetails = {
 	answers: Answer[];
 	cancelled?: boolean;
 	timedOut?: boolean;
+	pending?: boolean;
 };
 
 function isRenderableQuestion(value: unknown): value is Pick<NormalizedQuestion, "id"> {
@@ -126,6 +131,9 @@ function renderAskResult(result: AgentToolResult<unknown>, theme: Theme): Compon
 		const text = renderResultText(result);
 		return new Text(text === "" ? "" : theme.fg("toolOutput", text), 0, 0);
 	}
+	if (details.pending === true) {
+		return new Text(theme.fg("muted", "Question queued"), 0, 0);
+	}
 	const hasMultiSelect = details.answers.some((answer) => answer.selectedOptions !== undefined);
 	if (details.timedOut === true) {
 		const content = result.content[0];
@@ -146,15 +154,56 @@ function renderAskResult(result: AgentToolResult<unknown>, theme: Theme): Compon
 	return hasMultiSelect ? exactText(text) : new Text(text, 0, 0);
 }
 
+function questionsFor(params: Static<typeof AskQuestionParams>): NormalizedQuestion[] {
+	const questions = normalize(params);
+	const [step] = questions;
+	if (!step) {
+		throw new Error("ask_question needs either question or questions[].");
+	}
+	if (params.handoff === true) {
+		if (
+			params.delivery === "steer" ||
+			params.questions ||
+			params.options ||
+			params.multiSelect === true
+		) {
+			throw new Error("Manual handoffs require delivery wait and one question without options.");
+		}
+		step.options = [...HANDOFF_OPTIONS];
+	}
+	return questions;
+}
+
+function completed(
+	questions: NormalizedQuestion[],
+	result: QuestionResult,
+	timedOut: boolean,
+): AgentToolResult<AskQuestionDetails> {
+	const answers = new Map(result.answers.map((answer) => [answer.id, answer]));
+	const cancelled = result.cancelled && !timedOut;
+	const handoff = result.answers[0]?.handoff;
+	return {
+		content: [{ type: "text", text: summarize(questions, answers, cancelled, timedOut) }],
+		details: {
+			questions,
+			answers: result.answers,
+			cancelled,
+			timedOut,
+			...(handoff === undefined ? {} : { handoff }),
+		},
+	};
+}
+
 /** Build the registered ask_question tool bound to one observer. */
 export function createAskQuestionTool(
 	pi: ExtensionAPI,
 	observer: QuestionObserver,
 ): ToolDefinition<typeof AskQuestionParams, AskQuestionDetails> {
+	const pending = registerPendingQuestions(pi, observer);
 	return defineTool<typeof AskQuestionParams, AskQuestionDetails>({
 		name: "ask_question",
 		label: "Ask Question",
-		description: `Ask the user one or more clarifying questions through pi's UI. After ${QUESTION_TIMEOUT_MINUTES} minutes without interaction, returns an AFK reply so you can continue already-authorized work and routine choices without treating silence as an answer to a material question or as approval.`,
+		description: `Ask the user through Pi's UI. Blocking questions time out after ${QUESTION_TIMEOUT_MINUTES} minutes without interaction. Silence and cancellation never grant approval.`,
 		promptSnippet: "Ask the user clarifying questions through pi's UI",
 		promptGuidelines: [
 			"For ask_question, list options from most recommended to least; the first option is the recommended choice, and do not label it as recommended.",
@@ -166,10 +215,9 @@ export function createAskQuestionTool(
 		executionMode: "sequential",
 
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			const questions = normalize(params);
-			if (questions.length === 0) {
-				throw new Error("ask_question needs either question or questions[].");
-			}
+			signal?.throwIfAborted();
+			const questions = questionsFor(params);
+			const handoff = params.handoff === true;
 			if (!ctx.hasUI) {
 				return {
 					isError: true,
@@ -184,6 +232,19 @@ export function createAskQuestionTool(
 			}
 
 			observer.identify(ctx);
+			if (params.delivery === "steer") {
+				pending.queue(ctx, questions);
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Question pending. Continue only independent, authorized work. The answer or cancellation will arrive separately.",
+						},
+					],
+					details: { questions, answers: [], pending: true, cancelled: false, timedOut: false },
+				};
+			}
+			pending.setBlocking(ctx, true);
 			const { timeout, signal: timeoutSignal, dispose } = createQuestionTimeout();
 			const questionSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 			try {
@@ -194,25 +255,16 @@ export function createAskQuestionTool(
 								ui: ctx.ui,
 								pi,
 								observer,
+								presentation: { mode: handoff ? "handoff" : "wait" },
 								timeout,
 								signal: questionSignal,
 							})
-						: await askWithDialogs(questions, ctx.ui, timeout, questionSignal);
-				const answers = new Map(result.answers.map((answer) => [answer.id, answer]));
+						: await askWithDialogs(questions, ctx.ui, timeout, questionSignal, handoff);
 				const timedOut = result.cancelled && timeoutSignal.aborted && signal?.aborted !== true;
-				const cancelled = result.cancelled && !timedOut;
-
-				return {
-					content: [{ type: "text", text: summarize(questions, answers, cancelled, timedOut) }],
-					details: {
-						questions,
-						answers: result.answers,
-						cancelled,
-						timedOut,
-					},
-				};
+				return completed(questions, result, timedOut);
 			} finally {
 				dispose();
+				pending.setBlocking(ctx, false);
 			}
 		},
 

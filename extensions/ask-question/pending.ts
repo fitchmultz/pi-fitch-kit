@@ -1,0 +1,276 @@
+import { randomUUID } from "node:crypto";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	replaceControlCharacters,
+	truncateToWidth,
+	visibleWidth,
+	type KeyId,
+} from "@earendil-works/pi-tui";
+import { getDeferredBranch } from "../session-entries.ts";
+import { askWithDialogs } from "./ask-dialogs.ts";
+import { askWithKeyboard } from "./ask-keyboard.ts";
+import type { QuestionDraft } from "./form-answers.ts";
+import { formatAnswer } from "./normalize.ts";
+import type { QuestionObserver } from "./question-observer.ts";
+import { exactText } from "./text.ts";
+import type { NormalizedQuestion, QuestionResult, QuestionTimeout } from "./types.ts";
+import { isRecord, isStringArray, validId } from "./validate.ts";
+
+const PENDING = "fitch-kit-pending-question";
+const REPLY = "fitch-kit-question-reply";
+type Pending = { sessionId: string; id: string; questions: NormalizedQuestion[] };
+type PendingQuestions = {
+	queue: (ctx: ExtensionContext, questions: NormalizedQuestion[]) => void;
+	setBlocking: (ctx: ExtensionContext, value: boolean) => void;
+};
+
+function isPending(data: unknown): data is Pending {
+	return (
+		isRecord(data) &&
+		typeof data.sessionId === "string" &&
+		validId(data.id) &&
+		Array.isArray(data.questions) &&
+		data.questions.length > 0 &&
+		data.questions.every(
+			(item: unknown) =>
+				isRecord(item) &&
+				typeof item.id === "string" &&
+				typeof item.question === "string" &&
+				isStringArray(item.options) &&
+				typeof item.multiSelect === "boolean",
+		)
+	);
+}
+
+function pendingOnBranch(ctx: ExtensionContext): Map<string, Pending> {
+	const pending = new Map<string, Pending>();
+	const sessionId = ctx.sessionManager.getSessionId();
+	for (const entry of getDeferredBranch(ctx.sessionManager)) {
+		if (
+			entry.type === "custom" &&
+			entry.customType === PENDING &&
+			isPending(entry.data) &&
+			entry.data.sessionId === sessionId
+		) {
+			pending.set(entry.data.id, entry.data);
+		} else if (
+			entry.type === "custom_message" &&
+			entry.customType === REPLY &&
+			isRecord(entry.details) &&
+			validId(entry.details.id)
+		) {
+			pending.delete(entry.details.id);
+		}
+	}
+	return pending;
+}
+
+function responseText(request: Pending, result: QuestionResult): string {
+	if (result.cancelled) {
+		return `User cancelled the pending question. No answer or approval: ${request.questions.map((q) => q.question).join("\n")}`;
+	}
+	return `User answered the pending question:\n${result.answers.map((answer) => `${answer.question}\n${formatAnswer(answer)}`).join("\n")}`;
+}
+
+function isFunctionKey(key: string): key is Extract<KeyId, `f${number}`> {
+	return /^f(?:[1-9]|1[0-2])$/.test(key);
+}
+
+const noTimeout: QuestionTimeout = { deadline: 0, active: false, stop: () => false };
+
+/** Pending state lives in the journal. The delivered reply itself closes the question, not a queue receipt. */
+export function registerPendingQuestions(
+	pi: ExtensionAPI,
+	observer: QuestionObserver,
+): PendingQuestions {
+	let pending = new Map<string, Pending>();
+	const drafts = new Map<string, QuestionDraft>();
+	let active: AbortController | undefined;
+	let blocking = false;
+	let sending: string | undefined;
+	const key = process.env.PI_ANSWER_KEY?.toLowerCase() ?? "f8";
+	const shortcut = isFunctionKey(key) ? key : undefined;
+	const available = () => !active && !blocking && sending === undefined;
+
+	function refresh(ctx: ExtensionContext): void {
+		if (!ctx.hasUI) {
+			return;
+		}
+		const request = pending.values().next().value;
+		if (!request || !available()) {
+			ctx.ui.setWidget(PENDING, undefined);
+			return;
+		}
+		const question = replaceControlCharacters(
+			request.questions[0]?.question.replace(/\s+/g, " ") ?? "",
+		);
+		const label = shortcut === "f8" ? "Pending question" : "Question";
+		const hint = ctx.mode === "tui" && shortcut !== undefined ? ` · ${shortcut.toUpperCase()}` : "";
+		const line = `${label} · /answer${hint} · ${question}`;
+		if (ctx.mode !== "tui") {
+			ctx.ui.setWidget(PENDING, [line]);
+			return;
+		}
+		ctx.ui.setWidget(PENDING, (_tui, theme) => {
+			let end = 0;
+			return {
+				invalidate() {
+					// Width and hit area are computed together on every render.
+				},
+				render(width) {
+					const text = truncateToWidth(
+						width < 28 && shortcut === "f8" ? "Pending · /answer" : line,
+						width,
+						"…",
+					);
+					end = visibleWidth(text);
+					return [theme.fg("accent", text)];
+				},
+				handleMouse(event) {
+					if (event.type !== "click" || event.button !== "left" || event.x >= end) {
+						return;
+					}
+					void answer(ctx).catch((error: unknown) => ctx.ui.notify(String(error), "error"));
+					return { handled: true };
+				},
+			};
+		});
+	}
+
+	async function answer(ctx: ExtensionContext): Promise<void> {
+		const request = pending.values().next().value;
+		if (!request || !ctx.hasUI || !available()) {
+			return;
+		}
+		const controller = new AbortController();
+		active = controller;
+		refresh(ctx);
+		try {
+			const { questions } = request;
+			const result =
+				ctx.mode === "tui"
+					? await askWithKeyboard({
+							questions,
+							ui: ctx.ui,
+							pi,
+							observer,
+							presentation: {
+								mode: "steer",
+								draft: drafts.get(request.id),
+								saveDraft: (draft) => {
+									drafts.set(request.id, draft);
+								},
+								isIdle: () => ctx.isIdle(),
+								laterKey: shortcut,
+								later: () => controller.abort(),
+							},
+							timeout: noTimeout,
+							signal: controller.signal,
+						})
+					: await askWithDialogs(questions, ctx.ui, noTimeout, controller.signal);
+			if (
+				controller.signal.aborted ||
+				request.sessionId !== ctx.sessionManager.getSessionId() ||
+				!pendingOnBranch(ctx).has(request.id)
+			) {
+				return;
+			}
+			sending = request.id;
+			try {
+				pi.sendMessage(
+					{
+						customType: REPLY,
+						content: responseText(request, result),
+						display: true,
+						details: { id: request.id },
+					},
+					{ deliverAs: "steer", triggerTurn: true },
+				);
+			} catch (error) {
+				sending = undefined;
+				throw error;
+			}
+		} finally {
+			if (active === controller) {
+				active = undefined;
+				refresh(ctx);
+			}
+		}
+	}
+
+	function reset(ctx: ExtensionContext, restore: boolean): void {
+		active?.abort();
+		drafts.clear();
+		active = undefined;
+		sending = undefined;
+		blocking = false;
+		pending = restore && ctx.hasUI ? pendingOnBranch(ctx) : new Map<string, Pending>();
+		refresh(ctx);
+	}
+	pi.on("session_start", (_event, ctx) => reset(ctx, true));
+	pi.on("session_tree", (_event, ctx) => reset(ctx, true));
+	pi.on("session_shutdown", (_event, ctx) => reset(ctx, false));
+	pi.registerMessageRenderer(REPLY, (message) => {
+		if (typeof message.content !== "string") {
+			return;
+		}
+		return exactText(message.content.split("\n").map(replaceControlCharacters).join("\n"));
+	});
+	pi.on("message_end", ({ message }, ctx) => {
+		if (
+			message.role === "custom" &&
+			message.customType === REPLY &&
+			isRecord(message.details) &&
+			validId(message.details.id)
+		) {
+			pending.delete(message.details.id);
+			drafts.delete(message.details.id);
+			if (sending === message.details.id) {
+				sending = undefined;
+			}
+			refresh(ctx);
+		}
+	});
+	pi.on("agent_settled", ({ aborted }, ctx) => {
+		// An interrupted steer can disappear without a message_end. Unrelated queued
+		// prompts aren't evidence that our reply survived an abort.
+		if (sending !== undefined && (aborted || !ctx.hasPendingMessages())) {
+			sending = undefined;
+			pending = pendingOnBranch(ctx);
+			refresh(ctx);
+		}
+	});
+	pi.registerCommand("answer", {
+		description: "Answer the oldest pending question",
+		handler: async (args, ctx) => {
+			if (args.trim() !== "") {
+				ctx.ui.notify("Usage: /answer", "warning");
+			} else if (pending.size === 0) {
+				ctx.ui.notify("No pending question.", "info");
+			} else if (!available()) {
+				ctx.ui.notify("Finish the current question first.", "info");
+			} else {
+				await answer(ctx);
+			}
+		},
+	});
+	if (shortcut !== undefined) {
+		pi.registerShortcut(shortcut, { description: "Answer a pending question", handler: answer });
+	}
+
+	return {
+		queue(ctx: ExtensionContext, questions: NormalizedQuestion[]): void {
+			const request = { id: randomUUID(), sessionId: ctx.sessionManager.getSessionId(), questions };
+			pi.appendEntry(PENDING, request);
+			pending.set(request.id, request);
+			refresh(ctx);
+		},
+		setBlocking(ctx: ExtensionContext, value: boolean): void {
+			blocking = value;
+			if (value) {
+				active?.abort();
+			}
+			refresh(ctx);
+		},
+	};
+}
