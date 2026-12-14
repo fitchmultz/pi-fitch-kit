@@ -1265,14 +1265,25 @@ assert.match(
 );
 await localCommand("reset --session");
 await commandFor(commands, "codex-fast").handler("off", uiCtx(astra));
-for (const reason of ["reload", "new", "resume", "fork"]) {
-	await runHandlers("session_start", { reason }, uiCtx(astra));
+const restoredStartup = { reason: "startup", restoredFromWorkingSession: true };
+const subsequentStarts = [
+	{ reason: "reload" },
+	{ reason: "new" },
+	{ reason: "resume" },
+	{ reason: "fork" },
+	restoredStartup,
+];
+for (const event of subsequentStarts) {
+	await runHandlers("session_start", event, uiCtx(astra));
 	assert.equal(
 		(await openaiWireRequest(astra)).service_tier,
 		undefined,
-		`${reason} must not reapply --ultrafast`,
+		`${event.reason} must not reapply --ultrafast`,
 	);
 }
+// The restored model need not be the one that originally accepted --ultrafast.
+await runHandlers("session_start", restoredStartup, uiCtx(codexAstra));
+assert.equal(await handlerFor(handlers, "input")({}, uiCtx(codexAstra)), undefined);
 flags.set("ultrafast", false);
 
 const gatewayOpus = {
@@ -1291,19 +1302,23 @@ assert.equal(
 	"--fast must enable shared OpenAI fast state",
 );
 await commandFor(commands, "codex-fast").handler("off", uiCtx(gatewayOpus));
-for (const reason of ["reload", "new", "resume", "fork"]) {
-	await runHandlers("session_start", { reason }, uiCtx(MODELS.openai));
+for (const event of subsequentStarts) {
+	await runHandlers("session_start", event, uiCtx(MODELS.openai));
 	assert.equal(
 		requireRecord(JSON.parse(readFileSync(statePath, "utf8")), "fast state").enabled,
 		false,
-		`${reason} must preserve explicit fast off despite --fast`,
+		`${event.reason} must preserve explicit fast off despite --fast`,
 	);
 	assert.equal(
 		await requestPayload(MODELS.openai),
 		undefined,
-		`${reason} must not restore priority requests`,
+		`${event.reason} must not restore priority requests`,
 	);
-	assert.equal(status.get("codex-fast"), undefined, `${reason} must leave the fast footer off`);
+	assert.equal(
+		status.get("codex-fast"),
+		undefined,
+		`${event.reason} must leave the fast footer off`,
+	);
 }
 flags.set("fast", false);
 

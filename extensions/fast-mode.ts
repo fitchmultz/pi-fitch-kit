@@ -98,11 +98,12 @@ const applyStartupFlags = (pi: ExtensionAPI, ctx: ExtensionContext): void => {
 const handleSessionStart = (
 	pi: ExtensionAPI,
 	session: FastModeSession,
-	event: SessionStartEvent,
+	event: SessionStartEvent & { restoredFromWorkingSession?: true },
 	ctx: ExtensionContext,
 ): void => {
 	session.adoptSession(ctx);
-	if (event.reason === "startup") {
+	// Fitch Pi restores the original flags on restart, even after a later /fast off.
+	if (event.reason === "startup" && event.restoredFromWorkingSession !== true) {
 		applyStartupFlags(pi, ctx);
 	}
 	const policy = session.policy(ctx);

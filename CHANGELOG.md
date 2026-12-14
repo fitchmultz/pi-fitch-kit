@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fitch Pi restarts keep the latest shared Fast or Ultrafast setting instead of reapplying `--fast` or `--ultrafast`. (PIF-362)
+
 - Show the preferred video route’s size limit in `watch_video` even when a later fallback rejects the requested options.
 
 - `watch_video` tries the next eligible route when a Gemini Interactions stream cuts out. If none remains, it reports the interruption instead of suggesting an access or size problem. (PIF-360)
