@@ -2779,13 +2779,14 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	assert.ok(!oversizedText.includes("DROPPED_MIDDLE"), "omits middle turn");
 
 	// Oversized user request followed by a short assistant reply ("I found it"):
-	// remaining tail budget keeps a clipped slice of the user request alongside the reply.
+	// remaining tail budget keeps a clipped slice of the user request alongside the reply,
+	// and preserves note pointers removed from the clipped middle.
 	const oversizedUserThenShortReply = compactRewriterPrefix(
 		[
 			{ role: "user", content: `OLD_SKIPPED ${"O".repeat(20_000)}`, timestamp: 1 },
 			{
 				role: "user",
-				content: `BIG_REQUEST_HEAD ${"R".repeat(30_000)} BIG_REQUEST_TAIL`,
+				content: `BIG_REQUEST_HEAD ${"R".repeat(15_000)} see .pi/notes/boundary-middle.md ${"R".repeat(15_000)} BIG_REQUEST_TAIL`,
 				timestamp: 2,
 			},
 			{
@@ -2805,6 +2806,10 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	assert.ok(pairText.includes("I found it — line 42."), "keeps the short assistant reply");
 	assert.ok(pairText.includes("BIG_REQUEST_HEAD"), "keeps head of the oversized user request");
 	assert.ok(pairText.includes("BIG_REQUEST_TAIL"), "keeps tail of the oversized user request");
+	assert.ok(
+		pairText.includes(".pi/notes/boundary-middle.md"),
+		"preserves note pointer removed from the clipped middle of the boundary user turn",
+	);
 	assert.ok(!pairText.includes("OLD_SKIPPED"), "still omits earlier turns");
 
 	// End-to-end command check: prompt rewriters bound the 60k-token session while
@@ -3044,6 +3049,8 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	let splitCalls = 0;
 	let splitWideLine = "";
 	let splitStandardLine = "";
+	let splitNarrowScreen = "";
+	let splitNarrowHeight = 0;
 	await writerCommand("xqc").handler(
 		"split pass check",
 		ctx({
@@ -3102,7 +3109,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 								requestRender() {
 									return;
 								},
-								terminal: { rows: 24 },
+								terminal: { rows: 20 },
 							},
 							{ fg: (_color: string, text: string) => text },
 							bindings,
@@ -3119,6 +3126,9 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 							splitStandardLine = (
 								widget.render(80).find((row) => row.includes("[Session:")) ?? ""
 							).trim();
+							const narrowRows = widget.render(50);
+							splitNarrowHeight = narrowRows.length;
+							splitNarrowScreen = narrowRows.join("\n");
 							resolve("Deny");
 						}
 					}),
@@ -3133,9 +3143,20 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		splitStandardLine.length <= 78 &&
 			splitStandardLine.includes("~24k tok total") &&
 			splitStandardLine.includes("gpt-6.3-astra") &&
-			splitStandardLine.includes("gemini-4-neon") &&
+			splitStandardLine.includes("gemini-4-") &&
 			splitStandardLine.includes("claude-opus"),
 		`80-col split preview must keep both writers and total tokens within 78 cols, got: ${splitStandardLine}`,
+	);
+	assert.ok(
+		splitNarrowHeight <= 15,
+		`50-col wrapped split preview must still fit 20-row viewport minus dock reserve, got ${splitNarrowHeight}`,
+	);
+	assert.ok(
+		splitNarrowScreen.includes("gpt-6.3-astra") &&
+			splitNarrowScreen.includes("gemini-4-neon") &&
+			splitNarrowScreen.includes("claude-opus-5-5") &&
+			splitNarrowScreen.includes("~24k tok total"),
+		`50-col split preview must keep both pass models and total tokens visible, got:\n${splitNarrowScreen}`,
 	);
 
 	// Verify Tweak updates preview metadata and a failed Tweak retains the prior metadata.

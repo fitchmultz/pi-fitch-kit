@@ -265,8 +265,9 @@ function collectRecentTail(
 	costs: readonly number[],
 	anchorIndex: number,
 	tailBudget: number,
-): { tail: piAi.Message[]; tailStart: number } {
+): { tail: piAi.Message[]; tailStart: number; clippedSources: piAi.Message[] } {
 	const reversed: piAi.Message[] = [];
+	const clippedSources: piAi.Message[] = [];
 	let used = 0;
 	let tailStart = flattened.length;
 	for (let index = flattened.length - 1; index >= 0; index -= 1) {
@@ -282,6 +283,7 @@ function collectRecentTail(
 			const remaining = tailBudget - used;
 			if (remaining >= MIN_CLIPPED_BOUNDARY_TOKENS || reversed.length === 0) {
 				reversed.push(truncateMessageToTokens(message, remaining, "recent message"));
+				clippedSources.push(message);
 				tailStart = index;
 			}
 			break;
@@ -290,29 +292,32 @@ function collectRecentTail(
 		used += cost;
 		tailStart = index;
 	}
-	return { tail: reversed.reverse(), tailStart };
+	return { tail: reversed.reverse(), tailStart, clippedSources };
 }
 
 function buildOmissionMarker(
-	dropped: readonly piAi.Message[],
+	skippedCount: number,
+	noteSources: readonly piAi.Message[],
 	preserved: readonly piAi.Message[],
 	timestamp: number,
-): piAi.UserMessage {
+): piAi.UserMessage | undefined {
 	const preservedText = preserved.map(messageText).join("\n");
-	const missingNotes = extractNotePointers(dropped).filter(
+	const missingNotes = extractNotePointers(noteSources).filter(
 		(notePath) => !preservedText.includes(notePath),
 	);
+	if (skippedCount === 0 && missingNotes.length === 0) {
+		return undefined;
+	}
 	const noteSuffix =
 		missingNotes.length > 0 ? ` Notes referenced earlier: ${missingNotes.join(", ")}.` : "";
-	const plural = dropped.length === 1 ? "" : "s";
+	const plural = skippedCount === 1 ? "" : "s";
+	const lead =
+		skippedCount > 0
+			? `Earlier conversation omitted for prompt rewriting: ${skippedCount} earlier message${plural} skipped.`
+			: "Earlier conversation truncated for prompt rewriting.";
 	return {
 		role: "user",
-		content: [
-			{
-				type: "text",
-				text: `[Earlier conversation omitted for prompt rewriting: ${dropped.length} earlier message${plural} skipped.${noteSuffix}]`,
-			},
-		],
+		content: [{ type: "text", text: `[${lead}${noteSuffix}]` }],
 		timestamp,
 	};
 }
@@ -321,14 +326,19 @@ function selectCompactionAnchor(
 	flattened: readonly piAi.Message[],
 	anchorIndex: number,
 	maxTokens: number,
-): { anchor: piAi.Message | undefined; anchorTokens: number } {
+): { anchor: piAi.Message | undefined; anchorTokens: number; clippedAnchor?: piAi.Message } {
 	const rawAnchor = flattened[anchorIndex];
 	if (rawAnchor === undefined) {
 		return { anchor: undefined, anchorTokens: 0 };
 	}
 	const anchorLimit = Math.min(REWRITER_MAX_ANCHOR_TOKENS, Math.floor(maxTokens * 0.25));
 	const anchor = truncateMessageToTokens(rawAnchor, anchorLimit, "compaction summary");
-	return { anchor, anchorTokens: estimateTokens(anchor) };
+	const clippedAnchor = anchor === rawAnchor ? undefined : rawAnchor;
+	return {
+		anchor,
+		anchorTokens: estimateTokens(anchor),
+		...(clippedAnchor === undefined ? {} : { clippedAnchor }),
+	};
 }
 
 /**
@@ -354,18 +364,32 @@ export function compactRewriterPrefix(
 	if (totalTokens <= maxTokens) {
 		return flattened;
 	}
-	const { anchor, anchorTokens } = selectCompactionAnchor(flattened, anchorIndex, maxTokens);
+	const { anchor, anchorTokens, clippedAnchor } = selectCompactionAnchor(
+		flattened,
+		anchorIndex,
+		maxTokens,
+	);
 	const tailBudget = Math.max(
 		MIN_CLIPPED_BOUNDARY_TOKENS,
 		maxTokens - anchorTokens - MARKER_RESERVE_TOKENS,
 	);
-	const { tail, tailStart } = collectRecentTail(flattened, costs, anchorIndex, tailBudget);
+	const { tail, tailStart, clippedSources } = collectRecentTail(
+		flattened,
+		costs,
+		anchorIndex,
+		tailBudget,
+	);
 	const dropped = flattened.slice(0, tailStart).filter((_, index) => index !== anchorIndex);
 	const preserved = anchor === undefined ? tail : [anchor, ...tail];
-	if (dropped.length === 0) {
+	const noteSources = [
+		...(clippedAnchor === undefined ? [] : [clippedAnchor]),
+		...dropped,
+		...clippedSources,
+	];
+	const markerTimestamp = (tail[0] ?? flattened.at(-1))?.timestamp ?? Date.now();
+	const marker = buildOmissionMarker(dropped.length, noteSources, preserved, markerTimestamp);
+	if (marker === undefined) {
 		return preserved;
 	}
-	const markerTimestamp = (tail[0] ?? flattened.at(-1))?.timestamp ?? Date.now();
-	const marker = buildOmissionMarker(dropped, preserved, markerTimestamp);
 	return anchor === undefined ? [marker, ...tail] : [anchor, marker, ...tail];
 }

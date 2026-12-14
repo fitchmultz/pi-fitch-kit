@@ -56,20 +56,21 @@ function writerLabel(
 	passes: readonly WriterPassMeta[],
 	includeProvider: boolean,
 	includePerPassTokens: boolean,
-): { label: string; split: boolean } {
+): { label: string; parts: string[]; split: boolean } {
 	const first = passes[0];
 	if (first === undefined) {
-		return { label: "none", split: false };
+		return { label: "none", parts: ["none"], split: false };
 	}
 	const allSame = passes.every((pass) => sameWriter(pass.writer, first.writer));
 	if (allSame) {
-		return { label: modelLabel(first.writer, includeProvider), split: false };
+		const single = modelLabel(first.writer, includeProvider);
+		return { label: single, parts: [single], split: false };
 	}
 	const parts = passes.map((pass) => {
 		const name = modelLabel(pass.writer, includeProvider);
 		return includePerPassTokens ? `${name} (${formatApproxK(pass.inputTokens)})` : name;
 	});
-	return { label: parts.join("→"), split: true };
+	return { label: parts.join("→"), parts, split: true };
 }
 
 function assembleMeta(session: string, writer: string, tokenSuffix: string): string {
@@ -86,14 +87,58 @@ function clipPlain(text: string, maxChars: number): string {
 	return `${text.slice(0, maxChars - 1)}…`;
 }
 
-function fitNarrowMeta(
+function clipPassParts(parts: readonly string[], maxChars: number): string {
+	const arrows = Math.max(0, parts.length - 1);
+	const budget = maxChars - arrows;
+	if (parts.length <= 1 || budget < parts.length * 2) {
+		return clipPlain(parts.join("→"), maxChars);
+	}
+	const baseShare = Math.floor(budget / parts.length);
+	let remaining = budget;
+	const shares = parts.map((part, index) => {
+		const left = parts.length - index;
+		const share = Math.min(part.length, Math.max(baseShare, Math.floor(remaining / left)));
+		remaining -= share;
+		return share;
+	});
+	return parts.map((part, index) => clipPlain(part, shares[index] ?? baseShare)).join("→");
+}
+
+function formatWrappedSplitMeta(
 	session: string,
-	writer: string,
+	writerParts: readonly string[],
 	tokenSuffix: string,
 	maxWidth: number,
 ): string {
+	const sessionChrome = `[Session:  | ${tokenSuffix}]`.length;
+	const sessionLine =
+		maxWidth - sessionChrome >= 4
+			? `[Session: ${clipPlain(session, maxWidth - sessionChrome)} | ${tokenSuffix}]`
+			: clipPlain(`[Session: ${session} | ${tokenSuffix}]`, maxWidth);
+	const writerChrome = "[Writer: ]".length;
+	const writerLine =
+		maxWidth - writerChrome >= writerParts.length * 3
+			? `[Writer: ${clipPassParts(writerParts, maxWidth - writerChrome)}]`
+			: clipPlain(`[Writer: ${writerParts.join("→")}]`, maxWidth);
+	return `${sessionLine}\n${writerLine}`;
+}
+
+function fitNarrowMeta(
+	session: string,
+	writerParts: readonly string[],
+	tokenSuffix: string,
+	maxWidth: number,
+): string {
+	const writer = writerParts.join("→");
 	const chrome = assembleMeta("", "", tokenSuffix).length;
 	const available = maxWidth - chrome;
+	if (writerParts.length > 1) {
+		const minSingleLine =
+			Math.min(session.length, 8) + writerParts.length * 8 + (writerParts.length - 1);
+		if (available < minSingleLine) {
+			return formatWrappedSplitMeta(session, writerParts, tokenSuffix, maxWidth);
+		}
+	}
 	if (available < 8) {
 		return clipPlain(assembleMeta(session, writer, tokenSuffix), maxWidth);
 	}
@@ -102,14 +147,18 @@ function fitNarrowMeta(
 	const writerShare = Math.min(writer.length, available - sessionShare);
 	sessionShare = Math.min(session.length, available - writerShare);
 	const shortSession = clipPlain(session, Math.max(4, sessionShare));
-	const shortWriter = clipPlain(writer, Math.max(4, writerShare));
+	const shortWriter =
+		writerParts.length > 1
+			? clipPassParts(writerParts, Math.max(4, writerShare))
+			: clipPlain(writer, Math.max(4, writerShare));
 	return assembleMeta(shortSession, shortWriter, tokenSuffix);
 }
 
 /**
  * Formats the compact TUI preview metadata line. When `maxWidth` is given, drops
- * provider prefixes first and shortens model fields separately so both model labels
- * and the token count remain visible at 80 columns and narrower splits.
+ * provider prefixes first and shortens model fields separately (wrapping split-pass
+ * writers to two lines on narrow terminals) so every model label and the token count
+ * remain visible at 80 columns and narrower splits.
  */
 export function formatPreviewMeta(
 	sessionModel: { provider: string; id: string } | undefined,
@@ -137,12 +186,12 @@ export function formatPreviewMeta(
 	if (compactWithCounts.length <= maxWidth) {
 		return compactWithCounts;
 	}
-	const compactWriter = writerLabel(run.passes, false, false).label;
-	const compact = assembleMeta(compactSession, compactWriter, tokenSuffix);
+	const compactWriter = writerLabel(run.passes, false, false);
+	const compact = assembleMeta(compactSession, compactWriter.label, tokenSuffix);
 	if (compact.length <= maxWidth) {
 		return compact;
 	}
-	return fitNarrowMeta(compactSession, compactWriter, tokenSuffix, maxWidth);
+	return fitNarrowMeta(compactSession, compactWriter.parts, tokenSuffix, maxWidth);
 }
 
 /** One-line scroll position indicator, truncated so it can never wrap. */
@@ -292,7 +341,8 @@ class DraftDialog implements Component {
 			return [];
 		}
 		const sanitized = stripTerminalSequences(stripVTControlCharacters(formatted));
-		this.metaText.setText(this.theme.fg("muted", truncateToWidth(sanitized, maxWidth, "…")));
+		const lines = sanitized.split("\n").map((line) => truncateToWidth(line, maxWidth, "…"));
+		this.metaText.setText(this.theme.fg("muted", lines.join("\n")));
 		return this.metaText.render(width);
 	}
 
