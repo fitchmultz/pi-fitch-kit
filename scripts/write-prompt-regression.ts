@@ -2629,7 +2629,10 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		toolCallId: "big_bash",
 		toolName: "bash",
 		content: [
-			{ type: "text" as const, text: `HEAD_MARKER_${"A".repeat(4000)}_TAIL_MARKER` },
+			{
+				type: "text" as const,
+				text: `HEAD_MARKER_${"A".repeat(2000)} see .pi/notes/tool-middle.md ${"A".repeat(2000)}_TAIL_MARKER`,
+			},
 			{ type: "image" as const, data: "img-bytes", mimeType: "image/png" },
 		],
 		isError: false,
@@ -2642,7 +2645,10 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 				type: "toolCall" as const,
 				id: "big_write",
 				name: "write",
-				arguments: { path: "big.ts", content: "B".repeat(2000) },
+				arguments: {
+					path: "big.ts",
+					content: `${"B".repeat(1000)} .pi/notes/call-middle.md ${"B".repeat(1000)}`,
+				},
 			},
 		],
 		timestamp: 9,
@@ -2654,10 +2660,20 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		rawSnapshot,
 		"compactRewriterPrefix must not mutate source history",
 	);
-	assert.match(JSON.stringify(compactedSmall[0]), /\[truncated\]/);
+	assert.match(JSON.stringify(compactedSmall[0]), /\[truncated/);
+	assert.match(
+		JSON.stringify(compactedSmall[0]),
+		/\.pi\/notes\/call-middle\.md/,
+		"preserves note pointer from truncated toolCall args even under budget",
+	);
 	assert.match(JSON.stringify(compactedSmall[1]), /HEAD_MARKER/);
 	assert.match(JSON.stringify(compactedSmall[1]), /TAIL_MARKER/);
 	assert.match(JSON.stringify(compactedSmall[1]), /truncated \d+ chars of bash output/);
+	assert.match(
+		JSON.stringify(compactedSmall[1]),
+		/\.pi\/notes\/tool-middle\.md/,
+		"preserves note pointer from clipped middle of long tool result even under budget",
+	);
 	assert.match(JSON.stringify(compactedSmall[1]), /img-bytes/);
 
 	// Build a real SessionManager branch with a typed compaction entry, an early note pointer,

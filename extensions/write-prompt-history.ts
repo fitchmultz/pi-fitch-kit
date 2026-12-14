@@ -49,10 +49,23 @@ function truncateMiddle(text: string, maxChars: number, label: string): string {
 		return text.slice(0, maxChars);
 	}
 	const headChars = Math.floor(maxChars * 0.6);
-	const tailChars = Math.max(0, maxChars - headChars - 80);
-	const omitted = text.length - headChars - tailChars;
-	const tail = tailChars > 0 ? text.slice(text.length - tailChars) : "";
-	return `${text.slice(0, headChars)}\n...[truncated ${omitted} chars of ${label}]...\n${tail}`;
+	const initialTailChars = Math.max(0, maxChars - headChars - 80);
+	const initialHead = text.slice(0, headChars);
+	const initialTail = initialTailChars > 0 ? text.slice(text.length - initialTailChars) : "";
+	const seen = new Set<string>();
+	const missingNotes: string[] = [];
+	collectMissingNotesFromText(text, `${initialHead}\n${initialTail}`, seen, missingNotes);
+	const noteTag = missingNotes.length > 0 ? `; notes referenced: ${missingNotes.join(", ")}` : "";
+	const markerBase = (omitted: number) =>
+		`\n...[truncated ${omitted} chars of ${label}${noteTag}]...\n`;
+	const approxMarker = markerBase(text.length);
+	const room = Math.max(0, maxChars - approxMarker.length);
+	const finalHeadChars = Math.min(headChars, Math.floor(room * 0.65));
+	const finalTailChars = Math.max(0, room - finalHeadChars);
+	const omitted = Math.max(0, text.length - finalHeadChars - finalTailChars);
+	const head = text.slice(0, finalHeadChars);
+	const tail = finalTailChars > 0 ? text.slice(text.length - finalTailChars) : "";
+	return `${head}${markerBase(omitted)}${tail}`;
 }
 
 function formatToolCall(part: piAi.ToolCall, maxArgsChars?: number): string {
@@ -61,7 +74,12 @@ function formatToolCall(part: piAi.ToolCall, maxArgsChars?: number): string {
 	}
 	const serialized = JSON.stringify(part.arguments);
 	if (maxArgsChars !== undefined && serialized.length > maxArgsChars) {
-		return `${part.name} ${serialized.slice(0, maxArgsChars)}...[truncated]`;
+		const head = serialized.slice(0, maxArgsChars);
+		const seen = new Set<string>();
+		const missingNotes: string[] = [];
+		collectMissingNotesFromText(serialized, head, seen, missingNotes);
+		const noteTag = missingNotes.length > 0 ? ` notes: ${missingNotes.join(", ")}` : "";
+		return `${part.name} ${head}...[truncated${noteTag}]`;
 	}
 	return `${part.name} ${serialized}`;
 }
