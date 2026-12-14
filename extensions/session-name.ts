@@ -311,6 +311,7 @@ export default function sessionName(pi: ExtensionAPI): void {
 	const tracker = new BranchTracker();
 	const queue = new NamingQueue();
 	const state: SessionNameState = { pi, tracker };
+	let inRun = false;
 
 	pi.registerTool({
 		name: TOOL_NAME,
@@ -345,6 +346,14 @@ export default function sessionName(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event: SessionStartEvent) => {
 		tracker.reset();
+	});
+
+	// A continuation can compact after agent_end, before the run settles.
+	pi.on("agent_start", () => {
+		inRun = true;
+	});
+	pi.on("agent_settled", () => {
+		inRun = false;
 	});
 
 	// Persist only at native boundaries: never rewrite an already submitted prefix.
@@ -385,6 +394,11 @@ export default function sessionName(pi: ExtensionAPI): void {
 
 	pi.on("session_compact", (event: SessionCompactEvent, ctx) => {
 		tracker.observeCompaction(event, ctx.sessionManager);
+		// During pre-prompt compaction, let before_agent_start restore the name.
+		// A message sent here stays queued and invisible to that hook.
+		if (!inRun && event.reason !== "manual") {
+			return;
+		}
 		const message = buildMetadata(
 			pi,
 			ctx.sessionManager.buildSessionProjection().messages,

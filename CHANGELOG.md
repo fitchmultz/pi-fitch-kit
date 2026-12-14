@@ -8,6 +8,8 @@
 
 - Show `• persistent` instead of the thinking level while Persistent mode is active on reasoning models. (PFK-232)
 
+- Send the session name only once when Pi automatically compacts the conversation before a new prompt. (PIF-358)
+
 - Remove paths and branches from the compact footer. Narrow panes prioritize the model, thinking level, context usage, and active statuses over the session name and provider. (PFK-231)
 
 - Add `/xqc <text>` to review a high-energy voice prompt before sending it. The default keeps the profanity and cheers the agent on. Each draft and tweak uses two writer calls: one to extract intent and one to build a fresh take from those notes.

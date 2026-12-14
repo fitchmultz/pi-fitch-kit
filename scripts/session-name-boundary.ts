@@ -83,6 +83,7 @@ let renameAfterBoundary: string | undefined;
 let batchCalls: Array<[string, Record<string, unknown>]> | undefined;
 let retainNoneNextTurn = false;
 let overflowNextRequest = false;
+let inputTokens = 10;
 globalThis.fetch = async (
 	url: Parameters<typeof fetch>[0],
 	init: Parameters<typeof fetch>[1],
@@ -152,7 +153,7 @@ globalThis.fetch = async (
 				id: `resp_${requests.length}`,
 				status: "completed",
 				output: items,
-				usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+				usage: { input_tokens: inputTokens, output_tokens: 2, total_tokens: inputTokens + 2 },
 			},
 		},
 	];
@@ -305,13 +306,16 @@ try {
 			.buildSessionProjection()
 			.messages.filter((m) => m.role === "custom" && m.customType === "pi-session-name");
 	};
+	const nameMatches = (body: Record<string, unknown>) => [
+		...JSON.stringify(body.input).matchAll(/currentName\\":(null|\\"(.*?)\\")/g),
+	];
 	const latestName = (
 		body: Record<string, unknown> | undefined = requests.at(-1),
 	): string | null => {
 		if (body === undefined) {
 			throw new Error("no captured request to inspect");
 		}
-		const matches = [...JSON.stringify(body.input).matchAll(/currentName\\":(null|\\"(.*?)\\")/g)];
+		const matches = nameMatches(body);
 		assert.ok(
 			matches.length > 0,
 			`request must report the current name: ${JSON.stringify(body.input)}`,
@@ -480,6 +484,54 @@ try {
 		"PASS serialized prefix: late enable, naming tool loop, unchanged and /name; native reload/tree/edit/compact/overflow-retry/reopen/fork/fresh",
 	);
 	close();
+	const threshold = await open(sdk.SessionManager.create(cwd, temp));
+	threshold.setSessionName("threshold");
+	await prompt("start the session");
+	inputTokens = 99_500;
+	await prompt("fill the context window");
+	inputTokens = 10;
+	let abort: Promise<void> | undefined;
+	const unsubscribe = threshold.subscribe((event) => {
+		if (event.type === "message_start" && event.message.role === "assistant") {
+			abort = threshold.abort();
+		}
+	});
+	await prompt("interrupt before finishing");
+	unsubscribe();
+	await abort;
+	const interrupted = threshold.messages.findLast((m) => m.role === "assistant");
+	assert.equal(interrupted?.stopReason, "aborted");
+	threshold.setAutoCompactionEnabled(true);
+	await prompt("resume after interruption");
+	const resumed = requests.at(-1);
+	assert.ok(resumed);
+	assert.match(JSON.stringify(resumed.input), /OFFLINE_SUMMARY/);
+	assert.equal(latestName(resumed), "threshold");
+	assert.equal(nameMatches(resumed).length, 1, "the first resumed request carries one name");
+	const journal = threshold.sessionManager.getSessionFile();
+	assert.ok(journal !== undefined);
+	const resumedBranch = sdk.SessionManager.open(journal, temp).getBranch();
+	const cut = resumedBranch.findLastIndex((entry) => entry.type === "compaction");
+	assert.ok(cut >= 0);
+	assert.equal(
+		resumedBranch
+			.slice(cut + 1)
+			.filter((e) => e.type === "custom_message" && e.customType === "pi-session-name").length,
+		1,
+		"pre-prompt compaction restores the name once in the journal",
+	);
+	inputTokens = 99_500;
+	await prompt("continue and compact after the reply");
+	inputTokens = 10;
+	extendsPrefix(resumed);
+	assert.equal(
+		threshold.sessionManager.getBranch().filter((e) => e.type === "compaction").length,
+		2,
+	);
+	assert.equal(metadata().length, 1, "post-reply compaction restores the name before settlement");
+	console.log("PASS interrupted run: pre-prompt and post-reply compaction each restore one name");
+	threshold.setAutoCompactionEnabled(false);
+	close();
 	const producer = join(temp, "boundary-producer.ts");
 	writeFileSync(
 		producer,
@@ -596,7 +648,7 @@ try {
 					JSON.stringify(continued.input),
 					/OLD_BOUNDARY_HISTORY|BOUNDARY_TOOL_RESULT|execute boundary fixture/,
 				);
-				assert.equal([...JSON.stringify(continued.input).matchAll(/currentName\\":/g)].length, 1);
+				assert.equal(nameMatches(continued).length, 1);
 				assert.equal(
 					metadata().length,
 					mode === "in-run-rename" ? 2 : 1,
