@@ -1128,6 +1128,7 @@ await test("calculator, watch-video-media, and ctx-info defer heavy imports and 
 		"const basePi = {",
 		"  on() { return () => undefined; },",
 		"  registerCommand(name, def) { registered.set(name, def); },",
+		"  registerMessageRenderer() {},",
 		"  registerTool() {},",
 		"  getActiveTools() { return []; },",
 		"  getAllTools() { return []; },",
