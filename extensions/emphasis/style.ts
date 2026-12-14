@@ -82,12 +82,18 @@ export const VOCABULARY: Record<
 export const CONTEXT_WORDS = ["Inferred", "New", "Changed", "Optional"];
 
 const TONE_ORDER = ["danger", "error", "warning", "success", "mode", "owner"] as const;
-const TONE_WORDS = new Map(
-	TONE_ORDER.map((tone) => [
-		tone,
-		[...VOCABULARY[tone].core, ...VOCABULARY[tone].also].map((word) => word.toLowerCase()),
-	]),
-);
+const WORD_TONES: ReadonlyMap<string, PillTone> = (() => {
+	const map = new Map<string, PillTone>();
+	for (const tone of TONE_ORDER) {
+		for (const word of [...VOCABULARY[tone].core, ...VOCABULARY[tone].also]) {
+			const lower = word.toLowerCase();
+			if (!map.has(lower)) {
+				map.set(lower, tone);
+			}
+		}
+	}
+	return map;
+})();
 
 // Font Awesome glyphs from the Nerd Font set: one cell wide in every terminal.
 const CHECK = "\uf00c";
@@ -207,15 +213,17 @@ const LABEL_ICONS: Record<string, string> = {
 const OWN_ICON = /^\s*([\ue000-\uf8ff]|[\u{f0000}-\u{ffffd}])\s*/u;
 
 const KNOWN = [
-	...new Set([
-		...[...TONE_WORDS.values()].flat(),
-		...Object.keys(PILL_ICONS),
-		...Object.keys(SYNONYMS),
-	]),
+	...new Set([...WORD_TONES.keys(), ...Object.keys(PILL_ICONS), ...Object.keys(SYNONYMS)]),
 ].sort((a, b) => b.length - a.length);
 
+type LabelParts = {
+	readonly icon: string | undefined;
+	readonly word: string;
+	readonly key: string;
+};
+
 /** A pill label read as its word: a known word may be followed by detail ("Passed 12/12", "Failed: 3 tests"). */
-function splitLabel(label: string): { icon: string | undefined; word: string; key: string } {
+function splitLabel(label: string): LabelParts {
 	const own = label.match(OWN_ICON);
 	const text = (own ? label.slice(own[0].length) : label).replace(/\s+/g, " ").trim();
 	const lower = text.toLowerCase();
@@ -229,14 +237,12 @@ function splitLabel(label: string): { icon: string | undefined; word: string; ke
 	return { icon: own?.[1] ?? PILL_ICONS[key], word, key };
 }
 
+function toneOfKey(key: string): PillTone {
+	return WORD_TONES.get(key) ?? "neutral";
+}
+
 export function toneOf(label: string): PillTone {
-	const { key } = splitLabel(label);
-	for (const tone of TONE_ORDER) {
-		if (TONE_WORDS.get(tone)?.includes(key) === true) {
-			return tone;
-		}
-	}
-	return "neutral";
+	return toneOfKey(splitLabel(label).key);
 }
 
 /** A background escape turned into the same color as a foreground, for pill caps. */
@@ -311,7 +317,9 @@ export const LINE_LEAD_PREFIX =
 	/^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:\[[ xX]\][ \t]+)?(?:[├└]──[ \t]+)?$/;
 export const ATX_HEADING_PREFIX = /^ {0,3}#{1,6}[ \t]+/;
 export const TRAILING_PILLS = /(?:\s*\[\[[^[\]\n]{1,32}\]\])+\s*$/;
-export const DECORATION_RE = /\[\[([^[\]\n]{1,32})\]\]|[✓✔✗✘→]|[├└]──/g;
+const DECORATION_PATTERN = /\[\[([^[\]\n]{1,32})\]\]|[✓✔✗✘→]|[├└]──/;
+export const HAS_DECORATION_RE = DECORATION_PATTERN;
+export const DECORATION_RE = new RegExp(DECORATION_PATTERN.source, "g");
 // Keep ANSI outside paths when the host must reparse the transformed Markdown.
 const CJK_PUNCTUATION_SRC =
 	"(?:(?=\\p{Punctuation})[\\p{Script_Extensions=Han}\\p{Script_Extensions=Hiragana}\\p{Script_Extensions=Katakana}\\p{Script_Extensions=Hangul}\\p{Script_Extensions=Bopomofo}]|[，．：；！？（）［］｛｝“”‘’…—])";
@@ -359,8 +367,7 @@ function pillCap(sgr: string, glyph: string, bold: boolean): string {
 	return `${bold ? "\x1b[1m" : ""}${sgr}${glyph}${bold ? "\x1b[22m" : ""}\x1b[39m`;
 }
 
-function pillText(label: string): string {
-	const { icon, word } = splitLabel(label);
+function pillText({ icon, word }: LabelParts, label: string): string {
 	const fallback = word.length > 0 ? word : label.trim();
 	const text =
 		icon !== undefined && word.length > 0 && process.env.PI_EMPHASIS_PILL_ICONS !== "0"
@@ -376,7 +383,8 @@ export function pill(
 	disableUnderline: boolean,
 	disableItalic: boolean,
 ): string {
-	const style = styles[toneOf(label)];
+	const parts = splitLabel(label);
+	const style = styles[toneOfKey(parts.key)];
 	const capBold = LOW_INDEXED_FG.test(style.cap);
 	const left = rounded ? pillCap(style.cap, "\ue0b6", capBold) : "";
 	const right = rounded ? pillCap(style.cap, "\ue0b4", capBold) : "";
@@ -390,7 +398,7 @@ export function pill(
 		resets.push("23");
 	}
 	const prefix = resets.length > 0 ? `\x1b[${resets.join(";")};22m` : "";
-	return `${prefix}${left}${style.label}\x1b[1m${pad}${pillText(label)}${pad}\x1b[22;27m\x1b[39m\x1b[49m${right}`;
+	return `${prefix}${left}${style.label}\x1b[1m${pad}${pillText(parts, label)}${pad}\x1b[22;27m\x1b[39m\x1b[49m${right}`;
 }
 
 export function restoreAfterPill(ctx: SpanStyle, palette: Palette): string {

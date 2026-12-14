@@ -260,7 +260,7 @@ Anthropic has stricter image limits. On [Fitch Pi](https://github.com/fitchmultz
 
 A model often puts prose inside a double-quoted shell argument, for example the body of a pull request. The shell still expands that text. A Markdown code span such as `` `env` `` then runs as a command, and its output replaces the span. With `env`, the published text contains every environment variable.
 
-The guard reads the command with [`sh-syntax`](https://github.com/un-ts/sh-syntax), a WebAssembly build of the `mvdan/sh` bash parser, and refuses only the backticks that bash would run:
+The guard reads the command with [`unbash`](https://github.com/webpro-nl/unbash), a zero-dependency JavaScript Bash 5.3 parser, and refuses only the backticks that bash would run:
 
 | Command text                                                | Result  |
 | ----------------------------------------------------------- | ------- |
@@ -284,7 +284,7 @@ To turn the guard off, run `pi config`, or add `-extensions/backtick-guard.ts` t
 
 Test scripts often try to isolate tmux with `TMUX_TMPDIR`, then run `tmux kill-server` during cleanup. That breaks whenever `TMUX` is still set in the environment or a runtime such as `Bun.spawnSync` ignores `process.env` mutations because `env` was omitted, killing every live tmux session on the machine.
 
-The guard parses the shell command with [`sh-syntax`](https://github.com/un-ts/sh-syntax) and also inspects `sh -c`, `eval`, `trap`, inline script flags (`-e`/`-c`), heredocs, and local script files executed by `bun`, `node`, `deno`, `tsx`, `python`, `ruby`, or `perl`:
+The guard parses the shell command with [`unbash`](https://github.com/webpro-nl/unbash) and also inspects `sh -c`, `eval`, `trap`, inline script flags (`-e`/`-c`), heredocs, and local script files executed by `bun`, `node`, `deno`, `tsx`, `python`, `ruby`, or `perl`:
 
 | Command or script                                                                 | Result  |
 | --------------------------------------------------------------------------------- | ------- |

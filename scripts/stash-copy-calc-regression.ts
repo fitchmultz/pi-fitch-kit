@@ -32,6 +32,7 @@ import {
 	getMostRecentUserMessage,
 } from "../extensions/copy-message-content.ts";
 import { CopyMessagePickerState } from "../extensions/copy-message-state.ts";
+import { EXECUTION_CWD_CHANGED_EVENT } from "../extensions/execution-cwd.ts";
 import type { DeferredImageOptions } from "../extensions/session-entries.ts";
 import {
 	commandFor,
@@ -321,6 +322,7 @@ await test("stash atomically saves by virtual cwd, updates its footer, defers br
 
 	try {
 		const cwdState: { virtualCwd?: string; error?: string } = {};
+		let emitCwdChanged: (() => void) | undefined;
 		const loader = new DefaultResourceLoader({
 			cwd: cwdA,
 			agentDir,
@@ -331,6 +333,7 @@ await test("stash atomically saves by virtual cwd, updates its footer, defers br
 			],
 			extensionFactories: [
 				(pi) => {
+					emitCwdChanged = () => pi.events.emit(EXECUTION_CWD_CHANGED_EVENT, {});
 					pi.events.on("pi-change-working-dir:resolve-execution-cwd", (payload) => {
 						if (
 							(cwdState.virtualCwd !== undefined || cwdState.error !== undefined) &&
@@ -380,7 +383,7 @@ await test("stash atomically saves by virtual cwd, updates its footer, defers br
 		};
 
 		let capturedPicker: Record<string, unknown> | undefined;
-		let disposeWidget: (() => void) | undefined;
+		let setWidgetCalls = 0;
 		const makeCtx = () => ({
 			cwd: cwdA,
 			hasUI: true,
@@ -401,9 +404,8 @@ await test("stash atomically saves by virtual cwd, updates its footer, defers br
 				setStatus: (key: string, text: string | undefined) => {
 					statuses.set(key, text);
 				},
-				setWidget: (_key: string, factory: (() => { dispose: () => void }) | undefined) => {
-					disposeWidget?.();
-					disposeWidget = factory?.().dispose;
+				setWidget: () => {
+					setWidgetCalls += 1;
 				},
 				notify: (message: string) => {
 					notifications.push(message);
@@ -478,17 +480,25 @@ await test("stash atomically saves by virtual cwd, updates its footer, defers br
 			},
 		});
 
+		const runStashHandlers = async (
+			eventName: string,
+			event: Record<string, unknown> = {},
+		): Promise<void> => {
+			for (const handler of drivenHandlers(stashExt)[eventName] ?? []) {
+				await handler(event, makeCtx());
+			}
+		};
 		extensions.runtime.getCommands = () => [];
-		for (const handler of [
-			...(drivenHandlers(stashExt).session_start ?? []),
-			...(drivenHandlers(copyExt).session_start ?? []),
-		]) {
+		const intervalSpy = t.mock.method(globalThis, "setInterval");
+		await runStashHandlers("session_start");
+		for (const handler of drivenHandlers(copyExt).session_start ?? []) {
 			await handler({}, makeCtx());
 		}
+		assert.equal(setWidgetCalls, 0, "stash must not install a polling widget");
+		assert.equal(intervalSpy.mock.callCount(), 0, "stash must not start any setInterval timer");
+		intervalSpy.mock.restore();
 		t.after(async () => {
-			for (const handler of drivenHandlers(stashExt).session_shutdown ?? []) {
-				await handler({}, makeCtx());
-			}
+			await runStashHandlers("session_shutdown");
 		});
 		assert.deepEqual(branchOptions, [{ images: "defer" }]);
 
@@ -538,8 +548,32 @@ await test("stash atomically saves by virtual cwd, updates its footer, defers br
 		assert.equal(notifications.at(-1), "No stashed drafts");
 		assert.equal(statuses.get("pi-stash"), undefined);
 		cwdState.virtualCwd = cwdA;
-		await delay(1_100);
-		assert.match(statuses.get("pi-stash") ?? "", /1 draft/);
+		assert.ok(emitCwdChanged !== undefined);
+		emitCwdChanged();
+		assert.match(
+			statuses.get("pi-stash") ?? "",
+			/1 draft/,
+			"execution-cwd-changed event must refresh stash status without polling",
+		);
+		cwdState.virtualCwd = cwdB;
+		await runStashHandlers("tool_execution_end", {
+			toolName: "change_dir",
+			toolCallId: "cd-1",
+			result: {},
+			isError: false,
+		});
+		assert.equal(
+			statuses.get("pi-stash"),
+			undefined,
+			"change_dir tool_execution_end must refresh stash status",
+		);
+		cwdState.virtualCwd = cwdA;
+		await runStashHandlers("before_agent_start");
+		assert.match(
+			statuses.get("pi-stash") ?? "",
+			/1 draft/,
+			"before_agent_start must refresh stash status",
+		);
 		cwdState.virtualCwd = cwdB;
 		await stashCmd.handler("first B draft", makeCtx());
 		const previousDrafts = openSync(stashFile(cwdB), "r");
@@ -635,6 +669,18 @@ await test("stash atomically saves by virtual cwd, updates its footer, defers br
 		await copyCmd.handler("", copyCtx);
 		assert.equal(copyCapturesViewport, true);
 		assert.deepEqual(branchOptions, [{ images: "defer" }]);
+
+		// Unsubscribing on session_shutdown must detach the execution-cwd-changed listener.
+		delete cwdState.error;
+		cwdState.virtualCwd = cwdA;
+		await runStashHandlers("session_shutdown");
+		assert.equal(statuses.get("pi-stash"), undefined);
+		emitCwdChanged();
+		assert.equal(
+			statuses.get("pi-stash"),
+			undefined,
+			"execution-cwd-changed after session_shutdown must not update status",
+		);
 	} finally {
 		if (previousAgentDir === undefined) {
 			delete process.env.PI_CODING_AGENT_DIR;

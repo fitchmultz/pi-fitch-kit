@@ -3,6 +3,7 @@ import {
 	isToolCallEventType,
 	type ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
+import type { ArithmeticCommandExpansion, CommandExpansionPart, SyntaxNode } from "unbash";
 
 // Longest substitution text quoted in a refusal; a span between two stray backticks can be long.
 const MAX_QUOTED_CHARS = 80;
@@ -25,49 +26,67 @@ const shellCommand = (event: ToolCallEvent): string | undefined => {
 	return undefined;
 };
 
-/** The source text of each backtick command substitution that bash would run. */
-const backtickSubstitutions = async (command: string): Promise<string[]> => {
-	const { createSourceIndex, parse, walk } = await import("sh-syntax");
-	const file = await parse(command);
-	const charIndex = createSourceIndex(command);
+const isBacktickExpansion = (
+	node: SyntaxNode,
+): node is CommandExpansionPart | ArithmeticCommandExpansion =>
+	(node.type === "CommandExpansion" || node.type === "ArithmeticCommandExpansion") &&
+	node.text.startsWith("`");
+
+/** The source text of each backtick command substitution that bash would run, plus any parse error. */
+const backtickSubstitutions = async (
+	command: string,
+): Promise<{ found: string[]; parseError: string | undefined }> => {
+	const { forEachChild, parse } = await import("unbash");
+	const ast = parse(command);
 	const found: string[] = [];
-	walk(file, (node) => {
-		const runs = node.type === "CmdSubst" && node.backquotes;
-		if (runs) {
-			found.push(command.slice(charIndex(node.start), charIndex(node.end)));
+	let parseError: string | undefined;
+	const visit = (node: SyntaxNode): void => {
+		if (node.type === "Script" && parseError === undefined) {
+			parseError = node.errors?.[0]?.message;
 		}
-		// The text of an outer substitution already contains the ones nested in it.
-		return !runs;
-	});
-	return found;
+		if (isBacktickExpansion(node)) {
+			// The text of an outer substitution already contains the ones nested in it.
+			found.push(node.text);
+			return;
+		}
+		forEachChild(node, visit);
+	};
+	visit(ast);
+	return { found, parseError };
 };
 
 /** Why the shell must not run this command, or undefined when it may. */
 const refusal = async (command: string): Promise<string | undefined> => {
-	let substitutions: string[];
+	let result: { found: string[]; parseError: string | undefined };
 	try {
-		substitutions = await backtickSubstitutions(command);
+		result = await backtickSubstitutions(command);
 	} catch (error) {
 		// Bash runs the lines before a syntax error, so an unread command is not a safe one.
 		const message = error instanceof Error ? error.message : String(error);
 		return `Blocked: unreadable command with a backtick. The bash parser stopped (${message}), so a backtick command substitution cannot be ruled out. ${ADVICE}`;
 	}
-	const [first, ...others] = substitutions;
-	if (first === undefined) {
-		return undefined;
+	const [first, ...others] = result.found;
+	if (first !== undefined) {
+		const quoted =
+			first.length > MAX_QUOTED_CHARS
+				? `${first.slice(0, MAX_QUOTED_CHARS).toWellFormed()}…`
+				: first;
+		const more = others.length > 0 ? ` (and ${others.length} more)` : "";
+		return `Blocked: backtick command substitution. The shell would run ${quoted}${more} as a command and paste its output into this one. ${ADVICE}`;
 	}
-	const quoted =
-		first.length > MAX_QUOTED_CHARS ? `${first.slice(0, MAX_QUOTED_CHARS).toWellFormed()}…` : first;
-	const more = others.length > 0 ? ` (and ${others.length} more)` : "";
-	return `Blocked: backtick command substitution. The shell would run ${quoted}${more} as a command and paste its output into this one. ${ADVICE}`;
+	if (result.parseError !== undefined) {
+		// Bash runs the lines before a syntax error, so an unread command is not a safe one.
+		return `Blocked: unreadable command with a backtick. The bash parser stopped (${result.parseError}), so a backtick command substitution cannot be ruled out. ${ADVICE}`;
+	}
+	return undefined;
 };
 
 /**
  * Refuses a shell tool call whose command contains a backtick command substitution.
  *
  * Text inside a double-quoted shell argument is still expanded, so a Markdown code span such as
- * `env` runs as a command and its output replaces the span. The mvdan/sh parser decides what bash
- * would run: backticks in single quotes, quoted heredocs, comments, and escapes pass.
+ * `env` runs as a command and its output replaces the span. The unbash Bash 5.3 parser decides what
+ * bash would run: backticks in single quotes, quoted heredocs, comments, and escapes pass.
  */
 export default function backtickGuard(pi: ExtensionAPI): void {
 	pi.on("tool_call", async (event) => {

@@ -1,6 +1,7 @@
 import { Decimal as DecimalBase } from "decimal.js";
+import { DECIMAL_PRECISION } from "./calculator-constants.ts";
 
-export const DECIMAL_PRECISION = 40;
+export { DECIMAL_PRECISION };
 export const MAX_EXPRESSION_DEPTH = 128;
 const DECIMAL_CONFIG = {
 	defaults: true,

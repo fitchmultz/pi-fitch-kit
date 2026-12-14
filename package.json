@@ -48,7 +48,7 @@
     "decimal.js": "10.6.0",
     "expr-eval-fork": "3.0.3",
     "file-type": "22.3.0",
-    "sh-syntax": "0.8.7"
+    "unbash": "6.0.6"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.10.0",

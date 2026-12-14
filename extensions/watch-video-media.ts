@@ -5,7 +5,6 @@ import { extname, resolve } from "node:path";
 import { buffer } from "node:stream/consumers";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { fileTypeFromBuffer } from "file-type";
 import { type UploadedVideoCache, uploadVideoToFilesApi } from "./watch-video-files.ts";
 import { RouteCapabilityError } from "./watch-video-options.ts";
 import { checkVideoBudget, type VideoMediaSource, videoWireMime } from "./watch-video-parts.ts";
@@ -85,6 +84,7 @@ export function videoFormatForPath(path: string, formats: readonly VideoFormat[]
 }
 
 async function matchesFormat(bytes: Buffer, format: VideoFormat): Promise<boolean> {
+	const { fileTypeFromBuffer } = await import("file-type");
 	const detected = await fileTypeFromBuffer(bytes);
 	const detectedFormat =
 		detected?.mime === "video/x-ms-asf" ? "wmv" : canonicalFormat(detected?.ext ?? "");

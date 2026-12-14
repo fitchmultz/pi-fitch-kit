@@ -1,4 +1,5 @@
 import { Parser } from "expr-eval-fork";
+import { MAX_EXPRESSION_LENGTH } from "./calculator-constants.ts";
 import {
 	DECIMAL_PRECISION,
 	Decimal,
@@ -11,7 +12,7 @@ import {
 } from "./calculator-decimal.ts";
 import { exactSum, mean, standardDeviation } from "./calculator-statistics.ts";
 
-export const MAX_EXPRESSION_LENGTH = 4096;
+export { MAX_EXPRESSION_LENGTH };
 const MAX_FACTORIAL_OPERAND = 1000;
 const MAX_FACTORIAL_WORK = MAX_FACTORIAL_OPERAND;
 const MAX_ROUND_DIGITS = 1_000_000_000;

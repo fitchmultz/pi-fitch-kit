@@ -3,10 +3,27 @@
 // The fixture model is the only stub; Pi's agent loop, bash, codemode, and the guard are real.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
+import { createRequire, registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+let unbashLoaded = false;
+registerHooks({
+	resolve(specifier, context, nextResolve) {
+		const resolved = nextResolve(specifier, context);
+		if (specifier === "unbash" || resolved.url.includes("/node_modules/unbash/")) {
+			unbashLoaded = true;
+		}
+		return resolved;
+	},
+	load(url, context, nextLoad) {
+		if (url.includes("/node_modules/unbash/")) {
+			unbashLoaded = true;
+		}
+		return nextLoad(url, context);
+	},
+});
 
 import type {
 	AgentSession,
@@ -233,14 +250,14 @@ try {
 		`printf '%s' "the check reads \`touch ${marker}\` first" > ${output}`;
 	const REFUSED = "Blocked: backtick command substitution";
 
-	assert.equal("Go" in globalThis, false, "loading backtick-guard must not load sh-syntax");
+	assert.equal(unbashLoaded, false, "loading backtick-guard must not load unbash");
 	await modelCalls("bash", { command: "ls -la" });
 	await modelCalls("bash", { command: "git status" });
-	assert.equal("Go" in globalThis, false, "plain commands must not load sh-syntax");
-	console.log("PASS plain commands do not load sh-syntax");
+	assert.equal(unbashLoaded, false, "plain commands must not load unbash");
+	console.log("PASS plain commands do not load unbash");
 
 	const direct = await modelCalls("bash", { command: proseInDoubleQuotes("direct-ran", "direct") });
-	assert.equal("Go" in globalThis, true, "a command with a backtick loads sh-syntax");
+	assert.equal(unbashLoaded, true, "a command with a backtick loads unbash");
 	assert.ok(direct.includes(REFUSED), direct);
 	assert.ok(direct.includes("`touch direct-ran`"), direct);
 	assert.ok(!existsSync(inProject("direct-ran")), "the code span must not run");

@@ -63,7 +63,8 @@ class FooterSnapshot {
 	dirty = true;
 	private sessionId: string | undefined;
 	private sessionFile: string | undefined;
-	private entryCount = 0;
+	private knownLeaf: string | null = null;
+	private needsFullReconcile = false;
 	private factsDirty = false;
 	private pendingLeaf: string | null | undefined;
 	private leaf: string | null = null;
@@ -74,8 +75,9 @@ class FooterSnapshot {
 	private modelContextWindow: number | undefined;
 	private usage: ContextUsage | undefined;
 
-	invalidateFacts(ctx?: ExtensionContext): void {
+	invalidateFacts(ctx?: ExtensionContext, fullReconcile = false): void {
 		this.factsDirty = true;
+		this.needsFullReconcile ||= fullReconcile;
 		this.pendingLeaf = ctx?.sessionManager.getLeafId();
 		this.dirty = true;
 	}
@@ -151,7 +153,8 @@ class FooterSnapshot {
 		this.sessionName = undefined;
 		this.hasCacheActivity = false;
 		this.latestCacheHitRate = undefined;
-		this.entryCount = 0;
+		this.knownLeaf = null;
+		this.needsFullReconcile = true;
 		this.sessionId = sessionId;
 		this.sessionFile = sessionFile;
 		this.dirty = true;
@@ -161,18 +164,66 @@ class FooterSnapshot {
 		return this.factsDirty && (this.pendingLeaf === undefined || leaf !== this.pendingLeaf);
 	}
 
-	private reconcileFacts(manager: SessionManager, leaf: string | null): void {
-		// message_end is replaceable and precedes append. Read only the persisted suffix
-		// after the leaf advances (or settlement/tree navigation confirms finalization).
-		// ponytail: getEntries copies history once per reconciliation; Pi 1.0 has no public file-wide suffix iterator or out-of-band edit signal.
-		const entries = getDeferredEntries(manager);
-		for (let i = this.entryCount; i < entries.length; i++) {
-			const entry = entries[i];
+	private collectForwardDelta(
+		manager: SessionManager,
+		leaf: string | null,
+	): FooterEntryInput[] | undefined {
+		const delta: FooterEntryInput[] = [];
+		const targetPending = this.pendingLeaf;
+		let sawPending =
+			targetPending === undefined || targetPending === this.knownLeaf || targetPending === leaf;
+		let current = leaf;
+		while (current !== this.knownLeaf) {
+			if (current === null || current === "") {
+				return undefined;
+			}
+			const entry = manager.getEntry(current);
+			if (entry === undefined) {
+				return undefined;
+			}
+			delta.push(entry);
+			current = entry.parentId;
+			sawPending ||= current === targetPending;
+		}
+		return sawPending ? delta : undefined;
+	}
+
+	private applyForwardDelta(manager: SessionManager, leaf: string | null): boolean {
+		if (this.needsFullReconcile || typeof manager.getEntry !== "function") {
+			return false;
+		}
+		const delta = this.collectForwardDelta(manager, leaf);
+		if (delta === undefined) {
+			return false;
+		}
+		for (let i = delta.length - 1; i >= 0; i -= 1) {
+			const entry = delta[i];
 			if (entry !== undefined) {
 				this.apply(entry);
 			}
 		}
-		this.entryCount = entries.length;
+		this.knownLeaf = leaf;
+		return true;
+	}
+
+	private reconcileFromEntries(manager: SessionManager, leaf: string | null): void {
+		this.sessionName = undefined;
+		this.hasCacheActivity = false;
+		this.latestCacheHitRate = undefined;
+		for (const entry of getDeferredEntries(manager)) {
+			this.apply(entry);
+		}
+		this.knownLeaf = leaf;
+		this.needsFullReconcile = false;
+	}
+
+	private reconcileFacts(manager: SessionManager, leaf: string | null): void {
+		// message_end is replaceable and precedes append. Walk forward leaf deltas via
+		// O(1) getEntry() lookups on normal turns; only scan getDeferredEntries() on
+		// session bootstrap, compaction, or branch/tree switches.
+		if (!this.applyForwardDelta(manager, leaf)) {
+			this.reconcileFromEntries(manager, leaf);
+		}
 		// Another handler may append before the assistant is persisted. Keep pending
 		// reconciliation until settlement, but never reread an unchanged leaf.
 		if (this.pendingLeaf === undefined) {
@@ -298,9 +349,78 @@ function namedRows(
 	);
 }
 
-function renderFooter(frame: FooterFrame, width: number): string[] {
-	const { ctx, theme, footerData, snapshot } = frame;
-	const context = contextSegment(frame, snapshot.read(ctx));
+type RenderKey = {
+	readonly width: number;
+	readonly leaf: string | null;
+	readonly scalarKey: string;
+	readonly statuses: ReadonlyArray<readonly [string, string]>;
+};
+
+function buildModelKey(ctx: ExtensionContext, footerData: ReadonlyFooterDataProvider): string {
+	const model = ctx.model;
+	const persistent: unknown = Reflect.get(ctx, "persistent");
+	const modelPart =
+		model === undefined
+			? ""
+			: `${model.provider}\0${model.id}\0${String(model.reasoning)}\0${String(model.contextWindow)}`;
+	return `${modelPart}\0${ctx.thinkingLevel ?? ""}\0${String(persistent === true)}\0${String(footerData.getAvailableProviderCount() > 1)}`;
+}
+
+function buildScalarKey(frame: FooterFrame, usage: ContextUsage | undefined): string {
+	const { ctx, footerData, snapshot } = frame;
+	const manager = ctx.sessionManager;
+	return [
+		manager.getSessionId(),
+		manager.getSessionFile() ?? "",
+		buildModelKey(ctx, footerData),
+		String(usage?.percent ?? ""),
+		String(usage?.contextWindow ?? ""),
+		snapshot.sessionName ?? "",
+		String(snapshot.hasCacheActivity),
+		String(snapshot.latestCacheHitRate ?? ""),
+	].join("\u0001");
+}
+
+function sameStatuses(
+	current: ReadonlyMap<string, string>,
+	cached: ReadonlyArray<readonly [string, string]>,
+): boolean {
+	if (current.size !== cached.length) {
+		return false;
+	}
+	let index = 0;
+	for (const [key, value] of current) {
+		const prev = cached[index];
+		if (prev === undefined || prev[0] !== key || prev[1] !== value) {
+			return false;
+		}
+		index += 1;
+	}
+	return true;
+}
+
+function matchesRenderKey(
+	cached: RenderKey,
+	frame: FooterFrame,
+	width: number,
+	scalarKey: string,
+	statuses: ReadonlyMap<string, string>,
+): boolean {
+	return (
+		cached.width === width &&
+		cached.leaf === frame.ctx.sessionManager.getLeafId() &&
+		cached.scalarKey === scalarKey &&
+		sameStatuses(statuses, cached.statuses)
+	);
+}
+
+function renderFooter(
+	frame: FooterFrame,
+	width: number,
+	usage: ContextUsage | undefined,
+): string[] {
+	const { theme, footerData, snapshot } = frame;
+	const context = contextSegment(frame, usage);
 	const { short, full } = modelLabels(frame);
 	const name = snapshot.sessionName ?? "";
 	const items = statusItems(footerData);
@@ -320,14 +440,38 @@ function renderFooter(frame: FooterFrame, width: number): string[] {
 }
 
 function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
-	ctx.ui.setFooter((_tui, theme, footerData) => ({
-		invalidate() {
-			// Each render reads live theme and extension state.
-		},
-		render(width: number): string[] {
-			return renderFooter({ ctx, theme, footerData, snapshot }, Math.max(1, width));
-		},
-	}));
+	ctx.ui.setFooter((_tui, theme, footerData) => {
+		const frame: FooterFrame = { ctx, theme, footerData, snapshot };
+		let cached: { key: RenderKey; lines: string[] } | undefined;
+		return {
+			invalidate() {
+				cached = undefined;
+			},
+			render(rawWidth: number): string[] {
+				const width = Math.max(1, rawWidth);
+				const usage = snapshot.read(ctx);
+				const statuses = footerData.getExtensionStatuses();
+				const scalarKey = buildScalarKey(frame, usage);
+				if (
+					cached !== undefined &&
+					matchesRenderKey(cached.key, frame, width, scalarKey, statuses)
+				) {
+					return cached.lines;
+				}
+				const lines = renderFooter(frame, width, usage);
+				cached = {
+					key: {
+						width,
+						leaf: ctx.sessionManager.getLeafId(),
+						scalarKey,
+						statuses: [...statuses],
+					},
+					lines,
+				};
+				return lines;
+			},
+		};
+	});
 }
 
 function legacyFooterEnabled(manager: SessionManager): boolean | undefined {
@@ -365,8 +509,8 @@ export default function cleanFooter(pi: ExtensionAPI): void {
 	const dirtyUsage = () => {
 		snapshot.dirty = true;
 	};
-	pi.on("session_tree", () => snapshot.invalidateFacts());
-	pi.on("session_compact", () => snapshot.invalidateFacts());
+	pi.on("session_tree", () => snapshot.invalidateFacts(undefined, true));
+	pi.on("session_compact", () => snapshot.invalidateFacts(undefined, true));
 	pi.on("model_select", dirtyUsage);
 	pi.on("agent_settled", () => snapshot.settle());
 

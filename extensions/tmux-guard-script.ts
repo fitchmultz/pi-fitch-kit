@@ -1,73 +1,50 @@
 import { homedir } from "node:os";
 import { basename } from "node:path";
-import type * as shSyntax from "sh-syntax";
+import type { Command, CommandArgument, Word, WordPart } from "unbash";
 import { resolveAgainstDir } from "./execution-cwd.ts";
 import { inspectProcessKill, inspectTmuxArgs, type XargsParsed } from "./tmux-guard-argv.ts";
 
-type CallExpr = shSyntax.CallExpr;
-type Word = shSyntax.Word;
-type WordPart = shSyntax.WordPart;
+/** Best-effort static string for a parsed command word or assignment argument. */
+export const argText = (arg: CommandArgument): string =>
+	arg.type === "Word" ? arg.value : arg.text;
 
-export type WordReader = { source: string; charIndex: (n: number) => number };
+/** Returns a simple command's name and argument nodes in source order. */
+export const commandWords = (command: Command): readonly CommandArgument[] =>
+	command.name === undefined ? [] : [command.name, ...command.args];
 
-/** Unescapes bash backslash sequences inside an unquoted or double-quoted literal token. */
-const unescapeLit = (value: string, inDoubleQuotes: boolean): string =>
-	inDoubleQuotes
-		? value.replace(/\\(["$`\\\n])/g, (_, ch: string) => (ch === "\n" ? "" : ch))
-		: value.replace(/\\([\s\S])/g, (_, ch: string) => (ch === "\n" ? "" : ch));
-
-/** Best-effort static string for a shell AST word, preserving dynamic source spans. */
-const wordPartText = (part: WordPart, reader: WordReader, inDoubleQuotes: boolean): string => {
-	if (part.type === "Lit") {
-		return unescapeLit(part.value, inDoubleQuotes);
-	}
-	if (part.type === "SglQuoted") {
-		return part.value;
-	}
-	if (part.type === "DblQuoted") {
-		return part.parts.map((inner) => wordPartText(inner, reader, true)).join("");
-	}
-	return reader.source.slice(reader.charIndex(part.start), reader.charIndex(part.end));
-};
-
-export const wordText = (word: Word, reader: WordReader): string =>
-	word.parts.map((part) => wordPartText(part, reader, false)).join("");
-
-const isLiteralWordPart = (part: WordPart, quoted = false): boolean => {
+const isLiteralWordPart = (part: WordPart): boolean => {
 	switch (part.type) {
-		case "Lit":
-			// Globs and brace patterns can be represented as unquoted Lit nodes.
-			return quoted || !/[*?[{]/.test(part.value.replaceAll(/\\[\s\S]/g, ""));
-		case "SglQuoted":
-			return !part.dollar || !part.value.includes("\\");
-		case "DblQuoted":
-			return !part.dollar && part.parts.every((inner) => isLiteralWordPart(inner, true));
-		case "ArithmExp":
-		case "BraceExp":
-		case "CmdSubst":
-		case "ExtGlob":
-		case "ParamExp":
-		case "ProcSubst":
+		case "Literal":
+		case "SingleQuoted":
+			return true;
+		case "DoubleQuoted":
+			return part.parts.every((inner) => inner.type === "Literal");
+		case "AnsiCQuoted":
+			return !part.text.includes("\\");
+		case "Glob":
+		case "ExtendedGlob":
+		case "BraceExpansion":
+		case "LocaleString":
+		case "SimpleExpansion":
+		case "ParameterExpansion":
+		case "CommandExpansion":
+		case "ArithmeticExpansion":
+		case "ProcessSubstitution":
 			return false;
 	}
 };
 
-export const isLiteralWord = (word: Word): boolean => {
-	const first = word.parts[0];
-	return (
-		!(first?.type === "Lit" && first.value.startsWith("~")) &&
-		word.parts.every((part) => isLiteralWordPart(part))
-	);
-};
-
 export const isStaticPathWord = (word: Word): boolean =>
-	word.parts.every((part) => isLiteralWordPart(part));
+	word.parts === undefined || word.parts.every(isLiteralWordPart);
 
-const skipCdWrappers = (words: readonly Word[], reader: WordReader): number => {
+export const isLiteralWord = (word: Word): boolean =>
+	!word.text.startsWith("~") && isStaticPathWord(word);
+
+const skipCdWrappers = (words: readonly CommandArgument[]): number => {
 	let index = 0;
 	while (index < words.length) {
-		const word = words[index];
-		const token = word === undefined ? "" : wordText(word, reader);
+		const item = words[index];
+		const token = item === undefined ? "" : argText(item);
 		if (token !== "command" && token !== "builtin") {
 			break;
 		}
@@ -76,11 +53,11 @@ const skipCdWrappers = (words: readonly Word[], reader: WordReader): number => {
 	return index;
 };
 
-const findCdOperandIndex = (words: readonly Word[], start: number, reader: WordReader): number => {
+const findCdOperandIndex = (words: readonly CommandArgument[], start: number): number => {
 	let index = start;
 	while (index < words.length) {
-		const word = words[index];
-		const token = word === undefined ? "" : wordText(word, reader);
+		const item = words[index];
+		const token = item === undefined ? "" : argText(item);
 		if (token === "--") {
 			return index + 1;
 		}
@@ -92,37 +69,32 @@ const findCdOperandIndex = (words: readonly Word[], start: number, reader: WordR
 	return index;
 };
 
+const isUsableStaticCdWord = (item: CommandArgument): item is Word =>
+	item.type === "Word" &&
+	isStaticPathWord(item) &&
+	item.value !== "-" &&
+	item.value.length > 0 &&
+	!item.value.includes("\0");
+
 /** Resolves the target directory of a static `cd` or `pushd` call, or `undefined` when dynamic. */
-export const resolveStaticCdTarget = (
-	call: CallExpr,
-	reader: WordReader,
-	currentCwd: string,
-): string | undefined => {
-	const words = call.args;
-	const index = skipCdWrappers(words, reader);
+export const resolveStaticCdTarget = (command: Command, currentCwd: string): string | undefined => {
+	const words = commandWords(command);
+	const index = skipCdWrappers(words);
 	const headWord = words[index];
 	if (headWord === undefined) {
 		return undefined;
 	}
-	const cmd = wordText(headWord, reader);
+	const cmd = argText(headWord);
 	if (cmd !== "cd" && cmd !== "pushd") {
 		return undefined;
 	}
-	const argIndex = findCdOperandIndex(words, index + 1, reader);
-	const targetWord = words[argIndex];
-	if (targetWord === undefined) {
+	const targetItem = words[findCdOperandIndex(words, index + 1)];
+	if (targetItem === undefined) {
 		return cmd === "cd" ? homedir() : undefined;
 	}
-	const target = wordText(targetWord, reader);
-	if (
-		!isStaticPathWord(targetWord) ||
-		target === "-" ||
-		target.length === 0 ||
-		target.includes("\0")
-	) {
-		return undefined;
-	}
-	return resolveAgainstDir(currentCwd, target);
+	return isUsableStaticCdWord(targetItem)
+		? resolveAgainstDir(currentCwd, targetItem.value)
+		: undefined;
 };
 
 export const shellQuoteToken = (token: string): string => `'${token.replaceAll("'", "'\\''")}'`;
@@ -289,7 +261,7 @@ const inspectTemplateShellMatches = async (
 /**
  * Inspects JS/TS/Python/Ruby/Perl source for subprocess calls killing an unisolated tmux server.
  * Shell-string calls (`execSync('...')`, `` $`...` ``, or strings containing spaces) are parsed
- * with `inspectShell` (`sh-syntax`), while argv-array calls share `inspectTmuxArgs` and `inspectProcessKill`.
+ * with `inspectShell` (`unbash`), while argv-array calls share `inspectTmuxArgs` and `inspectProcessKill`.
  */
 export const inspectScriptSourceWithShell = async (
 	source: string,

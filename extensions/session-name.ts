@@ -13,7 +13,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
-import { getDeferredSystemMessages } from "./session-entries.ts";
+import { getDeferredBranch, getDeferredSystemMessages } from "./session-entries.ts";
 
 const TOOL_NAME = "name_session";
 const METADATA_TYPE = "pi-session-name";
@@ -24,6 +24,8 @@ const TOOL_GUIDELINES = [
 ];
 
 type CompactionEntry = Extract<SessionEntry, { type: "compaction" }>;
+type ContextEditEntry = Extract<SessionEntry, { type: "context_edit" }>;
+type CustomMessageEntry = Extract<SessionEntry, { type: "custom_message" }>;
 type ProjectionMessage = SessionProjection["messages"][number];
 type SessionManager = ExtensionContext["sessionManager"];
 
@@ -94,12 +96,7 @@ class BranchTracker {
 	}
 }
 
-/** The compaction a recovery metadata message was submitted under, if any. */
-const recoveryCompactionId = (message: ProjectionMessage): string | undefined => {
-	if (message.role !== "custom" || message.customType !== METADATA_TYPE) {
-		return undefined;
-	}
-	const details = message.details;
+const recoveryCompactionIdFromDetails = (details: unknown): string | undefined => {
 	if (typeof details === "object" && details !== null && "recoveryCompactionId" in details) {
 		const value: unknown = details.recoveryCompactionId;
 		if (typeof value === "string") {
@@ -107,6 +104,14 @@ const recoveryCompactionId = (message: ProjectionMessage): string | undefined =>
 		}
 	}
 	return undefined;
+};
+
+/** The compaction a recovery metadata message was submitted under, if any. */
+const recoveryCompactionId = (message: ProjectionMessage): string | undefined => {
+	if (message.role !== "custom" || message.customType !== METADATA_TYPE) {
+		return undefined;
+	}
+	return recoveryCompactionIdFromDetails(message.details);
 };
 
 const isMetadataMessage = (message: ProjectionMessage): boolean =>
@@ -122,20 +127,120 @@ const branchDeclaredTool = (ctx: Partial<ExtensionContext> | undefined): boolean
 	);
 };
 
-const latestSavedMetadata = (
+const latestSavedMetadataContentFromMessages = (
 	messages: SessionProjection["messages"],
-): ProjectionMessage | undefined =>
-	messages.findLast(
-		(message) => isMetadataMessage(message) && recoveryCompactionId(message) === undefined,
-	) ?? messages.findLast((message) => isMetadataMessage(message));
+): unknown => {
+	const latest =
+		messages.findLast(
+			(message) => isMetadataMessage(message) && recoveryCompactionId(message) === undefined,
+		) ?? messages.findLast((message) => isMetadataMessage(message));
+	return latest?.role === "custom" ? latest.content : undefined;
+};
+
+const findKeptFloor = (
+	branch: readonly SessionEntry[],
+	compactionIndex: number,
+	compaction: CompactionEntry,
+): number | undefined => {
+	const firstKeptId = compaction.firstKeptEntryId;
+	if (firstKeptId === "" || firstKeptId === compaction.id) {
+		return undefined;
+	}
+	for (let index = compactionIndex - 1; index >= 0; index -= 1) {
+		if (branch[index]?.id === firstKeptId) {
+			return index;
+		}
+	}
+	return undefined;
+};
+
+const projectedMetadataContent = (
+	entry: CustomMessageEntry,
+	edits: ReadonlyMap<string, ContextEditEntry> | undefined,
+): { deleted: true } | { deleted: false; content: unknown } => {
+	const edit = edits?.get(entry.id);
+	if (edit === undefined) {
+		return { deleted: false, content: entry.content };
+	}
+	return edit.replacement === null
+		? { deleted: true }
+		: { deleted: false, content: edit.replacement.content };
+};
+
+const inspectMetadataEntry = (
+	entry: SessionEntry,
+	edits: ReadonlyMap<string, ContextEditEntry> | undefined,
+): { kind: "none" } | { kind: "ordinary" | "recovery"; content: unknown } => {
+	if (entry.type !== "custom_message" || entry.customType !== METADATA_TYPE) {
+		return { kind: "none" };
+	}
+	const projected = projectedMetadataContent(entry, edits);
+	if (projected.deleted) {
+		return { kind: "none" };
+	}
+	const kind =
+		recoveryCompactionIdFromDetails(entry.details) === undefined ? "ordinary" : "recovery";
+	return { kind, content: projected.content };
+};
+
+const recordLatestContextEdit = (
+	edits: Map<string, ContextEditEntry> | undefined,
+	entry: ContextEditEntry,
+): Map<string, ContextEditEntry> => {
+	const map = edits ?? new Map<string, ContextEditEntry>();
+	if (!map.has(entry.targetId)) {
+		map.set(entry.targetId, entry);
+	}
+	return map;
+};
+
+/**
+ * Walks the active branch backwards from the leaf to find the latest visible
+ * session-name metadata content without allocating a full session projection.
+ */
+const latestSavedMetadataContentFromBranch = (manager: SessionManager): unknown => {
+	const branch = getDeferredBranch(manager);
+	let edits: Map<string, ContextEditEntry> | undefined;
+	let sawCompaction = false;
+	let floor = 0;
+	let latestRecovery: unknown;
+
+	for (let index = branch.length - 1; index >= floor; index -= 1) {
+		const entry = branch[index];
+		if (entry === undefined) {
+			continue;
+		}
+		if (entry.type === "context_edit") {
+			edits = recordLatestContextEdit(edits, entry);
+			continue;
+		}
+		if (entry.type === "compaction" && !sawCompaction) {
+			sawCompaction = true;
+			const keptFloor = findKeptFloor(branch, index, entry);
+			if (keptFloor === undefined) {
+				break;
+			}
+			floor = keptFloor;
+			continue;
+		}
+		const metadata = inspectMetadataEntry(entry, edits);
+		if (metadata.kind === "ordinary") {
+			return metadata.content;
+		}
+		if (metadata.kind === "recovery") {
+			latestRecovery ??= metadata.content;
+		}
+	}
+	return latestRecovery;
+};
 
 /**
  * Builds the metadata message for the current name, or undefined when the
- * projection already carries it. Recoveries defer to a later ordinary name.
+ * active context already carries it. Recoveries defer to a later ordinary name.
  */
-const buildMetadata = (
+const buildMetadataFromLatest = (
 	pi: ExtensionAPI,
-	messages: SessionProjection["messages"],
+	readLatestContent: () => unknown,
 	suppressUnnamed = false,
 ): NameMetadata | undefined => {
 	if (!pi.getActiveTools().includes(TOOL_NAME)) {
@@ -148,12 +253,29 @@ const buildMetadata = (
 	const content = METADATA_PREFIX + JSON.stringify({ currentName: currentName ?? null });
 	// A recovery can persist after a rename in its first response, but was
 	// submitted before that response. A later ordinary name still wins.
-	const latest = latestSavedMetadata(messages);
-	if (latest?.role === "custom" && latest.content === content) {
+	if (readLatestContent() === content) {
 		return undefined;
 	}
 	return { customType: METADATA_TYPE, content, display: false };
 };
+
+const buildMetadata = (
+	pi: ExtensionAPI,
+	messages: SessionProjection["messages"],
+	suppressUnnamed = false,
+): NameMetadata | undefined =>
+	buildMetadataFromLatest(
+		pi,
+		() => latestSavedMetadataContentFromMessages(messages),
+		suppressUnnamed,
+	);
+
+const buildMetadataForBranch = (
+	pi: ExtensionAPI,
+	manager: SessionManager,
+	suppressUnnamed = false,
+): NameMetadata | undefined =>
+	buildMetadataFromLatest(pi, () => latestSavedMetadataContentFromBranch(manager), suppressUnnamed);
 
 /** True when the requested name drops a protected role or subagent identifier. */
 const protectedIdentityRemoved = (
@@ -366,11 +488,7 @@ export default function sessionName(pi: ExtensionAPI): void {
 			}
 			return;
 		}
-		const message = buildMetadata(
-			pi,
-			ctx.sessionManager.buildSessionProjection().messages,
-			delegated,
-		);
+		const message = buildMetadataForBranch(pi, ctx.sessionManager, delegated);
 		if (message !== undefined) {
 			return { message };
 		}
@@ -399,11 +517,7 @@ export default function sessionName(pi: ExtensionAPI): void {
 		if (!inRun && event.reason !== "manual") {
 			return;
 		}
-		const message = buildMetadata(
-			pi,
-			ctx.sessionManager.buildSessionProjection().messages,
-			isDelegatedSubagent(ctx),
-		);
+		const message = buildMetadataForBranch(pi, ctx.sessionManager, isDelegatedSubagent(ctx));
 		// Overflow already schedules a retry. Queue metadata with that request;
 		// context-only sends during streaming would wait until after its response.
 		if (message !== undefined) {

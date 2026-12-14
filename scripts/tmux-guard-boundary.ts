@@ -16,10 +16,27 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { createRequire } from "node:module";
+import { createRequire, registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+let unbashLoaded = false;
+registerHooks({
+	resolve(specifier, context, nextResolve) {
+		const resolved = nextResolve(specifier, context);
+		if (specifier === "unbash" || resolved.url.includes("/node_modules/unbash/")) {
+			unbashLoaded = true;
+		}
+		return resolved;
+	},
+	load(url, context, nextLoad) {
+		if (url.includes("/node_modules/unbash/")) {
+			unbashLoaded = true;
+		}
+		return nextLoad(url, context);
+	},
+});
 
 import type {
 	AgentSession,
@@ -281,14 +298,6 @@ try {
 		return JSON.stringify(result.output);
 	};
 
-	assert.equal("Go" in globalThis, false, "loading tmux-guard must not load sh-syntax");
-	for (const command of ["ls -la", "git status"]) {
-		assert.equal(await inspectShellCommand(command, cwd), undefined);
-		await modelCalls("bash", { command });
-	}
-	assert.equal("Go" in globalThis, false, "plain commands must not load sh-syntax");
-	console.log("PASS plain commands do not load sh-syntax");
-
 	for (const [name, body] of [
 		["existing-danger.sh", "tmux kill-server\n"],
 		["existing-danger.mjs", `${makeSpawnLine("['tmux','kill-server']")}\n`],
@@ -306,6 +315,16 @@ try {
 	mkdirSync(join(movedDir, "child"));
 	writeFileSync(join(movedDir, "child/child-cleanup.sh"), "tmux kill-server\n");
 	writeFileSync(join(bgDir, "bg-cleanup.sh"), "tmux kill-server\n");
+
+	assert.equal(unbashLoaded, false, "loading tmux-guard must not load unbash");
+	for (const command of ["ls -la", "git status", "npm --version"]) {
+		assert.equal(await inspectShellCommand(command, cwd), undefined, `plain command: ${command}`);
+	}
+	for (const command of ["ls -la", "git status"]) {
+		await modelCalls("bash", { command });
+	}
+	assert.equal(unbashLoaded, false, "plain commands must not load unbash");
+	console.log("PASS plain commands do not load unbash");
 	const pureBlocked = [
 		"/opt/homebrew/bin/tmux kill-server",
 		'env -S "tmux kill-server"',
@@ -390,6 +409,12 @@ try {
 		"bash link-danger.sh",
 		"node link-danger.mjs",
 		"node < link-danger.mjs",
+		"if true; then bash existing-danger.sh; fi",
+		"for x in 1; do bash existing-danger.sh; done",
+		"while true; do bash existing-danger.sh; break; done",
+		"time bash existing-danger.sh",
+		"! bash existing-danger.sh",
+		"if true; then node existing-danger.mjs; fi",
 		"bash -O extglob <<'EOF'\ntmux kill-server\nEOF",
 		"printf 'tmux kill-server\\n' | bash -O extglob",
 		"bash --rcfile /dev/null < existing-danger.sh",
@@ -476,7 +501,7 @@ try {
 		}
 	};
 	await checkAll(pureBlocked, (c) => inspectShellCommand(c, cwd), true);
-	assert.equal("Go" in globalThis, true, "matching commands load sh-syntax on demand");
+	assert.equal(unbashLoaded, true, "matching commands load unbash on demand");
 	await checkAll(pureAllowed, (c) => inspectShellCommand(c, cwd), false);
 	await checkAll(scriptBlocked, (s) => inspectScriptSource(s, "fixture", cwd), true);
 	await checkAll(scriptAllowed, (s) => inspectScriptSource(s, "fixture", cwd), false);

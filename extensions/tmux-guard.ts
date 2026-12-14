@@ -5,7 +5,17 @@ import {
 	isToolCallEventType,
 	type ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
-import type * as shSyntax from "sh-syntax";
+import type {
+	Command,
+	CommandNode,
+	forEachChild as ForEachChildFn,
+	ParsedScript,
+	Pipeline,
+	RedirectOperator,
+	Redirected,
+	Redirection,
+	SyntaxNode,
+} from "unbash";
 import { resolveAgainstDir, resolveExecutionCwd } from "./execution-cwd.ts";
 import {
 	ADVICE,
@@ -20,25 +30,15 @@ import {
 	type XargsParsed,
 } from "./tmux-guard-argv.ts";
 import {
+	argText,
 	buildXargsCommand,
+	commandWords,
 	formatShellOutputCall,
 	inspectScriptSourceWithShell,
 	isLiteralWord,
 	resolveStaticCdTarget,
 	shellQuoteToken,
-	wordText,
 } from "./tmux-guard-script.ts";
-
-type BinaryCmd = shSyntax.BinaryCmd;
-type CallExpr = shSyntax.CallExpr;
-type Node = shSyntax.Node;
-type Stmt = shSyntax.Stmt;
-type ShRuntime = {
-	sh: typeof shSyntax;
-	writeRedirOps: ReadonlySet<number>;
-	appendRedirOps: ReadonlySet<number>;
-	readRedirOps: ReadonlySet<number>;
-};
 
 /** Bounds cyclic shell invocations (e.g. `sh a.sh` invoking `sh a.sh`). */
 const MAX_INSPECT_DEPTH = 3;
@@ -48,43 +48,15 @@ const MAX_SCRIPT_BYTES = 256 * 1024;
 const SHELL_RUNNERS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 const SCRIPT_RUNNERS = new Set(["bun", "node", "deno", "tsx", "python", "python3", "ruby", "perl"]);
 
-let shRuntime: ShRuntime | undefined;
-
-const loadShRuntime = async (): Promise<ShRuntime> => {
-	if (shRuntime !== undefined) {
-		return shRuntime;
-	}
-	const sh = await import("sh-syntax");
-	const { RedirOperator } = sh;
-	shRuntime = {
-		sh,
-		writeRedirOps: new Set<number>([
-			RedirOperator.RdrOut,
-			RedirOperator.AppOut,
-			RedirOperator.ClbOut,
-			RedirOperator.AppClob,
-			RedirOperator.RdrAll,
-			RedirOperator.AppAll,
-			RedirOperator.RdrAllClob,
-			RedirOperator.AppAllClob,
-		]),
-		appendRedirOps: new Set<number>([
-			RedirOperator.AppOut,
-			RedirOperator.AppClob,
-			RedirOperator.AppAll,
-			RedirOperator.AppAllClob,
-		]),
-		readRedirOps: new Set<number>([RedirOperator.RdrIn, RedirOperator.RdrInOut]),
-	};
-	return shRuntime;
-};
+const WRITE_REDIR_OPS = new Set<RedirectOperator>([">", ">>", ">|", "&>", "&>>"]);
+const APPEND_REDIR_OPS = new Set<RedirectOperator>([">>", "&>>"]);
+const READ_REDIR_OPS = new Set<RedirectOperator>(["<", "<>"]);
 
 const FAST_TRIGGER_RE =
 	/(?:tmux|pkill|killall|kill-ser|kill-ses|\b(?:bun|node|deno|tsx|python3?|sh|bash|zsh|dash|ksh|ruby|perl|eval|trap|env|exec|xargs)\b)/;
 const FALLBACK_DANGER_RE =
 	/(?:tmux[\s\S]*?(?:kill-ser|kill-ses[\s\S]*?-a)|(?:pkill|killall)[\s\S]*?tmux)/;
 
-type SourceReader = { source: string; charIndex: (n: number) => number; runtime: ShRuntime };
 type InspectContext = {
 	cwds: readonly string[];
 	depth: number;
@@ -92,8 +64,8 @@ type InspectContext = {
 	onRelativeLookup?: () => void;
 };
 
-const statementArgv = (stmt: Stmt, reader: SourceReader): string[] =>
-	stmt.cmd?.type === "CallExpr" ? stmt.cmd.args.map((word) => wordText(word, reader)) : [];
+const nodeArgv = (node: CommandNode): string[] =>
+	node.type === "Command" ? commandWords(node).map(argText) : [];
 
 const applyChdirs = (baseDir: string, chdirs: readonly string[]): string => {
 	let current = baseDir;
@@ -105,7 +77,7 @@ const applyChdirs = (baseDir: string, chdirs: readonly string[]): string => {
 	return current;
 };
 
-/** Inspects script source using `sh-syntax` for shell-string subprocess calls and shared tmux argv checks. */
+/** Inspects script source using `unbash` for shell-string subprocess calls and shared tmux argv checks. */
 export const inspectScriptSource = async (
 	source: string,
 	label: string,
@@ -118,11 +90,11 @@ export const inspectScriptSource = async (
 
 /** Reads a regular file (following symlinks) from disk up to MAX_SCRIPT_BYTES. */
 const readDiskScript = (fullPath: string): string | undefined => {
-	const stat = statSync(fullPath, { throwIfNoEntry: false });
-	if (stat === undefined || !stat.isFile() || stat.size > MAX_SCRIPT_BYTES) {
-		return undefined;
-	}
 	try {
+		const stat = statSync(fullPath, { throwIfNoEntry: false });
+		if (stat === undefined || !stat.isFile() || stat.size > MAX_SCRIPT_BYTES) {
+			return undefined;
+		}
 		return readFileSync(fullPath, "utf8");
 	} catch {
 		return undefined;
@@ -281,13 +253,10 @@ const resolveCallCwds = (
 	return [...new Set(baseCwds.map((base) => applyChdirs(base, chdirs)))];
 };
 
-/** Inspects a single parsed shell CallExpr. */
-const inspectCall = async (
-	call: CallExpr,
-	reader: SourceReader,
-	ctx: InspectContext,
-): Promise<string | undefined> => {
-	const detail = unwrapCommandDetail(call.args.map((word) => wordText(word, reader)));
+/** Inspects a single parsed shell Command. */
+const inspectCall = async (command: Command, ctx: InspectContext): Promise<string | undefined> => {
+	const rawItems = commandWords(command);
+	const detail = unwrapCommandDetail(rawItems.map(argText));
 	const callCtx: InspectContext = {
 		...ctx,
 		cwds: resolveCallCwds(ctx.cwds, detail.chdirs, ctx.onRelativeLookup),
@@ -310,10 +279,10 @@ const inspectCall = async (
 	}
 	const cmd = basename(rawCmd);
 	const args = detail.argv.slice(1);
-	const argsStart = call.args.length - args.length;
+	const argsStart = rawItems.length - args.length;
 	const isLiteral = (index: number): boolean => {
-		const word = call.args[argsStart + index];
-		return word !== undefined && isLiteralWord(word);
+		const item = rawItems[argsStart + index];
+		return item !== undefined && item.type === "Word" && isLiteralWord(item);
 	};
 	if (cmd === "tmux") {
 		return inspectTmuxArgs(args, isLiteral);
@@ -327,15 +296,15 @@ const inspectCall = async (
 	return await inspectNestedShell(cmd, args, callCtx);
 };
 
-const extractXargsConsumer = (stmt: Stmt, reader: SourceReader): XargsParsed | undefined => {
-	const unwrapped = unwrapCommand(statementArgv(stmt, reader));
+const extractXargsConsumer = (node: CommandNode): XargsParsed | undefined => {
+	const unwrapped = unwrapCommand(nodeArgv(node));
 	const head = unwrapped[0] === undefined ? "" : basename(unwrapped[0]);
 	return head === "xargs" ? parseXargsArgs(unwrapped.slice(1)) : undefined;
 };
 
 /** Resolves the unwrapped runner command only when it reads its program from stdin (no `-c`/`-e`/file operand). */
-const resolveStdinRunner = (stmt: Stmt, reader: SourceReader): string | undefined => {
-	const unwrapped = unwrapCommand(statementArgv(stmt, reader));
+const resolveStdinRunner = (node: CommandNode): string | undefined => {
+	const unwrapped = unwrapCommand(nodeArgv(node));
 	const head = unwrapped[0] === undefined ? "" : basename(unwrapped[0]);
 	const args = unwrapped.slice(1);
 	if (SCRIPT_RUNNERS.has(head)) {
@@ -349,30 +318,39 @@ const resolveStdinRunner = (stmt: Stmt, reader: SourceReader): string | undefine
 };
 
 const extractRedirectTarget = (
-	stmt: Stmt,
-	reader: SourceReader,
+	redirects: readonly Redirection[],
 ): { target: string; append: boolean } | undefined => {
-	const { writeRedirOps, appendRedirOps } = reader.runtime;
-	for (const redir of stmt.redirs) {
-		if (redir.hdoc === null && redir.word !== null && writeRedirOps.has(redir.op)) {
-			return { target: wordText(redir.word, reader), append: appendRedirOps.has(redir.op) };
+	for (const redir of redirects) {
+		if (
+			redir.type === "Redirect" &&
+			redir.target !== undefined &&
+			WRITE_REDIR_OPS.has(redir.operator)
+		) {
+			return { target: redir.target.value, append: APPEND_REDIR_OPS.has(redir.operator) };
 		}
 	}
 	return undefined;
 };
 
-/** Extracts body text produced by a statement via heredoc, here-string, `printf`, or `echo`. */
-const extractProducedBody = (stmt: Stmt, reader: SourceReader): string | undefined => {
-	const { RedirOperator } = reader.runtime.sh;
-	for (const redir of stmt.redirs) {
-		if (redir.hdoc !== null) {
-			return wordText(redir.hdoc, reader);
+const extractRedirBody = (redirects: readonly Redirection[]): string | undefined => {
+	for (const redir of redirects) {
+		if (redir.type === "HereDoc") {
+			return redir.body.text;
 		}
-		if (redir.op === RedirOperator.WordHdoc && redir.word !== null) {
-			return wordText(redir.word, reader);
+		if (redir.type === "HereString" && redir.target !== undefined) {
+			return redir.target.value;
 		}
 	}
-	const argv = statementArgv(stmt, reader);
+	return undefined;
+};
+
+/** Extracts body text produced by a command via heredoc, here-string, `printf`, or `echo`. */
+const extractProducedBody = (command: Command): string | undefined => {
+	const fromRedir = extractRedirBody(command.redirects);
+	if (fromRedir !== undefined) {
+		return fromRedir;
+	}
+	const argv = nodeArgv(command);
 	const head = argv[0] === undefined ? "" : basename(argv[0]);
 	if ((head === "printf" || head === "echo") && argv.length >= 2) {
 		return formatShellOutputCall(head, argv.slice(1));
@@ -380,11 +358,8 @@ const extractProducedBody = (stmt: Stmt, reader: SourceReader): string | undefin
 	return undefined;
 };
 
-const extractTeeTargets = (
-	stmt: Stmt,
-	reader: SourceReader,
-): { targets: string[]; append: boolean } => {
-	const unwrapped = unwrapCommand(statementArgv(stmt, reader));
+const extractTeeTargets = (node: CommandNode): { targets: string[]; append: boolean } => {
+	const unwrapped = unwrapCommand(nodeArgv(node));
 	if (unwrapped[0] === undefined || basename(unwrapped[0]) !== "tee") {
 		return { targets: [], append: false };
 	}
@@ -405,53 +380,94 @@ const recordInlineFile = (
 	files.set(filePath, base === undefined ? body : `${base}\n${body}`);
 };
 
+/** Collects all heredoc/`printf`/`echo` bodies anywhere inside a pipeline's upstream producer subtree. */
+const collectProducedBodies = (
+	roots: readonly SyntaxNode[],
+	forEachChild: typeof ForEachChildFn,
+): string[] => {
+	const bodies: string[] = [];
+	const visit = (node: SyntaxNode): void => {
+		if (node.type === "Command") {
+			const body = extractProducedBody(node);
+			if (body !== undefined) {
+				bodies.push(body);
+			}
+		} else if (node.type === "Redirected") {
+			const body = extractRedirBody(node.redirects);
+			if (body !== undefined) {
+				bodies.push(body);
+			}
+		}
+		forEachChild(node, visit);
+	};
+	for (const root of roots) {
+		visit(root);
+	}
+	return bodies;
+};
+
 const recordTeeInlineFiles = (
 	files: Map<string, string>,
-	pipe: BinaryCmd,
-	reader: SourceReader,
-	cwd: string,
+	pipeline: Pipeline,
+	cwds: readonly string[],
+	forEachChild: typeof ForEachChildFn,
 ): void => {
-	if (pipe.x === null || pipe.y === null) {
-		return;
-	}
-	const { targets, append } = extractTeeTargets(pipe.y, reader);
-	if (targets.length === 0) {
-		return;
-	}
-	const bodies = collectProducedBodies(pipe.x, reader);
-	if (bodies.length === 0) {
-		return;
-	}
-	const combined = bodies.join("\n");
-	for (const target of targets) {
-		recordInlineFile(files, resolveAgainstDir(cwd, target), combined, append);
+	for (let stageIndex = 1; stageIndex < pipeline.commands.length; stageIndex += 1) {
+		const stage = pipeline.commands[stageIndex];
+		if (stage === undefined) {
+			continue;
+		}
+		const { targets, append } = extractTeeTargets(stage);
+		if (targets.length === 0) {
+			continue;
+		}
+		const bodies = collectProducedBodies(pipeline.commands.slice(0, stageIndex), forEachChild);
+		if (bodies.length === 0) {
+			continue;
+		}
+		const combined = bodies.join("\n");
+		for (const cwd of cwds) {
+			for (const target of targets) {
+				recordInlineFile(files, resolveAgainstDir(cwd, target), combined, append);
+			}
+		}
 	}
 };
 
-type ScopedStmt = { readonly stmt: Stmt; readonly cwds: readonly string[] };
-type ScopedCall = { readonly call: CallExpr; readonly cwds: readonly string[] };
-type ScopedPipe = { readonly pipe: BinaryCmd; readonly cwds: readonly string[] };
+type RedirectOwner = Command | Redirected;
+type ScopedRedirected = { readonly owner: RedirectOwner; readonly cwds: readonly string[] };
+type ScopedCall = { readonly command: Command; readonly cwds: readonly string[] };
+type ScopedPipeline = { readonly pipeline: Pipeline; readonly cwds: readonly string[] };
+
+const producedBodyForOwner = (
+	owner: RedirectOwner,
+	forEachChild: typeof ForEachChildFn,
+): string | undefined => {
+	if (owner.type === "Command") {
+		return extractProducedBody(owner);
+	}
+	const bodies = collectProducedBodies([owner.command], forEachChild);
+	return bodies.length > 0 ? bodies.join("\n") : undefined;
+};
 
 /** Collects files created in-command via redirects or `tee` pipelines so later runners inspect them. */
 const collectInlineFiles = (
-	stmts: readonly ScopedStmt[],
-	pipes: readonly ScopedPipe[],
-	reader: SourceReader,
+	redirected: readonly ScopedRedirected[],
+	pipelines: readonly ScopedPipeline[],
+	forEachChild: typeof ForEachChildFn,
 ): Map<string, string> => {
 	const files = new Map<string, string>();
-	for (const { stmt, cwds } of stmts) {
-		const redir = extractRedirectTarget(stmt, reader);
-		const body = redir === undefined ? undefined : extractProducedBody(stmt, reader);
+	for (const { owner, cwds } of redirected) {
+		const redir = extractRedirectTarget(owner.redirects);
+		const body = redir === undefined ? undefined : producedBodyForOwner(owner, forEachChild);
 		if (redir !== undefined && body !== undefined) {
 			for (const cwd of cwds) {
 				recordInlineFile(files, resolveAgainstDir(cwd, redir.target), body, redir.append);
 			}
 		}
 	}
-	for (const { pipe, cwds } of pipes) {
-		for (const cwd of cwds) {
-			recordTeeInlineFiles(files, pipe, reader, cwd);
-		}
+	for (const { pipeline, cwds } of pipelines) {
+		recordTeeInlineFiles(files, pipeline, cwds, forEachChild);
 	}
 	return files;
 };
@@ -478,23 +494,21 @@ const inspectRunnerBody = async (
 };
 
 const resolveRedirInput = (
-	redir: Stmt["redirs"][number],
-	reader: SourceReader,
+	redir: Redirection,
 	ctx: InspectContext,
 ): { body: string; label: string } | undefined => {
-	const {
-		sh: { RedirOperator },
-		readRedirOps,
-	} = reader.runtime;
-	if (redir.hdoc !== null) {
-		return { body: wordText(redir.hdoc, reader), label: "heredoc" };
+	if (redir.type === "HereDoc") {
+		return { body: redir.body.text, label: "heredoc" };
 	}
-	if (redir.op === RedirOperator.WordHdoc && redir.word !== null) {
-		return { body: wordText(redir.word, reader), label: "here-string" };
+	if (redir.type === "HereString" && redir.target !== undefined) {
+		return { body: redir.target.value, label: "here-string" };
 	}
-	if (readRedirOps.has(redir.op) && redir.word !== null) {
-		const target = wordText(redir.word, reader);
-		const loaded = loadScriptContent(target, ctx);
+	if (
+		redir.type === "Redirect" &&
+		READ_REDIR_OPS.has(redir.operator) &&
+		redir.target !== undefined
+	) {
+		const loaded = loadScriptContent(redir.target.value, ctx);
 		return loaded === undefined ? undefined : { body: loaded.text, label: `script ${loaded.path}` };
 	}
 	return undefined;
@@ -531,18 +545,20 @@ const inspectConsumerBody = async (
 };
 
 /** Inspects heredoc, here-string (`<<<`), and `< file` inputs fed directly to shell/script/xargs runners. */
-const inspectStatementInputs = async (
-	stmt: Stmt,
-	reader: SourceReader,
+const inspectOwnerInputs = async (
+	owner: RedirectOwner,
 	ctx: InspectContext,
 ): Promise<string | undefined> => {
-	const cmdName = resolveStdinRunner(stmt, reader);
-	const xargs = cmdName === undefined ? extractXargsConsumer(stmt, reader) : undefined;
+	if (owner.type !== "Command") {
+		return undefined;
+	}
+	const cmdName = resolveStdinRunner(owner);
+	const xargs = cmdName === undefined ? extractXargsConsumer(owner) : undefined;
 	if (cmdName === undefined && xargs === undefined) {
 		return undefined;
 	}
-	for (const redir of stmt.redirs) {
-		const input = resolveRedirInput(redir, reader, ctx);
+	for (const redir of owner.redirects) {
+		const input = resolveRedirInput(redir, ctx);
 		if (input === undefined) {
 			continue;
 		}
@@ -554,150 +570,168 @@ const inspectStatementInputs = async (
 	return undefined;
 };
 
-/** Collects all heredoc/`printf`/`echo` bodies anywhere inside a pipeline's upstream producer subtree. */
-const collectProducedBodies = (root: Node, reader: SourceReader): string[] => {
-	const bodies: string[] = [];
-	reader.runtime.sh.walk(root, (node) => {
-		if (node.type !== "Stmt") {
-			return;
-		}
-		const body = extractProducedBody(node, reader);
-		if (body !== undefined) {
-			bodies.push(body);
-		}
-	});
-	return bodies;
-};
-
 /** Inspects pipelines feeding a heredoc/`printf`/`echo` body into a shell, script, or `xargs` runner. */
 const inspectPipeline = async (
-	pipe: BinaryCmd,
-	reader: SourceReader,
+	pipeline: Pipeline,
 	ctx: InspectContext,
+	forEachChild: typeof ForEachChildFn,
 ): Promise<string | undefined> => {
-	if (pipe.x === null || pipe.y === null) {
-		return undefined;
-	}
-	const consumer = resolveStdinRunner(pipe.y, reader);
-	const xargs = consumer === undefined ? extractXargsConsumer(pipe.y, reader) : undefined;
-	if (consumer === undefined && xargs === undefined) {
-		return undefined;
-	}
-	for (const body of collectProducedBodies(pipe.x, reader)) {
-		const hit = await inspectConsumerBody(consumer, xargs, body, "piped script", ctx);
-		if (hit !== undefined) {
-			return hit;
+	for (let stageIndex = 1; stageIndex < pipeline.commands.length; stageIndex += 1) {
+		const stage = pipeline.commands[stageIndex];
+		if (stage === undefined) {
+			continue;
+		}
+		const consumer = resolveStdinRunner(stage);
+		const xargs = consumer === undefined ? extractXargsConsumer(stage) : undefined;
+		if (consumer === undefined && xargs === undefined) {
+			continue;
+		}
+		for (const body of collectProducedBodies(
+			pipeline.commands.slice(0, stageIndex),
+			forEachChild,
+		)) {
+			const hit = await inspectConsumerBody(consumer, xargs, body, "piped script", ctx);
+			if (hit !== undefined) {
+				return hit;
+			}
 		}
 	}
 	return undefined;
 };
 
-const isScopedSubshellNode = (node: Node): boolean =>
-	node.type === "Subshell" || node.type === "CmdSubst" || node.type === "ProcSubst";
+const isScopedSubshellNode = (node: SyntaxNode): boolean =>
+	node.type === "Subshell" ||
+	node.type === "CommandExpansion" ||
+	node.type === "ArithmeticCommandExpansion" ||
+	node.type === "ProcessSubstitution";
 
-const nextCwdsForCall = (
-	call: CallExpr,
-	reader: SourceReader,
+const isBranchNode = (node: SyntaxNode): boolean =>
+	node.type === "If" ||
+	node.type === "Case" ||
+	(node.type === "AndOr" && node.operators.includes("||"));
+
+const nextCwdsForCommand = (
+	command: Command,
 	cwds: readonly string[],
 	keepFallback: boolean,
 ): readonly string[] | undefined => {
 	const primary = cwds[0] ?? process.cwd();
-	const nextCwd = resolveStaticCdTarget(call, reader, primary);
+	const nextCwd = resolveStaticCdTarget(command, primary);
 	if (nextCwd === undefined) {
 		return undefined;
 	}
-	const dirExists = statSync(nextCwd, { throwIfNoEntry: false })?.isDirectory() === true;
+	let dirExists = false;
+	try {
+		dirExists = statSync(nextCwd, { throwIfNoEntry: false })?.isDirectory() === true;
+	} catch {
+		dirExists = false;
+	}
 	return keepFallback || !dirExists ? [...new Set([nextCwd, ...cwds])] : [nextCwd];
 };
 
+type CollectedAst = {
+	calls: ScopedCall[];
+	redirected: ScopedRedirected[];
+	pipelines: ScopedPipeline[];
+	parseError: string | undefined;
+};
+
 const collectAstTargets = (
-	ast: Node,
-	reader: SourceReader,
+	ast: ParsedScript,
 	initialCwds: readonly string[],
-): { calls: ScopedCall[]; stmts: ScopedStmt[]; pipes: ScopedPipe[] } => {
-	const { BinCmdOperator, walk } = reader.runtime.sh;
+	forEachChild: typeof ForEachChildFn,
+): CollectedAst => {
 	const calls: ScopedCall[] = [];
-	const stmts: ScopedStmt[] = [];
-	const pipes: ScopedPipe[] = [];
+	const redirected: ScopedRedirected[] = [];
+	const pipelines: ScopedPipeline[] = [];
 	const cwdStack: Array<readonly string[]> = [initialCwds];
 	const currentCwds = (): readonly string[] => cwdStack.at(-1) ?? initialCwds;
 	let branchDepth = 0;
-	const isBranchNode = (node: Node): boolean =>
-		node.type === "IfClause" ||
-		node.type === "CaseClause" ||
-		(node.type === "BinaryCmd" && node.op === BinCmdOperator.OrStmt);
+	let parseError: string | undefined;
 
-	walk(ast, {
-		enter: (node) => {
-			if (isScopedSubshellNode(node)) {
-				cwdStack.push(currentCwds());
-				return;
-			}
-			if (isBranchNode(node)) {
-				branchDepth += 1;
-			}
-			const cwds = currentCwds();
-			if (node.type === "CallExpr") {
-				calls.push({ call: node, cwds });
-				const nextCwds = nextCwdsForCall(node, reader, cwds, branchDepth > 0);
-				if (nextCwds !== undefined) {
-					cwdStack[cwdStack.length - 1] = nextCwds;
-				}
-			} else if (node.type === "Stmt" && node.redirs.length > 0) {
-				stmts.push({ stmt: node, cwds });
-			} else if (
-				node.type === "BinaryCmd" &&
-				(node.op === BinCmdOperator.Pipe || node.op === BinCmdOperator.PipeAll)
-			) {
-				pipes.push({ pipe: node, cwds });
-			}
-		},
-		exit: (node) => {
-			if (isBranchNode(node) && branchDepth > 0) {
-				branchDepth -= 1;
-			}
-			if (isScopedSubshellNode(node) && cwdStack.length > 1) {
-				cwdStack.pop();
-			}
-		},
-	});
-	return { calls, stmts, pipes };
+	const recordCommand = (node: Command, cwds: readonly string[]): void => {
+		calls.push({ command: node, cwds });
+		if (node.redirects.length > 0) {
+			redirected.push({ owner: node, cwds });
+		}
+		const nextCwds = nextCwdsForCommand(node, cwds, branchDepth > 0);
+		if (nextCwds !== undefined) {
+			cwdStack[cwdStack.length - 1] = nextCwds;
+		}
+	};
+
+	const recordNode = (node: SyntaxNode): void => {
+		if (node.type === "Script" && parseError === undefined) {
+			parseError = node.errors?.[0]?.message;
+			return;
+		}
+		const cwds = currentCwds();
+		if (node.type === "Command") {
+			recordCommand(node, cwds);
+		} else if (node.type === "Redirected" && node.redirects.length > 0) {
+			redirected.push({ owner: node, cwds });
+		} else if (node.type === "Pipeline") {
+			pipelines.push({ pipeline: node, cwds });
+		}
+	};
+
+	const visit = (node: SyntaxNode): void => {
+		const scoped = isScopedSubshellNode(node);
+		const branched = isBranchNode(node);
+		if (scoped) {
+			cwdStack.push(currentCwds());
+		}
+		if (branched) {
+			branchDepth += 1;
+		}
+		recordNode(node);
+		forEachChild(node, visit);
+		if (branched) {
+			branchDepth -= 1;
+		}
+		if (scoped) {
+			cwdStack.pop();
+		}
+	};
+
+	visit(ast);
+	return { calls, redirected, pipelines, parseError };
 };
 
 const inspectParsedAst = async (
-	ast: Node,
-	reader: SourceReader,
+	ast: ParsedScript,
+	forEachChild: typeof ForEachChildFn,
 	cwds: readonly string[],
 	depth: number,
 	onRelativeLookup?: () => void,
-): Promise<string | undefined> => {
-	const { calls, stmts, pipes } = collectAstTargets(ast, reader, cwds);
-	const inlineFiles = collectInlineFiles(stmts, pipes, reader);
+): Promise<{ hit: string | undefined; parseError: string | undefined }> => {
+	const { calls, redirected, pipelines, parseError } = collectAstTargets(ast, cwds, forEachChild);
+	const inlineFiles = collectInlineFiles(redirected, pipelines, forEachChild);
 	const makeCtx = (scopedCwds: readonly string[]): InspectContext => ({
 		cwds: scopedCwds,
 		depth,
 		inlineFiles,
 		...(onRelativeLookup === undefined ? {} : { onRelativeLookup }),
 	});
-	for (const { call, cwds: callCwds } of calls) {
-		const hit = await inspectCall(call, reader, makeCtx(callCwds));
+	for (const { command, cwds: callCwds } of calls) {
+		const hit = await inspectCall(command, makeCtx(callCwds));
 		if (hit !== undefined) {
-			return hit;
+			return { hit, parseError };
 		}
 	}
-	for (const { stmt, cwds: stmtCwds } of stmts) {
-		const hit = await inspectStatementInputs(stmt, reader, makeCtx(stmtCwds));
+	for (const { owner, cwds: ownerCwds } of redirected) {
+		const hit = await inspectOwnerInputs(owner, makeCtx(ownerCwds));
 		if (hit !== undefined) {
-			return hit;
+			return { hit, parseError };
 		}
 	}
-	for (const { pipe, cwds: pipeCwds } of pipes) {
-		const hit = await inspectPipeline(pipe, reader, makeCtx(pipeCwds));
+	for (const { pipeline, cwds: pipeCwds } of pipelines) {
+		const hit = await inspectPipeline(pipeline, makeCtx(pipeCwds), forEachChild);
 		if (hit !== undefined) {
-			return hit;
+			return { hit, parseError };
 		}
 	}
-	return undefined;
+	return { hit: undefined, parseError };
 };
 
 const inspectScriptWithCwds = async (
@@ -722,10 +756,10 @@ const inspectShellWithCwds = async (
 	if (!FAST_TRIGGER_RE.test(command)) {
 		return undefined;
 	}
-	const runtime = await loadShRuntime();
-	let ast: Node;
+	const { forEachChild, parse } = await import("unbash");
+	let ast: ParsedScript;
 	try {
-		ast = await runtime.sh.parse(command);
+		ast = parse(command);
 	} catch (error) {
 		if (!FALLBACK_DANGER_RE.test(command)) {
 			return undefined;
@@ -733,15 +767,23 @@ const inspectShellWithCwds = async (
 		const message = error instanceof Error ? error.message : String(error);
 		return `Blocked: unreadable command referencing tmux server termination (${message}). ${ADVICE}`;
 	}
-	const reader: SourceReader = {
-		source: command,
-		charIndex: runtime.sh.createSourceIndex(command),
-		runtime,
-	};
-	return await inspectParsedAst(ast, reader, cwds, depth, onRelativeLookup);
+	const { hit, parseError } = await inspectParsedAst(
+		ast,
+		forEachChild,
+		cwds,
+		depth,
+		onRelativeLookup,
+	);
+	if (hit !== undefined) {
+		return hit;
+	}
+	if (parseError !== undefined && FALLBACK_DANGER_RE.test(command)) {
+		return `Blocked: unreadable command referencing tmux server termination (${parseError}). ${ADVICE}`;
+	}
+	return undefined;
 };
 
-/** Parses a shell command with `sh-syntax` and returns a refusal reason if it kills an unisolated tmux server. */
+/** Parses a shell command with `unbash` and returns a refusal reason if it kills an unisolated tmux server. */
 export const inspectShellCommand = async (
 	command: string,
 	cwd: string,

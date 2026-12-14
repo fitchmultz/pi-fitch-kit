@@ -40,20 +40,33 @@ function replyStyle(ctx: ExtensionContext, current: string | undefined): string 
 
 export default function emphasis(pi: ExtensionAPI): void {
 	let currentTheme: (() => ThemeLike) | undefined;
+	let unsubscribePreview: (() => void) | undefined;
+	const ensurePreviewSubscription = (): void => {
+		if (unsubscribePreview !== undefined) {
+			return;
+		}
+		unsubscribePreview = pi.events.on(PREVIEW_SECTIONS_EVENT, (request) => {
+			if (isPreviewSectionsRequest(request)) {
+				const { ctx, sections } = request;
+				const style = replyStyle(ctx, sections.reply_style);
+				if (style !== undefined) {
+					sections.reply_style = style;
+				} else {
+					delete sections.reply_style;
+				}
+			}
+		});
+	};
+	ensurePreviewSubscription();
 	registerRenderer(pi, () => currentTheme?.());
 	pi.on("session_start", (_event, ctx) => {
 		currentTheme = ctx.mode === "tui" ? () => ctx.ui.theme : undefined;
+		ensurePreviewSubscription();
 	});
-	pi.events.on(PREVIEW_SECTIONS_EVENT, (request) => {
-		if (isPreviewSectionsRequest(request)) {
-			const { ctx, sections } = request;
-			const style = replyStyle(ctx, sections.reply_style);
-			if (style !== undefined) {
-				sections.reply_style = style;
-			} else {
-				delete sections.reply_style;
-			}
-		}
+	pi.on("session_shutdown", () => {
+		currentTheme = undefined;
+		unsubscribePreview?.();
+		unsubscribePreview = undefined;
 	});
 	pi.on("before_agent_start", (event, ctx) => {
 		const { sections } = event.systemPromptOptions;

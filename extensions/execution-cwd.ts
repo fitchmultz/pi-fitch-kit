@@ -5,6 +5,9 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 /** Event emitted to resolve the active directory from `pi-change-working-dir`. */
 const RESOLVE_CWD_EVENT = "pi-change-working-dir:resolve-execution-cwd";
 
+/** Event emitted when `pi-change-working-dir` updates the active execution directory. */
+export const EXECUTION_CWD_CHANGED_EVENT = "pi-change-working-dir:execution-cwd-changed";
+
 export type ResolvedExecutionCwd =
 	| { readonly ok: true; readonly cwd: string }
 	| { readonly ok: false; readonly cwd?: string; readonly error: string };

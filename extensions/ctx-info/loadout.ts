@@ -25,8 +25,9 @@ export async function prepareCodemodePreview(
 	let prepare: ToolDefinition["prepareLoadout"];
 	await createCodemodeExtension()({
 		...pi,
-		// Capture the declaration without installing a second Codemode lifecycle hook.
+		// Capture the declaration without installing a second Codemode lifecycle hook or renderer.
 		on: () => () => undefined,
+		registerMessageRenderer: () => undefined,
 		registerTool: (tool) => {
 			prepare = tool.prepareLoadout;
 		},
