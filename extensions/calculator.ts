@@ -2,8 +2,15 @@ import { inspect } from "node:util";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { DECIMAL_PRECISION } from "./calculator-decimal.ts";
-import { evaluateExpression, MAX_EXPRESSION_LENGTH } from "./calculator-eval.ts";
+import { DECIMAL_PRECISION, MAX_EXPRESSION_LENGTH } from "./calculator-constants.ts";
+import type * as calculatorEval from "./calculator-eval.ts";
+
+let calculatorEvalPromise: Promise<typeof calculatorEval> | undefined;
+
+const loadCalculatorEval = (): Promise<typeof calculatorEval> => {
+	calculatorEvalPromise ??= import("./calculator-eval.ts");
+	return calculatorEvalPromise;
+};
 
 const calculatorTool = defineTool({
 	name: "calculator",
@@ -48,6 +55,7 @@ const calculatorTool = defineTool({
 		);
 	},
 	async execute(_toolCallId, params) {
+		const { evaluateExpression } = await loadCalculatorEval();
 		const evaluated = evaluateExpression(params.expression);
 		const text = Array.isArray(evaluated.value) ? JSON.stringify(evaluated.value) : evaluated.value;
 		return {

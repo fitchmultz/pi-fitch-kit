@@ -10,7 +10,7 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
-import { resolveExecutionCwd } from "./execution-cwd.ts";
+import { EXECUTION_CWD_CHANGED_EVENT, resolveExecutionCwd } from "./execution-cwd.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 import { showDraftPicker } from "./stash-picker.ts";
 import {
@@ -454,14 +454,16 @@ async function runStashCommand(
 }
 
 export default function stashExtension(pi: ExtensionAPI): void {
-	const cwdWatcher = "pi-stash:cwd";
 	let generation = 0;
 	let sessionController = new AbortController();
 	let pendingInteraction: AbortController | undefined;
 	let pendingOperation: Promise<null> = Promise.resolve(null);
 	let statusCwd: string | undefined;
+	let lastContext: ExtensionContext | undefined;
+	let unsubscribeCwdChange: (() => void) | undefined;
 
 	const refreshStatus = (ctx: ExtensionContext, force = false): void => {
+		lastContext = ctx;
 		if (!ctx.hasUI) {
 			return;
 		}
@@ -479,6 +481,18 @@ export default function stashExtension(pi: ExtensionAPI): void {
 		}
 		updateStatus(ctx, count);
 	};
+
+	const ensureCwdSubscription = (): void => {
+		if (unsubscribeCwdChange !== undefined) {
+			return;
+		}
+		unsubscribeCwdChange = pi.events.on(EXECUTION_CWD_CHANGED_EVENT, () => {
+			if (lastContext !== undefined) {
+				refreshStatus(lastContext);
+			}
+		});
+	};
+	ensureCwdSubscription();
 
 	const enqueue = (
 		ctx: ExtensionContext,
@@ -539,15 +553,26 @@ export default function stashExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		reset();
-		if (ctx.mode === "tui" && ctx.hasUI) {
-			ctx.ui.setWidget(cwdWatcher, undefined);
-		}
+		lastContext = undefined;
+		statusCwd = undefined;
+		unsubscribeCwdChange?.();
+		unsubscribeCwdChange = undefined;
 		updateStatus(ctx, 0);
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
 		reset();
 		refreshStatus(ctx, true);
+	});
+
+	pi.on("tool_execution_end", (event, ctx) => {
+		if (event.toolName === "change_dir") {
+			refreshStatus(ctx);
+		}
+	});
+
+	pi.on("before_agent_start", (_event, ctx) => {
+		refreshStatus(ctx);
 	});
 
 	const shortcuts = resolveShortcuts();
@@ -595,21 +620,8 @@ export default function stashExtension(pi: ExtensionAPI): void {
 
 	const start = async (ctx: ExtensionContext): Promise<void> => {
 		reset();
-		if (ctx.mode === "tui" && ctx.hasUI) {
-			// Neither cwd implementation broadcasts changes. Let the TUI own the watcher's lifetime.
-			ctx.ui.setWidget(
-				cwdWatcher,
-				() => {
-					const timer = setInterval(() => refreshStatus(ctx), 1_000).unref();
-					return {
-						render: () => [],
-						invalidate: () => undefined,
-						dispose: () => clearInterval(timer),
-					};
-				},
-				{ placement: "belowEditor" },
-			);
-		}
+		lastContext = ctx;
+		ensureCwdSubscription();
 		await enqueue(ctx, (signal) => importSessionDrafts(pi, ctx, signal));
 	};
 	pi.on("session_start", (_event, ctx) => start(ctx));

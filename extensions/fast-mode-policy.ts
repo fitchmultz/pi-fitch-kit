@@ -1,4 +1,4 @@
-import { type FSWatcher, mkdirSync, readFileSync, watch, writeFileSync } from "node:fs";
+import { type FSWatcher, mkdirSync, readFileSync, statSync, watch, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type {
 	AnthropicOptions,
@@ -163,6 +163,96 @@ export function completeCommandOptions(
 	return matches.length > 0 ? matches : null;
 }
 
+type FileStamp =
+	| { readonly exists: false }
+	| {
+			readonly exists: true;
+			readonly isFile: boolean;
+			readonly ino: bigint;
+			readonly mtimeNs: bigint;
+			readonly ctimeNs: bigint;
+			readonly size: bigint;
+	  };
+
+type CachedJsonEntry = {
+	readonly stamp: FileStamp;
+	readonly value: unknown;
+};
+
+const jsonStateCache = new Map<string, CachedJsonEntry>();
+
+function readFileStamp(statePath: string): FileStamp {
+	const stat = statSync(statePath, { bigint: true, throwIfNoEntry: false });
+	if (stat === undefined) {
+		return { exists: false };
+	}
+	return {
+		exists: true,
+		isFile: stat.isFile(),
+		ino: stat.ino,
+		mtimeNs: stat.mtimeNs,
+		ctimeNs: stat.ctimeNs,
+		size: stat.size,
+	};
+}
+
+function sameFileStamp(a: FileStamp, b: FileStamp): boolean {
+	if (!a.exists || !b.exists) {
+		return a.exists === b.exists;
+	}
+	return (
+		a.isFile === b.isFile &&
+		a.ino === b.ino &&
+		a.mtimeNs === b.mtimeNs &&
+		a.ctimeNs === b.ctimeNs &&
+		a.size === b.size
+	);
+}
+
+/** Invalidates the cached JSON snapshot for a shared state file. */
+export function invalidateCachedJson(statePath: string): void {
+	jsonStateCache.delete(statePath);
+}
+
+/** Reads and caches a shared JSON state file, reloading only when its stat stamp or watcher invalidates it. */
+export function readCachedJson(statePath: string): unknown {
+	const stamp = readFileStamp(statePath);
+	const cached = jsonStateCache.get(statePath);
+	if (cached !== undefined && sameFileStamp(cached.stamp, stamp)) {
+		return cached.value;
+	}
+	let value: unknown;
+	if (stamp.exists && stamp.isFile) {
+		try {
+			value = JSON.parse(readFileSync(statePath, "utf8"));
+		} catch {
+			value = undefined;
+		}
+	}
+	jsonStateCache.set(statePath, { stamp, value });
+	return value;
+}
+
+/** Writes a shared JSON state file and refreshes its cached snapshot immediately. */
+export function writeCachedJson(statePath: string, state: object): void {
+	mkdirSync(dirname(statePath), { recursive: true });
+	writeFileSync(statePath, `${JSON.stringify(state)}\n`);
+	jsonStateCache.set(statePath, { stamp: readFileStamp(statePath), value: state });
+}
+
+function anyWatchedStampChanged(statePaths: readonly string[]): boolean {
+	let changed = false;
+	for (const statePath of statePaths) {
+		const cached = jsonStateCache.get(statePath);
+		const current = readFileStamp(statePath);
+		if (cached === undefined || !sameFileStamp(cached.stamp, current)) {
+			jsonStateCache.delete(statePath);
+			changed = true;
+		}
+	}
+	return changed;
+}
+
 export type StateWatcher = {
 	start: (active: boolean) => void;
 	stop: () => void;
@@ -173,7 +263,7 @@ export function createStateWatcher(
 	statePaths: readonly string[],
 	onChange: () => void,
 ): StateWatcher {
-	const names = new Set(statePaths.map((statePath) => basename(statePath)));
+	const pathByName = new Map(statePaths.map((statePath) => [basename(statePath), statePath]));
 	const dir = dirname(statePaths[0] ?? getAgentDir());
 	let watcher: FSWatcher | undefined;
 	const stop = (): void => {
@@ -189,9 +279,18 @@ export function createStateWatcher(
 			try {
 				mkdirSync(dir, { recursive: true });
 				watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
-					if (filename === null || names.has(filename)) {
-						onChange();
+					if (filename === null) {
+						if (anyWatchedStampChanged(statePaths)) {
+							onChange();
+						}
+						return;
 					}
+					const matchedPath = pathByName.get(filename);
+					if (matchedPath === undefined) {
+						return;
+					}
+					invalidateCachedJson(matchedPath);
+					onChange();
 				});
 				watcher.on("error", stop);
 			} catch {
@@ -232,12 +331,7 @@ export function ultrafastRequest(model: FastModel, payloadModel: unknown): boole
 }
 
 export function openAIMode(): OpenAIMode {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(readFileSync(OPENAI_TOGGLE.statePath, "utf8"));
-	} catch {
-		return "off";
-	}
+	const parsed = readCachedJson(OPENAI_TOGGLE.statePath);
 	if (typeof parsed !== "object" || parsed === null) {
 		return "off";
 	}
@@ -318,12 +412,7 @@ export function openAIStatus(
 }
 
 export function enabled(statePath: string): boolean {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(readFileSync(statePath, "utf8"));
-	} catch {
-		return false;
-	}
+	const parsed = readCachedJson(statePath);
 	if (typeof parsed !== "object" || parsed === null) {
 		return false;
 	}
@@ -331,9 +420,8 @@ export function enabled(statePath: string): boolean {
 }
 
 export function writeEnabled(statePath: string, value: boolean, tier?: "ultrafast"): void {
-	mkdirSync(dirname(statePath), { recursive: true });
 	const state = { enabled: value, ...(tier !== undefined ? { tier } : {}) };
-	writeFileSync(statePath, `${JSON.stringify(state)}\n`);
+	writeCachedJson(statePath, state);
 }
 
 /** Anthropic fast mode bills double, so reported usage has to double with it. */

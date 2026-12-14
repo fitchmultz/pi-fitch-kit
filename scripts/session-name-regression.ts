@@ -509,6 +509,105 @@ for (const count of [781, 43_000]) {
 	);
 }
 
+// before_agent_start and session_compact must walk the deferred branch backwards
+// instead of building a full session projection, while preserving compaction,
+// recovery-precedence, and context_edit semantics.
+{
+	const beforeAgentStart = extension.handlers.get("before_agent_start")?.[0];
+	const sessionCompact = extension.handlers.get("session_compact")?.[0];
+	assert.ok(beforeAgentStart && sessionCompact);
+	let sentMessages: unknown[] = [];
+	runtime.sendMessage = (message: unknown) => {
+		sentMessages.push(message);
+	};
+	const runBranchCase = async (
+		setup: (branchManager: SessionManager) => {
+			compactionEntry?: ReturnType<SessionManager["getEntry"]>;
+		},
+	): Promise<{ beforeResult: unknown; compactSent: unknown[]; projectionCalls: number }> => {
+		const branchManager = SessionManager.inMemory(process.cwd());
+		const { compactionEntry } = setup(branchManager);
+		let projectionCalls = 0;
+		const origProjection = branchManager.buildSessionProjection.bind(branchManager);
+		branchManager.buildSessionProjection = () => {
+			projectionCalls += 1;
+			return origProjection();
+		};
+		sentMessages = [];
+		const beforeResult: unknown = await beforeAgentStart({}, { sessionManager: branchManager });
+		if (compactionEntry !== undefined) {
+			await sessionCompact(
+				{ compactionEntry, reason: "manual", willRetry: false },
+				{ sessionManager: branchManager },
+			);
+		}
+		return { beforeResult, compactSent: [...sentMessages], projectionCalls };
+	};
+
+	assert.ok(currentName);
+	const activeName = currentName;
+	const kept = await runBranchCase((bm) => {
+		const keptId = bm.appendCustomMessageEntry(
+			"pi-session-name",
+			metadataContent(activeName),
+			false,
+		);
+		bm.appendMessage({ role: "user", content: "tail", timestamp: 1 });
+		const compId = bm.appendCompaction("summary", keptId, 10);
+		return { compactionEntry: bm.getEntry(compId) };
+	});
+	assert.equal(
+		kept.projectionCalls,
+		0,
+		"before_agent_start/session_compact must not buildSessionProjection",
+	);
+	assert.equal(kept.beforeResult, undefined, "kept ordinary metadata suppresses duplicate emit");
+	assert.deepEqual(
+		kept.compactSent,
+		[],
+		"manual compaction with kept metadata suppresses duplicate emit",
+	);
+
+	const dropped = await runBranchCase((bm) => {
+		bm.appendCustomMessageEntry("pi-session-name", metadataContent(activeName), false);
+		const compId = bm.appendCompaction("summary", null, 10);
+		return { compactionEntry: bm.getEntry(compId) };
+	});
+	assert.equal(dropped.projectionCalls, 0);
+	assert.ok(dropped.beforeResult !== undefined, "retain-none compaction re-emits metadata");
+	assert.equal(dropped.compactSent.length, 1, "manual retain-none compaction sends metadata");
+
+	const edited = await runBranchCase((bm) => {
+		const metaId = bm.appendCustomMessageEntry(
+			"pi-session-name",
+			metadataContent(activeName),
+			false,
+		);
+		bm.appendContextEdit(metaId, null);
+		return {};
+	});
+	assert.equal(edited.projectionCalls, 0);
+	assert.ok(edited.beforeResult !== undefined, "deleted metadata via context_edit must re-emit");
+
+	const recoveryOverridden = await runBranchCase((bm) => {
+		const compId = bm.appendCompaction("summary", null, 10);
+		bm.appendCustomMessageEntry("pi-session-name", metadataContent(activeName), false);
+		bm.appendCustomMessageEntry("pi-session-name", metadataContent("stale-name"), false, {
+			recoveryCompactionId: compId,
+		});
+		return {};
+	});
+	assert.equal(recoveryOverridden.projectionCalls, 0);
+	assert.equal(
+		recoveryOverridden.beforeResult,
+		undefined,
+		"ordinary metadata must still win over a later recovery entry during backwards branch walk",
+	);
+	console.log(
+		"PASS before_agent_start and session_compact walk deferred branch without buildSessionProjection",
+	);
+}
+
 // Headless delegated subagents: unnamed fresh children deactivate name_session and skip null-name
 // prompts; forked children keep name_session active for prompt-cache stability without null-name prompts;
 // named children preserve their assigned identity.

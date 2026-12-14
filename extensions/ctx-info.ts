@@ -270,8 +270,12 @@ function snapshotTools(
 		: observed.tools.filter((tool) => !hidden.includes(tool.name));
 }
 
-export default async function registerCtx(pi: ExtensionAPI): Promise<void> {
-	const codemodePreview = await prepareCodemodePreview(pi);
+export default function registerCtx(pi: ExtensionAPI): void {
+	let codemodePreviewPromise: Promise<CodemodePreview> | undefined;
+	const getCodemodePreview = (): Promise<CodemodePreview> => {
+		codemodePreviewPromise ??= prepareCodemodePreview(pi);
+		return codemodePreviewPromise;
+	};
 	let prepared: PreparedPrompt | undefined;
 	let pending: codingAgent.ContextWithSystemEvent["messages"] | undefined;
 	pi.on("context_with_system", (event) => {
@@ -321,6 +325,7 @@ export default async function registerCtx(pi: ExtensionAPI): Promise<void> {
 				ctx.ui.notify("/ctx requires interactive mode", "warning");
 				return;
 			}
+			const codemodePreview = await getCodemodePreview();
 			const readSnapshot = () => takeSnapshot(ctx, pi, codemodePreview, prepared);
 			const snapshot = readSnapshot();
 			await ctx.ui.custom(

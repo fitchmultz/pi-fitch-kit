@@ -23,6 +23,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type Terminal } from "@earendil-works/pi-tui";
 import type { OverlayCustomFactory } from "../extensions/ctx-info/overlay.ts";
+import { renderDecorator } from "../extensions/emphasis/render.ts";
+import { pill, toneOf } from "../extensions/emphasis/style.ts";
 import {
 	isPreviewSectionsRequest,
 	PREVIEW_SECTIONS_EVENT,
@@ -1068,3 +1070,227 @@ await test(
 		}
 	},
 );
+
+await test("calculator, watch-video-media, and ctx-info defer heavy imports and setup until invoked", async () => {
+	const probeScript = [
+		"import { registerHooks } from 'node:module';",
+		"const loaded = [];",
+		"registerHooks({",
+		"  resolve(specifier, context, nextResolve) {",
+		"    loaded.push(specifier);",
+		"    return nextResolve(specifier, context);",
+		"  },",
+		"});",
+		"const calcMod = await import('./extensions/calculator.ts');",
+		"await import('./extensions/watch-video-media.ts');",
+		"const loadedAtStartup = [...loaded];",
+		"let tool;",
+		"calcMod.default({ registerTool(def) { tool = def; } });",
+		"const result = await tool.execute('id-1', { expression: '0.1 + 0.2' });",
+		"console.log(JSON.stringify({ loadedAtStartup, loadedAfterCalc: [...loaded], value: result.details.value }));",
+	].join("\n");
+	const probe = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+		cwd: kit,
+		encoding: "utf8",
+		timeout: 15_000,
+	});
+	assert.equal(probe.status, 0, probe.stderr);
+	const parsed = requireRecord(JSON.parse(probe.stdout.trim()), "lazy import probe");
+	const startupSpecs = Array.isArray(parsed.loadedAtStartup)
+		? parsed.loadedAtStartup.map(String)
+		: [];
+	const afterCalcSpecs = Array.isArray(parsed.loadedAfterCalc)
+		? parsed.loadedAfterCalc.map(String)
+		: [];
+	assert.equal(
+		startupSpecs.some(
+			(spec) =>
+				spec === "file-type" ||
+				spec === "decimal.js" ||
+				spec === "expr-eval-fork" ||
+				spec.endsWith("calculator-eval.ts"),
+		),
+		false,
+		`startup must not eagerly import heavy modules: ${startupSpecs.join(", ")}`,
+	);
+	assert.equal(
+		afterCalcSpecs.some((spec) => spec.endsWith("calculator-eval.ts")),
+		true,
+		"executing calculator must dynamically import calculator-eval.ts",
+	);
+	assert.equal(parsed.value, "0.3");
+
+	// ctx-info must defer createCodemodeExtension() preview setup until /ctx is invoked in TUI.
+	const ctxProbeScript = [
+		"const { default: registerCtx } = await import('./extensions/ctx-info.ts');",
+		"let codemodeSpreads = 0;",
+		"const registered = new Map();",
+		"const basePi = {",
+		"  on() { return () => undefined; },",
+		"  registerCommand(name, def) { registered.set(name, def); },",
+		"  registerTool() {},",
+		"  getActiveTools() { return []; },",
+		"  getAllTools() { return []; },",
+		"  events: { emit() {}, on() { return () => undefined; } },",
+		"};",
+		"const fakePi = new Proxy(basePi, {",
+		"  ownKeys(target) {",
+		"    codemodeSpreads += 1;",
+		"    return Reflect.ownKeys(target);",
+		"  },",
+		"});",
+		"const ret = registerCtx(fakePi);",
+		"const spreadsAfterRegister = codemodeSpreads;",
+		"await registered.get('ctx').handler('', { hasUI: false, mode: 'print' });",
+		"const spreadsAfterHeadlessCtx = codemodeSpreads;",
+		"const tuiCtx = {",
+		"  hasUI: true,",
+		"  mode: 'tui',",
+		"  model: { id: 'test', provider: 'test', contextWindow: 100000 },",
+		"  getSystemPrompt: () => 'sys',",
+		"  getSystemPromptOptions: () => ({}),",
+		"  getContextUsage: () => undefined,",
+		"  sessionManager: { getSessionId: () => 's1', getBranch: () => [], getLeafId: () => null },",
+		"  ui: { custom: async () => null, notify() {} },",
+		"};",
+		"await registered.get('ctx').handler('', tuiCtx);",
+		"const spreadsAfterFirstTuiCtx = codemodeSpreads;",
+		"await registered.get('ctx').handler('', tuiCtx);",
+		"const spreadsAfterSecondTuiCtx = codemodeSpreads;",
+		"console.log(JSON.stringify({ syncRegister: ret === undefined, spreadsAfterRegister, spreadsAfterHeadlessCtx, spreadsAfterFirstTuiCtx, spreadsAfterSecondTuiCtx }));",
+	].join("\n");
+	const ctxProbe = spawnSync(process.execPath, ["--input-type=module", "-e", ctxProbeScript], {
+		cwd: kit,
+		encoding: "utf8",
+		timeout: 15_000,
+	});
+	assert.equal(ctxProbe.status, 0, ctxProbe.stderr);
+	const ctxParsed = requireRecord(JSON.parse(ctxProbe.stdout.trim()), "ctx lazy probe");
+	assert.equal(
+		ctxParsed.syncRegister,
+		true,
+		"registerCtx must register synchronously without awaiting codemode preview",
+	);
+	assert.equal(
+		ctxParsed.spreadsAfterRegister,
+		0,
+		"registerCtx must not invoke createCodemodeExtension() at startup",
+	);
+	assert.equal(
+		ctxParsed.spreadsAfterHeadlessCtx,
+		0,
+		"headless /ctx must not invoke createCodemodeExtension()",
+	);
+	assert.equal(
+		ctxParsed.spreadsAfterFirstTuiCtx,
+		1,
+		"first TUI /ctx must lazily invoke createCodemodeExtension() once",
+	);
+	assert.equal(
+		ctxParsed.spreadsAfterSecondTuiCtx,
+		1,
+		"subsequent TUI /ctx must reuse cached codemode preview",
+	);
+});
+
+await test("emphasis render fast-path, tone map, and preview-listener shutdown cleanup", async () => {
+	const palette = {
+		bold: (text: string) => `<B>${text}</B>`,
+		passed: (text: string) => `<OK>${text}</OK>`,
+		failed: (text: string) => `<ERR>${text}</ERR>`,
+		arrow: (text: string) => `<ARW>${text}</ARW>`,
+		tree: (text: string) => `<TR>${text}</TR>`,
+		pills: {
+			success: { label: "[S]", cap: "" },
+			error: { label: "[E]", cap: "" },
+			warning: { label: "[W]", cap: "" },
+			danger: { label: "[D]", cap: "" },
+			mode: { label: "[M]", cap: "" },
+			owner: { label: "[O]", cap: "" },
+			neutral: { label: "[N]", cap: "" },
+		},
+		roundCaps: false,
+	};
+	const decorator = renderDecorator(palette);
+	const baseSpan = {
+		kind: "text" as const,
+		linked: false,
+		linePrefix: "",
+		headingLevel: 0,
+		inStrong: false,
+		inItalic: false,
+		inQuote: false,
+	};
+	assert.equal(decorator.text({ ...baseSpan, text: "plain prose without markers" }), undefined);
+	assert.deepEqual(
+		decorator.text({ ...baseSpan, inStrong: true, text: "plain bold without markers" }),
+		{ style: { open: "<B>", close: "</B>" } },
+	);
+	// Repeated decorated spans must not suffer stateful regex lastIndex drift.
+	for (let i = 0; i < 3; i++) {
+		const decorated = decorator.text({ ...baseSpan, text: "✓ [[Done]] → ├──" });
+		assert.equal(decorated?.replacements?.length, 4, `iteration ${i} must match all 4 decorations`);
+	}
+	assert.equal(toneOf("Destructive"), "danger");
+	assert.equal(toneOf("Blocked"), "error");
+	assert.equal(toneOf("In progress"), "warning");
+	assert.equal(toneOf("Passed 12/12"), "success");
+	assert.equal(toneOf("Verify"), "mode");
+	assert.equal(toneOf("Owned"), "owner");
+	assert.equal(toneOf("Custom"), "neutral");
+	assert.match(pill("ok", palette.pills, false, false, false), /\[S\].*Done/);
+
+	// Unsubscribing PREVIEW_SECTIONS_EVENT on session_shutdown detaches both emphasis and grill-me listeners.
+	const journal = SessionManager.inMemory(cwd);
+	journal.appendCustomEntry("ask-question.grill-me", { enabled: true });
+	let emitPreview: ((payload: unknown) => void) | undefined;
+	const { session } = await makeSession(
+		journal,
+		["emphasis", "ask-question"],
+		[
+			(pi) => {
+				emitPreview = (payload) => pi.events.emit(PREVIEW_SECTIONS_EVENT, payload);
+			},
+		],
+	);
+	try {
+		await session.bindExtensions({ onError: ({ error }) => assert.fail(error) });
+		assert.ok(emitPreview !== undefined);
+		const runner = session.extensionRunner;
+		initTheme("dark", false);
+		runner.setUIContext(runner.createContext().ui, "tui");
+		await runner.emit({ type: "session_start", reason: "startup" });
+		const beforeSections: Record<string, string> = {};
+		emitPreview({
+			ctx: runner.createCommandContext(),
+			sections: beforeSections,
+		});
+		assert.ok(
+			beforeSections.reply_style !== undefined,
+			"emphasis preview listener active before shutdown",
+		);
+		assert.ok(
+			beforeSections.grill_me !== undefined,
+			"grill-me preview listener active before shutdown",
+		);
+
+		await runner.emit({ type: "session_shutdown", reason: "quit" });
+		const afterSections: Record<string, string> = {};
+		emitPreview({
+			ctx: runner.createCommandContext(),
+			sections: afterSections,
+		});
+		assert.equal(
+			afterSections.reply_style,
+			undefined,
+			"emphasis must unsubscribe PREVIEW_SECTIONS_EVENT on session_shutdown",
+		);
+		assert.equal(
+			afterSections.grill_me,
+			undefined,
+			"grill-me must unsubscribe PREVIEW_SECTIONS_EVENT on session_shutdown",
+		);
+	} finally {
+		session.dispose();
+	}
+});

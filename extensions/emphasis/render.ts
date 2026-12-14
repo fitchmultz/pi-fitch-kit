@@ -1,6 +1,7 @@
 import {
 	actionIconFor,
 	DECORATION_RE,
+	HAS_DECORATION_RE,
 	labelIconFor,
 	LINE_LEAD_PREFIX,
 	pill,
@@ -79,7 +80,7 @@ function decorateSpan(
 ): TextDecoration | undefined {
 	const inBold = span.inStrong && span.headingLevel === 0;
 	const style = inBold ? bold : undefined;
-	if (span.kind === "escape") {
+	if (span.kind === "escape" || !HAS_DECORATION_RE.test(span.text)) {
 		return style === undefined ? undefined : { style };
 	}
 	const context: SpanStyle = {
@@ -104,6 +105,7 @@ function decorateSpan(
 
 export function renderDecorator(palette: Palette): RenderDecorator {
 	const [open = "", close = ""] = palette.bold("\u0000").split("\u0000");
+	const bold: ColorSpan = { open, close };
 	return {
 		headingPrefix(text) {
 			const icon = labelIconFor(text.replace(TRAILING_PILLS, "").trim());
@@ -121,6 +123,6 @@ export function renderDecorator(palette: Palette): RenderDecorator {
 			const prefix = `${icon} `;
 			return headingLevel === 0 ? palette.bold(prefix) : prefix;
 		},
-		text: (span) => decorateSpan(span, palette, { open, close }),
+		text: (span) => decorateSpan(span, palette, bold),
 	};
 }

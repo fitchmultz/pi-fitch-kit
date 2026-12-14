@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
 import {
 	type ExtensionAPI,
@@ -40,13 +40,13 @@ type ShRuntime = {
 	readRedirOps: ReadonlySet<number>;
 };
 
-/** Bounds cyclic shell invocations (e.g. `sh a.sh` invoking `sh a.sh`). */
-const MAX_INSPECT_DEPTH = 3;
-/** Avoids reading large binary files passed to interpreters (e.g. archives or dumps). */
-const MAX_SCRIPT_BYTES = 256 * 1024;
-
-const SHELL_RUNNERS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
-const SCRIPT_RUNNERS = new Set(["bun", "node", "deno", "tsx", "python", "python3", "ruby", "perl"]);
+import {
+	isDefinitelySafeWithoutShSyntax,
+	MAX_INSPECT_DEPTH,
+	readDiskScript,
+	SCRIPT_RUNNERS,
+	SHELL_RUNNERS,
+} from "./tmux-guard-fastpath.ts";
 
 let shRuntime: ShRuntime | undefined;
 
@@ -79,8 +79,6 @@ const loadShRuntime = async (): Promise<ShRuntime> => {
 	return shRuntime;
 };
 
-const FAST_TRIGGER_RE =
-	/(?:tmux|pkill|killall|kill-ser|kill-ses|\b(?:bun|node|deno|tsx|python3?|sh|bash|zsh|dash|ksh|ruby|perl|eval|trap|env|exec|xargs)\b)/;
 const FALLBACK_DANGER_RE =
 	/(?:tmux[\s\S]*?(?:kill-ser|kill-ses[\s\S]*?-a)|(?:pkill|killall)[\s\S]*?tmux)/;
 
@@ -115,19 +113,6 @@ export const inspectScriptSource = async (
 	await inspectScriptSourceWithShell(source, label, async (shellCmd) =>
 		depth < MAX_INSPECT_DEPTH ? await inspectShellCommand(shellCmd, cwd, depth + 1) : undefined,
 	);
-
-/** Reads a regular file (following symlinks) from disk up to MAX_SCRIPT_BYTES. */
-const readDiskScript = (fullPath: string): string | undefined => {
-	const stat = statSync(fullPath, { throwIfNoEntry: false });
-	if (stat === undefined || !stat.isFile() || stat.size > MAX_SCRIPT_BYTES) {
-		return undefined;
-	}
-	try {
-		return readFileSync(fullPath, "utf8");
-	} catch {
-		return undefined;
-	}
-};
 
 /** Reads a script from inline redirects collected earlier in the same command, or from disk across candidate cwds. */
 const loadScriptContent = (
@@ -719,7 +704,7 @@ const inspectShellWithCwds = async (
 	depth: number,
 	onRelativeLookup?: () => void,
 ): Promise<string | undefined> => {
-	if (!FAST_TRIGGER_RE.test(command)) {
+	if (isDefinitelySafeWithoutShSyntax(command, cwds, depth, onRelativeLookup)) {
 		return undefined;
 	}
 	const runtime = await loadShRuntime();

@@ -1,0 +1,2 @@
+export const DECIMAL_PRECISION = 40;
+export const MAX_EXPRESSION_LENGTH = 4096;

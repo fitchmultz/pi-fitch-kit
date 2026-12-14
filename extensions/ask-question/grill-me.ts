@@ -122,18 +122,31 @@ export function registerGrillMe(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.events.on(PREVIEW_SECTIONS_EVENT, (request) => {
-		if (grillMeMode && isPreviewSectionsRequest(request)) {
-			const { sections } = request;
-			sections.grill_me = grillMePrompt(
-				request.ctx.hasUI && pi.getActiveTools().includes("ask_question"),
-			);
+	let unsubscribePreview: (() => void) | undefined;
+	const ensurePreviewSubscription = (): void => {
+		if (unsubscribePreview !== undefined) {
+			return;
 		}
-	});
+		unsubscribePreview = pi.events.on(PREVIEW_SECTIONS_EVENT, (request) => {
+			if (grillMeMode && isPreviewSectionsRequest(request)) {
+				const { sections } = request;
+				sections.grill_me = grillMePrompt(
+					request.ctx.hasUI && pi.getActiveTools().includes("ask_question"),
+				);
+			}
+		});
+	};
+	ensurePreviewSubscription();
 
 	pi.on("session_start", async (_event, ctx): Promise<void> => {
+		ensurePreviewSubscription();
 		restoreGrillMeMode(ctx);
 		updateGrillMeStatus(ctx);
+	});
+
+	pi.on("session_shutdown", (): void => {
+		unsubscribePreview?.();
+		unsubscribePreview = undefined;
 	});
 
 	pi.on("session_tree", async (_event, ctx): Promise<void> => {

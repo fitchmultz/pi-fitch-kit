@@ -262,7 +262,7 @@ const inspectSpawnCall = async (
 	return inspectArgvTokens(argv, label);
 };
 
-const hasTmuxKillKeywords = (source: string): boolean =>
+export const hasTmuxKillKeywords = (source: string): boolean =>
 	source.includes("tmux") &&
 	(source.includes("kill-ser") ||
 		source.includes("kill-ses") ||

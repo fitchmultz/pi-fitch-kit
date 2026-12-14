@@ -303,6 +303,20 @@ try {
 	) => FooterComponent;
 	const statuses = new Map<string, string>();
 	let providerCount = 1;
+	let themeFgCalls = 0;
+	const countingTheme = new Proxy(ui.theme, {
+		get(target, prop, receiver) {
+			const value: unknown = Reflect.get(target, prop, receiver);
+			if (prop === "fg" && typeof value === "function") {
+				return (...args: unknown[]): unknown => {
+					themeFgCalls += 1;
+					const result: unknown = Reflect.apply(value, target, args);
+					return result;
+				};
+			}
+			return value;
+		},
+	});
 	/* oxlint-disable typescript/no-unsafe-type-assertion -- QX-002: the setFooter stub
 	 * drives the real footer factory with partial TUI/footer-data fixtures; the cast
 	 * lives only at this boundary, matching the harness allowance. */
@@ -318,7 +332,7 @@ try {
 							return;
 						},
 					},
-					ui.theme,
+					countingTheme,
 					{
 						getAvailableProviderCount: () => providerCount,
 						getExtensionStatuses: () => statuses,
@@ -377,6 +391,25 @@ try {
 		assert.equal(render(), initial);
 	}
 	const redrawScans = entries.mock.callCount();
+
+	// Memoization: unchanged frames without invalidate() return the cached lines without re-styling.
+	const firstMemoLines = footer.render(120);
+	const fgBeforeMemo = themeFgCalls;
+	for (let i = 0; i < 20; i++) {
+		assert.equal(
+			footer.render(120),
+			firstMemoLines,
+			"unchanged footer frames must return the memoized line array",
+		);
+	}
+	assert.equal(themeFgCalls, fgBeforeMemo, "memoized footer hits must not re-run theme styling");
+	const resizedLines = footer.render(80);
+	assert.notEqual(
+		resizedLines,
+		firstMemoLines,
+		"width change must invalidate memoized footer lines",
+	);
+	assert.ok(themeFgCalls > fgBeforeMemo, "cache miss must render fresh lines");
 
 	const usageCases: Array<[number | null, string]> = [
 		[45.2, "45.2%/200k"],
@@ -562,6 +595,7 @@ try {
 	render();
 	let prePersistFooter: string | undefined;
 	let prePersistReads: number | undefined;
+	let turnEntryScans = 0;
 	const observeBeforePersist = (): void => {
 		prePersistFooter = render();
 		entries.mock.resetCalls();
@@ -572,8 +606,10 @@ try {
 	};
 	observeArmed = true;
 	faux.setResponses([assistant(25, 75)]);
+	entries.mock.resetCalls();
 	await session.prompt("offline finalized-message footer check");
 	await session.waitForIdle();
+	turnEntryScans = entries.mock.callCount();
 	if (prePersistFooter === undefined || prePersistReads === undefined) {
 		throw new Error("pre-persist observation missing");
 	}
@@ -583,6 +619,11 @@ try {
 		"An earlier handler must not publish unfinished assistant facts",
 	);
 	assert.equal(prePersistReads, 0, "Pre-append redraws do not repeatedly reconcile pending facts");
+	assert.equal(
+		turnEntryScans,
+		0,
+		"Incremental leaf-delta reconciliation avoids full getEntries() copies during normal turns",
+	);
 	const finalizedEntry = manager
 		.getBranch()
 		.findLast((entry) => entry.type === "message" && entry.message.role === "assistant");
@@ -597,9 +638,23 @@ try {
 	assert.equal(finalized.cacheRead, 999, "The later message_end replacement is actually persisted");
 	const finalizedRate =
 		(finalized.cacheRead / (finalized.input + finalized.cacheRead + finalized.cacheWrite)) * 100;
+	entries.mock.resetCalls();
 	assert.ok(
 		render().includes(`CH${finalizedRate.toFixed(1)}%`),
 		"File-wide facts follow the actually persisted native response",
+	);
+	const postTurnFooterScans = entries.mock.calls.filter(
+		(call) => JSON.stringify(call.arguments) === JSON.stringify([{ images: "defer" }]),
+	).length;
+	assert.equal(
+		postTurnFooterScans,
+		0,
+		"Post-turn footer reconciliation reads only the forward leaf delta without getDeferredEntries()",
+	);
+	assert.equal(
+		entries.mock.callCount(),
+		usageScans,
+		"Post-turn render calls getEntries() at most for native context usage, never for footer facts",
 	);
 	assert.match(render(), /CH99\.9%/, "Later message_end replacements own the cache statistics");
 	const settledUsage = session.getContextUsage();

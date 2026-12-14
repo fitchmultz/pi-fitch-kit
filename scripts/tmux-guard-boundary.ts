@@ -281,14 +281,6 @@ try {
 		return JSON.stringify(result.output);
 	};
 
-	assert.equal("Go" in globalThis, false, "loading tmux-guard must not load sh-syntax");
-	for (const command of ["ls -la", "git status"]) {
-		assert.equal(await inspectShellCommand(command, cwd), undefined);
-		await modelCalls("bash", { command });
-	}
-	assert.equal("Go" in globalThis, false, "plain commands must not load sh-syntax");
-	console.log("PASS plain commands do not load sh-syntax");
-
 	for (const [name, body] of [
 		["existing-danger.sh", "tmux kill-server\n"],
 		["existing-danger.mjs", `${makeSpawnLine("['tmux','kill-server']")}\n`],
@@ -306,6 +298,39 @@ try {
 	mkdirSync(join(movedDir, "child"));
 	writeFileSync(join(movedDir, "child/child-cleanup.sh"), "tmux kill-server\n");
 	writeFileSync(join(bgDir, "bg-cleanup.sh"), "tmux kill-server\n");
+
+	assert.equal("Go" in globalThis, false, "loading tmux-guard must not load sh-syntax");
+	for (const command of [
+		"ls -la",
+		"git status",
+		"npm --version",
+		"bun test",
+		"node safe.mjs",
+		"node --enable-source-maps safe.mjs",
+		'node -e "console.log(1 + 1)"',
+		"python3 safe.py",
+		'python3 -c "print(1)"',
+		"sh safe.sh",
+		"bash safe.sh",
+		"bash -c 'echo ok'",
+		"NODE_ENV=test node safe.mjs 2>&1",
+		"cd . && node safe.mjs",
+	]) {
+		assert.equal(
+			await inspectShellCommand(command, cwd),
+			undefined,
+			`routine fast-path: ${command}`,
+		);
+	}
+	for (const command of ["ls -la", "git status", "node safe.mjs", "sh safe.sh", "bash safe.sh"]) {
+		await modelCalls("bash", { command });
+	}
+	assert.equal(
+		"Go" in globalThis,
+		false,
+		"routine plain and script-runner commands must not instantiate sh-syntax WASM",
+	);
+	console.log("PASS routine commands (plain + node/bun/python3/sh/bash) do not load sh-syntax");
 	const pureBlocked = [
 		"/opt/homebrew/bin/tmux kill-server",
 		'env -S "tmux kill-server"',
