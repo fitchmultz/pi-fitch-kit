@@ -889,7 +889,7 @@ rmSync(join(agentDir, WRITE_PROMPT_FILE));
 
 // Rewrite flavors share UI guards. Native HTTP fixtures own the new
 // flavor's instruction transport, delivery, and journal-backed isolation.
-for (const command of ["ambitious", "unreasonable", "ste", "xqc"]) {
+for (const command of ["ambitious", "unreasonable", "ste", "reframe", "xqc"]) {
 	notices.length = 0;
 	sent = undefined;
 	await writerCommand(command).handler("", ctx());
@@ -1965,7 +1965,7 @@ for (const failure of [undefined, new Error("Journal full")]) {
 }
 
 // Cancelled work must not touch a context retired by /reload or /new.
-for (const command of ["draft", "unreasonable", "ste", "xqc", "side-question"]) {
+for (const command of ["draft", "unreasonable", "ste", "reframe", "xqc", "side-question"]) {
 	for (const phase of ["image preparation", "provider rejection"]) {
 		let retired = false;
 		let staleReads = 0;
@@ -3025,7 +3025,15 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	const hugeLeaf = hugeSession.getLeafId();
 	assert.ok(hugeLeaf !== null, "hugeSession leaf missing");
 	const hugeFixture = journalFixture(hugeSession.getBranch(), hugeLeaf);
-	for (const command of ["xqc", "draft", "ambitious", "unreasonable", "ste", "side-question"]) {
+	for (const command of [
+		"xqc",
+		"draft",
+		"ambitious",
+		"unreasonable",
+		"ste",
+		"reframe",
+		"side-question",
+	]) {
 		const seenPayloads: piAi.Message[][] = [];
 		await writerCommand(command).handler(
 			"fix that bottleneck",
@@ -3064,6 +3072,107 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 			assert.ok(serialized.includes("RECENT_ASSISTANT_SENTINEL"), `/${command} keeps tail`);
 			assert.ok(!serialized.includes("EARLY_TURN_SENTINEL"), `/${command} omits old turns`);
 		}
+	}
+	// /reframe must always use the active session model and thinking level,
+	// bypassing both DEFAULT_WRITERS (google/gemini-4-neon, anthropic/claude-opus-5-5)
+	// and write-prompt.json overrides.
+	{
+		const sessionModel = {
+			id: "gpt-6.3-astra",
+			name: "GPT-6.3 Astra",
+			provider: "chatgpt-rotate",
+			reasoning: true,
+		};
+		const sessionSystem =
+			"You are pi.\n\n<model>\nYou are powered by the model GPT-6.3 Astra (id: gpt-6.3-astra, provider: chatgpt-rotate).\n</model>";
+		const reframeModels: Array<{
+			provider: string;
+			id: string;
+			thinking?: string;
+			prompt: string;
+		}> = [];
+		const configPath = join(agentDir, WRITE_PROMPT_FILE);
+		writeFileSync(
+			configPath,
+			JSON.stringify({
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				thinkingLevel: "low",
+			}),
+		);
+		try {
+			await writerCommand("reframe").handler(
+				"the search tool is garbage and misses obvious queries",
+				ctx({
+					model: sessionModel,
+					thinkingLevel: "medium",
+					getSystemPrompt: () => sessionSystem,
+					getSystemPromptOptions: () => ({ cwd: "/repo", sections: {} }),
+					modelRegistry: {
+						find: (provider: string, id: string) =>
+							[googleWriter, claudeWriter].find(
+								(candidate) => candidate.provider === provider && candidate.id === id,
+							),
+						hasConfiguredAuth: () => true,
+						complete: async (
+							model: { provider: string; id: string },
+							context: { messages: Array<{ content: Array<{ type: string; text?: string }> }> },
+							options?: { reasoning?: string },
+						) => {
+							const prompt = (context.messages[0]?.content ?? [])
+								.map((part) => part.text ?? "")
+								.join("");
+							reframeModels.push({
+								provider: model.provider,
+								id: model.id,
+								...(options?.reasoning === undefined ? {} : { thinking: options.reasoning }),
+								prompt,
+							});
+							return {
+								...piAi.fauxAssistantMessage("Diagnose low recall in search.", {
+									stopReason: "stop",
+								}),
+								provider: model.provider,
+								model: model.id,
+							};
+						},
+					},
+					ui: {
+						...baseUi,
+						select: async () => "Accept",
+					},
+				}),
+			);
+		} finally {
+			rmSync(configPath, { force: true });
+		}
+		assert.equal(reframeModels.length, 1, "/reframe must call only the active session model");
+		const [reframeCall] = reframeModels;
+		assert.ok(reframeCall !== undefined, "/reframe call record missing");
+		assert.equal(reframeCall.provider, "chatgpt-rotate");
+		assert.equal(reframeCall.id, "gpt-6.3-astra");
+		assert.equal(reframeCall.thinking, "medium");
+		assert.match(reframeCall.prompt, /precise domain vocabulary/);
+		assert.match(reframeCall.prompt, /never inject hindsight, codebase internals/);
+		assert.match(reframeCall.prompt, /Never inject unrequested scope.*speculative hardening/i);
+		assert.equal(sent, "Diagnose low recall in search.");
+
+		notices.length = 0;
+		await writerCommand("reframe").handler(
+			"no model test",
+			ctx({
+				model: undefined,
+				modelRegistry: {
+					find: () => googleWriter,
+					hasConfiguredAuth: () => true,
+				},
+			}),
+		);
+		assert.equal(
+			notices[0],
+			"No model selected",
+			"/reframe fails cleanly without falling back to default writers when no session model is active",
+		);
 	}
 }
 

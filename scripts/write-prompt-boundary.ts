@@ -828,6 +828,7 @@ try {
 			["ambitious", "Tweak", "Deny"],
 			["unreasonable", "Tweak", "Deny"],
 			["ste", "Tweak", "Deny"],
+			["reframe", "Tweak", "Deny"],
 			["xqc", "Tweak", "Deny"],
 			["side-question", "Ask again", "Dismiss"],
 		];
@@ -836,6 +837,7 @@ try {
 			ambitious: "a more ambitious coding-agent prompt",
 			unreasonable: "an unreasonably demanding, outcome-driven agent prompt",
 			ste: "an ASD-STE100 Issue 9 Simplified Technical English prompt",
+			reframe: "a sharper coding-agent prompt using precise domain vocabulary",
 		};
 		const tweakPatterns: Record<string, RegExp> = {
 			ambitious:
@@ -843,6 +845,8 @@ try {
 			unreasonable:
 				/unreasonably demanding.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 			ste: /ASD-STE100 Issue 9.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
+			reframe:
+				/precise domain vocabulary.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 		};
 		for (const [command, followup, dismiss] of commandTable) {
 			const before = structuredClone(sm.getEntries());
@@ -879,8 +883,9 @@ try {
 					`Tweak retains ${command} instructions in the new request, not just prior history`,
 				);
 			}
+			const commandExpectedModel = command === "reframe" ? "writer" : expectedModel;
 			requests.slice(start).forEach((body, index) => {
-				check(body, expectedModel, history && index % stages === 0);
+				check(body, commandExpectedModel, history && index % stages === 0);
 			});
 			assert.match(JSON.stringify(requests[start + stages]), /WRITER_REPLY.*FOLLOWUP_SENTINEL/);
 			assert.equal(actions.length, 0);
@@ -910,7 +915,7 @@ try {
 		const [identity] = sessions;
 		assert.ok(identity !== undefined, `${label}: writer requests carry a provider session`);
 		console.log(
-			`PASS ${api} ${label}: draft/ambitious/unreasonable/ste/xqc tweak/deny and side-question/ask-again/dismiss`,
+			`PASS ${api} ${label}: draft/ambitious/unreasonable/ste/reframe/xqc tweak/deny and side-question/ask-again/dismiss`,
 		);
 		return identity;
 	};
@@ -1067,7 +1072,7 @@ try {
 	assert.equal(editorText, "", "successful acceptance must not replace editor input");
 
 	// A different flavor must not reopen the accepted /draft entry.
-	for (const command of ["ambitious", "unreasonable", "ste", "xqc"]) {
+	for (const command of ["ambitious", "unreasonable", "ste", "reframe", "xqc"]) {
 		const before = requests.length;
 		await freshActive.prompt(`/${command}`);
 		assert.equal(requests.length, before);
@@ -1088,7 +1093,15 @@ try {
 		const configPath = join(agentDir, "write-prompt.json");
 		writeFileSync(configPath, JSON.stringify({ model: "writer-boundary/override" }));
 		try {
-			for (const command of ["draft", "ambitious", "unreasonable", "ste", "xqc", "side-question"]) {
+			for (const command of [
+				"draft",
+				"ambitious",
+				"unreasonable",
+				"ste",
+				"reframe",
+				"xqc",
+				"side-question",
+			]) {
 				const before = structuredClone(fresh.getEntries());
 				const mainMessages = structuredClone(freshActive.agent.state.messages);
 				const start = requests.length;
@@ -1097,7 +1110,7 @@ try {
 				const stages = command === "xqc" ? 2 : 1;
 				assert.equal(requests.length, start + stages, `/${command} runs while streaming`);
 				const request = requireRecord(requests.at(start), "writer request under forced prompt");
-				assert.equal(request.model, "override");
+				assert.equal(request.model, command === "reframe" ? "writer" : "override");
 				assert.equal(
 					wirePrompt(request),
 					forcedPrompt,
@@ -1220,7 +1233,7 @@ try {
 	assert.match(repeat, /Do not recap settled history/);
 	assert.doesNotMatch(repeat, /Make the prompt standalone|AMBITIOUS_ORIGINAL/);
 	console.log(`PASS ${api}: repeated /ambitious uses the latest branch instead of the saved draft`);
-	for (const command of ["ste", "xqc"]) {
+	for (const command of ["ste", "reframe", "xqc"]) {
 		const source = `${command.toUpperCase()}_ORIGINAL`;
 		const before = delivered(recovered);
 		actions.push("Accept");
@@ -1251,6 +1264,7 @@ try {
 		["unreasonable", original],
 		["ambitious", "AMBITIOUS_ORIGINAL"],
 		["ste", "STE_ORIGINAL"],
+		["reframe", "REFRAME_ORIGINAL"],
 		["xqc", "XQC_ORIGINAL"],
 	];
 	for (const [command, source] of recoveryCases) {
@@ -1265,11 +1279,11 @@ try {
 	}
 	assert.doesNotMatch(
 		JSON.stringify(ambitiousRecovered.buildSessionContext().messages),
-		/fitch-kit\.(?:draft|ambitious|unreasonable|ste|xqc)|FAILED_ORIGINAL|AMBITIOUS_ORIGINAL|STE_ORIGINAL|XQC_ORIGINAL/,
+		/fitch-kit\.(?:draft|ambitious|unreasonable|ste|reframe|xqc)|FAILED_ORIGINAL|AMBITIOUS_ORIGINAL|STE_ORIGINAL|REFRAME_ORIGINAL|XQC_ORIGINAL/,
 		"saved sources never enter model context",
 	);
 	console.log(
-		`PASS ${api}: draft/ambitious/unreasonable/ste/xqc saved-entry isolation and resumed recovery`,
+		`PASS ${api}: draft/ambitious/unreasonable/ste/reframe/xqc saved-entry isolation and resumed recovery`,
 	);
 	console.log(
 		`PASS ${api}: native idle send, busy steering, async failure preservation and resumed retry`,

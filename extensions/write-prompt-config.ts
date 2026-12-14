@@ -209,6 +209,18 @@ export function resolveWriterCandidates(
 	}
 }
 
+/** Uses strictly the active session model and thinking level, bypassing writer defaults and overrides. */
+export function resolveSessionWriterCandidate(
+	ctx: ExtensionCommandContext,
+	sessionThinking: ThinkingLevel,
+): WriterCandidate[] | undefined {
+	if (!isRegistryModel(ctx.model)) {
+		ctx.ui.notify("No model selected", "error");
+		return undefined;
+	}
+	return [{ model: ctx.model, requestedThinking: sessionThinking, announce: false }];
+}
+
 /** The saved draft entry for one rewrite command, newest first. */
 export function savedDraft(
 	ctx: ExtensionCommandContext,
