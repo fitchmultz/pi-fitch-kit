@@ -2660,21 +2660,75 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		rawSnapshot,
 		"compactRewriterPrefix must not mutate source history",
 	);
-	assert.match(JSON.stringify(compactedSmall[0]), /\[truncated/);
+	// Under-budget prefix keeps tool clips strictly bounded and emits ONE shared note marker.
+	assert.equal(compactedSmall.length, 3, "prepends one shared note marker for clipped tool paths");
+	assert.match(
+		JSON.stringify(compactedSmall[0]),
+		/Notes referenced earlier:.*\.pi\/notes\/tool-middle\.md/,
+		"shared prefix marker recovers note pointer from clipped tool result even under budget",
+	);
 	assert.match(
 		JSON.stringify(compactedSmall[0]),
 		/\.pi\/notes\/call-middle\.md/,
-		"preserves note pointer from truncated toolCall args even under budget",
+		"shared prefix marker recovers note pointer from clipped toolCall args even under budget",
 	);
-	assert.match(JSON.stringify(compactedSmall[1]), /HEAD_MARKER/);
-	assert.match(JSON.stringify(compactedSmall[1]), /TAIL_MARKER/);
-	assert.match(JSON.stringify(compactedSmall[1]), /truncated \d+ chars of bash output/);
-	assert.match(
-		JSON.stringify(compactedSmall[1]),
-		/\.pi\/notes\/tool-middle\.md/,
-		"preserves note pointer from clipped middle of long tool result even under budget",
+	assert.match(JSON.stringify(compactedSmall[1]), /\[truncated\]/);
+	assert.ok(
+		!JSON.stringify(compactedSmall[1]).includes(".pi/notes/call-middle.md"),
+		"toolCall clip stays fixed-size instead of appending recovered paths per call",
 	);
-	assert.match(JSON.stringify(compactedSmall[1]), /img-bytes/);
+	assert.match(JSON.stringify(compactedSmall[2]), /HEAD_MARKER/);
+	assert.match(JSON.stringify(compactedSmall[2]), /TAIL_MARKER/);
+	assert.match(JSON.stringify(compactedSmall[2]), /truncated \d+ chars of bash output/);
+	assert.match(JSON.stringify(compactedSmall[2]), /img-bytes/);
+
+	// Many long note paths in clipped tool calls/results must stay bounded once per prefix,
+	// without losing tool head/tail or blowing the per-clip cap.
+	const longPaths = Array.from(
+		{ length: 8 },
+		(_, idx) => `.pi/notes/${"long-segment-".repeat(10)}note-${idx + 1}.md`,
+	).join(" ");
+	const notesHeavyCompacted = compactRewriterPrefix([
+		{
+			...assistantBase,
+			content: [
+				{
+					type: "toolCall" as const,
+					id: "notes_call",
+					name: "write",
+					arguments: { body: `${"X".repeat(600)} ${longPaths}` },
+				},
+			],
+			timestamp: 1,
+		},
+		{
+			role: "toolResult" as const,
+			toolCallId: "notes_call",
+			toolName: "bash",
+			content: [
+				{
+					type: "text" as const,
+					text: `RESULT_HEAD_${"Y".repeat(1500)} ${longPaths} ${"Y".repeat(1500)}_RESULT_TAIL`,
+				},
+			],
+			isError: false,
+			timestamp: 2,
+		},
+	]);
+	assert.equal(notesHeavyCompacted.length, 3);
+	assert.ok(
+		JSON.stringify(notesHeavyCompacted[0]).length <= 800,
+		"shared note marker stays bounded even with eight 150-char paths",
+	);
+	assert.ok(
+		JSON.stringify(notesHeavyCompacted[1]).length < 900,
+		"clipped tool call stays bounded without per-call path inflation",
+	);
+	const resultText = JSON.stringify(notesHeavyCompacted[2]);
+	assert.ok(
+		resultText.includes("RESULT_HEAD_") && resultText.includes("_RESULT_TAIL"),
+		"clipped tool result keeps both head and tail intact",
+	);
 
 	// Build a real SessionManager branch with a typed compaction entry, an early note pointer,
 	// many bulky middle turns, a normal user turn that pastes Pi's compaction header text
@@ -2840,6 +2894,29 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		"preserves dropped-turn note pointer instead of spending the cap on retained head notes",
 	);
 	assert.ok(!pairText.includes("OLD_SKIPPED"), "still omits earlier turns");
+
+	// Exact full-path deduplication: retained `.pi/notes/plan.md.review.md` must NOT suppress
+	// dropped `.pi/notes/plan.md` in the omission marker.
+	const exactPathCompacted = compactRewriterPrefix(
+		[
+			{
+				role: "user",
+				content: `DROPPED_PLAN see .pi/notes/plan.md ${"P".repeat(20_000)}`,
+				timestamp: 1,
+			},
+			{
+				role: "user",
+				content: "RETAINED_REVIEW see .pi/notes/plan.md.review.md",
+				timestamp: 2,
+			},
+		],
+		2_000,
+	);
+	const markerText = JSON.stringify(exactPathCompacted[0]);
+	assert.ok(
+		markerText.includes(".pi/notes/plan.md") && !markerText.includes(".pi/notes/plan.md.review.md"),
+		`omission marker must keep exact dropped path .pi/notes/plan.md despite .pi/notes/plan.md.review.md in tail, got: ${markerText}`,
+	);
 
 	// Text-only writers price deferred image blocks as short placeholders instead of 1,200 vision
 	// tokens each, so 25 recent screenshots do not evict the preceding text request.

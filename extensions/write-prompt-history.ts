@@ -6,9 +6,10 @@ export const REWRITER_MAX_ANCHOR_TOKENS = 4_000;
 export const REWRITER_MAX_TOOL_RESULT_CHARS = 2_000;
 export const REWRITER_MAX_TOOL_CALL_ARGS_CHARS = 500;
 
-const MARKER_RESERVE_TOKENS = 80;
+const MARKER_RESERVE_TOKENS = 200;
 const MIN_CLIPPED_BOUNDARY_TOKENS = 256;
 const MAX_NOTE_POINTERS = 8;
+const MAX_NOTE_MARKER_CHARS = 600;
 const NOTE_PATH_PATTERN = /(?:^|[\s("'`])((?:[^\s"'`()]*\/)?\.pi\/notes\/[^\s)"'`,;:\]]+\.md)/g;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -49,23 +50,10 @@ function truncateMiddle(text: string, maxChars: number, label: string): string {
 		return text.slice(0, maxChars);
 	}
 	const headChars = Math.floor(maxChars * 0.6);
-	const initialTailChars = Math.max(0, maxChars - headChars - 80);
-	const initialHead = text.slice(0, headChars);
-	const initialTail = initialTailChars > 0 ? text.slice(text.length - initialTailChars) : "";
-	const seen = new Set<string>();
-	const missingNotes: string[] = [];
-	collectMissingNotesFromText(text, `${initialHead}\n${initialTail}`, seen, missingNotes);
-	const noteTag = missingNotes.length > 0 ? `; notes referenced: ${missingNotes.join(", ")}` : "";
-	const markerBase = (omitted: number) =>
-		`\n...[truncated ${omitted} chars of ${label}${noteTag}]...\n`;
-	const approxMarker = markerBase(text.length);
-	const room = Math.max(0, maxChars - approxMarker.length);
-	const finalHeadChars = Math.min(headChars, Math.floor(room * 0.65));
-	const finalTailChars = Math.max(0, room - finalHeadChars);
-	const omitted = Math.max(0, text.length - finalHeadChars - finalTailChars);
-	const head = text.slice(0, finalHeadChars);
-	const tail = finalTailChars > 0 ? text.slice(text.length - finalTailChars) : "";
-	return `${head}${markerBase(omitted)}${tail}`;
+	const tailChars = Math.max(0, maxChars - headChars - 80);
+	const omitted = text.length - headChars - tailChars;
+	const tail = tailChars > 0 ? text.slice(text.length - tailChars) : "";
+	return `${text.slice(0, headChars)}\n...[truncated ${omitted} chars of ${label}]...\n${tail}`;
 }
 
 function formatToolCall(part: piAi.ToolCall, maxArgsChars?: number): string {
@@ -74,12 +62,7 @@ function formatToolCall(part: piAi.ToolCall, maxArgsChars?: number): string {
 	}
 	const serialized = JSON.stringify(part.arguments);
 	if (maxArgsChars !== undefined && serialized.length > maxArgsChars) {
-		const head = serialized.slice(0, maxArgsChars);
-		const seen = new Set<string>();
-		const missingNotes: string[] = [];
-		collectMissingNotesFromText(serialized, head, seen, missingNotes);
-		const noteTag = missingNotes.length > 0 ? ` notes: ${missingNotes.join(", ")}` : "";
-		return `${part.name} ${head}...[truncated${noteTag}]`;
+		return `${part.name} ${serialized.slice(0, maxArgsChars)}...[truncated]`;
 	}
 	return `${part.name} ${serialized}`;
 }
@@ -268,38 +251,71 @@ function truncateMessageToTokens(
 	return message;
 }
 
+function noteScanText(message: piAi.Message): string {
+	if (typeof message.content === "string") {
+		return message.content;
+	}
+	const parts: string[] = [];
+	for (const part of message.content) {
+		if (part.type === "text") {
+			parts.push(part.text);
+		} else if (part.type === "toolCall") {
+			parts.push(JSON.stringify(part.arguments));
+		}
+	}
+	return parts.join("\n");
+}
+
+function extractExactNotePaths(messages: readonly piAi.Message[]): Set<string> {
+	const paths = new Set<string>();
+	for (const message of messages) {
+		for (const match of noteScanText(message).matchAll(NOTE_PATH_PATTERN)) {
+			const notePath = match[1];
+			if (notePath !== undefined) {
+				paths.add(notePath);
+			}
+		}
+	}
+	return paths;
+}
+
 function collectMissingNotesFromText(
 	text: string,
-	preservedText: string,
 	seen: Set<string>,
 	ordered: string[],
-): void {
+	initialChars: number,
+): number {
+	let usedChars = initialChars;
 	for (const match of text.matchAll(NOTE_PATH_PATTERN)) {
 		const notePath = match[1];
-		if (notePath === undefined || seen.has(notePath) || preservedText.includes(notePath)) {
+		if (notePath === undefined || seen.has(notePath)) {
+			continue;
+		}
+		const addedChars = (ordered.length > 0 ? 2 : 0) + notePath.length;
+		if (ordered.length >= MAX_NOTE_POINTERS || usedChars + addedChars > MAX_NOTE_MARKER_CHARS) {
 			continue;
 		}
 		seen.add(notePath);
 		ordered.push(notePath);
-		if (ordered.length >= MAX_NOTE_POINTERS) {
-			return;
-		}
+		usedChars += addedChars;
 	}
+	return usedChars;
 }
 
 function extractMissingNotePointers(
 	messages: readonly piAi.Message[],
-	preservedText: string,
+	preserved: readonly piAi.Message[],
 ): string[] {
-	const seen = new Set<string>();
+	const seen = extractExactNotePaths(preserved);
 	const ordered: string[] = [];
+	let usedChars = 0;
 	for (let index = messages.length - 1; index >= 0; index -= 1) {
 		const message = messages[index];
-		if (message === undefined) {
+		if (message === undefined || message.role === "system") {
 			continue;
 		}
-		collectMissingNotesFromText(messageText(message), preservedText, seen, ordered);
-		if (ordered.length >= MAX_NOTE_POINTERS) {
+		usedChars = collectMissingNotesFromText(noteScanText(message), seen, ordered, usedChars);
+		if (ordered.length >= MAX_NOTE_POINTERS || usedChars >= MAX_NOTE_MARKER_CHARS) {
 			return ordered;
 		}
 	}
@@ -312,9 +328,8 @@ function collectRecentTail(
 	anchorIndex: number,
 	tailBudget: number,
 	includeImages: boolean,
-): { tail: piAi.Message[]; tailStart: number; clippedSources: piAi.Message[] } {
+): { tail: piAi.Message[]; tailStart: number } {
 	const reversed: piAi.Message[] = [];
-	const clippedSources: piAi.Message[] = [];
 	let used = 0;
 	let tailStart = flattened.length;
 	for (let index = flattened.length - 1; index >= 0; index -= 1) {
@@ -330,7 +345,6 @@ function collectRecentTail(
 			const remaining = tailBudget - used;
 			if (remaining >= MIN_CLIPPED_BOUNDARY_TOKENS || reversed.length === 0) {
 				reversed.push(truncateMessageToTokens(message, remaining, "recent message", includeImages));
-				clippedSources.push(message);
 				tailStart = index;
 			}
 			break;
@@ -339,17 +353,16 @@ function collectRecentTail(
 		used += cost;
 		tailStart = index;
 	}
-	return { tail: reversed.reverse(), tailStart, clippedSources };
+	return { tail: reversed.reverse(), tailStart };
 }
 
 function buildOmissionMarker(
 	skippedCount: number,
-	noteSources: readonly piAi.Message[],
+	rawSources: readonly piAi.Message[],
 	preserved: readonly piAi.Message[],
 	timestamp: number,
 ): piAi.UserMessage | undefined {
-	const preservedText = preserved.map(messageText).join("\n");
-	const missingNotes = extractMissingNotePointers(noteSources, preservedText);
+	const missingNotes = extractMissingNotePointers(rawSources, preserved);
 	if (skippedCount === 0 && missingNotes.length === 0) {
 		return undefined;
 	}
@@ -372,7 +385,7 @@ function selectCompactionAnchor(
 	anchorIndex: number,
 	maxTokens: number,
 	includeImages: boolean,
-): { anchor: piAi.Message | undefined; anchorTokens: number; clippedAnchor?: piAi.Message } {
+): { anchor: piAi.Message | undefined; anchorTokens: number } {
 	const rawAnchor = flattened[anchorIndex];
 	if (rawAnchor === undefined) {
 		return { anchor: undefined, anchorTokens: 0 };
@@ -384,11 +397,9 @@ function selectCompactionAnchor(
 		"compaction summary",
 		includeImages,
 	);
-	const clippedAnchor = anchor === rawAnchor ? undefined : rawAnchor;
 	return {
 		anchor,
 		anchorTokens: estimateRouteMessageTokens(anchor, includeImages),
-		...(clippedAnchor === undefined ? {} : { clippedAnchor }),
 	};
 }
 
@@ -411,7 +422,7 @@ function assembleCompactedPrefix(
 /**
  * Compacts a prompt-rewriter conversation prefix to a bounded recent tail while
  * preserving Pi's typed compaction summary (or provider summary stand-in),
- * dropped note pointers, and truncating huge tool outputs.
+ * deduplicated note pointers, and truncating huge tool outputs.
  */
 export function compactRewriterPrefix(
 	messages: readonly piAi.Message[],
@@ -430,9 +441,11 @@ export function compactRewriterPrefix(
 	const costs = flattened.map((message) => estimateRouteMessageTokens(message, includeImages));
 	const totalTokens = costs.reduce((sum, cost) => sum + cost, 0);
 	if (totalTokens <= maxTokens) {
-		return flattened;
+		const markerTimestamp = flattened[0]?.timestamp ?? Date.now();
+		const marker = buildOmissionMarker(0, messages, flattened, markerTimestamp);
+		return marker === undefined ? flattened : [marker, ...flattened];
 	}
-	const { anchor, anchorTokens, clippedAnchor } = selectCompactionAnchor(
+	const { anchor, anchorTokens } = selectCompactionAnchor(
 		flattened,
 		anchorIndex,
 		maxTokens,
@@ -442,21 +455,18 @@ export function compactRewriterPrefix(
 		MIN_CLIPPED_BOUNDARY_TOKENS,
 		maxTokens - anchorTokens - MARKER_RESERVE_TOKENS,
 	);
-	const { tail, tailStart, clippedSources } = collectRecentTail(
+	const { tail, tailStart } = collectRecentTail(
 		flattened,
 		costs,
 		anchorIndex,
 		tailBudget,
 		includeImages,
 	);
-	const dropped = flattened.slice(0, tailStart).filter((_, index) => index !== anchorIndex);
+	const droppedCount = flattened
+		.slice(0, tailStart)
+		.filter((_, index) => index !== anchorIndex).length;
 	const preserved = assembleCompactedPrefix(anchor, undefined, tail);
-	const noteSources = [
-		...(clippedAnchor === undefined ? [] : [clippedAnchor]),
-		...dropped,
-		...clippedSources,
-	];
 	const markerTimestamp = (tail[0] ?? flattened.at(-1))?.timestamp ?? Date.now();
-	const marker = buildOmissionMarker(dropped.length, noteSources, preserved, markerTimestamp);
+	const marker = buildOmissionMarker(droppedCount, messages, preserved, markerTimestamp);
 	return assembleCompactedPrefix(anchor, marker, tail);
 }
