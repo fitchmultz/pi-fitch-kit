@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `/reframe <text>` to rewrite a request with precise domain vocabulary using the active session model and thinking level directly (bypassing writer defaults and `write-prompt.json` overrides), keeping intent and verbatim code intact without injecting hindsight internals or unrequested constraints.
+
 - Keep working while a decision is pending. Press F8 or use `/answer` to reply, even after a restart. Manual steps still wait for you to confirm what happened. (PFK-239)
 
 - Fitch Pi restarts keep the latest shared Fast or Ultrafast setting. A conflict between `--fast` and `--ultrafast` no longer blocks messages on other providers or in other sessions. (PIF-362)

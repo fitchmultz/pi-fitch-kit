@@ -6,6 +6,7 @@ import {
 	stripFrontmatter,
 } from "@earendil-works/pi-coding-agent";
 import {
+	resolveSessionWriterCandidate,
 	resolveWriterCandidates,
 	savedDraft,
 	sessionPrefixSnapshot,
@@ -43,6 +44,7 @@ const SAVED_DRAFT = "fitch-kit.draft";
 const SAVED_AMBITIOUS_DRAFT = "fitch-kit.ambitious";
 const SAVED_UNREASONABLE_DRAFT = "fitch-kit.unreasonable";
 const SAVED_STE_DRAFT = "fitch-kit.ste";
+const SAVED_REFRAME_DRAFT = "fitch-kit.reframe";
 const SAVED_XQC_DRAFT = "fitch-kit.xqc";
 const SIDE_QUESTION_STATUS = { loader: "Answering...", failure: "Answer failed" };
 
@@ -89,6 +91,13 @@ Obey ASD-STE100 Issue 9 writing rules in the rewritten prose:
 - Safety alerts: only when the source includes a real hazard of harm or damage to systems, data, or equipment, mark it with "WARNING:" (harm) or "CAUTION:" (damage), start with a clear command or condition, and state the risk. Do not invent safety alerts.
 - Punctuation, word count, and clarity: never use semicolons; split into separate sentences. Use hyphens for directly related compound modifiers and parentheses only for references, identifiers, abbreviations, singular/plural "(s)", brief clarifications, or alternatives. Under STE word count, a colon before a vertical list ends the sentence, each list item counts as its own sentence, and numbers (with units), abbreviations, identifiers, quoted text or inline code, titles, proper nouns, parenthesized text, and hyphenated words each count as one word. Keep "that" after verbs (for example, "make sure that" and "show that"). Avoid ambiguous "with", ambiguous pronouns, and vague "this". Never use Latin abbreviations ("e.g.", "i.e.", "etc."). Use gender-neutral, inclusive language.
 ${OUTPUT_ONLY}`;
+const REFRAME_INSTRUCTION = `Rewrite the boxed text into a sharper coding-agent prompt using precise domain vocabulary. Do not answer or execute the task.
+${WRITER_ROLE}
+Upgrade vague descriptions, diffuse complaints, and casual phrasing into canonical, high-density technical, systems, architecture, testing, evaluation, or UX terms that name the exact mechanism, invariant, failure mode, or verification oracle—only where each term genuinely sharpens the user's real request. Never force unrelated jargon or buzzword soup.
+The boxed request defines the deliverable and scope. Use project instructions and relevant session context only to resolve references and preserve settled goals, decisions, constraints, and permissions. At conversation start, invent no prior work. Never recap transcript history, and never inject hindsight, codebase internals, internal loops, file paths, root-cause diagnoses, or implementation specifics the user did not supply unless already verified in the session. When the user describes a symptom whose cause is unknown, frame candidate failure modes as axes to diagnose rather than asserting an unverified cause.
+Preserve the user's exact intent, constraints, targets, budgets, and authority; review-only or design-only stays review-only or design-only. Never inject unrequested scope, magic numbers, speculative hardening, redaction or sanitization requirements, approval gates, or fail-closed guards. Keep exact code, commands, file paths, CLI flags, symbols, identifiers, error strings, and quoted text verbatim.
+Write tight, direct imperatives in plain prose. Every sentence must earn its place. No preamble, no quotes, no meta-commentary, and no appended glossary or explanation.
+${OUTPUT_ONLY}`;
 const TWEAK_INSTRUCTION = `Revise the previous rewritten prompt using these notes. Do not answer the notes.
 ${OUTPUT_RULES}`;
 const QUESTION_INSTRUCTION = `Answer the boxed question using the session. Do not rewrite it into a prompt.
@@ -119,17 +128,24 @@ function previewMetaFor(
 	};
 }
 
+type WriterRoutePolicy = "writer" | "session";
+
 function prepare(
 	pi: ExtensionAPI,
 	ctx: ExtensionCommandContext,
 	kind: WriterKind,
 	recordRun?: (meta: WriterRunMeta) => void,
+	routePolicy: WriterRoutePolicy = "writer",
 ): WriterRequest | undefined {
 	if (!ctx.hasUI) {
 		ctx.ui.notify("Needs an interactive UI", "error");
 		return undefined;
 	}
-	const candidates = resolveWriterCandidates(ctx, ctx.thinkingLevel ?? pi.getThinkingLevel());
+	const sessionThinking = ctx.thinkingLevel ?? pi.getThinkingLevel();
+	const candidates =
+		routePolicy === "session"
+			? resolveSessionWriterCandidate(ctx, sessionThinking)
+			: resolveWriterCandidates(ctx, sessionThinking);
 	if (candidates === undefined) {
 		return undefined;
 	}
@@ -179,6 +195,7 @@ type RewriteCommand = {
 	instruction: string;
 	tweakInstruction: string;
 	briefInstruction?: string;
+	routePolicy?: WriterRoutePolicy;
 	loader: string;
 	failure: string;
 };
@@ -265,7 +282,13 @@ function rewriteFactory(session: RewriteSession): Rewrite {
 	const { ctx, command } = session;
 	let ready: WriterRequest | undefined;
 	return async (kind, text): Promise<string | undefined> => {
-		ready ??= prepare(session.pi, ctx, "write_prompt", session.setRunMeta);
+		ready ??= prepare(
+			session.pi,
+			ctx,
+			"write_prompt",
+			session.setRunMeta,
+			command.routePolicy ?? "writer",
+		);
 		if (ready === undefined) {
 			return undefined;
 		}
@@ -480,6 +503,19 @@ export default function writePrompt(pi: ExtensionAPI): void {
 		tweakInstruction: `${STE_INSTRUCTION}\nRevise the current draft using the revision notes.`,
 		loader: "Drafting...",
 		failure: "Draft failed",
+	});
+
+	registerRewriteCommand(pi, {
+		name: "reframe",
+		description:
+			"Rewrite text with precise domain vocabulary using the active session model; omit text to reopen the last accepted draft",
+		usage: "/reframe <text>",
+		savedType: SAVED_REFRAME_DRAFT,
+		instruction: REFRAME_INSTRUCTION,
+		tweakInstruction: `${REFRAME_INSTRUCTION}\nRevise the current draft using the revision notes.`,
+		routePolicy: "session",
+		loader: "Reframing...",
+		failure: "Reframe failed",
 	});
 
 	registerRewriteCommand(pi, {
