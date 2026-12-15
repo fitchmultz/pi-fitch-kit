@@ -48,7 +48,8 @@ const SAVED_REFRAME_DRAFT = "fitch-kit.reframe";
 const SAVED_XQC_DRAFT = "fitch-kit.xqc";
 const SIDE_QUESTION_STATUS = { loader: "Answering...", failure: "Answer failed" };
 
-const WRITER_ROLE = `You are not the session agent. Its chat brevity, formatting, and tool rules do not govern the rewrite. Carry over the applicable project facts, constraints, and permissions from the system prompt and conversation.`;
+const WRITER_IDENTITY = `You are not the session agent. Its chat brevity, formatting, and tool rules do not govern the rewrite.`;
+const WRITER_ROLE = `${WRITER_IDENTITY} Carry over the applicable project facts, constraints, and permissions from the system prompt and conversation.`;
 const OUTPUT_ONLY = `Output only the rewritten prompt. No preamble, quotes, or explanation. Do not call tools.`;
 const OUTPUT_RULES = `${WRITER_ROLE}
 Preserve intent and every explicit constraint. Make the request specific, complete, and actionable without adding unrequested scope or presenting assumptions as requirements. If an inferred detail would help, phrase it as conditional rather than assuming it.
@@ -91,15 +92,15 @@ Obey ASD-STE100 Issue 9 writing rules in the rewritten prose:
 - Safety alerts: only when the source includes a real hazard of harm or damage to systems, data, or equipment, mark it with "WARNING:" (harm) or "CAUTION:" (damage), start with a clear command or condition, and state the risk. Do not invent safety alerts.
 - Punctuation, word count, and clarity: never use semicolons; split into separate sentences. Use hyphens for directly related compound modifiers and parentheses only for references, identifiers, abbreviations, singular/plural "(s)", brief clarifications, or alternatives. Under STE word count, a colon before a vertical list ends the sentence, each list item counts as its own sentence, and numbers (with units), abbreviations, identifiers, quoted text or inline code, titles, proper nouns, parenthesized text, and hyphenated words each count as one word. Keep "that" after verbs (for example, "make sure that" and "show that"). Avoid ambiguous "with", ambiguous pronouns, and vague "this". Never use Latin abbreviations ("e.g.", "i.e.", "etc."). Use gender-neutral, inclusive language.
 ${OUTPUT_ONLY}`;
-const REFRAME_INSTRUCTION = `Rewrite the boxed text into a sharper coding-agent prompt using precise domain vocabulary. Do not answer or execute the task.
-${WRITER_ROLE}
-Upgrade vague descriptions, diffuse complaints, and casual phrasing into canonical, high-density technical, systems, architecture, testing, evaluation, or UX terms that name the exact mechanism, invariant, failure mode, or verification oracle—only where each term genuinely sharpens the user's real request. Never force unrelated jargon or buzzword soup.
-Keep the rewrite proportional to the boxed request. Never turn 1–3 sentences into a multi-paragraph spec or a multi-section checklist. Never repeat repository, delivery, testing, or workflow rules the session agent already has.
+const REFRAME_INSTRUCTION = `Rewrite the boxed text into a clearer prompt of roughly the same length. If the user wrote 1–3 sentences, write 1–3 sentences. On revision, judge length against the original request.
+Never expand a brief ask into a multi-paragraph spec, checklist, or audit. Never list subsystems, credentials, or policies the user did not name.
+${WRITER_IDENTITY} Do not answer or execute the task.
+Write direct, plain prose. Use a domain term only to replace vague wording with something clearer and more precise without adding length. Never force jargon or buzzwords.
+The boxed request defines the deliverable and scope. Use session and project context only to resolve references and respect settled decisions, constraints, and permissions. Never repeat repository, delivery, testing, or workflow rules the session agent already has.
+Never recap the conversation or invent prior work. Never inject hindsight, codebase internals, or implementation details the user didn't supply. Preserve uncertainty: describe the symptom without guessing its cause or inventing blockers.
 Distill casual examples, rough numbers, and "like X" comparisons into the underlying principle. Mark any retained example as illustrative. Never turn illustrations into thresholds, exact matches, or special-case rules unless the user explicitly requires them.
 For a requested visual or diagram, preserve any explicitly requested format; otherwise keep a rendered image as the deliverable and never substitute ASCII art or text boxes.
-The boxed request defines the deliverable and scope. Use project instructions and relevant session context only to resolve references and preserve settled goals, decisions, constraints, and permissions. At conversation start, invent no prior work. Never recap transcript history, and never inject hindsight, codebase internals, internal loops, file paths, root-cause diagnoses, or implementation specifics the user did not supply unless already verified in the session. When the user describes a symptom whose cause is unknown, frame candidate failure modes as axes to diagnose rather than asserting an unverified cause.
 Preserve the user's exact intent, constraints, targets, budgets, and authority; review-only or design-only stays review-only or design-only. Never inject unrequested scope, magic numbers, speculative hardening, redaction or sanitization requirements, approval gates, or fail-closed guards. Keep exact code, commands, file paths, CLI flags, symbols, identifiers, error strings, and quoted text verbatim.
-Write tight, direct imperatives in plain prose. Every sentence must earn its place. No preamble, no quotes, no meta-commentary, and no appended glossary or explanation.
 ${OUTPUT_ONLY}`;
 const TWEAK_INSTRUCTION = `Revise the previous rewritten prompt using these notes. Do not answer the notes.
 ${OUTPUT_RULES}`;
@@ -511,7 +512,7 @@ export default function writePrompt(pi: ExtensionAPI): void {
 	registerRewriteCommand(pi, {
 		name: "reframe",
 		description:
-			"Rewrite text with precise domain vocabulary using the active session model; omit text to reopen the last accepted draft",
+			"Clarify a request at roughly the same length using the active session model; omit text to reopen the last accepted draft",
 		usage: "/reframe <text>",
 		savedType: SAVED_REFRAME_DRAFT,
 		instruction: REFRAME_INSTRUCTION,

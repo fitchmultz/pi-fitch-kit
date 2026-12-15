@@ -3152,11 +3152,20 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		assert.equal(reframeCall.provider, "chatgpt-rotate");
 		assert.equal(reframeCall.id, "gpt-6.3-astra");
 		assert.equal(reframeCall.thinking, "medium");
-		assert.match(reframeCall.prompt, /precise domain vocabulary/);
-		assert.match(reframeCall.prompt, /never inject hindsight, codebase internals/);
+		assert.match(
+			reframeCall.prompt,
+			/^Rewrite.*roughly the same length.*1–3 sentences.*1–3 sentences/,
+		);
+		assert.match(reframeCall.prompt, /Never expand.*multi-paragraph spec.*checklist/);
+		assert.match(
+			reframeCall.prompt,
+			/Never list subsystems, credentials, or policies.*did not name/,
+		);
+		assert.match(reframeCall.prompt, /domain term only.*vague wording.*without adding length/);
+		assert.doesNotMatch(reframeCall.prompt, /high-density|verification oracle/);
+		assert.match(reframeCall.prompt, /Never inject hindsight, codebase internals/);
 		assert.match(reframeCall.prompt, /Never inject unrequested scope.*speculative hardening/i);
 		assert.match(reframeCall.prompt, /Keep exact code, commands, .*quoted text verbatim/);
-		assert.match(reframeCall.prompt, /proportional.*1–3 sentence.*multi-paragraph.*checklist/);
 		assert.match(reframeCall.prompt, /Never repeat.*repository, delivery, testing, or workflow/);
 		assert.match(reframeCall.prompt, /casual examples, rough numbers, and "like X".*principle/);
 		assert.match(reframeCall.prompt, /Mark.*example.*illustrative/);
