@@ -3164,7 +3164,10 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 			reframeCall.prompt,
 			/Never.*thresholds, exact matches, or special-case rules unless.*explicitly/,
 		);
-		assert.match(reframeCall.prompt, /visual or diagram.*rendered image.*never.*ASCII.*text boxes/);
+		assert.match(
+			reframeCall.prompt,
+			/visual or diagram.*explicitly requested format.*rendered image.*never.*ASCII.*text boxes/,
+		);
 		assert.equal(sent, "Diagnose low recall in search.");
 
 		notices.length = 0;
