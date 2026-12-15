@@ -21,7 +21,7 @@ One main session owns the task. It gathers context, makes decisions, usually edi
 
 ## What is installed
 
-The [README](../README.md#what-setup-installs) lists every package in the setup, and the [setup manifest](../setup-manifest.json) is the source of truth. The groups are:
+The [README](../README.md#optional-guided-setup) lists every package in the setup, and the [setup manifest](../setup-manifest.json) is the source of truth. The groups are:
 
 - **Delegation and coordination:** [`pi-subagents`](https://github.com/fitchmultz/pi-subagents).
 - **Connected work:** [`pi-mcp-adapter`](https://github.com/fitchmultz/pi-mcp-adapter) and [`pi-agent-browser-native`](https://github.com/fitchmultz/pi-agent-browser-native).
