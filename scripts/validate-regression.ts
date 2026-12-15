@@ -107,8 +107,22 @@ const withCoreSource = (input: ValidatorInput, id: string, source: string): Vali
 };
 
 suite.push(
-	test("the checked-in policy passes and accepts another context budget", () => {
-		assert.equal(validate().status, 0);
+	test("the public setup points to the validated settings and leaves diagram creation automatic", () => {
+		const result = validate();
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(
+			jsonField(base.manifest, "kitResources", "manifest kitResources").settingsExample,
+			"examples/settings.json",
+		);
+		assert.doesNotMatch(
+			JSON.stringify([base.settings, base.manifest]),
+			/"diagram-creation":"manual"/,
+		);
+	}),
+);
+
+suite.push(
+	test("the checked-in policy accepts another context budget", () => {
 		const result = validate((input) => withWindow(input, defaultRoute, 600000));
 		assert.equal(result.status, 0, result.stderr);
 	}),

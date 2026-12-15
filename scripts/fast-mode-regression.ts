@@ -523,8 +523,13 @@ assert.equal(snapshot.payload?.speed, "fast");
 assert.deepEqual(snapshot.beta, ["pi-existing-beta", "fast-mode-2026-02-01"]);
 assert.equal((await fastRequest("anthropic", "claude-opus-5")).payload?.speed, undefined);
 
-const gatewayO3 = gatewayProvider.getModels().find(({ id }) => id === "o3");
-assert.ok(gatewayO3, "the native gateway catalog must include o3");
+const gatewayFastBase =
+	gatewayProvider.getModels().find(({ id }) => id === "o3") ??
+	gatewayProvider.getModels().find(({ id }) => id === "o4-mini");
+assert.ok(
+	gatewayFastBase,
+	"the native gateway catalog must include an OpenAI fast-eligible model (o3 or o4-mini)",
+);
 const supportedGatewayIds = ["o3", "o3-2025-04-16", "o4-mini", "o4-mini-2025-04-16"];
 const unsupportedGatewayIds = [
 	"o1",
@@ -537,10 +542,11 @@ const unsupportedGatewayIds = [
 	"workers-ai/@cf/openai/gpt-oss-120b",
 	"workers-ai/@cf/openai/o3",
 ];
-// Aliases use the native catalog. Snapshot/negative IDs exercise custom models,
-// not invented catalog entries. No request leaves the fake fetch boundary.
+// Aliases use the native catalog when present. Snapshot/negative IDs (and aliases
+// temporarily dropped by models.dev) exercise custom models rather than invented
+// catalog entries. No request leaves the fake fetch boundary.
 const gatewayModel = (id: string) =>
-	gatewayProvider.getModels().find((model) => model.id === id) ?? { ...gatewayO3, id };
+	gatewayProvider.getModels().find((model) => model.id === id) ?? { ...gatewayFastBase, id };
 async function gatewayPriorityRequest(id: string) {
 	const model = gatewayModel(id);
 	let payload: Record<string, unknown> | undefined;

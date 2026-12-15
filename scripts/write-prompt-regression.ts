@@ -3155,6 +3155,19 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		assert.match(reframeCall.prompt, /precise domain vocabulary/);
 		assert.match(reframeCall.prompt, /never inject hindsight, codebase internals/);
 		assert.match(reframeCall.prompt, /Never inject unrequested scope.*speculative hardening/i);
+		assert.match(reframeCall.prompt, /Keep exact code, commands, .*quoted text verbatim/);
+		assert.match(reframeCall.prompt, /proportional.*1–3 sentence.*multi-paragraph.*checklist/);
+		assert.match(reframeCall.prompt, /Never repeat.*repository, delivery, testing, or workflow/);
+		assert.match(reframeCall.prompt, /casual examples, rough numbers, and "like X".*principle/);
+		assert.match(reframeCall.prompt, /Mark.*example.*illustrative/);
+		assert.match(
+			reframeCall.prompt,
+			/Never.*thresholds, exact matches, or special-case rules unless.*explicitly/,
+		);
+		assert.match(
+			reframeCall.prompt,
+			/visual or diagram.*explicitly requested format.*rendered image.*never.*ASCII.*text boxes/,
+		);
 		assert.equal(sent, "Diagnose low recall in search.");
 
 		notices.length = 0;
