@@ -837,7 +837,7 @@ try {
 			ambitious: "a more ambitious coding-agent prompt",
 			unreasonable: "an unreasonably demanding, outcome-driven agent prompt",
 			ste: "an ASD-STE100 Issue 9 Simplified Technical English prompt",
-			reframe: "a sharper coding-agent prompt using precise domain vocabulary",
+			reframe: "a clearer prompt of roughly the same length",
 		};
 		const tweakPatterns: Record<string, RegExp> = {
 			ambitious:
@@ -846,7 +846,7 @@ try {
 				/unreasonably demanding.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 			ste: /ASD-STE100 Issue 9.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 			reframe:
-				/precise domain vocabulary.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
+				/roughly the same length.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 		};
 		for (const [command, followup, dismiss] of commandTable) {
 			const before = structuredClone(sm.getEntries());
