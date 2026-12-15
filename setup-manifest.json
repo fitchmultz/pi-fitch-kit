@@ -37,7 +37,7 @@
     {
       "id": "subagents",
       "source": "git:github.com/fitchmultz/pi-subagents",
-      "provides": "Delegation to fresh or forked child sessions, saved child runs, and messaging between local sessions"
+      "provides": "Delegation to fresh or forked child sessions, saved child runs, and messaging across devices, Pi, Claude Code, Codex, and Antigravity"
     },
     {
       "id": "apply-edits",
