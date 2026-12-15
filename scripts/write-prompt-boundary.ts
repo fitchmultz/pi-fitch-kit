@@ -837,7 +837,7 @@ try {
 			ambitious: "a more ambitious coding-agent prompt",
 			unreasonable: "an unreasonably demanding, outcome-driven agent prompt",
 			ste: "an ASD-STE100 Issue 9 Simplified Technical English prompt",
-			reframe: "a clearer prompt of roughly the same length",
+			reframe: "a sharper, high-density coding-agent prompt using canonical domain vocabulary",
 		};
 		const tweakPatterns: Record<string, RegExp> = {
 			ambitious:
@@ -846,7 +846,7 @@ try {
 				/unreasonably demanding.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 			ste: /ASD-STE100 Issue 9.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 			reframe:
-				/roughly the same length.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
+				/canonical domain vocabulary.*never force unrelated terms.*never permission to add work.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
 		};
 		for (const [command, followup, dismiss] of commandTable) {
 			const before = structuredClone(sm.getEntries());
@@ -1381,7 +1381,12 @@ try {
 		const first = wirePrompt(requireRecord(requests.at(-1), "first styled turn"));
 		assert.ok(first.includes("<reply_style>\nKeep terse.\n</reply_style>"));
 		assert.ok(first.includes("<docs>"));
-		assert.doesNotMatch(first, /<persistent_mode>\n|<model_guidance>/);
+		if ("supportsPersistentMode" in ai) {
+			assert.doesNotMatch(first, /<persistent_mode>\n/);
+			assert.match(first, /<model_guidance>/);
+		} else {
+			assert.doesNotMatch(first, /<persistent_mode>\n|<model_guidance>/);
+		}
 		await styled.setModel(astra);
 		if ("supportsPersistentMode" in ai) {
 			assert.ok(typeof styled.setPersistent === "function");
