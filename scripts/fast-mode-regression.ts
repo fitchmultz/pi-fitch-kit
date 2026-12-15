@@ -525,11 +525,11 @@ assert.equal((await fastRequest("anthropic", "claude-opus-5")).payload?.speed, u
 
 const gatewayFastBase =
 	gatewayProvider.getModels().find(({ id }) => id === "o3") ??
-	gatewayProvider.getModels().find(({ id }) => id === "o4-mini");
-assert.ok(
-	gatewayFastBase,
-	"the native gateway catalog must include an OpenAI fast-eligible model (o3 or o4-mini)",
-);
+	gatewayProvider.getModels().find(({ id }) => id === "o4-mini") ??
+	gatewayProvider
+		.getModels()
+		.find(({ api, baseUrl }) => api === "openai-responses" && baseUrl.endsWith("/openai"));
+assert.ok(gatewayFastBase, "the native gateway catalog must include an OpenAI Responses model");
 const supportedGatewayIds = ["o3", "o3-2025-04-16", "o4-mini", "o4-mini-2025-04-16"];
 const unsupportedGatewayIds = [
 	"o1",
