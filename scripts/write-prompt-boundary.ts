@@ -1381,7 +1381,12 @@ try {
 		const first = wirePrompt(requireRecord(requests.at(-1), "first styled turn"));
 		assert.ok(first.includes("<reply_style>\nKeep terse.\n</reply_style>"));
 		assert.ok(first.includes("<docs>"));
-		assert.doesNotMatch(first, /<persistent_mode>\n|<model_guidance>/);
+		if ("supportsPersistentMode" in ai) {
+			assert.doesNotMatch(first, /<persistent_mode>\n/);
+			assert.match(first, /<model_guidance>/);
+		} else {
+			assert.doesNotMatch(first, /<persistent_mode>\n|<model_guidance>/);
+		}
 		await styled.setModel(astra);
 		if ("supportsPersistentMode" in ai) {
 			assert.ok(typeof styled.setPersistent === "function");
