@@ -3154,19 +3154,36 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		assert.equal(reframeCall.thinking, "medium");
 		assert.match(
 			reframeCall.prompt,
-			/^Rewrite.*roughly the same length.*1–3 sentences.*1–3 sentences/,
+			/^Rewrite.*high-density coding-agent prompt.*canonical domain vocabulary/,
 		);
-		assert.match(reframeCall.prompt, /Never expand.*multi-paragraph spec.*checklist/);
 		assert.match(
 			reframeCall.prompt,
-			/Never list subsystems, credentials, or policies.*did not name/,
+			/objective, mechanism, invariant, failure mode, and verification oracle/,
 		);
-		assert.match(reframeCall.prompt, /domain term only.*vague wording.*without adding length/);
-		assert.doesNotMatch(reframeCall.prompt, /high-density|verification oracle/);
-		assert.match(reframeCall.prompt, /Never inject hindsight, codebase internals/);
+		assert.match(reframeCall.prompt, /restructure, compress, or expand.*sharpens execution/);
+		assert.doesNotMatch(reframeCall.prompt, /same length|1–3 sentences|without adding length/);
+		assert.match(reframeCall.prompt, /Illustrative domain vocabulary.*never force unrelated terms/);
+		assert.match(reframeCall.prompt, /Systems & architecture:.*linearizability/);
+		assert.match(reframeCall.prompt, /Performance & reliability:.*tail latency/);
+		assert.match(reframeCall.prompt, /Debugging, testing & evals:.*recall/);
+		assert.match(reframeCall.prompt, /UX & interaction:.*progressive disclosure/);
+		assert.match(reframeCall.prompt, /verification oracle is never permission to add work/);
+		assert.match(
+			reframeCall.prompt,
+			/never turn a brief ask into an inventory of unnamed subsystems, credentials, policies, or implementation checklists/,
+		);
+		assert.match(reframeCall.prompt, /context only to resolve references.*settled decisions/);
+		assert.match(
+			reframeCall.prompt,
+			/Never recap.*invent prior work.*unverified causes or codebase internals/,
+		);
+		assert.match(
+			reframeCall.prompt,
+			/cause is unknown.*candidate failure modes as axes to diagnose/,
+		);
 		assert.match(reframeCall.prompt, /Never inject unrequested scope.*speculative hardening/i);
 		assert.match(reframeCall.prompt, /Keep exact code, commands, .*quoted text verbatim/);
-		assert.match(reframeCall.prompt, /Never repeat.*repository, delivery, testing, or workflow/);
+		assert.match(reframeCall.prompt, /never repeat.*repository, delivery, testing, or workflow/i);
 		assert.match(reframeCall.prompt, /casual examples, rough numbers, and "like X".*principle/);
 		assert.match(reframeCall.prompt, /Mark.*example.*illustrative/);
 		assert.match(
