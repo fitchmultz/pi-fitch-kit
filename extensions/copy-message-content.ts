@@ -157,10 +157,6 @@ function keepsSnapshot(earlier: SessionRecord, latest: SessionRecord): boolean {
 	return stopReasonOf(earlier) === "pending" && contentLengthOf(earlier) <= contentLengthOf(latest);
 }
 
-function isSavedForkBoundary(entry: SessionRecord): boolean {
-	return entry.type === "context_window";
-}
-
 function collectMessages(source: readonly unknown[]): CopyableMessage[] {
 	const entries: unknown[] = [];
 	const responses = new Map<string, number>();
@@ -168,9 +164,6 @@ function collectMessages(source: readonly unknown[]): CopyableMessage[] {
 		if (!isRecord(entry)) {
 			entries.push(entry);
 			continue;
-		}
-		if (isSavedForkBoundary(entry)) {
-			responses.clear();
 		}
 		const responseId = responseIdOf(entry);
 		const previous = responseId === undefined ? undefined : responses.get(responseId);
@@ -201,13 +194,9 @@ export function collectCopyableMessages(ctx: {
 export function collectProjectedMessages(ctx: ExtensionCommandContext): CopyableMessage[] {
 	const entries = ctx.sessionManager
 		.buildSessionProjection()
-		.entries.flatMap(({ sourceEntry, messages }): unknown[] => {
-			// Keep saved fork boundaries for legacy assistant response snapshots.
-			if (isSavedForkBoundary(sourceEntry)) {
-				return [sourceEntry];
-			}
-			return messages.map((message) => ({ ...sourceEntry, type: "message", message }));
-		});
+		.entries.flatMap(({ sourceEntry, messages }): unknown[] =>
+			messages.map((message) => ({ ...sourceEntry, type: "message", message })),
+		);
 	return collectMessages(entries);
 }
 

@@ -9,9 +9,11 @@ import {
 	commandFor,
 	drivenCommands,
 	jsonList,
+	makeStoredPng,
 	requireRecord,
 	type DrivenHandler,
 } from "./test-harness.ts";
+import { ImageGuardCache, prepareClaudeImages } from "../extensions/anthropic-image-guard.ts";
 import type {
 	DefaultResourceLoader,
 	SessionManager,
@@ -30,22 +32,6 @@ const isHostSdk = (module: unknown): module is HostSdk =>
 	"DefaultResourceLoader" in module &&
 	"SessionManager" in module &&
 	"SettingsManager" in module;
-
-/** The host photon image surface the guard's native resizes use. */
-type HostPhotonImage = {
-	get_bytes: () => Uint8Array;
-	free: () => void;
-};
-type HostPhoton = {
-	loadPhoton: () => Promise<{
-		PhotonImage: new (pixels: Uint8Array, width: number, height: number) => HostPhotonImage;
-	}>;
-};
-const isHostPhoton = (module: unknown): module is HostPhoton =>
-	typeof module === "object" &&
-	module !== null &&
-	"loadPhoton" in module &&
-	typeof module.loadPhoton === "function";
 
 // Optional host root and extension path support read-only native host/RED probes.
 const sdkPath =
@@ -92,12 +78,6 @@ if (guardExtension === undefined || writer === undefined) {
 	throw new Error("expected the guard and writer extensions to load");
 }
 const { handlers } = guardExtension;
-const photonModule: unknown = await import(new URL("./utils/photon.js", sdkPath).href);
-if (!isHostPhoton(photonModule)) {
-	throw new Error("host photon module did not expose the expected surface");
-}
-const { loadPhoton } = photonModule;
-const photon = await loadPhoton();
 let workers = 0;
 const workerHook = createHook({
 	init(_id: number, type: string) {
@@ -148,25 +128,18 @@ const contentText = (item: Record<string, unknown>): string =>
 
 // Distinct valid captures reproduce the old cyclic LRU miss, including when a
 // request exceeds the byte ceiling: retained results must still get reused.
-const captures = Array.from({ length: 40 }, (_, seed) => {
-	const pixels = new Uint8Array(500 * 500 * 4);
-	for (let i = 0; i < pixels.length; i += 4) {
-		pixels[i] = (i + seed * 13) % 256;
-		pixels[i + 1] = (i * 3 + seed * 29) % 256;
-		pixels[i + 2] = (i * 7 + seed * 43) % 256;
-		pixels[i + 3] = 255;
-	}
-	const image = new photon.PhotonImage(pixels, 500, 500);
-	try {
-		return Buffer.from(image.get_bytes()).toString("base64");
-	} finally {
-		image.free();
-	}
-});
+const captures = Array.from({ length: 10 }, (_, seed) =>
+	makeStoredPng(160, 160, 123456789 + seed * 997),
+);
 assert.equal(new Set(captures).size, captures.length);
+const singleChars = captures[0]?.length ?? 0;
+assert.ok(singleChars > 0);
+// Set a test cache budget where 4 captures (sources + unchanged results) fit
+// completely, while 10 sources alone fit but 10 sources + results force eviction.
+const testCacheBytes = Math.floor(singleChars * 28);
 const cacheReceipts = [];
-for (const count of [16, 40]) {
-	await runHandlers("session_start");
+for (const count of [4, 10]) {
+	const budgetCache = new ImageGuardCache(testCacheBytes);
 	const originals = captures.slice(0, count).map((data, timestamp) => ({
 		role: "user",
 		timestamp,
@@ -181,24 +154,22 @@ for (const count of [16, 40]) {
 		sourceChars < 64 * 1024 * 1024,
 		"all captures must fit the existing source admission budget",
 	);
-	// Native unchanged results own another base64 string. Forty sources alone
-	// fit 128 MiB of UTF-16 storage, but their sources plus results do not.
-	if (count === 40) {
-		assert.ok(2 * sourceChars < 128 * 1024 * 1024);
-		assert.ok(4 * sourceChars > 128 * 1024 * 1024);
+	if (count === 10) {
+		assert.ok(2 * sourceChars < testCacheBytes);
+		assert.ok(4 * sourceChars > testCacheBytes);
 	}
 	const deltas = [];
 	for (let pass = 0; pass < 3; pass++) {
 		const outgoing = structuredClone(originals);
 		const before = workers;
-		await context({ messages: outgoing }, { model: anthropicModel });
+		await prepareClaudeImages(anthropicModel, outgoing, budgetCache);
 		const delta = workers - before;
 		deltas.push(delta);
 		assert.deepEqual(outgoing, originals, "in-limit captures and chronology stay intact");
 		if (pass === 0) {
 			assert.equal(delta, count, "cold control must use the real native workers");
-		} else if (count === 16) {
-			assert.equal(delta, 0, "admitted16 must reuse every real resize result");
+		} else if (count === 4) {
+			assert.equal(delta, 0, "admitted captures must reuse every real resize result");
 		} else {
 			assert.ok(
 				delta > 0 && delta < count,
@@ -207,14 +178,27 @@ for (const count of [16, 40]) {
 		}
 	}
 	cacheReceipts.push({ count, sourceChars, workers: deltas });
-	if (count === 16) {
-		for (const event of ["session_start", "session_compact"]) {
-			await runHandlers(event);
-			const before = workers;
-			await context({ messages: structuredClone(originals) }, { model: anthropicModel });
-			assert.equal(workers - before, count, `${event} must discard cached results`);
-		}
-	}
+}
+// Lifecycle clearing through the real loaded guard extension.
+await runHandlers("session_start");
+const lifecycleOriginals = captures.slice(0, 4).map((data, timestamp) => ({
+	role: "user",
+	timestamp,
+	content: [{ type: "image", data, mimeType: "image/png" }],
+}));
+{
+	const beforeCold = workers;
+	await context({ messages: structuredClone(lifecycleOriginals) }, { model: anthropicModel });
+	assert.equal(workers - beforeCold, 4, "loaded guard decodes each capture once");
+	const beforeWarm = workers;
+	await context({ messages: structuredClone(lifecycleOriginals) }, { model: anthropicModel });
+	assert.equal(workers - beforeWarm, 0, "loaded guard reuses cached results");
+}
+for (const event of ["session_start", "session_compact"]) {
+	await runHandlers(event);
+	const before = workers;
+	await context({ messages: structuredClone(lifecycleOriginals) }, { model: anthropicModel });
+	assert.equal(workers - before, 4, `${event} must discard cached results`);
 }
 console.log(JSON.stringify({ nativeCache: cacheReceipts, sdkPath }));
 

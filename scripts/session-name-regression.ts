@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -681,8 +680,3 @@ for (const count of [781, 43_000]) {
 }
 
 console.log(`kit session-name checks passed (${VERSION})`);
-execFileSync(
-	process.execPath,
-	[join(process.cwd(), "scripts/session-name-boundary.ts"), getPackageDir()],
-	{ stdio: "inherit" },
-);

@@ -77,37 +77,12 @@
       "platform": "darwin"
     }
   ],
-  "retiredPackageSources": [
-    "git:github.com/fitchmultz/pi-codex-context",
-    "git:github.com/fitchmultz/pi-session-name",
-    "git:github.com/fitchmultz/pi-intercom",
-    "git:github.com/fitchmultz/pi-calculator",
-    "npm:@fitchmultz/pi-calculator",
-    "git:github.com/fitchmultz/pi-copy-message",
-    "npm:pi-copy-message",
-    "npm:@fitchmultz/pi-copy-message",
-    "git:github.com/fitchmultz/pi-stash",
-    "npm:@fitchmultz/pi-stash",
-    "git:github.com/fitchmultz/pi-emphasis",
-    "npm:@fitchmultz/pi-emphasis",
-    "npm:pi-emphasis",
-    "git:github.com/fitchmultz/pi-ask-question",
-    "npm:@fitchmultz/pi-ask-question",
-    "npm:pi-ask-question",
-    "git:github.com/fitchmultz/pi-ctx-info",
-    "npm:@fitchmultz/pi-ctx-info",
-    "npm:pi-ctx-info",
-    "git:github.com/fitchmultz/pi-followups",
-    "npm:@fitchmultz/pi-followups",
-    "npm:pi-followups",
-    "git:github.com/fitchmultz/pi-pstack"
-  ],
   "retiredPackageSourcesWithBuiltinChangeWorkingDir": [
     "git:github.com/fitchmultz/pi-change-working-dir",
     "npm:pi-change-working-dir",
     "npm:@fitchmultz/pi-change-working-dir"
   ],
-  "retiredPackageSourcesNote": "Remove unconditional retirements when applying setup. Remove the standalone working-directory package only where the host provides the enabled built-in replacement.",
+  "retiredPackageSourcesNote": "Remove the standalone working-directory package only where the host provides the enabled built-in replacement.",
   "modelContextWindows": {
     "openai-codex/gpt-6.3-astra": 464000,
     "openai-codex/gpt-6.2-sol": 464000,

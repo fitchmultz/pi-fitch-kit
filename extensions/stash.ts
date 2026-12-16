@@ -11,12 +11,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { EXECUTION_CWD_CHANGED_EVENT, resolveExecutionCwd } from "./execution-cwd.ts";
-import { getDeferredBranch } from "./session-entries.ts";
 import { showDraftPicker } from "./stash-picker.ts";
 import {
 	countLabel,
 	errnoCode,
-	hydrateState,
 	isBlankDraft,
 	isRecord,
 	latestDraft,
@@ -24,7 +22,6 @@ import {
 	previewDraft,
 	pushDraft,
 	readDrafts,
-	STASH_ENTRY_TYPE,
 	withoutDraft,
 } from "./stash-state.ts";
 
@@ -395,40 +392,6 @@ async function restoreLatestOrPick(env: StashSessionEnv): Promise<void> {
 	await browseDrafts(env, drafts, "restore-latest");
 }
 
-async function importSessionDrafts(
-	pi: ExtensionAPI,
-	ctx: ExtensionContext,
-	signal: AbortSignal,
-): Promise<void> {
-	const cwd = activeStashCwd(pi, ctx);
-	// Releases before 0.3.0 kept the stash in session entries.
-	const legacy = hydrateState(getDeferredBranch(ctx.sessionManager));
-	if (legacy.length === 0) {
-		return;
-	}
-
-	const outcome = { imported: 0, dropped: 0 };
-	await updateDrafts(cwd, signal, (current) => {
-		const added = legacy.filter((draft) => !current.includes(draft));
-		outcome.imported = added.length;
-		outcome.dropped = Math.max(0, current.length + added.length - MAX_STASHED_DRAFTS);
-		return [...current, ...added].slice(0, MAX_STASHED_DRAFTS);
-	});
-	pi.appendEntry(STASH_ENTRY_TYPE, { drafts: [] });
-	if (outcome.imported === 0) {
-		return;
-	}
-	const suffix =
-		outcome.dropped > 0
-			? ` ${countLabel(outcome.dropped)} over the limit stayed in the session history.`
-			: "";
-	notify(
-		ctx,
-		`Imported ${countLabel(outcome.imported)} from this session into the project stash.${suffix}`,
-		"info",
-	);
-}
-
 async function runStashCommand(
 	cwd: string,
 	args: string,
@@ -618,11 +581,10 @@ export default function stashExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	const start = async (ctx: ExtensionContext): Promise<void> => {
+	pi.on("session_start", (_event, ctx) => {
 		reset();
 		lastContext = ctx;
 		ensureCwdSubscription();
-		await enqueue(ctx, (signal) => importSessionDrafts(pi, ctx, signal));
-	};
-	pi.on("session_start", (_event, ctx) => start(ctx));
+		refreshStatus(ctx, true);
+	});
 }

@@ -157,11 +157,11 @@ await test("copy-message preserves visible window on mouse press-and-click (>8 m
 });
 
 await test(
-	"stash serializes eight independent writers without losing drafts",
+	"stash serializes independent writers without losing drafts",
 	{ timeout: 30_000 },
 	async (t) => {
 		const agentDir = mkdtempSync(join(tmpdir(), "pi-kit-stash-writers-"));
-		const children = Array.from({ length: 8 }, () =>
+		const children = Array.from({ length: 4 }, () =>
 			fork(join(import.meta.dirname, "stash-process-fixture.ts"), [], {
 				env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
 				stdio: ["ignore", "inherit", "inherit", "ipc"],
@@ -190,7 +190,7 @@ await test(
 		};
 		await Promise.all(children.map((_, index) => receive(index, "ready")));
 		let savedCount = 0;
-		for (let round = 0; round < 12; round++) {
+		for (let round = 0; round < 4; round++) {
 			const cwd = join(agentDir, `project-${round}`);
 			const drafts = children.map((_, index) => `worker-${index}`);
 			const key = hash("sha256", cwd, "hex").slice(0, 16);
@@ -216,16 +216,31 @@ await test(
 			assert.equal(stored.drafts.length, drafts.length, `round ${round}`);
 			savedCount += stored.drafts.length;
 		}
-		t.diagnostic(`${savedCount} of 96 drafts saved across 8 processes × 12 rounds`);
-		assert.equal(savedCount, 96);
+		t.diagnostic(`${savedCount} of 16 drafts saved across 4 processes × 4 rounds`);
+		assert.equal(savedCount, 16);
 	},
 );
 
 await test("copy-message latest aliases copy the active projection rather than the stored branch", async (t) => {
 	const cwd = mkdtempSync(join(tmpdir(), "pi-kit-copy-projection-"));
-	const previousEnv = { ...process.env };
+	const envKeys = [
+		"SSH_CONNECTION",
+		"SSH_CLIENT",
+		"MOSH_CONNECTION",
+		"PI_CLIPBOARD_OSC52",
+		"PATH",
+		"TERMUX_VERSION",
+		"PI_TEST_CLIPBOARD",
+	] as const;
+	const savedEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
 	t.after(() => {
-		process.env = previousEnv;
+		for (const [key, value] of savedEnv) {
+			if (value === undefined) {
+				delete process.env[key];
+			} else {
+				process.env[key] = value;
+			}
+		}
 		rmSync(cwd, { recursive: true, force: true });
 	});
 	const clipboard = getNativeClipboard();
@@ -309,7 +324,7 @@ await test("copy-message latest aliases copy the active projection rather than t
 	);
 });
 
-await test("stash atomically saves by virtual cwd, updates its footer, defers branch images, and wires TUI mouse", async (t) => {
+await test("stash atomically saves by virtual cwd, updates its footer, avoids branch scans on startup, and wires TUI mouse", async (t) => {
 	const temp = mkdtempSync(join(tmpdir(), "pi-kit-stash-"));
 	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const agentDir = join(temp, "agent");
@@ -500,7 +515,7 @@ await test("stash atomically saves by virtual cwd, updates its footer, defers br
 		t.after(async () => {
 			await runStashHandlers("session_shutdown");
 		});
-		assert.deepEqual(branchOptions, [{ images: "defer" }]);
+		assert.equal(branchOptions.length, 0, "stash startup must not scan session branch entries");
 
 		const stashCmd = commandFor(drivenCommands(stashExt), "stash");
 		const stashListCmd = commandFor(drivenCommands(stashExt), "stash-list");

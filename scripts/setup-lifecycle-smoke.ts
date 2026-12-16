@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import * as piHost from "@earendil-works/pi-coding-agent";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
 import semver from "semver";
 import {
@@ -22,19 +23,6 @@ const manifest: Record<string, unknown> = requireRecord(
 	JSON.parse(readFileSync(join(root, "setup-manifest.json"), "utf8")),
 	"setup-manifest.json",
 );
-const packageJson: Record<string, unknown> = requireRecord(
-	JSON.parse(readFileSync(join(root, "package.json"), "utf8")),
-	"package.json",
-);
-const declaredExtensions = jsonStrings(
-	jsonField(packageJson, "pi", "package.json pi").extensions,
-	"package.json pi.extensions",
-);
-assert.ok(
-	declaredExtensions.length > 0,
-	"package.json pi.extensions must be a non-empty string list",
-);
-const expectedExtensions = declaredExtensions.map((entry) => resolve(root, entry)).sort();
 const runtimePi = jsonString(jsonField(manifest, "runtime", "manifest runtime").pi, "runtime.pi");
 const temp = mkdtempSync(join(tmpdir(), "pi-fitch-kit-lifecycle-"));
 const agentDir = join(temp, "agent");
@@ -118,10 +106,13 @@ try {
 	const settingsManager = SettingsManager.create(cwd, agentDir, {
 		projectTrusted: false,
 	});
+	// package-smoke.ts owns full extension and theme loading; reload prompts/skills only here.
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir,
 		settingsManager,
+		noExtensions: true,
+		noThemes: true,
 		noContextFiles: true,
 	});
 	await loader.reload();
@@ -140,27 +131,43 @@ try {
 		[],
 		"one identity-aware remove must clear filtered canonical and pinned duplicates",
 	);
-	const retired = jsonStrings(manifest.retiredPackageSources, "retiredPackageSources");
-	const retained = jsonStrings(
+	const cwdAliases = jsonStrings(
 		manifest.retiredPackageSourcesWithBuiltinChangeWorkingDir,
 		"retiredPackageSourcesWithBuiltinChangeWorkingDir",
 	);
-	const configured = [
-		...retained,
-		...retired.map((source) =>
-			source.startsWith("git:") ? source.replace("git:", "https://") + "#old-release" : source,
-		),
-	];
-	writeFileSync(settingsPath, JSON.stringify({ ...filtered, packages: configured }));
-	for (const source of configured.slice(retained.length)) {
-		pi("remove", source);
+	const keepSource = "git:github.com/fitchmultz/pi-posthorse";
+	const supportsBuiltinChangeWorkingDir =
+		typeof Reflect.get(piHost, "createChangeWorkingDirExtension") === "function";
+	if (supportsBuiltinChangeWorkingDir) {
+		const configuredAliases = cwdAliases.map((source) =>
+			source.startsWith("git:") ? `${source.replace("git:", "https://")}#old-release` : source,
+		);
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({ ...filtered, packages: [keepSource, ...configuredAliases] }),
+		);
+		for (const source of cwdAliases) {
+			pi("remove", source);
+		}
+		assert.deepEqual(
+			requireRecord(JSON.parse(readFileSync(settingsPath, "utf8")), "settings.json").packages,
+			[keepSource],
+			"hosts with built-in change_dir must clear standalone cwd aliases while preserving unrelated packages",
+		);
+	} else {
+		// Hosts without built-in change_dir preserve standalone cwd aliases across unrelated removals.
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({ ...filtered, packages: [canonicalSource, ...cwdAliases] }),
+		);
+		pi("remove", canonicalSource);
+		assert.deepEqual(
+			requireRecord(JSON.parse(readFileSync(settingsPath, "utf8")), "settings.json").packages,
+			cwdAliases,
+			"hosts without built-in change_dir must preserve standalone cwd aliases",
+		);
 	}
-	assert.deepEqual(
-		requireRecord(JSON.parse(readFileSync(settingsPath, "utf8")), "settings.json").packages,
-		retained,
-		"setup removals must clear archived packages and preserve the standalone cwd aliases",
-	);
-	// The fixture aliases are not installed; leave only the kit for the resource check.
+	// Leave only the kit for the reinstall and resource check.
 	writeFileSync(settingsPath, JSON.stringify({ ...filtered, packages: [] }));
 	pi("install", root);
 	await settingsManager.reload();
@@ -188,14 +195,6 @@ try {
 			.sort(),
 		discoveredPromptNames(root),
 	);
-	const extensions = loader.getExtensions();
-	assert.deepEqual(extensions.errors, []);
-	assert.deepEqual(
-		extensions.extensions.map(({ resolvedPath }) => resolvedPath).sort(),
-		expectedExtensions,
-	);
-	assert.equal(loader.getThemes().themes.length, 1);
-	assert.equal(loader.getThemes().diagnostics.filter(({ type }) => type === "error").length, 0);
 
 	console.log("pi kit install, duplicate normalization, and reload smoke passed");
 } finally {
