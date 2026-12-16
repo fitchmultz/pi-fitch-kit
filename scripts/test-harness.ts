@@ -1,5 +1,6 @@
 import { globSync } from "node:fs";
 import { basename } from "node:path";
+import { crc32, deflateSync } from "node:zlib";
 import type {
 	Extension,
 	ExtensionToolContext,
@@ -144,4 +145,47 @@ export const commandFor = (
 		throw new Error(`missing command registration: ${name}`);
 	}
 	return command;
+};
+
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+const pngChunk = (type: string, data: Buffer): Buffer => {
+	const header = Buffer.alloc(8);
+	header.writeUInt32BE(data.length, 0);
+	header.write(type, 4, 4, "ascii");
+	const crc = Buffer.alloc(4);
+	crc.writeUInt32BE(crc32(data, crc32(header.subarray(4))) >>> 0, 0);
+	return Buffer.concat([header, data, crc]);
+};
+
+/** Encodes a deterministic noisy RGBA PNG using uncompressed zlib blocks (much faster than WASM deflate). */
+export const makeStoredPng = (width: number, height: number, initialSeed = 123456789): string => {
+	const ihdr = Buffer.alloc(13);
+	ihdr.writeUInt32BE(width, 0);
+	ihdr.writeUInt32BE(height, 4);
+	ihdr[8] = 8;
+	ihdr[9] = 6;
+	const rowBytes = 1 + width * 4;
+	const raw = Buffer.alloc(height * rowBytes);
+	let seed = initialSeed | 0;
+	for (let y = 0; y < height; y++) {
+		const rowOffset = y * rowBytes;
+		raw[rowOffset] = 0;
+		for (let x = 0; x < width; x++) {
+			const pixel = rowOffset + 1 + x * 4;
+			seed ^= seed << 13;
+			seed ^= seed >>> 17;
+			seed ^= seed << 5;
+			raw[pixel] = seed & 255;
+			raw[pixel + 1] = (seed >>> 8) & 255;
+			raw[pixel + 2] = (seed >>> 16) & 255;
+			raw[pixel + 3] = 255;
+		}
+	}
+	return Buffer.concat([
+		PNG_SIGNATURE,
+		pngChunk("IHDR", ihdr),
+		pngChunk("IDAT", deflateSync(raw, { level: 0 })),
+		pngChunk("IEND", Buffer.alloc(0)),
+	]).toString("base64");
 };

@@ -227,10 +227,6 @@ try {
 	});
 	saved.branch(named);
 	const leaf = saved.appendMessage(assistant(20, 80));
-	saved.appendCustomEntry("clean-footer-checkpoint", {
-		sessionId: saved.getSessionId(),
-		enabled: false,
-	});
 	const initialPath = join(temp, "initial.jsonl");
 	writeFileSync(
 		initialPath,
@@ -351,9 +347,11 @@ try {
 		}
 		return footer;
 	};
-	assert.throws(currentFooter, /footer not installed/, "Cold resume honors the legacy checkpoint");
+	currentFooter();
 	await session.prompt("/clean-footer");
-	assert.ok(footer !== undefined, "/clean-footer can enable the footer after a cold resume");
+	assert.throws(currentFooter, /footer not installed/, "/clean-footer disables the compact footer");
+	await session.prompt("/clean-footer");
+	currentFooter();
 	const render = (width = 120): string =>
 		currentFooter().render(width).map(stripTerminalSequences).join("\n");
 	session.getContextUsage();
@@ -387,23 +385,23 @@ try {
 	);
 	entries.mock.resetCalls();
 	for (let i = 0; i < 100; i++) {
-		footer.invalidate();
+		currentFooter().invalidate();
 		assert.equal(render(), initial);
 	}
 	const redrawScans = entries.mock.callCount();
 
 	// Memoization: unchanged frames without invalidate() return the cached lines without re-styling.
-	const firstMemoLines = footer.render(120);
+	const firstMemoLines = currentFooter().render(120);
 	const fgBeforeMemo = themeFgCalls;
 	for (let i = 0; i < 20; i++) {
 		assert.equal(
-			footer.render(120),
+			currentFooter().render(120),
 			firstMemoLines,
 			"unchanged footer frames must return the memoized line array",
 		);
 	}
 	assert.equal(themeFgCalls, fgBeforeMemo, "memoized footer hits must not re-run theme styling");
-	const resizedLines = footer.render(80);
+	const resizedLines = currentFooter().render(80);
 	assert.notEqual(
 		resizedLines,
 		firstMemoLines,
@@ -436,7 +434,7 @@ try {
 		assert.equal(header?.endsWith(expected), true);
 		assert.equal(cache, "CH80.0%");
 		assert.equal(contextUsage.mock.callCount(), 1, "A dirty snapshot acquires native usage once");
-		for (const line of footer.render(12)) {
+		for (const line of currentFooter().render(12)) {
 			assert.ok(visibleWidth(line) <= 12);
 		}
 		contextUsage.mock.restore();
@@ -483,15 +481,15 @@ try {
 	statuses.set("status", "Working\nnow");
 	statuses.set("styled", "\x1b[36mfast\x1b[39m");
 	session.agent.state.model = { ...model, id: "other-model" };
-	const dark = footer.render(120);
+	const dark = currentFooter().render(120);
 	assert.ok(
 		dark.join("\n").includes("\x1b[36mfast\x1b[39m"),
 		"styled extension statuses retain ANSI colors",
 	);
 	statuses.delete("styled");
 	initTheme("light", false);
-	footer.invalidate();
-	assert.notDeepEqual(footer.render(120), dark);
+	currentFooter().invalidate();
+	assert.notDeepEqual(currentFooter().render(120), dark);
 	assert.match(render(), /other-model • high/);
 	assert.ok(render().includes(`(${model.provider})`));
 	assert.match(render(), /Working now/);
@@ -499,7 +497,7 @@ try {
 	assert.doesNotMatch(narrow, /Original/);
 	assert.match(narrow, /other-model • high/);
 	assert.match(narrow, /CH80\.0%/);
-	for (const line of footer.render(30)) {
+	for (const line of currentFooter().render(30)) {
 		assert.ok(visibleWidth(line) <= 30);
 	}
 	statuses.clear();
@@ -677,10 +675,10 @@ try {
 
 	// The instance toggle remains live-only; reload resets to enabled.
 	await session.prompt("/clean-footer");
-	assert.equal(footer, undefined);
+	assert.throws(currentFooter, /footer not installed/);
 
 	await session.reload();
-	assert.ok(footer, "Warm reload retains the existing reset-to-enabled behavior");
+	currentFooter();
 
 	assert.equal(
 		faux.state.callCount,

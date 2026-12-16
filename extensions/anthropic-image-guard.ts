@@ -25,13 +25,18 @@ type CachedImage = { mimeType: string; pending: Promise<Resized>; bytes: number 
 /** Narrow unknown arrays without the any[] element gap Array.isArray leaves. */
 const isBlockArray = (value: unknown): value is unknown[] => Array.isArray(value);
 
-class ImageGuardCache {
+export class ImageGuardCache {
 	readonly entries = new Map<string, CachedImage>();
 	// Request-size results for the latest over-limit request's captures and their resized
 	// forms. Results are smaller than their sources, so this holds under twice that
 	// request's image data without joining the byte budget above.
 	readonly fits = new Map<string, { mediaType: string; pending: Promise<Resized> }>();
 	private bytes = 0;
+	private readonly maxBytes: number;
+
+	constructor(maxBytes = MAX_CACHE_BYTES) {
+		this.maxBytes = maxBytes;
+	}
 
 	clear(): void {
 		this.entries.clear();
@@ -51,7 +56,7 @@ class ImageGuardCache {
 		this.delete(data);
 		this.entries.set(data, entry);
 		this.bytes += entry.bytes;
-		while (this.bytes > MAX_CACHE_BYTES) {
+		while (this.bytes > this.maxBytes) {
 			const oldest = this.entries.keys().next().value;
 			if (oldest === undefined) {
 				break;

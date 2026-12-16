@@ -686,7 +686,7 @@ await test(
 
 await test(
 	"Astra hard-kills decoders that ignore SIGTERM on cancellation and at the deadline",
-	{ skip: process.platform === "win32", timeout: 36_000 },
+	{ skip: process.platform === "win32", timeout: 10_000 },
 	async () => {
 		const folder = await mkdtemp(join(tmpdir(), "pi-video-deadline-"));
 		const originalPath = process.env.PATH;
@@ -705,9 +705,12 @@ setInterval(() => {}, 60_000);
 			const canceled = join(folder, "canceled.mp4");
 			await Promise.all([writeFile(deadline, ""), writeFile(canceled, "")]);
 			const controller = new AbortController();
-			const deadlineFailure = assert.rejects(probeClientVideo(deadline, undefined), {
-				message: /^Video decoding timed out\./u,
-			});
+			const deadlineFailure = assert.rejects(
+				probeClientVideo(deadline, undefined, undefined, 500),
+				{
+					message: /^Video decoding timed out\./u,
+				},
+			);
 			const canceledFailure = assert.rejects(probeClientVideo(canceled, controller.signal), {
 				name: "AbortError",
 			});

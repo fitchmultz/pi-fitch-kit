@@ -1,38 +1,26 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
-import { after, test } from "node:test";
-import {
-	jsonField,
-	jsonList,
-	jsonNumber,
-	jsonString,
-	jsonStrings,
-	requireRecord,
-} from "./test-harness.ts";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { jsonField, jsonList, jsonNumber, jsonString, requireRecord } from "./test-harness.ts";
+import { validateKit } from "./validate.ts";
 
 /** The validator inputs a regression case varies. */
 type ValidatorInput = {
 	manifest: Record<string, unknown>;
 	packageJson: Record<string, unknown>;
+	packageLock: Record<string, unknown>;
 	settings: Record<string, unknown>;
 	agreement: string;
+	promptOverrides?: ReadonlyMap<string, string>;
 };
 
 /** Derives one regression case's inputs from the checked-in ones. */
 type ValidatorChange = (base: ValidatorInput) => ValidatorInput;
 
 const root = resolve(import.meta.dirname, "..");
-const fixture = mkdtempSync(join(tmpdir(), "pi-kit-validator-"));
-after(() => rmSync(fixture, { recursive: true, force: true }));
-cpSync(root, fixture, {
-	recursive: true,
-	filter: (path: string) => ![".git", "node_modules", ".dogfood"].includes(basename(path)),
-});
-symlinkSync(join(root, "node_modules"), join(fixture, "node_modules"), "junction");
 /** Registered node:test cases; collected so the runner owns execution order. */
 const suite: Array<Promise<unknown>> = [];
 
@@ -54,26 +42,41 @@ const base: ValidatorInput = {
 		JSON.parse(readFileSync(join(root, "package.json"), "utf8")),
 		"package.json",
 	),
+	packageLock: requireRecord(
+		JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8")),
+		"package-lock.json",
+	),
 	settings: baseSettings,
 	agreement: readFileSync(join(root, agreementPath), "utf8"),
 };
 const baseCompaction = jsonField(baseSettings, "compaction", "settings compaction");
 const defaultRoute = `${jsonString(baseSettings.defaultProvider, "settings defaultProvider")}/${jsonString(baseSettings.defaultModel, "settings defaultModel")}`;
 
-const validate = (change: ValidatorChange = (input) => input): SpawnSyncReturns<string> => {
+const validate = (
+	change: ValidatorChange = (input) => input,
+): { ok: true; manifestChecked: true } => {
 	const input = change(base);
-	writeFileSync(join(fixture, "setup-manifest.json"), JSON.stringify(input.manifest));
-	writeFileSync(join(fixture, "package.json"), JSON.stringify(input.packageJson));
-	writeFileSync(join(fixture, "examples/settings.json"), JSON.stringify(input.settings));
-	writeFileSync(join(fixture, agreementPath), input.agreement);
-	return spawnSync(process.execPath, [join(fixture, "scripts/validate.ts")], { encoding: "utf8" });
+	return validateKit({
+		root,
+		manifest: input.manifest,
+		packageJson: input.packageJson,
+		packageLock: input.packageLock,
+		settingsExample: input.settings,
+		agreement: input.agreement,
+		...(input.promptOverrides === undefined ? {} : { promptOverrides: input.promptOverrides }),
+	});
 };
 
 const rejects = (change: ValidatorChange, message: string): void => {
-	const result = validate(change);
-	assert.equal(result.status, 1, `validator must reject this input: ${result.stdout}`);
-	assert.ok(result.stderr.includes(`Error: ${message}`), result.stderr);
-	assert.ok(!result.stderr.includes("TypeError"), result.stderr);
+	assert.throws(
+		() => validate(change),
+		(error: unknown) => {
+			assert.ok(error instanceof Error, "validator must throw an Error");
+			assert.notEqual(error.name, "TypeError", error.message);
+			assert.ok(error.message.includes(message), error.message);
+			return true;
+		},
+	);
 };
 
 const withWindow = (input: ValidatorInput, route: string, value: unknown): ValidatorInput => ({
@@ -107,9 +110,18 @@ const withCoreSource = (input: ValidatorInput, id: string, source: string): Vali
 };
 
 suite.push(
-	test("the public setup points to the validated settings and leaves diagram creation automatic", () => {
-		const result = validate();
+	test("the validator CLI exits 0 on the checked-in repository", () => {
+		const result = spawnSync(process.execPath, [join(root, "scripts/validate.ts")], {
+			encoding: "utf8",
+		});
 		assert.equal(result.status, 0, result.stderr);
+		assert.deepEqual(JSON.parse(result.stdout), { ok: true, manifestChecked: true });
+	}),
+);
+
+suite.push(
+	test("the public setup points to the validated settings and leaves diagram creation automatic", () => {
+		assert.deepEqual(validate(), { ok: true, manifestChecked: true });
 		assert.equal(
 			jsonField(base.manifest, "kitResources", "manifest kitResources").settingsExample,
 			"examples/settings.json",
@@ -123,8 +135,13 @@ suite.push(
 
 suite.push(
 	test("the checked-in policy accepts another context budget", () => {
-		const result = validate((input) => withWindow(input, defaultRoute, 600000));
-		assert.equal(result.status, 0, result.stderr);
+		assert.deepEqual(
+			validate((input) => withWindow(input, defaultRoute, 600000)),
+			{
+				ok: true,
+				manifestChecked: true,
+			},
+		);
 	}),
 );
 
@@ -207,7 +224,6 @@ suite.push(
 			);
 		}
 		for (const source of [
-			"git:github.com/fitchmultz/pi-intercom",
 			"git:github.com/fitchmultz/pi-change-working-dir",
 			"npm:pi-change-working-dir",
 			"npm:@fitchmultz/pi-change-working-dir",
@@ -232,11 +248,7 @@ suite.push(
 			"npm:pi-change-working-dir",
 			"npm:@fitchmultz/pi-change-working-dir",
 		];
-		const unconditional = jsonStrings(
-			base.manifest.retiredPackageSources,
-			"unconditional retirements",
-		);
-		assert.ok(standaloneCwdSources.every((source) => !unconditional.includes(source)));
+		assert.equal("retiredPackageSources" in base.manifest, false);
 		assert.deepEqual(
 			base.manifest.retiredPackageSourcesWithBuiltinChangeWorkingDir,
 			standaloneCwdSources,
@@ -265,38 +277,34 @@ suite.push(
 
 suite.push(
 	test("prompt frontmatter accepts CRLF checkouts", () => {
-		const promptFile = join(fixture, "prompts/fitch-setup.md");
-		const originalPrompt = readFileSync(promptFile, "utf8");
-		try {
-			writeFileSync(promptFile, originalPrompt.replace(/\r?\n/g, "\r\n"));
-			const result = validate();
-			assert.equal(result.status, 0, result.stderr);
-		} finally {
-			writeFileSync(promptFile, originalPrompt);
-		}
+		const originalPrompt = readFileSync(join(root, "prompts/fitch-setup.md"), "utf8");
+		assert.deepEqual(
+			validate((input) => ({
+				...input,
+				promptOverrides: new Map([
+					["prompts/fitch-setup.md", originalPrompt.replace(/\r?\n/g, "\r\n")],
+				]),
+			})),
+			{ ok: true, manifestChecked: true },
+		);
 	}),
 );
 
 suite.push(
 	test("prompt frontmatter rejects non-portable model or thinking overrides", () => {
-		const promptFile = join(fixture, "prompts/fitch-setup.md");
-		const originalPrompt = readFileSync(promptFile, "utf8");
-		try {
-			writeFileSync(
-				promptFile,
-				originalPrompt.replace("description:", "model: openai/gpt-6-astra\ndescription:"),
-			);
-			const result = validate();
-			assert.equal(result.status, 1);
-			assert.ok(
-				result.stderr.includes(
-					"Error: prompt prompts/fitch-setup.md uses non-portable frontmatter key: model",
-				),
-				result.stderr,
-			);
-		} finally {
-			writeFileSync(promptFile, originalPrompt);
-		}
+		const originalPrompt = readFileSync(join(root, "prompts/fitch-setup.md"), "utf8");
+		rejects(
+			(input) => ({
+				...input,
+				promptOverrides: new Map([
+					[
+						"prompts/fitch-setup.md",
+						originalPrompt.replace("description:", "model: openai/gpt-6-astra\ndescription:"),
+					],
+				]),
+			}),
+			"prompt prompts/fitch-setup.md uses non-portable frontmatter key: model",
+		);
 	}),
 );
 
@@ -341,8 +349,7 @@ suite.push(
 		const pins = jsonField(base.packageJson, "devDependencies", "package devDependencies");
 		const devPin = jsonString(pins["@earendil-works/pi-coding-agent"], "Pi development pin");
 		for (const floor of [">=1.9.0", `>=${devPin}`]) {
-			const result = validate(withFloor(floor));
-			assert.equal(result.status, 0, result.stderr);
+			assert.deepEqual(validate(withFloor(floor)), { ok: true, manifestChecked: true });
 		}
 		rejects(
 			withFloor(">=999.0.0"),
@@ -375,8 +382,10 @@ suite.push(
 			withPiCohort("1.9.1", ">=1.10.0"),
 			"manifest runtime.pi floor must not exceed the Pi development version",
 		);
-		const multiDigitAccepted = validate(withPiCohort("1.10.0", ">=1.9.1"));
-		assert.equal(multiDigitAccepted.status, 0, multiDigitAccepted.stderr);
+		assert.deepEqual(validate(withPiCohort("1.10.0", ">=1.9.1")), {
+			ok: true,
+			manifestChecked: true,
+		});
 	}),
 );
 
@@ -396,3 +405,5 @@ suite.push(
 		}, "@earendil-works/pi-coding-agent must pin an exact Pi development baseline");
 	}),
 );
+
+await Promise.all(suite);

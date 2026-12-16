@@ -5,13 +5,6 @@ import {
 } from "@earendil-works/pi-tui";
 
 export const MAX_STASHED_DRAFTS = 10;
-export const STASH_ENTRY_TYPE = "pi-stash";
-
-export interface PersistedEntry {
-	type: string;
-	customType?: string | undefined;
-	data?: unknown;
-}
 
 export function isBlankDraft(text: string | undefined): boolean {
 	return text === undefined || text.trim().length === 0;
@@ -77,19 +70,6 @@ export function previewDraft(draft: string, maxLength = 72): string {
 		.replace(/\s+/g, " ")
 		.trim();
 	return stripTerminalSequences(truncateToWidth(flattened, maxLength, "…"));
-}
-
-export function hydrateState(entries: readonly PersistedEntry[]): string[] {
-	for (const entry of entries.toReversed()) {
-		if (entry.type !== "custom" || entry.customType !== STASH_ENTRY_TYPE) {
-			continue;
-		}
-		const drafts = readDrafts(entry.data);
-		if (drafts !== undefined) {
-			return drafts;
-		}
-	}
-	return [];
 }
 
 export function countLabel(count: number): string {

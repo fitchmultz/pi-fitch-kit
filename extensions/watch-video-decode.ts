@@ -125,12 +125,13 @@ async function decode(
 	args: string[],
 	maxBuffer: number,
 	signal: AbortSignal | undefined,
+	timeoutMs = decodeTimeoutMs,
 ): Promise<{ stdout: Buffer; stderr: Buffer }> {
 	signal?.throwIfAborted();
 	const decoder = exec(program, args, {
 		encoding: "buffer",
 		maxBuffer,
-		timeout: decodeTimeoutMs,
+		timeout: timeoutMs,
 		killSignal: "SIGKILL",
 	});
 	// execFile's signal option sends SIGTERM and rejects before close, regardless of killSignal.
@@ -213,6 +214,7 @@ export async function probeClientVideo(
 	path: string,
 	signal: AbortSignal | undefined,
 	fps?: number,
+	timeoutMs = decodeTimeoutMs,
 ): Promise<ClientVideoSource> {
 	const source = await identifyVideo(path, fps);
 	const { stdout } = await decode(
@@ -230,6 +232,7 @@ export async function probeClientVideo(
 		],
 		MiB,
 		signal,
+		timeoutMs,
 	);
 	const probe = readProbe(JSON.parse(stdout.toString()));
 	await assertSameClientVideo(source);

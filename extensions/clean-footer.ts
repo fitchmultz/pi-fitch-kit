@@ -474,25 +474,6 @@ function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
 	});
 }
 
-function legacyFooterEnabled(manager: SessionManager): boolean | undefined {
-	const entry = getDeferredEntries(manager).findLast(
-		(candidate) =>
-			candidate.type === "custom" && candidate.customType === "clean-footer-checkpoint",
-	);
-	const data: unknown = entry?.type === "custom" ? entry.data : undefined;
-	if (
-		typeof data === "object" &&
-		data !== null &&
-		"sessionId" in data &&
-		data.sessionId === manager.getSessionId() &&
-		"enabled" in data &&
-		typeof data.enabled === "boolean"
-	) {
-		return data.enabled;
-	}
-	return undefined;
-}
-
 export default function cleanFooter(pi: ExtensionAPI): void {
 	let enabled = true;
 	let snapshot = new FooterSnapshot();
@@ -516,9 +497,8 @@ export default function cleanFooter(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (event, ctx) => {
 		snapshot = new FooterSnapshot();
-		// Honor old journal state on cold same-ID resume. New toggles remain instance-local.
 		if (event.reason === "startup") {
-			enabled = legacyFooterEnabled(ctx.sessionManager) ?? true;
+			enabled = true;
 		}
 		if (enabled && ctx.mode === "tui") {
 			installFooter(ctx, snapshot);

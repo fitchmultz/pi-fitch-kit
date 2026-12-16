@@ -45,7 +45,7 @@ Use `/fitch-setup` to preview package and settings changes, or `/fitch-setup ver
 
 Extension statuses wrap as whole items unless an item exceeds the pane width. Resizing, theme switches, and status changes don't rescan session history. `/clean-footer` switches between this layout and Pi's built-in footer.
 
-`/clean-footer` sets the footer for the running Pi instance; new toggles are not saved. A legacy same-session `clean-footer-checkpoint` entry from an earlier kit version can still disable the compact footer on cold resume (`startup`). Reload, new, fork, and in-process resume start with the compact footer, and `/tree` leaves the current choice alone.
+`/clean-footer` sets the footer for the running Pi instance; toggles are not saved. Startup, reload, new, fork, and in-process resume start with the compact footer, and `/tree` leaves the current choice alone.
 
 ### Session naming
 
@@ -412,7 +412,6 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 | `kitResources`                                     | The extensions, prompts, and theme the package loads, plus the working-agreement template and settings example                                                                                                 |
 | `corePackages`                                     | The packages in complete core. Each entry has an `id`, an unpinned `source`, and what it `provides`. `externalPrerequisite` names a command-line tool the package needs and links to its install instructions. |
 | `optionalPackages`                                 | Packages outside complete core. `platform` limits an entry to one operating system.                                                                                                                            |
-| `retiredPackageSources`                            | Standalone packages that setup no longer installs                                                                                                                                                              |
 | `retiredPackageSourcesWithBuiltinChangeWorkingDir` | Standalone working-directory sources that setup removes only when Pi provides the enabled built-in replacement. Official Pi still needs the standalone for `/cwd` and `change_dir`.                            |
 | `modelContextWindows`                              | The model routes this setup uses, and the context window chosen for each                                                                                                                                       |
 | `workingAgreementSections`                         | The managed blocks in the working-agreement template                                                                                                                                                           |

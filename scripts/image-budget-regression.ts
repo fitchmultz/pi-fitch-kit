@@ -11,6 +11,7 @@ import type { Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import {
 	handlerFor,
 	drivenHandlers,
+	makeStoredPng,
 	requireRecord,
 	jsonField,
 	jsonList,
@@ -25,22 +26,6 @@ type WirePart = WireImage | { type: "text"; text: string };
 /** The wire stream the native Anthropic API and the fast-mode override share. */
 type AnthropicStreamSimple = ReturnType<typeof anthropicMessagesApi>["streamSimple"];
 
-/** The host photon image surface the guard's native resizes use. */
-type HostPhotonImage = {
-	get_bytes: () => Uint8Array;
-	free: () => void;
-};
-type HostPhoton = {
-	loadPhoton: () => Promise<{
-		PhotonImage: new (pixels: Uint8Array, width: number, height: number) => HostPhotonImage;
-	}>;
-};
-const isHostPhoton = (module: unknown): module is HostPhoton =>
-	typeof module === "object" &&
-	module !== null &&
-	"loadPhoton" in module &&
-	typeof module.loadPhoton === "function";
-
 const agentDir = mkdtempSync(join(tmpdir(), "pi-image-budget-"));
 process.env.PI_CODING_AGENT_DIR = agentDir;
 process.on("exit", () => rmSync(agentDir, { recursive: true, force: true }));
@@ -48,14 +33,6 @@ const { prepareClaudeImages, fitClaudeRequest, sharedImageCache } =
 	await import("../extensions/anthropic-image-guard.ts");
 const { default: fastMode } = await import("../extensions/fast-mode.ts");
 const ai = await import("@earendil-works/pi-ai");
-const photonModule: unknown = await import(
-	new URL("./utils/photon.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href
-);
-if (!isHostPhoton(photonModule)) {
-	throw new Error("host photon module did not expose the expected surface");
-}
-const { loadPhoton } = photonModule;
-const photon = await loadPhoton();
 let workers = 0;
 createHook({
 	init(_id: number, type: string) {
@@ -76,25 +53,7 @@ const model: Model<"anthropic-messages"> = {
 	contextWindow: 320000,
 	maxTokens: 4096,
 };
-function png(width: number, height: number): string {
-	const pixels = new Uint8Array(width * height * 4);
-	let seed = 123456789;
-	for (let i = 0; i < pixels.length; i += 4) {
-		for (let c = 0; c < 3; c++) {
-			seed ^= seed << 13;
-			seed ^= seed >>> 17;
-			seed ^= seed << 5;
-			pixels[i + c] = seed & 255;
-		}
-		pixels[i + 3] = 255;
-	}
-	const image = new photon.PhotonImage(pixels, width, height);
-	try {
-		return Buffer.from(image.get_bytes()).toString("base64");
-	} finally {
-		image.free();
-	}
-}
+const png = (width: number, height: number): string => makeStoredPng(width, height);
 /** A synthetic user turn carrying one full-resolution screenshot. */
 type ScreenshotTurn = {
 	role: "user";
@@ -222,13 +181,14 @@ if (selected === undefined || selected === "wire") {
 		},
 	} as unknown as Parameters<typeof fastMode>[0]);
 	/* oxlint-enable typescript/no-unsafe-type-assertion */
-	const data = png(900, 900);
-	const originals = messages(data, 9);
+	const data = png(600, 600);
+	const wireImageCount = 4;
+	const originals = messages(data, wireImageCount);
 	const outgoing = structuredClone(originals);
 	await prepareClaudeImages(model, outgoing);
 	const context = ai.normalizeContext({
 		messages: outgoing,
-		systemPrompt: "Unicode overhead: 🐎 漢字 ".repeat(15000),
+		systemPrompt: `${"Unicode overhead: 🐎 漢字 ".repeat(1_000)}${"x".repeat(25_200_000)}`,
 		tools: [
 			{
 				name: "inspect",
@@ -290,7 +250,7 @@ if (selected === undefined || selected === "wire") {
 			jsonList(result.body.messages, "body messages")
 				.flatMap((message) => requireRecord(message, "body message").content)
 				.filter((part) => requireRecord(part, "body part").type === "image").length,
-			9,
+			wireImageCount,
 			"resize instead of dropping usable screenshots",
 		);
 		assert.equal(result.body.speed, fast ? "fast" : undefined);
@@ -356,7 +316,7 @@ if (selected === undefined || selected === "wire") {
 		jsonList(toolPart.content, "tool_result content").filter(
 			(part) => requireRecord(part, "tool_result part").type === "image",
 		).length,
-		9,
+		wireImageCount,
 	);
 	const textOnly = { messages: [{ role: "user", content: "x".repeat(32_000_001) }] };
 	assert.equal(
@@ -397,7 +357,7 @@ if (selected === undefined || selected === "wire") {
 		}),
 	);
 	console.log(
-		`wire budget: native ${baseline.bytes} bytes; guarded main fast on/off and writer under 32 MB, all nine images retained`,
+		`wire budget: native ${baseline.bytes} bytes; guarded main fast on/off and writer under 32 MB, all ${wireImageCount} images retained`,
 	);
 
 	// Tight framing/coordinate-note budgets used to drop the largest (newest)

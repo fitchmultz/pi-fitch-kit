@@ -2,7 +2,7 @@
 // Optional argument: another installed/built pi-coding-agent package root.
 // Use the host's native extension loader and completion/HTTP serializer, not a mocked complete().
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
 	existsSync,
 	mkdirSync,
@@ -85,10 +85,26 @@ const host =
 const apis = ["openai-completions", "openai-responses", "openai-codex-responses"];
 const api = process.argv[3];
 if (api === undefined) {
-	for (const route of apis) {
-		execFileSync(process.execPath, [import.meta.filename, host, route], {
-			stdio: "inherit",
-		});
+	const results = await Promise.all(
+		apis.map(
+			(route) =>
+				new Promise<{ route: string; code: number | null; signal: NodeJS.Signals | null }>(
+					(resolveChild, rejectChild) => {
+						const child = spawn(process.execPath, [import.meta.filename, host, route], {
+							stdio: "inherit",
+						});
+						child.on("error", rejectChild);
+						child.on("close", (code, signal) => resolveChild({ route, code, signal }));
+					},
+				),
+		),
+	);
+	for (const result of results) {
+		if (result.code !== 0) {
+			throw new Error(
+				`write-prompt-boundary failed for ${result.route}: exit=${String(result.code)} signal=${String(result.signal)}`,
+			);
+		}
 	}
 	process.exit(0);
 }
