@@ -82,7 +82,7 @@ Each window is optional. I use `openai` with ChatGPT sign-in. If you use a meter
 
 ## Tools load when needed
 
-A large setup does not need a large prompt. Extensions register optional tools as deferred, and Pi's `tool_search` loads one when a task needs it. `pi-mcp-adapter` does the same for MCP servers, so hundreds of service tools stay out of the prompt until used. Pi's `codemode` runs a script that calls several tools, which suits loops and filtering large output.
+A large setup does not need a large prompt. The [example settings](../examples/settings.json) defer `mcp` and `watch_video` so Pi's `tool_search` loads them only when needed. `pi-mcp-adapter` does the same for MCP servers, so hundreds of service tools stay out of the prompt until used. Pi's `codemode` runs a script that calls several tools, which suits loops and filtering large output.
 
 Skills work the same way. Pi shows the model a one-line description of each skill and loads the full procedure only when the task matches.
 

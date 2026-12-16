@@ -13,6 +13,10 @@
     "google/gemini-4-neon"
   ],
   "defaultTools": ["+codemode", "+tool_search", "+grep", "+find", "+ls"],
+  "toolExposure": {
+    "mcp": "deferred",
+    "watch_video": "deferred"
+  },
   "extensions": ["-builtin:mcp"],
   "steeringMode": "all",
   "compactView": true,

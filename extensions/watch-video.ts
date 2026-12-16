@@ -89,21 +89,19 @@ const parameters = Type.Object(
 		),
 		start: Type.Optional(
 			Type.Union([Type.Number(), Type.String()], {
-				description:
-					"Start timestamp for static clipping: seconds (e.g. 12.5) or MM:SS / HH:MM:SS. Gemini routes only; cannot combine with processing: 'agentic'.",
+				description: "Clip start in seconds (e.g. 12.5), MM:SS or HH:MM:SS.",
 			}),
 		),
 		end: Type.Optional(
 			Type.Union([Type.Number(), Type.String()], {
-				description:
-					"End timestamp for static clipping: seconds (e.g. 30) or MM:SS / HH:MM:SS. Gemini routes only; cannot combine with processing: 'agentic'.",
+				description: "Clip end (same format as start).",
 			}),
 		),
 		fps: Type.Optional(
 			Type.Number({
 				exclusiveMinimum: 0,
 				description:
-					"Frames per second. Native Astra: override automatic sampling up to source FPS (e.g. 60 or 120). Gemini static: up to 24 (default 1). Omit with processing: 'agentic'.",
+					"Frames per second. Native Astra: override automatic sampling up to source FPS (e.g. 60 or 120). Gemini static: up to 24 (default 1).",
 			}),
 		),
 		resolution: Type.Optional(
@@ -116,14 +114,14 @@ const parameters = Type.Object(
 		layers: Type.Optional(
 			Type.Array(Type.Enum(["frames", "audio", "transcript"], { type: "string" }), {
 				description:
-					"Content layers in static mode (default ['frames', 'audio']). Use ['frames'] for silent UI captures or ['transcript'] to scan long recordings cheaply. Gemini 4 / supported Gemini 3.5+ routes only; cannot combine with processing: 'agentic'.",
+					"Gemini 4 / supported 3.5+ only. Defaults to ['frames', 'audio']; use ['frames'] for silent UI or ['transcript'] for cheap scans of long recordings.",
 			}),
 		),
 		processing: Type.Optional(
 			Type.Enum(["static", "agentic"], {
 				type: "string",
 				description:
-					"Gemini video processing mode: 'static' (default, single-pass lowest latency for short clips) or 'agentic' (dynamic timeline navigation for >5 min recordings or targeted lookups; cannot combine with start/end/fps/layers).",
+					"Only Gemini supports start, end, layers and processing. Use 'static' (default, one pass, fastest for short clips) or 'agentic' (navigate long recordings over 5 min or target specific moments). Do not combine 'agentic' with start, end, fps or layers.",
 			}),
 		),
 		thinking: Type.Optional(

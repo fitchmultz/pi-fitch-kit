@@ -87,13 +87,12 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 	let requestRoute: ClientVideoRoute | undefined;
 	const pending = new Map<string, FitVideoRead>();
 
-	const routeFor = async (ctx: ExtensionContext): Promise<ClientVideoRoute | undefined> => {
+	const resolveRoute = async (ctx: ExtensionContext): Promise<ClientVideoRoute | undefined> => {
 		const model = ctx.model;
 		if (
 			!supported ||
 			!hasModelApi(model) ||
 			!isClientVideoModel(model) ||
-			!names.every((name) => pi.getActiveTools().includes(name)) ||
 			ctx.modelRegistry.isUsingOAuth(model)
 		) {
 			return undefined;
@@ -101,6 +100,12 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 		return resolveClientVideoRoute(model, auth, ctx.modelRegistry.isUsingOAuth(model));
 	};
+
+	let enabled = false;
+	const routeFor = (ctx: ExtensionContext) =>
+		enabled && names.every((name) => pi.getActiveTools().includes(name))
+			? resolveRoute(ctx)
+			: undefined;
 
 	const sourceFor = async (
 		id: string,
@@ -149,8 +154,22 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 				pending.clear();
 			}
 		});
+		// Pi snapshots executable tools before the turn; registering in attach() is too late.
+		const reconcile = async (_event: unknown, ctx: ExtensionContext): Promise<void> => {
+			const available = (await resolveRoute(ctx)) !== undefined;
+			if (available !== enabled) {
+				registerCompanions(available ? "model-only" : "hidden");
+				enabled = available;
+			}
+		};
+		pi.on("session_start", reconcile);
+		pi.on("model_select", reconcile);
+		pi.on("before_agent_start", reconcile);
+	}
+
+	function registerCompanions(exposure: "model-only" | "hidden"): void {
 		const hidden = {
-			exposure: "model-only" as const,
+			exposure,
 			callers: ["model"] as const,
 			prepareLoadout: () => ({ hiddenDeclarations: names }),
 		};
