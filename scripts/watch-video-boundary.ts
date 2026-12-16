@@ -557,13 +557,19 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 			}
 		}),
 	);
+	const activeCompanions = () =>
+		clientVideoCompanionNames.filter((name) => session.getActiveToolNames().includes(name));
+	assert.deepEqual(activeCompanions(), native ? clientVideoCompanionNames : []);
 	await session.prompt("Watch this clip.");
 	if (native) {
 		assert.equal(requests.length, 5);
 		await session.prompt("What color was it?");
 		await assertVideoRetry(session, videoId);
 		await session.setModel(stillImage);
+		assert.deepEqual(activeCompanions(), []);
 		await session.prompt("Follow up without native video.");
+		await session.setModel(astra);
+		assert.deepEqual(activeCompanions(), clientVideoCompanionNames);
 	}
 	assert.equal(requests.length, native ? 7 : 3);
 	assert.doesNotMatch(
@@ -700,6 +706,9 @@ function expectExposure(session: AgentSession, expected: "hidden" | "direct"): v
 await test("watch_video stays directly exposed across non-video and video models, delegates on non-video models, and works in Codemode", async (t) => {
 	const { session, journal } = await createSession(stillImage);
 	t.after(() => session.dispose());
+	assert.ok(
+		clientVideoCompanionNames.every((name) => !session.getActiveToolNames().includes(name)),
+	);
 	session.setActiveToolsByName(["read", "codemode", "watch_video"]);
 	expectExposure(session, "direct");
 	assert.deepEqual(session.getActiveToolNames(), ["read", "watch_video", "codemode"]);
@@ -789,7 +798,9 @@ await test("watch_video rejects unknown arguments before attaching a clip", asyn
 	await session.prompt("Try an unknown argument.");
 	assert.equal(requests.length, 2);
 	assert.doesNotMatch(JSON.stringify(requests[1]?.body), /data:video/u);
-	assert.match(JSON.stringify(journal.getEntries()), /typo: unknown field/u);
+	const entries = JSON.stringify(journal.getEntries());
+	assert.match(entries, /typo: unknown field/u);
+	assert.doesNotMatch(entries, /video_metadata_call|video_read_call/u);
 });
 
 await test("a native video-capable model attaches the clip in-context, keeps bytes out of journal, and omits video after switching to a non-video model", async (t) => {

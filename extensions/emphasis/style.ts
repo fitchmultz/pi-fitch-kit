@@ -38,8 +38,8 @@ export const VOCABULARY: Record<
 	{ core: string[]; also: string[] }
 > = {
 	error: {
-		core: ["Failed", "Blocked", "Broken", "Unsafe"],
-		also: ["fail", "failing", "error", "rejected", "down"],
+		core: ["Failed", "Broken", "Unsafe"],
+		also: ["Blocked", "fail", "failing", "error", "rejected", "down"],
 	},
 	warning: {
 		core: [

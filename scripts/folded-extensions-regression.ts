@@ -233,7 +233,11 @@ await test("bundled emphasis styles assistant replies and adds TUI guidance", as
 			{ ...prompt, images: [] },
 			runner.createCommandContext().getSystemPromptOptions(),
 		);
-		assert.match(systemPromptOptions.sections.reply_style ?? "", /Status pills/);
+		const style = systemPromptOptions.sections.reply_style ?? "";
+		assert.match(style, /Status pills/);
+		assert.match(style, /\[\[Needs you\]\]/);
+		assert.match(style, /\[\[Decision\]\]/);
+		assert.doesNotMatch(style, /\[\[Blocked\]\]/);
 	} finally {
 		session.dispose();
 	}

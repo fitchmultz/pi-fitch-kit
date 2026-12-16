@@ -203,12 +203,10 @@ export function createAskQuestionTool(
 	return defineTool<typeof AskQuestionParams, AskQuestionDetails>({
 		name: "ask_question",
 		label: "Ask Question",
-		description: `Ask the user through Pi's UI. Blocking questions time out after ${QUESTION_TIMEOUT_MINUTES} minutes without interaction. Silence and cancellation never grant approval.`,
+		description: `Ask the user through Pi's UI. Blocking questions time out after ${QUESTION_TIMEOUT_MINUTES} minutes without interaction. Silence and cancellation never grant approval. For each question, list options from most to least recommended. The first is recommended; don't label it as such. Set multiSelect:true only when the user may need to select multiple options (default false).`,
 		promptSnippet: "Ask the user clarifying questions through pi's UI",
 		promptGuidelines: [
-			"For ask_question, list options from most recommended to least; the first option is the recommended choice, and do not label it as recommended.",
-			"For ask_question, set multiSelect:true only when the user may need to choose more than one option.",
-			"For ask_question, a typed custom-answer option is added automatically; do not include your own.",
+			"ask_question adds a typed custom-answer option automatically; never include your own.",
 		],
 		parameters: AskQuestionParams,
 		prepareArguments: prepareAskQuestionArguments,
