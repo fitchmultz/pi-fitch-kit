@@ -1,6 +1,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { isRecord } from "./watch-video-options.ts";
 import type { VideoRoute } from "./watch-video-routes.ts";
-import { isRecord, isUnknownArray } from "./watch-video-wire-apply.ts";
+import { isUnknownArray } from "./watch-video-wire-apply.ts";
 
 const maxErrorExcerptChars = 300;
 const minClipPrefixChars = 8;

@@ -4,16 +4,14 @@ import { addAbortListener } from "node:events";
 import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import type { Static } from "typebox";
+import { isRecord } from "./watch-video-options.ts";
 import { type ClientVideoRead, tileMessageBytes } from "./watch-video-parts.ts";
 import type { readParameters } from "./watch-video-schema.ts";
-import { clientVideoAudioBudget, isRecord } from "./watch-video-wire-apply.ts";
-
-export { metadataParameters, readParameters } from "./watch-video-schema.ts";
+import { clientVideoAudioBudget } from "./watch-video-wire-apply.ts";
 
 const exec = promisify(execFile);
 const MiB = 1024 * 1024;
 const mediaItemLimit = 50 * MiB;
-export { clientVideoAudioBudget };
 // Bound each ffmpeg slice decode to 30 seconds.
 const decodeTimeoutMs = 30_000;
 // DCI 8K frames are at most 8192 pixels wide.

@@ -32,9 +32,6 @@ export type WireVideoPlan = {
 	omitted: readonly OmittedToolVideo[];
 };
 
-export { isRecord };
-export { clientVideoCallId } from "./watch-video-parts.ts";
-
 export const isUnknownArray = (value: unknown): value is unknown[] => Array.isArray(value);
 
 export const clientVideoAudioBudget = 64 * 1024 * 1024;
