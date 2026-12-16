@@ -3,15 +3,17 @@ import { createHash } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
-import { StringEnum } from "@earendil-works/pi-ai";
-import { type Static, Type } from "typebox";
+import type { Static } from "typebox";
 import { type ClientVideoRead, tileMessageBytes } from "./watch-video-parts.ts";
-import { isRecord } from "./watch-video-wire-apply.ts";
+import type { readParameters } from "./watch-video-schema.ts";
+import { clientVideoAudioBudget, isRecord } from "./watch-video-wire-apply.ts";
+
+export { metadataParameters, readParameters } from "./watch-video-schema.ts";
 
 const exec = promisify(execFile);
 const MiB = 1024 * 1024;
 const mediaItemLimit = 50 * MiB;
-export const clientVideoAudioBudget = 64 * MiB;
+export { clientVideoAudioBudget };
 // Bound each ffmpeg slice decode to 30 seconds.
 const decodeTimeoutMs = 30_000;
 // DCI 8K frames are at most 8192 pixels wide.
@@ -32,44 +34,6 @@ const demuxerOptions = [
 	"-format_whitelist",
 	"mov,matroska,webm,mpeg,mpegts,avi,asf,flv",
 ];
-
-export const metadataParameters = Type.Object(
-	{ video_id: Type.String() },
-	{ additionalProperties: false },
-);
-const dimension = Type.Integer({ minimum: 1 });
-export const readParameters = Type.Object(
-	{
-		video_id: Type.String(),
-		start_seconds: Type.Number({ minimum: 0 }),
-		end_seconds: Type.Number({ exclusiveMinimum: 0 }),
-		modalities: Type.Array(StringEnum(["frames", "audio"]), { minItems: 1 }),
-		frames: Type.Optional(
-			Type.Object(
-				{
-					fps: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
-					size: Type.Optional(
-						Type.Object({ width: dimension, height: dimension }, { additionalProperties: false }),
-					),
-					crop: Type.Optional(
-						Type.Object(
-							{
-								x: Type.Integer({ minimum: 0 }),
-								y: Type.Integer({ minimum: 0 }),
-								width: dimension,
-								height: dimension,
-							},
-							{ additionalProperties: false },
-						),
-					),
-				},
-				{ additionalProperties: false },
-			),
-		),
-		compression: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
-	},
-	{ additionalProperties: false },
-);
 
 type ReadParameters = Static<typeof readParameters>;
 type Crop = NonNullable<NonNullable<ReadParameters["frames"]>["crop"]>;

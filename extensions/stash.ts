@@ -11,7 +11,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { EXECUTION_CWD_CHANGED_EVENT, resolveExecutionCwd } from "./execution-cwd.ts";
-import { showDraftPicker } from "./stash-picker.ts";
 import {
 	countLabel,
 	errnoCode,
@@ -320,6 +319,7 @@ async function browseDrafts(
 	onUnsupported: "list" | "restore-latest",
 ): Promise<void> {
 	const { cwd, ctx, interaction } = env;
+	const { showDraftPicker } = await import("./stash-picker.ts");
 	let drafts = [...initialDrafts];
 	let selectedIndex = 0;
 	while (drafts.length > 0) {

@@ -840,6 +840,13 @@ await test("a native video-capable model attaches the clip in-context, keeps byt
 	assert.equal(requests.length, 3);
 	assert.ok(!JSON.stringify(requests[2]?.body).includes(data));
 	assert.match(JSON.stringify(requests[2]?.body), /not attached to this request/u);
+
+	// A fresh extension instance must restore the clip without another watch_video call.
+	const { session: resumed } = await createSession(completions, journal);
+	t.after(() => resumed.dispose());
+	await resumed.prompt("Review the clip again.");
+	assert.equal(requests.length, 4);
+	assert.ok(JSON.stringify(requests[3]?.body).includes(data));
 });
 
 // ISO BMFF ftyp: major "M4V ", compatible isom/iso2/avc1/mp41, followed by moov.
