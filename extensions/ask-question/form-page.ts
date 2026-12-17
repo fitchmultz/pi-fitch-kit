@@ -138,12 +138,7 @@ function resolveWrapOptions(options: WrapOptions): ResolvedWrap {
 }
 
 /** Append wrapped text with optional prefixes and styling. */
-export function addWrapped(
-	page: PageBuilder,
-	view: FormView,
-	text: string,
-	options: WrapOptions = {},
-): void {
+function addWrapped(page: PageBuilder, text: string, options: WrapOptions = {}): void {
 	const resolved = resolveWrapOptions(options);
 	const wrap = resolved.preserveWhitespace ? wrapByColumn : wrapTextWithAnsi;
 	const prefixWidth = visibleWidth(resolved.firstPrefix);
@@ -273,17 +268,17 @@ function addTabRow(page: PageBuilder, view: FormView): void {
 			? view.theme.bg("selectedBg", view.theme.fg("text", " Submit "))
 			: view.theme.fg(view.allAnswered() ? "success" : "dim", " Submit "),
 	].join(" ");
-	addWrapped(page, view, labels);
+	addWrapped(page, labels);
 	page.add();
 }
 
 function addReviewPage(page: PageBuilder, view: FormView): void {
-	addWrapped(page, view, view.theme.bold("Review answers"));
+	addWrapped(page, view.theme.bold("Review answers"));
 	page.add();
 	page.beginReview();
 	for (const question of view.questions) {
 		const answer = view.answers.get(question.id);
-		addWrapped(page, view, formatAnswer(answer), {
+		addWrapped(page, formatAnswer(answer), {
 			firstPrefix: `${question.id}: `,
 			restPrefix: " ".repeat(visibleWidth(`${question.id}: `)),
 			...(answer ? {} : { style: (text: string) => view.theme.fg("warning", text) }),
@@ -294,7 +289,6 @@ function addReviewPage(page: PageBuilder, view: FormView): void {
 	page.add();
 	addWrapped(
 		page,
-		view,
 		view.allAnswered()
 			? `${view.keyText("tui.select.confirm")} to submit`
 			: "Answer all questions before submitting",
@@ -313,7 +307,6 @@ function addQuestionPage(page: PageBuilder, view: FormView): void {
 	page.beginQuestion();
 	addWrapped(
 		page,
-		view,
 		question.multiSelect ? `${question.question} (select one or more)` : question.question,
 	);
 	page.endQuestion();
@@ -346,7 +339,7 @@ function addOptionRows(page: PageBuilder, view: FormView, question: NormalizedQu
 			marker = checked ? "☑" : "☐";
 		}
 		const prefix = `${highlighted ? ">" : " "} ${marker} `;
-		addWrapped(page, view, choice, {
+		addWrapped(page, choice, {
 			firstPrefix: prefix,
 			restPrefix: " ".repeat(prefix.length),
 			style: (text) => view.theme.fg(highlighted ? "accent" : "text", text),
@@ -376,7 +369,6 @@ function addAnswerPreview(
 function addEditorLines(page: PageBuilder, view: FormView): void {
 	addWrapped(
 		page,
-		view,
 		view.theme.fg(
 			"muted",
 			view.mode === "handoff" ? "Optional note (leave blank to submit):" : "Your answer:",
@@ -416,10 +408,10 @@ function addFooter(page: PageBuilder, view: FormView): void {
 	if (!view.editing) {
 		page.add();
 	}
-	addWrapped(page, view, formStatus(view), {
+	addWrapped(page, formStatus(view), {
 		style: (text) => view.theme.fg("dim", text),
 	});
-	addWrapped(page, view, footerHints(view), {
+	addWrapped(page, footerHints(view), {
 		style: (text) => view.theme.fg("dim", text),
 	});
 	const hint = truncateToWidth(

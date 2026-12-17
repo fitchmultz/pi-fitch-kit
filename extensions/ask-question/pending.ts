@@ -140,7 +140,7 @@ export function registerPendingQuestions(
 					if (event.type !== "click" || event.button !== "left" || event.x >= end) {
 						return;
 					}
-					void answer(ctx).catch((error: unknown) => ctx.ui.notify(String(error), "error"));
+					answer(ctx).catch((error: unknown) => ctx.ui.notify(String(error), "error"));
 					return { handled: true };
 				},
 			};

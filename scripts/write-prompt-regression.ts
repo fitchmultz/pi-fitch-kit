@@ -5,7 +5,7 @@ import { join } from "node:path";
 import * as piAi from "@earendil-works/pi-ai";
 import {
 	buildSessionProjection,
-	type RegisteredCommand,
+	type ModelRegistry,
 	type SessionEntry,
 	SessionManager,
 	type UsageRecord,
@@ -19,7 +19,7 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import { gate, type DrivenCommand } from "./test-harness.ts";
+import { commandFor, gate, jsonString, loadFactory, soleExtension } from "./test-harness.ts";
 
 const agentDir = mkdtempSync(join(tmpdir(), "pi-kit-write-prompt-"));
 process.on("exit", () => rmSync(agentDir, { recursive: true, force: true }));
@@ -278,55 +278,37 @@ assert.deepEqual(flattenToolHistory(plainSystemWithUser), [
 	},
 ]);
 
-const commands: Record<string, { handler: RegisteredCommand["handler"] }> = {};
+const loaded = await loadFactory(agentDir, writePrompt);
+const { commands } = soleExtension(loaded);
+const writerCommand = (name: string) => commandFor(commands, name);
 let sent: string | undefined;
 let sendOptions: { deliverAs?: string } | undefined;
 let sendFailure: Error | undefined;
 type SavedDraft = {
 	type: "custom";
 	customType: string;
-	data: { source: string; draft: string };
+	data: unknown;
 };
 const savedDrafts: Array<SavedDraft> = [];
 const usageRecords: UsageRecord[] = [];
 let usageFailure: Error | undefined;
 
-/* oxlint-disable typescript/no-unsafe-type-assertion -- QX-002: the write-prompt entry
- * demands the complete ExtensionAPI and its handlers demand the complete
- * ExtensionCommandContext. This regression drives both with partial recorders; the
- * narrowing casts live only at these two boundaries, matching the harness allowance. */
-writePrompt({
-	on: () => undefined,
-	registerCommand: (name: string, config: { handler: RegisteredCommand["handler"] }) => {
-		commands[name] = config;
-	},
-	sendUserMessage: (content: string, options?: { deliverAs?: string }) => {
-		if (sendFailure !== undefined) {
-			throw sendFailure;
-		}
-		sent = content;
-		sendOptions = options;
-	},
-	appendUsage: (record: UsageRecord) => {
-		if (usageFailure !== undefined) {
-			throw usageFailure;
-		}
-		usageRecords.push(record);
-	},
-	appendEntry: (customType: string, data: { source: string; draft: string }) => {
-		savedDrafts.push({ type: "custom", customType, data: structuredClone(data) });
-	},
-} as unknown as Parameters<typeof writePrompt>[0]);
-
-/** The command under one name as the loose callable this regression drives. */
-const writerCommand = (name: string): DrivenCommand => {
-	const registered = commands[name];
-	if (registered === undefined) {
-		throw new Error(`missing command registration: ${name}`);
+loaded.runtime.sendUserMessage = (content, options) => {
+	if (sendFailure !== undefined) {
+		throw sendFailure;
 	}
-	return { handler: registered.handler as unknown as DrivenCommand["handler"] };
+	sent = jsonString(content, "writer message");
+	sendOptions = options;
 };
-/* oxlint-enable typescript/no-unsafe-type-assertion */
+loaded.runtime.appendUsage = (record) => {
+	if (usageFailure !== undefined) {
+		throw usageFailure;
+	}
+	usageRecords.push(record);
+};
+loaded.runtime.appendEntry = (customType, data) => {
+	savedDrafts.push({ type: "custom", customType, data: structuredClone(data) });
+};
 
 const notices: string[] = [];
 const baseUi = {
@@ -352,7 +334,25 @@ function journalFixture(entries: SessionEntry[], leafId: string) {
 
 const registryDefaults = { find: () => undefined, hasConfiguredAuth: () => true };
 
-function ctx(overrides: Record<string, unknown> = {}) {
+type StreamArgs = Parameters<ModelRegistry["streamSimple"]>;
+type WriterRegistry = {
+	find?: (provider: string, id: string) => unknown;
+	hasConfiguredAuth?: (model: StreamArgs[0]) => boolean;
+	complete: (
+		model: StreamArgs[0],
+		context: StreamArgs[1],
+		options: NonNullable<StreamArgs[2]>,
+	) => Promise<unknown>;
+};
+
+function writerText(message: piAi.Message | undefined): string {
+	assert.ok(message?.role === "user");
+	return typeof message.content === "string"
+		? message.content
+		: message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+}
+
+function ctx(overrides: Record<string, unknown> & { modelRegistry?: WriterRegistry } = {}) {
 	const context = {
 		hasUI: true,
 		mode: "rpc",
@@ -389,9 +389,10 @@ function ctx(overrides: Record<string, unknown> = {}) {
 		modelRegistry: {
 			...registryDefaults,
 			...registry,
-			streamSimple: (...args: unknown[]): { result: () => unknown } => ({
-				result: (): unknown => Reflect.apply(registry.complete, registry, args) as unknown,
-			}),
+			streamSimple: (...[model, request, options]: StreamArgs) => {
+				assert.ok(options, "writer must supply streaming options");
+				return { result: () => registry.complete(model, request, options) };
+			},
 		},
 	};
 }
@@ -908,13 +909,8 @@ await writerCommand("ambitious").handler(
 				return;
 			},
 			hasConfiguredAuth: () => true,
-			complete: async (
-				_model: unknown,
-				context: { messages: Array<{ content: Array<{ type: string; text?: string }> }> },
-			) => {
-				ambitiousTask = (context.messages[0]?.content ?? [])
-					.map((part) => part.text ?? "")
-					.join("");
+			complete: async (_model, context) => {
+				ambitiousTask = writerText(context.messages[0]);
 				return {
 					role: "assistant",
 					content: [{ type: "text", text: "better prompt" }],
@@ -1651,11 +1647,8 @@ await writerCommand("draft").handler(
 				return;
 			},
 			hasConfiguredAuth: () => true,
-			complete: async (
-				_model: unknown,
-				context: { messages: Array<{ content?: Array<{ text?: string }> }> },
-			) => {
-				questionCapture.push(context.messages.at(-1)?.content?.[0]?.text ?? "");
+			complete: async (_model, context) => {
+				questionCapture.push(writerText(context.messages.at(-1)));
 				return {
 					role: "assistant",
 					content: [{ type: "text", text: "better prompt" }],
@@ -1686,11 +1679,8 @@ await writerCommand("side-question").handler(
 				return;
 			},
 			hasConfiguredAuth: () => true,
-			complete: async (
-				_model: unknown,
-				context: { messages: Array<{ content?: Array<{ text?: string }> }> },
-			) => {
-				sideCapture.push(context.messages.at(-1)?.content?.[0]?.text ?? "");
+			complete: async (_model, context) => {
+				sideCapture.push(writerText(context.messages.at(-1)));
 				return {
 					role: "assistant",
 					content: [{ type: "text", text: "yes, wrap it" }],
@@ -1792,16 +1782,10 @@ for (const role of ["user", "toolResult"] as const) {
 					return;
 				},
 				hasConfiguredAuth: () => true,
-				complete: async (
-					_model: unknown,
-					context: {
-						messages: Array<{
-							content?: Array<{ type?: string; mimeType?: string; text?: string }>;
-						}>;
-					},
-					options: { onPayload?: (payload: unknown) => Promise<unknown> },
-				) => {
-					imageCapture.push(...(context.messages[0]?.content ?? []));
+				complete: async (model, context, options) => {
+					const message = context.messages[0];
+					assert.ok(message?.role === "user" && typeof message.content !== "string");
+					imageCapture.push(...message.content);
 					assert.equal(
 						typeof options.onPayload,
 						"function",
@@ -1814,7 +1798,7 @@ for (const role of ["user", "toolResult"] as const) {
 					if (onPayload === undefined) {
 						assert.fail("expected an onPayload hook");
 					}
-					assert.equal(await onPayload(payload), payload);
+					assert.equal(await onPayload(payload, model), payload);
 					return {
 						role: "assistant",
 						content: [{ type: "text", text: "better prompt" }],
@@ -3109,18 +3093,12 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 								(candidate) => candidate.provider === provider && candidate.id === id,
 							),
 						hasConfiguredAuth: () => true,
-						complete: async (
-							model: { provider: string; id: string },
-							context: { messages: Array<{ content: Array<{ type: string; text?: string }> }> },
-							options?: { reasoning?: string },
-						) => {
-							const prompt = (context.messages[0]?.content ?? [])
-								.map((part) => part.text ?? "")
-								.join("");
+						complete: async (model, context, options) => {
+							const prompt = writerText(context.messages[0]);
 							reframeModels.push({
 								provider: model.provider,
 								id: model.id,
-								...(options?.reasoning === undefined ? {} : { thinking: options.reasoning }),
+								...(options.reasoning === undefined ? {} : { thinking: options.reasoning }),
 								prompt,
 							});
 							return {
@@ -3199,6 +3177,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 				modelRegistry: {
 					find: () => googleWriter,
 					hasConfiguredAuth: () => true,
+					complete: () => assert.fail("No writer call without a selected model"),
 				},
 			}),
 		);

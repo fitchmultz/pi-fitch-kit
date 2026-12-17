@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { mock } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -72,10 +73,9 @@ process.env.PI_CODING_AGENT_DIR = temp;
 process.env.PI_PACKAGE_DIR = host;
 process.env.PI_OFFLINE = "1";
 const originalFetch = globalThis.fetch;
-const originalWebSocket = globalThis.WebSocket;
 // The fixture disables WebSocket so no transport can leave offline mode.
-// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-003: offline fixture disables the WebSocket transport
-globalThis.WebSocket = undefined as unknown as typeof WebSocket;
+const socket = mock.property(globalThis, "WebSocket", undefined);
+assert.equal(globalThis.WebSocket, undefined);
 const requests: Array<Record<string, unknown>> = [];
 let requestedName: string | undefined;
 let boundaryInput: Record<string, unknown> | undefined;
@@ -764,6 +764,7 @@ try {
 		}
 		const dialogs: Array<{ message: string; siblingDone: boolean; name: string | undefined }> = [];
 		const siblingEnded = gate();
+		let closing: Promise<void> | undefined;
 		const ui: Pick<ExtensionUIContext, "confirm"> = {
 			async confirm(_title: string, message: string, opts?: ExtensionUIDialogOptions) {
 				const signal = opts?.signal;
@@ -788,8 +789,8 @@ try {
 				const closed = new Promise<boolean>((settle) => {
 					signal.addEventListener("abort", () => settle(false), { once: true });
 				});
-				// oxlint-disable-next-line typescript/no-floating-promises -- QX-005: awaiting abort would deadlock the dialog it is meant to close
-				current.abort();
+				// abort waits for this dialog to return. Join it from the prompt driver.
+				closing = current.abort();
 				return closed;
 			},
 		};
@@ -806,7 +807,11 @@ try {
 			["sibling_probe", {}],
 			["name_session", { name: "planning-coordinator" }],
 		];
-		await prompt("rename while a sibling runs");
+		try {
+			await prompt("rename while a sibling runs");
+		} finally {
+			await closing;
+		}
 		assert.deepEqual(
 			dialogs,
 			[
@@ -866,6 +871,6 @@ try {
 		session.dispose();
 	}
 	globalThis.fetch = originalFetch;
-	globalThis.WebSocket = originalWebSocket;
+	socket.mock.restore();
 	rmSync(temp, { recursive: true, force: true });
 }

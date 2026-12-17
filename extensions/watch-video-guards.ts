@@ -22,7 +22,7 @@ export const isClientVideoModel = (model: VideoModel): boolean =>
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 
-export const isValidFps = (value: unknown): value is number =>
+export const isValidFps = (value: unknown): boolean =>
 	typeof value === "number" && Number.isFinite(value) && value > 0;
 
 export const isOptionalValidFps = (value: unknown): boolean =>

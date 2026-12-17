@@ -8,7 +8,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
 	commandFor,
-	drivenCommands,
 	drivenHandlers,
 	jsonString,
 	requireRecord,
@@ -55,7 +54,7 @@ for await (const args of requests) {
 	for (const handler of drivenHandlers(extension).session_start ?? []) {
 		await handler({}, ctx);
 	}
-	await commandFor(drivenCommands(extension), "stash").handler("", ctx);
+	await commandFor(extension.commands, "stash").handler("", ctx);
 	assert.equal(editor, "");
 	process.send?.("saved");
 }

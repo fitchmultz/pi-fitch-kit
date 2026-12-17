@@ -9,7 +9,6 @@ import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import {
 	commandFor,
-	drivenCommands,
 	jsonList,
 	makeStoredPng,
 	requireRecord,
@@ -239,7 +238,7 @@ loaded.runtime.appendUsage = () => {
 	writerCompletions++;
 };
 const beforeWriter = decodeCount();
-await commandFor(drivenCommands(writer), "draft").handler("reuse guard results", {
+const draftContext = {
 	hasUI: true,
 	mode: "rpc",
 	isIdle: () => true,
@@ -266,7 +265,8 @@ await commandFor(drivenCommands(writer), "draft").handler("reuse guard results",
 		},
 		select: async () => "Deny",
 	},
-});
+};
+await commandFor(writer.commands, "draft").handler("reuse guard results", draftContext);
 assert.equal(decodeCount() - beforeWriter, 0, "the writer reuses the guard's native results");
 assert.equal(writerCompletions, 1, "the guarded writer run completes");
 assert.deepEqual(

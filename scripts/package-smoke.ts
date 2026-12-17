@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { fauxAssistantMessage, validateToolArguments } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, validateToolArguments } from "@earendil-works/pi-ai";
 import {
 	DefaultResourceLoader,
 	type SlashCommandInfo,
@@ -20,14 +20,13 @@ import {
 import {
 	commandFor,
 	discoveredPromptNames,
-	drivenCommands,
 	isRecord,
 	jsonField,
 	jsonList,
 	jsonString,
 	jsonStrings,
 	requireRecord,
-	toolContextFrom,
+	offlineToolContext,
 } from "./test-harness.ts";
 
 /** The subset of the installed footer factory this smoke exercises. */
@@ -263,11 +262,21 @@ try {
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, content);
 	}
+	const setupContext = await offlineToolContext(cwd, "models");
+	const baseModel = fauxProvider().getModel();
 	const models = [
-		{ provider: "openai", id: "gpt-6-astra" },
-		{ provider: "google", id: "gemini-4-neon" },
-		{ provider: "fireworks", id: "accounts/fireworks/routers/kimi-k3-fast" },
+		{ ...baseModel, provider: "openai", id: "gpt-6-astra" },
+		{ ...baseModel, provider: "google", id: "gemini-4-neon" },
+		{ ...baseModel, provider: "fireworks", id: "accounts/fireworks/routers/kimi-k3-fast" },
 	];
+	setupContext.modelRegistry.getAll = () => models;
+	setupContext.modelRegistry.getAvailable = () => models.slice(0, 2);
+	setupContext.modelRegistry.getProviderAuthStatus = (provider) => ({
+		configured: true,
+		source: provider === "google" ? "runtime" : "stored",
+		label: "not part of the setup result",
+	});
+	setupContext.isProjectTrusted = () => true;
 	const modelStatus = await setupModelsTool.execute(
 		"models",
 		{
@@ -282,18 +291,7 @@ try {
 		() => {
 			return;
 		},
-		toolContextFrom({
-			modelRegistry: {
-				getAll: () => models,
-				getAvailable: () => models.slice(0, 2),
-				getProviderAuthStatus: (provider: string) => ({
-					configured: true,
-					source: provider === "google" ? "runtime" : "stored",
-					label: "not part of the setup result",
-				}),
-			},
-			isProjectTrusted: () => true,
-		}),
+		setupContext,
 	);
 	const supportsBuiltinChangeWorkingDir = requireRecord(
 		modelStatus.details,
@@ -557,7 +555,7 @@ try {
 	}
 	footer.dispose?.();
 
-	const cleanFooterCommand = commandFor(drivenCommands(cleanFooter), "clean-footer");
+	const cleanFooterCommand = commandFor(cleanFooter.commands, "clean-footer");
 	await cleanFooterCommand.handler("", footerContext);
 	if (currentFactory() !== undefined || currentNotice() !== "Clean footer disabled") {
 		throw new Error("Clean-footer command did not restore the built-in footer");

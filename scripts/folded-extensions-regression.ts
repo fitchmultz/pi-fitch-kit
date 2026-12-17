@@ -31,13 +31,11 @@ import {
 } from "../extensions/system-prompt-preview.ts";
 import {
 	commandFor,
-	drivenCommands,
 	drivenHandlers,
 	handlerFor,
 	jsonField,
 	jsonString,
 	requireRecord,
-	toolContextFrom,
 } from "./test-harness.ts";
 
 const cwd = mkdtempSync(join(tmpdir(), "pi-kit-folded-"));
@@ -176,7 +174,7 @@ await test("setup reports working-directory support only when the host ships it"
 			{ routes: [] },
 			undefined,
 			undefined,
-			toolContextFrom({ ...runner.createCommandContext() }),
+			runner.createToolContext("setup-cwd-support", undefined),
 		);
 		assert.equal(
 			requireRecord(result.details, "setup result").supportsBuiltinChangeWorkingDir,
@@ -268,7 +266,9 @@ await test("/ctx without a UI reports the terminal requirement in print and head
 		const custom = t.mock.method(ctx.ui, "custom", () =>
 			assert.fail("headless RPC opened an overlay"),
 		);
-		await commandFor(drivenCommands(extension), "ctx").handler("", ctx);
+		const command = extension.commands.get("ctx");
+		assert.ok(command);
+		await command.handler("", ctx);
 		assert.equal(custom.mock.callCount(), 0);
 		assert.deepEqual(
 			diagnostic.mock.calls.map(({ arguments: args }) => args[0]),
@@ -298,9 +298,7 @@ await test("ask_question prepares the question list without validating ignored s
 			prepared,
 			undefined,
 			undefined,
-			toolContextFrom({
-				...runner.createCommandContext(),
-			}),
+			runner.createToolContext("list-precedence", undefined),
 		);
 		assert.deepEqual(output.details, {
 			questions: [{ ...questions[0], multiSelect: false }],
@@ -361,7 +359,7 @@ await test("ask_question opens without the selected cwd and generates an ID when
 		const runner = session.extensionRunner;
 		const tool = runner.getToolDefinition("ask_question");
 		assert.ok(tool?.prepareArguments);
-		const context = runner.createCommandContext();
+		const context = runner.createToolContext("optional-arguments", undefined);
 		const result = await tool.execute(
 			"optional-arguments",
 			await tool.prepareArguments({
@@ -369,7 +367,7 @@ await test("ask_question opens without the selected cwd and generates an ID when
 			}),
 			undefined,
 			undefined,
-			toolContextFrom({
+			{
 				...context,
 				hasUI: true,
 				mode: "rpc",
@@ -381,7 +379,7 @@ await test("ask_question opens without the selected cwd and generates an ID when
 					},
 					input: async () => "Cinema",
 				},
-			}),
+			},
 		);
 		assert.deepEqual(requireRecord(result.details, "ask_question result").answers, [
 			{ id: "question_1", question: "Which venue?", answer: "Cinema", wasCustom: true },
@@ -427,7 +425,7 @@ await test("pending questions survive reload, follow the active branch and close
 		};
 		const tool = session.extensionRunner.getToolDefinition("ask_question");
 		assert.ok(tool);
-		const context = toolContextFrom({ ...session.extensionRunner.createCommandContext() });
+		const context = session.extensionRunner.createToolContext("steer", undefined);
 		const result = await tool.execute(
 			"steer",
 			{
@@ -563,7 +561,7 @@ await test("dismiss only the requested pending question, never a queued reply", 
 				params,
 				undefined,
 				undefined,
-				toolContextFrom({ ...runner.createCommandContext() }),
+				runner.createToolContext("ask", undefined),
 			);
 			return requireRecord(result.details, "question result");
 		};
@@ -667,7 +665,7 @@ await test("only an explicit manual handoff response completes the step", async 
 				{ question: "Sign in", handoff: true, ...extra },
 				undefined,
 				undefined,
-				toolContextFrom({ ...session.extensionRunner.createCommandContext() }),
+				session.extensionRunner.createToolContext("manual", undefined),
 			);
 		await assert.rejects(ask({ delivery: "steer" }), /delivery wait/);
 		await assert.rejects(ask({ options: ["Yes"] }), /without options/);
@@ -695,12 +693,13 @@ async function readOverlay(
 	assert.ok(extension);
 	const ctx = session.extensionRunner.createCommandContext();
 	let screen = "";
-	await commandFor(drivenCommands(extension), "ctx").handler("", {
+	const overlayContext = {
 		...ctx,
 		...overrides,
 		mode: "tui",
 		hasUI: true,
 		ui: {
+			...ctx.ui,
 			custom: async (factory: OverlayCustomFactory) => {
 				const theme = {
 					fg: (_name: unknown, text: string) => text,
@@ -725,7 +724,8 @@ async function readOverlay(
 				return null;
 			},
 		},
-	});
+	};
+	await commandFor(extension.commands, "ctx").handler("", overlayContext);
 	return screen;
 }
 
@@ -899,7 +899,7 @@ async function headless(fork: boolean): Promise<{
 			{ question: "Which?" },
 			undefined,
 			undefined,
-			toolContextFrom({ ...ctx }),
+			runtime.createToolContext("headless-ask", undefined),
 		);
 		const text = result.content[0];
 		assert.ok(text?.type === "text");

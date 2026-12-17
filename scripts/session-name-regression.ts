@@ -1,51 +1,19 @@
 import assert from "node:assert/strict";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 
 import { validateToolArguments } from "@earendil-works/pi-ai";
-import {
-	createExtensionRuntime,
-	type ExtensionContext,
-	type ExtensionRuntime,
-	getPackageDir,
-	type LoadExtensionsResult,
-	SessionManager,
-	VERSION,
-} from "@earendil-works/pi-coding-agent";
+import { type ExtensionUIContext, SessionManager, VERSION } from "@earendil-works/pi-coding-agent";
 
-/** The loader-module surface this regression drives directly. */
-type Loader = {
-	loadExtensions: (
-		paths: string[],
-		cwd: string,
-		eventBus: undefined,
-		runtime: ExtensionRuntime,
-	) => Promise<LoadExtensionsResult>;
-};
+import sessionName from "../extensions/session-name.ts";
+import { loadFactory, offlineToolContext } from "./test-harness.ts";
 
-/** Narrows the dynamically imported loader module to the surface used here. */
-const isLoader = (module: unknown): module is Loader =>
-	typeof module === "object" &&
-	module !== null &&
-	"loadExtensions" in module &&
-	typeof module.loadExtensions === "function";
+const context = await offlineToolContext(process.cwd(), "name_session");
+const toolContext = (ui?: Pick<ExtensionUIContext, "confirm">) =>
+	ui === undefined ? context : { ...context, hasUI: true, ui: { ...context.ui, ...ui } };
 
-const loaderModule: unknown = await import(
-	pathToFileURL(join(getPackageDir(), "dist/core/extensions/loader.js")).href
-);
-if (!isLoader(loaderModule)) {
-	throw new Error("pi-coding-agent loader module did not expose loadExtensions");
-}
-const { loadExtensions } = loaderModule;
-
-/** A tool-execute context fixture with only the confirm UI the naming tool
- * reads; the executed paths never touch the remaining context fields. */
-import { toolContext } from "./test-harness.ts";
-
-const bundlePath = join(process.cwd(), "extensions/session-name.ts");
 delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
 
-const runtime = createExtensionRuntime();
+const loaded = await loadFactory(process.cwd(), sessionName);
+const { runtime } = loaded;
 let currentName: string | undefined;
 const names: string[] = [];
 runtime.getActiveTools = () => ["name_session"];
@@ -55,8 +23,6 @@ runtime.setSessionName = (name: string) => {
 	names.push(currentName);
 };
 
-const loaded = await loadExtensions([bundlePath], process.cwd(), undefined, runtime);
-assert.deepEqual(loaded.errors, []);
 assert.equal(loaded.extensions.length, 1);
 
 const extension = loaded.extensions[0];
@@ -471,9 +437,7 @@ for (const count of [781, 43_000]) {
 		return getEntry(id);
 	};
 	const event = { messages: [{ role: "assistant" }] };
-	// Fixture: the boundary lookup reads only the session manager from the context.
-	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-002: partial Pi handler-context fixture for the one member the hook reads.
-	const ctx = { sessionManager: boundaryManager } as unknown as ExtensionContext;
+	const ctx = { sessionManager: boundaryManager };
 	const treeHook = extension.handlers.get("session_tree")?.[0];
 	assert.ok(treeHook);
 	await treeHook({}, ctx);
@@ -618,19 +582,13 @@ for (const count of [781, 43_000]) {
 			forkedDeclaration?: boolean;
 		}) => {
 			let activeTools = ["bash", "name_session"];
-			const childRuntime = createExtensionRuntime();
+			const childLoaded = await loadFactory(process.cwd(), sessionName);
+			const { runtime: childRuntime } = childLoaded;
 			childRuntime.getActiveTools = () => activeTools;
 			childRuntime.setActiveTools = (next: string[]) => {
 				activeTools = [...next];
 			};
 			childRuntime.getSessionName = () => options.sessionName;
-			const childLoaded = await loadExtensions(
-				[bundlePath],
-				process.cwd(),
-				undefined,
-				childRuntime,
-			);
-			assert.deepEqual(childLoaded.errors, []);
 			const ext = childLoaded.extensions[0];
 			assert.ok(ext);
 			const childManager = SessionManager.inMemory(process.cwd());
@@ -647,11 +605,7 @@ for (const count of [781, 43_000]) {
 					},
 				]);
 			}
-			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-002: partial child handler-context fixture.
-			const childCtx = {
-				hasUI: false,
-				sessionManager: childManager,
-			} as unknown as ExtensionContext;
+			const childCtx = { hasUI: false, sessionManager: childManager };
 			await ext.handlers.get("session_start")?.[0]?.({}, childCtx);
 			const beforeResult = await ext.handlers.get("before_agent_start")?.[0]?.({}, childCtx);
 			const turnResult = await ext.handlers.get("turn_end")?.[0]?.(

@@ -9,8 +9,7 @@ type GoogleApi = "google-interactions" | "google-generative-ai";
 const isGoogleApi = (api: unknown): api is GoogleApi =>
 	api === "google-interactions" || api === "google-generative-ai";
 
-const isGemini4 = (model: unknown): model is string =>
-	typeof model === "string" && /(?:^|\/)gemini(?:-live)?-4(?:$|[.-])/i.test(model);
+const isGemini4 = (model: string): boolean => /(?:^|\/)gemini(?:-live)?-4(?:$|[.-])/i.test(model);
 
 // Fitch Pi exposes this via pi-ai's cache-warming module; official Pi does not.
 const GOOGLE_IMPLICIT_CACHE_UNCACHED_TAIL_TOKENS = 2_050;
@@ -205,14 +204,13 @@ function hashChanges(request: RequestSample, previous?: PreviousTurn) {
 
 function requestRoute(value: unknown, current: { id: string; api: unknown } | undefined) {
 	const payload = record(value);
-	const target = payload?.model;
-	if (isGemini4(target)) {
+	if (payload !== undefined && typeof payload.model === "string" && isGemini4(payload.model)) {
 		// The selected model can be virtual. Identify the physical route from its payload.
-		if (Array.isArray(payload?.contents)) {
-			return { api: "google-generative-ai" as const, model: target };
+		if (Array.isArray(payload.contents)) {
+			return { api: "google-generative-ai" as const, model: payload.model };
 		}
-		if (payload !== undefined && "input" in payload) {
-			return { api: "google-interactions" as const, model: target };
+		if ("input" in payload) {
+			return { api: "google-interactions" as const, model: payload.model };
 		}
 	}
 	if (current !== undefined && isGoogleApi(current.api) && isGemini4(current.id)) {

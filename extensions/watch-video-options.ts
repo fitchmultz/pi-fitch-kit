@@ -35,7 +35,7 @@ export class RouteCapabilityError extends Error {}
 
 export { isRecord };
 
-const isNonNegativeNumber = (value: unknown): value is number =>
+const isNonNegativeNumber = (value: unknown): boolean =>
 	typeof value === "number" && Number.isFinite(value) && value >= 0;
 
 const isVideoResolution = (value: unknown): value is VideoResolution =>

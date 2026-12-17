@@ -38,8 +38,8 @@
     "check:ambitious:live": "node scripts/ambitious-live.ts",
     "smoke": "node scripts/package-smoke.ts",
     "smoke:lifecycle": "node scripts/setup-lifecycle-smoke.ts",
-    "lint": "oxlint --deny-warnings .",
-    "lint:agent": "oxlint --deny-warnings --format=agent .",
+    "lint": "oxlint --type-aware --deny-warnings .",
+    "lint:agent": "oxlint --type-aware --deny-warnings --format=agent .",
     "lint:fix": "oxlint --fix .",
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check ."
@@ -47,22 +47,22 @@
   "dependencies": {
     "decimal.js": "10.6.0",
     "expr-eval-fork": "3.0.3",
-    "file-type": "22.3.0",
+    "file-type": "22.4.0",
     "unbash": "6.0.6"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.10.0",
     "@earendil-works/pi-coding-agent": "1.10.0",
     "@earendil-works/pi-tui": "1.10.0",
-    "@smithy/core": "3.42.0",
-    "@types/node": "24.19.4",
+    "@smithy/core": "3.43.2",
+    "@types/node": "24.19.5",
     "@types/semver": "7.8.0",
-    "oxfmt": "0.82.0",
-    "oxlint": "1.97.0",
+    "oxfmt": "0.83.0",
+    "oxlint": "1.98.0",
     "semver": "7.8.6",
-    "tsrs": "7.1.0-beta.tsrs8",
-    "typebox": "1.4.8",
-    "typescript": "7.0.2"
+    "tsrs": "7.1.0-rc.5",
+    "typebox": "1.4.10",
+    "typescript": "7.1.2"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -85,12 +85,12 @@
     }
   },
   "overrides": {
-    "minimatch": "11.0.10"
+    "minimatch": "11.0.15"
   },
   "engines": {
     "node": ">=24.22.3 <25 || >=26.13.1"
   },
-  "packageManager": "npm@12.2.0",
+  "packageManager": "npm@12.2.3",
   "pi": {
     "extensions": [
       "./extensions/anthropic-image-guard.ts",

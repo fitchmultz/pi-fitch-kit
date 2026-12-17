@@ -83,9 +83,13 @@ export function videoFormatForPath(path: string, formats: readonly VideoFormat[]
 	return format;
 }
 
-async function matchesFormat(bytes: Buffer, format: VideoFormat): Promise<boolean> {
+async function matchesFormat(
+	bytes: Buffer,
+	format: VideoFormat,
+	signal: AbortSignal | undefined,
+): Promise<boolean> {
 	const { fileTypeFromBuffer } = await import("file-type");
-	const detected = await fileTypeFromBuffer(bytes);
+	const detected = await fileTypeFromBuffer(bytes, signal === undefined ? undefined : { signal });
 	const detectedFormat =
 		detected?.mime === "video/x-ms-asf" ? "wmv" : canonicalFormat(detected?.ext ?? "");
 	return detectedFormat === format;
@@ -126,7 +130,7 @@ export async function readVideo({
 		checkVideoBudget(info.size, Buffer.byteLength(JSON.stringify(question)), route.maxRequestBytes);
 		signal?.throwIfAborted();
 		const bytes = await readSlice(file, 0, info.size - 1, signal);
-		if (bytes.length !== info.size || !(await matchesFormat(bytes, format))) {
+		if (bytes.length !== info.size || !(await matchesFormat(bytes, format, signal))) {
 			throw new Error(
 				`The file contents do not match .${format}. Check the file or export the video again.`,
 			);
@@ -208,7 +212,7 @@ export async function prepareVideoMedia(
 		request.signal?.throwIfAborted();
 		const probeLength = Math.min(info.size, HEADER_PROBE_BYTES);
 		const header = await readSlice(file, 0, probeLength - 1, request.signal);
-		if (header.length !== probeLength || !(await matchesFormat(header, format))) {
+		if (header.length !== probeLength || !(await matchesFormat(header, format, request.signal))) {
 			throw new Error(
 				`The file contents do not match .${format}. Check the file or export the video again.`,
 			);
