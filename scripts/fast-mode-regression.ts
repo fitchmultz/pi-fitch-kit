@@ -1356,6 +1356,30 @@ for (const event of subsequentStarts) {
 }
 flags.set("fast", false);
 
+await test("only requests that inherit OpenAI policy read it, once per evaluation", async () => {
+	const manager = SessionManager.inMemory(agentDir);
+	const body = { model: astra.id };
+	const reads = async (run: () => Promise<unknown>) => {
+		const before = toggleFileReads.mock.callCount();
+		await run();
+		return toggleFileReads.mock.calls
+			.slice(before)
+			.filter(({ arguments: [path] }) => path === statePath).length;
+	};
+	const send = () => requestPayload(astra, body, manager);
+	assert.equal(await reads(send), 1);
+	assert.equal(await reads(() => requestPayload(MODELS.copilotOpus, body, manager)), 0);
+	for (const mode of ["on", "off"]) {
+		await localCommand(mode + " --session", manager);
+		assert.equal(await reads(send), 0, mode);
+	}
+	assert.equal(await reads(() => localCommand("reset --session", manager)), 1);
+	assert.equal(
+		await reads(() => commandFor(commands, "codex-fast").handler("status", uiCtx(astra, manager))),
+		1,
+	);
+});
+
 await test("delegated children ignore both shared OpenAI tiers but honor a session override", async (t) => {
 	const child = SessionManager.inMemory(agentDir);
 	const body = { model: rotatedCodexSol62.id };
@@ -1369,10 +1393,17 @@ await test("delegated children ignore both shared OpenAI tiers but honor a sessi
 	try {
 		for (const tier of ["priority", "ultrafast"]) {
 			writeFileSync(statePath, JSON.stringify({ enabled: true, tier }));
+			const before = toggleFileReads.mock.callCount();
 			assert.equal(
 				await requestPayload(rotatedCodexSol62, body, child, false),
 				undefined,
 				`a delegated child must not inherit shared ${tier}`,
+			);
+			assert.equal(
+				toggleFileReads.mock.calls
+					.slice(before)
+					.some(({ arguments: [path] }) => path === statePath),
+				false,
 			);
 		}
 		await localCommand("on --session", child, rotatedCodexSol62);
@@ -2168,7 +2199,10 @@ await test("headless delegated children suppress Anthropic fast, xAI priority, a
 				hasUI: false,
 			},
 		);
-		const childAnthropic = await fastRequest("anthropic", "claude-opus-5");
+		const { result: childAnthropic, reads } = await countToggleReads(() =>
+			fastRequest("anthropic", "claude-opus-5"),
+		);
+		assert.equal(reads, 0);
 		assert.equal(childAnthropic.payload?.speed, undefined, "headless child omits Anthropic speed");
 		assert.deepEqual(childAnthropic.beta, ["pi-existing-beta"], "headless child omits fast beta");
 		assert.equal(

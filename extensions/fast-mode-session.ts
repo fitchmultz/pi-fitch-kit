@@ -6,6 +6,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
 	openAIMode,
+	type Toggle,
 	restoreSessionOpenAIMode,
 	ultrafastEligible,
 	ultrafastRequest,
@@ -171,23 +172,41 @@ export class FastModeSession {
 		return this.launchError;
 	}
 
-	policy(ctx: ExtensionContext): OpenAIRequestPolicy {
+	policy(ctx: ExtensionContext, shared?: OpenAIMode): OpenAIRequestPolicy {
 		this.lastContext = ctx;
 		if (this.sessionId !== ctx.sessionManager.getSessionId()) {
 			this.adoptSession(ctx);
 		}
-		const shared = openAIMode();
+		// Only explicit status/notification consumers need shared state when inheritance is disabled.
+		let snapshot = shared;
+		const readShared = (): OpenAIMode => {
+			snapshot ??= openAIMode();
+			return snapshot;
+		};
 		const local = this.localMode;
 		// pi-subagents sets this on spawned child actors, which bind in print mode.
 		// OpenAI service_tier does not split prompt caches, so keep all headless children suppressed.
 		const delegated = isDelegatedSubagent(ctx);
-		const mode = local ?? (delegated ? "off" : shared);
 		const model = ctx.model;
-		const rejected =
-			mode !== "off" &&
-			model !== undefined &&
-			this.rejected.has(tierKey({ provider: model.provider, model: model.id, tier: mode }));
-		return { shared, local, delegated, mode, rejected };
+		const pauses = this.rejected;
+		return {
+			get shared() {
+				return readShared();
+			},
+			local,
+			delegated,
+			get mode() {
+				return local ?? (delegated ? "off" : readShared());
+			},
+			get rejected() {
+				const mode = this.mode;
+				return (
+					mode !== "off" &&
+					model !== undefined &&
+					pauses.has(tierKey({ provider: model.provider, model: model.id, tier: mode }))
+				);
+			},
+		};
 	}
 
 	applyTier(payload: object, ctx: ExtensionContext): Record<string, unknown> | undefined {
@@ -291,9 +310,13 @@ export class FastModeSession {
 		this.pending = undefined;
 	}
 
-	updateFooter(ctx: ExtensionContext, policy = this.policy(ctx)): void {
+	updateFooter(
+		ctx: ExtensionContext,
+		policy = this.policy(ctx),
+		selection?: { toggle: Toggle; on: boolean },
+	): void {
 		this.lastContext = ctx;
-		updateFooterStatus(ctx, policy);
+		updateFooterStatus(ctx, policy, selection);
 	}
 
 	refreshFooter(): void {

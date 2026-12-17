@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import {
+	BorderedLoader,
 	copyToClipboard,
 	type ExtensionAPI,
 	type ExtensionCommandContext,
@@ -14,13 +15,52 @@ import {
 } from "./write-prompt-config.ts";
 import type { PreviewMeta } from "./write-prompt-dialog.ts";
 import {
-	runWriter,
 	writerSystemPrompt,
 	type WriterKind,
 	type WriterRequest,
 	type WriterRunMeta,
 	type WriterRunPrompt,
 } from "./write-prompt-writer.ts";
+
+/** Loader and failure labels for one writer run. */
+type WriterStatus = { loader: string; failure: string };
+
+async function runWriter(
+	ctx: ExtensionCommandContext,
+	request: WriterRequest,
+	userText: string,
+	status: WriterStatus,
+	composeFromBrief?: (brief: string) => string,
+): Promise<string | undefined> {
+	const complete = async (signal: AbortSignal | undefined): Promise<string | undefined> => {
+		try {
+			const { executeWriter } = await import("./write-prompt-execute.ts");
+			return await executeWriter(ctx, request, userText, signal, composeFromBrief);
+		} catch (error) {
+			// completeWriter already suppresses cancelled provider errors. A usage write can still fail.
+			ctx.ui.notify(error instanceof Error ? error.message : status.failure, "error");
+			return undefined;
+		}
+	};
+	if (ctx.mode !== "tui") {
+		return await complete(ctx.signal);
+	}
+	return ctx.ui.custom<string | undefined>((tui, theme, _kb, done) => {
+		const view = new BorderedLoader(tui, theme, status.loader);
+		// Escape aborts the native signal immediately. Close once, after any final usage is recorded.
+		view.onAbort = () => {
+			view.onAbort = undefined;
+			ctx.ui.notify("Cancelling…", "info");
+		};
+		const settle = async (): Promise<void> => {
+			done(await complete(view.signal));
+		};
+		settle().catch(() => {
+			// A session switch can retire the command UI while the provider settles.
+		});
+		return view;
+	});
+}
 
 const runPrompts = new WeakMap<object, WriterRunPrompt>();
 

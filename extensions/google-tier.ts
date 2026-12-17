@@ -56,18 +56,19 @@ export function applyGoogleTierToPayload(
 	model: FastModel,
 	ctx: ExtensionContext,
 ): Record<string, unknown> | undefined {
-	if (isDelegatedSubagent(ctx) || !eligible(model)) {
+	if (!eligible(model) || isDelegatedSubagent(ctx) || !isRecord(payload)) {
+		return undefined;
+	}
+	const { config } = payload;
+	if (model?.api === "google-interactions") {
+		const tier = selectedTier();
+		return tier === undefined ? undefined : { ...payload, service_tier: tier };
+	}
+	if (config !== undefined && !isRecord(config)) {
 		return undefined;
 	}
 	const tier = selectedTier();
-	if (tier === undefined || !isRecord(payload)) {
-		return undefined;
-	}
-	if (model?.api === "google-interactions") {
-		return { ...payload, service_tier: tier };
-	}
-	const { config } = payload;
-	if (config !== undefined && !isRecord(config)) {
+	if (tier === undefined) {
 		return undefined;
 	}
 	// Pi's Google hook receives SDK parameters; the SDK moves this onto the wire.
@@ -79,11 +80,11 @@ const requestTier = (
 	ctx: ExtensionContext,
 ): Record<string, unknown> | undefined => applyGoogleTierToPayload(event.payload, ctx.model, ctx);
 
-const updateFooter = (ctx: ExtensionContext): void => {
+const updateFooter = (ctx: ExtensionContext, selected?: GoogleTier): void => {
 	if (!ctx.hasUI) {
 		return;
 	}
-	const tier = eligible(ctx.model) ? selectedTier() : undefined;
+	const tier = eligible(ctx.model) ? (selected ?? selectedTier()) : undefined;
 	ctx.ui.setStatus(
 		STATUS_KEY,
 		tier === undefined || tier === "standard"
@@ -92,8 +93,7 @@ const updateFooter = (ctx: ExtensionContext): void => {
 	);
 };
 
-const reportTier = (ctx: ExtensionContext): void => {
-	const tier = selectedTier() ?? "standard";
+const reportTier = (ctx: ExtensionContext, tier: GoogleTier): void => {
 	const inactive = eligible(ctx.model) ? "" : " (inactive on this model)";
 	let notice = "";
 	if (tier === "flex") {
@@ -125,8 +125,9 @@ export function registerGoogleTier(pi: ExtensionAPI): () => void {
 				notify(ctx, USAGE, "warning");
 				return;
 			}
-			updateFooter(ctx);
-			reportTier(ctx);
+			const tier = isGoogleTier(command) ? command : (selectedTier() ?? "standard");
+			updateFooter(ctx, tier);
+			reportTier(ctx, tier);
 		},
 	});
 	pi.on("before_provider_request", requestTier);

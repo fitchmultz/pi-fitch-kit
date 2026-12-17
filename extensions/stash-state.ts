@@ -1,8 +1,35 @@
+import { hash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	replaceControlCharacters,
 	stripTerminalSequences,
 	truncateToWidth,
 } from "@earendil-works/pi-tui";
+
+export function stashFile(cwd: string): string {
+	const key = hash("sha256", cwd, "hex").slice(0, 16);
+	return join(getAgentDir(), "pi-stash", `${key}.json`);
+}
+
+export function loadDrafts(cwd: string, file: string = stashFile(cwd)): string[] {
+	let text: string;
+	try {
+		text = readFileSync(file, "utf8");
+	} catch (error) {
+		if (errnoCode(error) !== "ENOENT") {
+			throw error;
+		}
+		return [];
+	}
+	// Refuse to overwrite a file we cannot read back; it may hold the user's only copy of a draft.
+	const drafts = readDrafts(JSON.parse(text));
+	if (drafts === undefined) {
+		throw new Error(`Invalid stash file: ${file}`);
+	}
+	return drafts;
+}
 
 export const MAX_STASHED_DRAFTS = 10;
 

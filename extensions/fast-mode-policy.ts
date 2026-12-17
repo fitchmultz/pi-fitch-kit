@@ -442,11 +442,11 @@ const anthropicFastEnabled = (
 	// Fitch Pi replays an earlier turn under the same cache ID for compaction.
 	options?.providerSummary === undefined &&
 	!(options !== undefined && "client" in options) &&
-	enabled(ANTHROPIC_TOGGLE.statePath) &&
 	(!isDelegatedSubagent(ctx) ||
 		(ctx !== undefined &&
 			usesInheritedCache(ctx.sessionManager, options) &&
-			hasFastCache(ctx.sessionManager, model)));
+			hasFastCache(ctx.sessionManager, model))) &&
+	enabled(ANTHROPIC_TOGGLE.statePath);
 
 export function fastStream(
 	model: Model<Api>,
@@ -501,16 +501,15 @@ const setStatusLabel = (ctx: ExtensionContext, key: string, label: FooterLabel):
 };
 
 /** OpenAI footer label: session off, ultrafast request, or priority state. */
-const openAIFooterLabel = (
-	ctx: ExtensionContext,
-	{ local, mode, rejected }: OpenAIRequestPolicy,
-): FooterLabel => {
-	if (local === "off") {
-		return OPENAI_TOGGLE.eligible(ctx.model)
-			? { text: "session OpenAI tiers off", color: "muted" }
-			: undefined;
+const openAIFooterLabel = (ctx: ExtensionContext, policy: OpenAIRequestPolicy): FooterLabel => {
+	if (!OPENAI_TOGGLE.eligible(ctx.model)) {
+		return undefined;
 	}
-	if (mode === "off" || !OPENAI_TOGGLE.eligible(ctx.model)) {
+	const { local, mode, rejected } = policy;
+	if (local === "off") {
+		return { text: "session OpenAI tiers off", color: "muted" };
+	}
+	if (mode === "off") {
 		return undefined;
 	}
 	if (mode === "ultrafast" && !ultrafastEligible(ctx.model)) {
@@ -529,18 +528,32 @@ const openAIFooterLabel = (
 };
 
 /** Simple shared-file toggle label: fast when eligible and enabled. */
-const fastFooterLabel = (ctx: ExtensionContext, toggle: Toggle): FooterLabel => {
-	if (isDelegatedSubagent(ctx) || !toggle.eligible(ctx.model) || !enabled(toggle.statePath)) {
+const fastFooterLabel = (
+	ctx: ExtensionContext,
+	toggle: Toggle,
+	selected?: boolean,
+): FooterLabel => {
+	if (
+		isDelegatedSubagent(ctx) ||
+		!toggle.eligible(ctx.model) ||
+		!(selected ?? enabled(toggle.statePath))
+	) {
 		return undefined;
 	}
 	return { text: "fast", color: "accent" };
 };
 
-export function updateFooterStatus(ctx: ExtensionContext, openai: OpenAIRequestPolicy): void {
+export function updateFooterStatus(
+	ctx: ExtensionContext,
+	openai: OpenAIRequestPolicy,
+	selection?: { toggle: Toggle; on: boolean },
+): void {
 	for (const toggle of TOGGLES) {
 		try {
 			const label =
-				toggle === OPENAI_TOGGLE ? openAIFooterLabel(ctx, openai) : fastFooterLabel(ctx, toggle);
+				toggle === OPENAI_TOGGLE
+					? openAIFooterLabel(ctx, openai)
+					: fastFooterLabel(ctx, toggle, selection?.toggle === toggle ? selection.on : undefined);
 			setStatusLabel(ctx, toggle.name, label);
 		} catch {
 			// Headless hosts do not expose a footer.

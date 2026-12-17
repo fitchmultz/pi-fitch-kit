@@ -32,6 +32,8 @@ import {
 import {
 	commandFor,
 	drivenCommands,
+	drivenHandlers,
+	handlerFor,
 	jsonField,
 	jsonString,
 	requireRecord,
@@ -533,13 +535,18 @@ await test("only an explicit manual handoff response completes the step", async 
 	}
 });
 
-async function readOverlay(loader: DefaultResourceLoader, session: AgentSession): Promise<string> {
+async function readOverlay(
+	loader: DefaultResourceLoader,
+	session: AgentSession,
+	overrides: object = {},
+): Promise<string> {
 	const extension = loader.getExtensions().extensions.find(({ commands }) => commands.has("ctx"));
 	assert.ok(extension);
 	const ctx = session.extensionRunner.createCommandContext();
 	let screen = "";
 	await commandFor(drivenCommands(extension), "ctx").handler("", {
 		...ctx,
+		...overrides,
 		mode: "tui",
 		hasUI: true,
 		ui: {
@@ -570,6 +577,86 @@ async function readOverlay(loader: DefaultResourceLoader, session: AgentSession)
 	});
 	return screen;
 }
+
+await test("/ctx skips non-terminal settlement and compares settled prompt inputs on demand", async () => {
+	const { session, loader } = await makeSession(SessionManager.inMemory(cwd), ["ctx-info"]);
+	try {
+		await session.bindExtensions({ onError: ({ error }) => assert.fail(error) });
+		const extension = loader.getExtensions().extensions.find(({ commands }) => commands.has("ctx"));
+		assert.ok(extension);
+		const handlers = drivenHandlers(extension);
+		const ctx = session.extensionRunner.createCommandContext();
+		let builds = 0;
+		const base = {
+			...ctx.getSystemPromptOptions(),
+			cwd,
+			selectedTools: ["read"],
+			sections: { posthorse: "settled guidance" },
+		};
+		const { buildSystemPrompt } = await import("../extensions/system-prompt-preview.ts");
+		const render = buildSystemPrompt ?? JSON.stringify;
+		let current = render(base);
+		const getSystemPrompt = () => {
+			builds++;
+			return current;
+		};
+		const settle = async (mode: string, effective?: () => typeof base) => {
+			const target = {
+				...ctx,
+				mode,
+				hasUI: mode !== "print",
+				getSystemPrompt,
+				getEffectiveSystemPromptOptions: effective,
+			};
+			await handlerFor(handlers, "context_with_system")(
+				{ messages: [{ role: "system", content: "prepared", timestamp: 1 }] },
+				target,
+			);
+			await handlerFor(handlers, "before_provider_request")({}, target);
+			await handlerFor(handlers, "agent_settled")({}, target);
+		};
+		await settle("print");
+		await settle("rpc");
+		assert.equal(builds, 0);
+		await settle("tui", () => base);
+		assert.equal(builds, 0, "effective inputs defer prompt construction");
+		const preview = async (
+			options: typeof base | ReturnType<typeof ctx.getSystemPromptOptions>,
+		) => {
+			current = render(options);
+			return readOverlay(loader, session, {
+				getSystemPrompt,
+				getEffectiveSystemPromptOptions: () => options,
+			});
+		};
+		assert.match(await preview(structuredClone(base)), /last prepared request prompt/);
+		for (const change of [
+			{ cwd: join(cwd, "subdir") },
+			{ contextFiles: [{ path: "AGENTS.md", content: "new instruction" }] },
+			{ selectedTools: ["bash"] },
+			{ forceSystemPrompt: "forced" },
+			{ sections: { posthorse: "new guidance" } },
+		]) {
+			assert.match(
+				await preview({ ...base, ...change }),
+				/current Pi prompt/,
+				JSON.stringify(change),
+			);
+		}
+		assert.match(await preview(base), /last prepared request prompt/);
+		builds = 0;
+		await settle("tui");
+		assert.equal(builds, 1, "official host snapshots rendered text at settlement");
+		assert.match(
+			await readOverlay(loader, session, { getSystemPrompt }),
+			/last prepared request prompt/,
+		);
+		current = "changed";
+		assert.match(await readOverlay(loader, session, { getSystemPrompt }), /current Pi prompt/);
+	} finally {
+		session.dispose();
+	}
+});
 
 await test("/ctx counts cold Codemode loadout descriptions and captures later prompt transforms", async () => {
 	const journal = SessionManager.inMemory(cwd);
@@ -632,6 +719,7 @@ await test("/ctx counts cold Codemode loadout descriptions and captures later pr
 			},
 		]);
 		await runner.emitBeforeProviderRequest({});
+		await runner.emit({ type: "agent_settled", aborted: false });
 		const prepared = await readOverlay(loader, session);
 		const posthorse = getInitialSystemMessage(transformed)?.sections?.posthorse;
 		assert.equal(typeof posthorse, "string");
@@ -1150,6 +1238,14 @@ await test("extension startup defers command UIs, media processing and calculati
 		"watch-video-wire.ts",
 		"watch-video-wire-apply.ts",
 		"write-prompt-dialog.ts",
+		"write-prompt-execute.ts",
+		"emphasis/markdown.ts",
+		"emphasis/render.ts",
+		"emphasis/style.ts",
+		"clean-footer-render.ts",
+		"stash-actions.ts",
+		"ask-question/execute.ts",
+		"copy-message-picker.ts",
 		"write-prompt-history.ts",
 		"calculator-eval.ts",
 	];

@@ -1,9 +1,5 @@
-import { hash, randomUUID } from "node:crypto";
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, rmdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -11,18 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { EXECUTION_CWD_CHANGED_EVENT, resolveExecutionCwd } from "./execution-cwd.ts";
-import {
-	countLabel,
-	errnoCode,
-	isBlankDraft,
-	isRecord,
-	latestDraft,
-	MAX_STASHED_DRAFTS,
-	previewDraft,
-	pushDraft,
-	readDrafts,
-	withoutDraft,
-} from "./stash-state.ts";
+import { countLabel, errnoCode, isRecord, loadDrafts } from "./stash-state.ts";
 
 export const DEFAULT_SHORTCUTS = {
 	stash: "ctrl+shift+s",
@@ -110,39 +95,6 @@ function activeStashCwd(pi: ExtensionAPI, ctx: ExtensionContext): string {
 	return resolved.cwd;
 }
 
-function stashFile(cwd: string): string {
-	const key = hash("sha256", cwd, "hex").slice(0, 16);
-	return join(getAgentDir(), "pi-stash", `${key}.json`);
-}
-
-function loadDrafts(cwd: string, file: string = stashFile(cwd)): string[] {
-	let text: string;
-	try {
-		text = readFileSync(file, "utf8");
-	} catch (error) {
-		if (errnoCode(error) !== "ENOENT") {
-			throw error;
-		}
-		return [];
-	}
-	// Refuse to overwrite a file we cannot read back; it may hold the user's only copy of a draft.
-	const drafts = readDrafts(JSON.parse(text));
-	if (drafts === undefined) {
-		throw new Error(`Invalid stash file: ${file}`);
-	}
-	return drafts;
-}
-
-function saveDrafts(file: string, cwd: string, drafts: readonly string[]): void {
-	const temporary = `${file}.${randomUUID()}.tmp`;
-	try {
-		writeFileSync(temporary, `${JSON.stringify({ cwd, drafts })}\n`, { mode: 0o600 });
-		renameSync(temporary, file);
-	} finally {
-		rmSync(temporary, { force: true });
-	}
-}
-
 function updateStatus(ctx: ExtensionContext, count: number): void {
 	if (!ctx.hasUI) {
 		return;
@@ -151,269 +103,6 @@ function updateStatus(ctx: ExtensionContext, count: number): void {
 		"pi-stash",
 		count === 0 ? undefined : ctx.ui.theme.fg("accent", `📦 ${countLabel(count)}`),
 	);
-}
-
-function notify(ctx: ExtensionContext, message: string, type: "info" | "warning" | "error"): void {
-	if (ctx.hasUI) {
-		ctx.ui.notify(message, type);
-	}
-}
-
-async function updateDrafts(
-	cwd: string,
-	signal: AbortSignal,
-	update: (drafts: string[]) => string[],
-): Promise<string[]> {
-	const file = stashFile(cwd);
-	const lock = `${file}.lock`;
-	await mkdir(dirname(lock), { recursive: true, mode: 0o700 });
-	for (let attempt = 0; ; attempt++) {
-		signal.throwIfAborted();
-		try {
-			await mkdir(lock, { mode: 0o700 });
-			break;
-		} catch (error) {
-			if (errnoCode(error) !== "EEXIST") {
-				throw error;
-			}
-			if (attempt === 50) {
-				throw new Error(
-					`Stash is locked. If a crash left the lock behind, close every Pi process using this agent directory, then remove the empty lock directory ${lock}.`,
-					{ cause: error },
-				);
-			}
-			// Only mkdir grants ownership. Never reclaim by age: the owner may just be paused.
-			await delay(20, undefined, { signal });
-		}
-	}
-	let drafts: string[];
-	try {
-		signal.throwIfAborted();
-		drafts = update(loadDrafts(cwd, file));
-		saveDrafts(file, cwd, drafts);
-	} finally {
-		await rmdir(lock);
-	}
-	return drafts;
-}
-
-async function stashDraft(
-	cwd: string,
-	ctx: ExtensionContext,
-	draft: string,
-	signal: AbortSignal,
-): Promise<void> {
-	const outcome = { dropped: false };
-	const drafts = await updateDrafts(cwd, signal, (current) => {
-		outcome.dropped = current.length >= MAX_STASHED_DRAFTS;
-		return pushDraft(current, draft);
-	});
-	notify(
-		ctx,
-		`Stashed ${countLabel(drafts.length)}: ${previewDraft(draft)}${outcome.dropped ? " Oldest draft dropped." : ""}`,
-		"info",
-	);
-}
-
-async function stashEditor(cwd: string, ctx: ExtensionContext, signal: AbortSignal): Promise<void> {
-	if (!ctx.hasUI) {
-		return;
-	}
-	const draft = ctx.ui.getEditorText();
-	if (isBlankDraft(draft)) {
-		notify(ctx, "Nothing to stash", "warning");
-		return;
-	}
-	await stashDraft(cwd, ctx, draft, signal);
-	if (!signal.aborted && ctx.ui.getEditorText() === draft) {
-		ctx.ui.setEditorText("");
-	}
-}
-
-type StashSessionEnv = {
-	cwd: string;
-	ctx: ExtensionContext;
-	interaction: AbortController;
-};
-
-async function restoreDraft(
-	env: StashSessionEnv,
-	draft: string,
-	preferredIndex?: number,
-): Promise<void> {
-	const { cwd, ctx, interaction } = env;
-	if (!ctx.hasUI) {
-		return;
-	}
-	if (ctx.mode === "rpc") {
-		const confirmed = await ctx.ui.confirm(
-			"Replace editor with stashed draft?",
-			"This non-TUI client cannot safely merge stashed drafts with existing editor text. Restoring will replace the current editor contents.",
-			{ signal: interaction.signal },
-		);
-		if (interaction.signal.aborted) {
-			return;
-		}
-		if (!confirmed) {
-			notify(ctx, "Restore cancelled", "info");
-			return;
-		}
-	}
-	await updateDrafts(cwd, interaction.signal, (current) => {
-		if (ctx.mode === "rpc" || isBlankDraft(ctx.ui.getEditorText())) {
-			ctx.ui.setEditorText(draft);
-		} else {
-			ctx.ui.pasteToEditor(draft);
-		}
-		return withoutDraft(current, draft, preferredIndex);
-	});
-	notify(ctx, `Restored draft: ${previewDraft(draft)}`, "info");
-}
-
-async function handleUnsupportedClient(
-	env: StashSessionEnv,
-	drafts: readonly string[],
-	onUnsupported: "list" | "restore-latest",
-): Promise<void> {
-	const { ctx } = env;
-	if (onUnsupported === "restore-latest") {
-		notify(
-			ctx,
-			"Stash picker unavailable in this client; using the latest stash for restore.",
-			"info",
-		);
-		const latest = latestDraft(drafts);
-		if (latest !== undefined) {
-			await restoreDraft(env, latest);
-		}
-		return;
-	}
-	const summary = drafts
-		.map((draft, index) => `${index + 1}. ${previewDraft(draft, 64)}`)
-		.join("\n");
-	notify(ctx, `Stashed drafts (latest first):\n${summary}`, "info");
-}
-
-async function clearStashes(env: StashSessionEnv): Promise<"cleared" | "kept" | "aborted"> {
-	const { cwd, ctx, interaction } = env;
-	if (!ctx.hasUI) {
-		return "kept";
-	}
-	const confirmed = await ctx.ui.confirm("Clear all stashes?", "Delete all stashed drafts?", {
-		signal: interaction.signal,
-	});
-	if (interaction.signal.aborted) {
-		return "aborted";
-	}
-	if (!confirmed) {
-		return "kept";
-	}
-	await updateDrafts(cwd, interaction.signal, () => []);
-	notify(ctx, "Cleared stashed drafts", "info");
-	return "cleared";
-}
-
-async function browseDrafts(
-	env: StashSessionEnv,
-	initialDrafts: readonly string[],
-	onUnsupported: "list" | "restore-latest",
-): Promise<void> {
-	const { cwd, ctx, interaction } = env;
-	const { showDraftPicker } = await import("./stash-picker.ts");
-	let drafts = [...initialDrafts];
-	let selectedIndex = 0;
-	while (drafts.length > 0) {
-		const result = await showDraftPicker(ctx, drafts, selectedIndex, interaction);
-		if (interaction.signal.aborted || result.action === "cancel") {
-			return;
-		}
-		if (result.action === "unsupported") {
-			await handleUnsupportedClient(env, drafts, onUnsupported);
-			return;
-		}
-		if (result.action === "clear") {
-			if ((await clearStashes(env)) !== "kept") {
-				return;
-			}
-			continue;
-		}
-		const draft = drafts[result.index];
-		if (draft === undefined) {
-			notify(ctx, "No stashed draft at that position", "warning");
-			selectedIndex = 0;
-			continue;
-		}
-		if (result.action === "restore") {
-			await restoreDraft(env, draft, result.index);
-			return;
-		}
-		drafts = await updateDrafts(cwd, interaction.signal, (current) =>
-			withoutDraft(current, draft, result.index),
-		);
-		notify(ctx, `Deleted stashed draft: ${previewDraft(draft)}`, "info");
-		selectedIndex = result.index;
-	}
-}
-
-async function manageDrafts(
-	env: StashSessionEnv,
-	onUnsupported: "list" | "restore-latest",
-): Promise<void> {
-	const { cwd, ctx } = env;
-	if (!ctx.hasUI) {
-		return;
-	}
-	const drafts = loadDrafts(cwd);
-	if (drafts.length === 0) {
-		notify(ctx, "No stashed drafts", "info");
-		return;
-	}
-	await browseDrafts(env, drafts, onUnsupported);
-}
-
-async function restoreLatestOrPick(env: StashSessionEnv): Promise<void> {
-	const { cwd, ctx } = env;
-	if (!ctx.hasUI) {
-		return;
-	}
-	const drafts = loadDrafts(cwd);
-	if (drafts.length === 0) {
-		notify(ctx, "No stashed drafts", "warning");
-		return;
-	}
-	const latest = latestDraft(drafts);
-	if (latest === undefined) {
-		return;
-	}
-	if (drafts.length === 1) {
-		await restoreDraft(env, latest);
-		return;
-	}
-	await browseDrafts(env, drafts, "restore-latest");
-}
-
-async function runStashCommand(
-	cwd: string,
-	args: string,
-	ctx: ExtensionContext,
-	signal: AbortSignal,
-): Promise<void> {
-	if (args.length === 0) {
-		await stashEditor(cwd, ctx, signal);
-		return;
-	}
-	if (isBlankDraft(args)) {
-		notify(ctx, "Nothing to stash", "warning");
-		return;
-	}
-	try {
-		await stashDraft(cwd, ctx, args, signal);
-	} catch (error) {
-		if (!signal.aborted && ctx.hasUI && isBlankDraft(ctx.ui.getEditorText())) {
-			ctx.ui.setEditorText(args);
-		}
-		throw error;
-	}
 }
 
 export default function stashExtension(pi: ExtensionAPI): void {
@@ -545,7 +234,9 @@ export default function stashExtension(pi: ExtensionAPI): void {
 			description: "Stash the current draft and clear the editor",
 			handler: async (ctx) => {
 				const cwd = activeStashCwd(pi, ctx);
-				await enqueue(ctx, (signal) => stashEditor(cwd, ctx, signal));
+				await enqueue(ctx, async (signal) =>
+					(await import("./stash-actions.ts")).stashEditor(cwd, ctx, signal),
+				);
 			},
 		});
 	}
@@ -555,8 +246,8 @@ export default function stashExtension(pi: ExtensionAPI): void {
 			description: "Restore the latest stashed draft, or pick from multiple drafts",
 			handler: async (ctx) => {
 				const cwd = activeStashCwd(pi, ctx);
-				await enqueueInteraction(ctx, (interaction) =>
-					restoreLatestOrPick({ cwd, ctx, interaction }),
+				await enqueueInteraction(ctx, async (interaction) =>
+					(await import("./stash-actions.ts")).restoreLatestOrPick({ cwd, ctx, interaction }),
 				);
 			},
 		});
@@ -566,7 +257,9 @@ export default function stashExtension(pi: ExtensionAPI): void {
 		description: "Stash the current editor draft, or stash the provided text",
 		handler: async (args, ctx) => {
 			const cwd = activeStashCwd(pi, ctx);
-			await enqueue(ctx, (signal) => runStashCommand(cwd, args, ctx, signal));
+			await enqueue(ctx, async (signal) =>
+				(await import("./stash-actions.ts")).runStashCommand(cwd, args, ctx, signal),
+			);
 		},
 	});
 
@@ -575,8 +268,8 @@ export default function stashExtension(pi: ExtensionAPI): void {
 		handler: async (_args, ctx) => {
 			refreshStatus(ctx, true);
 			const cwd = activeStashCwd(pi, ctx);
-			await enqueueInteraction(ctx, (interaction) =>
-				manageDrafts({ cwd, ctx, interaction }, "list"),
+			await enqueueInteraction(ctx, async (interaction) =>
+				(await import("./stash-actions.ts")).manageDrafts({ cwd, ctx, interaction }, "list"),
 			);
 		},
 	});
