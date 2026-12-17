@@ -391,7 +391,7 @@ await test("ask_question opens without the selected cwd and generates an ID when
 	}
 });
 
-await test("pending questions survive reload, follow the active branch and close only on delivered replies", async (t) => {
+await test("pending questions survive reload, follow the active branch and close on delivered replies", async (t) => {
 	const journal = SessionManager.inMemory(cwd);
 	const before = journal.appendCustomEntry("before-question");
 	const { session } = await makeSession(journal, ["ask-question"]);
@@ -444,6 +444,12 @@ await test("pending questions survive reload, follow the active branch and close
 		const queued = requireRecord(result.details, "pending");
 		assert.equal(queued.pending, true);
 		const id = jsonString(queued.id, "pending request ID");
+		assert.ok(
+			result.content.some(
+				(block) =>
+					block.type === "text" && block.text.includes(`ask_question({dismissId:"${id}"})`),
+			),
+		);
 		assert.match(widget, /Format\?/);
 		assert.deepEqual(dialogs, []);
 		const pending = journal.getLeafId();
@@ -517,6 +523,120 @@ await test("pending questions survive reload, follow the active branch and close
 		assert.equal(widget, "");
 		await answer();
 		assert.equal(send.mock.callCount(), 2);
+	} finally {
+		session.dispose();
+	}
+});
+
+await test("dismiss only the requested pending question, never a queued reply", async (t) => {
+	const journal = SessionManager.inMemory(cwd);
+	const { session } = await makeSession(journal, ["ask-question"]);
+	const opened = Promise.withResolvers<AbortSignal>();
+	const choice = Promise.withResolvers<string>();
+	let widget = "";
+	const send = t.mock.method(session, "sendCustomMessage", async () => {
+		/* Keep the reply queued. */
+	});
+	try {
+		await session.bindExtensions({
+			mode: "rpc",
+			uiContext: {
+				...session.extensionRunner.createContext().ui,
+				setWidget: (_key, content) => {
+					widget = Array.isArray(content) ? content.join("\n") : "";
+				},
+				select: async (_title, _options, opts) => {
+					assert.ok(opts?.signal);
+					opened.resolve(opts.signal);
+					return choice.promise;
+				},
+			},
+			onError: ({ error }) => assert.fail(error),
+		});
+		const call = async (args: Record<string, unknown>) => {
+			const runner = session.extensionRunner;
+			const tool = runner.getToolDefinition("ask_question");
+			assert.ok(tool?.prepareArguments);
+			const params = await tool.prepareArguments(args);
+			const result = await tool.execute(
+				"ask",
+				params,
+				undefined,
+				undefined,
+				toolContextFrom({ ...runner.createCommandContext() }),
+			);
+			return requireRecord(result.details, "question result");
+		};
+		const queue = async (question: string) =>
+			jsonString((await call({ delivery: "steer", question, options: ["Yes"] })).id, "request ID");
+		const answer = async () => {
+			const runner = session.extensionRunner;
+			const command = runner.getCommand("answer");
+			assert.ok(command);
+			await command.handler("", runner.createCommandContext());
+		};
+		const first = await queue("First?");
+		const second = await queue("Second?");
+		const original = journal.getLeafId();
+		assert.ok(original !== null);
+		for (const extra of [
+			{ question: "New?" },
+			{ questions: [] },
+			{ delivery: "wait" },
+			{ handoff: false },
+			{ options: [] },
+			{ multiSelect: false },
+		]) {
+			await assert.rejects(call({ dismissId: first, ...extra }), /dismissId/);
+		}
+		await assert.rejects(call({ dismissId: "  " }), /dismissId/);
+		assert.equal(journal.getLeafId(), original);
+		assert.match(widget, /First\?/);
+
+		const answering = answer();
+		const signal = await opened.promise;
+		assert.equal((await call({ dismissId: second })).dismissed, true);
+		assert.equal(signal.aborted, false);
+		const third = await queue("Third?");
+		assert.deepEqual(await call({ dismissId: first }), {
+			id: first,
+			dismissed: true,
+			cancelled: true,
+			timedOut: false,
+			questions: [],
+			answers: [],
+		});
+		assert.equal(signal.aborted, true);
+		assert.match(widget, /Third\?/);
+		choice.resolve("Yes");
+		await answering;
+		assert.equal(send.mock.callCount(), 0);
+		const dismissed = journal.getLeafId();
+		assert.ok(dismissed !== null);
+		await session.reload();
+		assert.match(widget, /Third\?/);
+		assert.equal((await call({ dismissId: first })).dismissed, false);
+		await answer();
+		assert.equal((await call({ dismissId: third })).dismissed, false);
+		await answer();
+		assert.equal(send.mock.callCount(), 1);
+		assert.equal(
+			requireRecord(send.mock.calls[0]?.arguments[0]?.details, "queued reply").id,
+			third,
+		);
+		assert.equal(journal.getLeafId(), dismissed);
+
+		journal.branch(original);
+		await session.extensionRunner.emit({
+			type: "session_tree",
+			oldLeafId: dismissed,
+			newLeafId: original,
+		});
+		assert.equal((await call({ dismissId: third })).dismissed, false);
+		assert.equal(journal.getLeafId(), original);
+		assert.match(widget, /First\?/);
+		await call({ dismissId: first });
+		assert.match(widget, /Second\?/);
 	} finally {
 		session.dispose();
 	}

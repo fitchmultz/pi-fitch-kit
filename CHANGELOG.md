@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pi can dismiss a pending question when it finds the answer itself, so you don’t have to cancel it. (PFK-242)
+
 - `watch_video` defaults to high resolution on Gemini 3/4. On supported Gemini 4 and 3.5+ Files API routes, Gemini automatically chooses a single pass or timeline navigation unless you set static options or specify a processing mode.
 
 - Use the Gemini Files API up to 2 GB on Cloudflare AI Gateway Google AI Studio routes and for all `processing: "agentic"` clips, keeping video bytes out of agentic processing signatures and preventing premature SSE cutoffs.
