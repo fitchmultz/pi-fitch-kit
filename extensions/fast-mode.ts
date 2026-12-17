@@ -96,7 +96,7 @@ const handleSessionStart = (
 	const policy = session.policy(ctx);
 	if (
 		error === undefined &&
-		(policy.local === "ultrafast" || (policy.shared === "ultrafast" && !policy.delegated))
+		(policy.local === "ultrafast" || (!policy.delegated && policy.shared === "ultrafast"))
 	) {
 		notify(ctx, openAIStatus(ctx, policy));
 	}
@@ -187,53 +187,41 @@ const parseToggleCommand = (
 	return { command };
 };
 
-const applyTierState = (
+function simpleToggle(command: string, toggle: Toggle): boolean {
+	if (!TOGGLE_VERBS.has(command)) {
+		return enabled(toggle.statePath);
+	}
+	const on = command === "toggle" ? !enabled(toggle.statePath) : command !== "off";
+	writeEnabled(toggle.statePath, on);
+	return on;
+}
+function nextOpenAIMode(command: string, previous: OpenAIMode): OpenAIMode {
+	if (command === "ultrafast") {
+		return "ultrafast";
+	}
+	return command === "off" || (command === "toggle" && previous !== "off") ? "off" : "priority";
+}
+function applyOpenAICommand(
 	command: string,
-	request: ToggleRequest,
 	session: FastModeSession,
 	ctx: ExtensionContext,
-): void => {
-	if (!TOGGLE_VERBS.has(command)) {
-		return;
-	}
-	const openai = request.toggle === OPENAI_TOGGLE;
-	const on = openai ? openAIMode() !== "off" : enabled(request.toggle.statePath);
-	const next = command === "toggle" ? !on : command !== "off";
-	if (command === "ultrafast") {
-		writeEnabled(request.toggle.statePath, next, "ultrafast");
-	} else {
-		writeEnabled(request.toggle.statePath, next);
-	}
-	if (openai) {
+): void {
+	const changing = TOGGLE_VERBS.has(command);
+	const previous = openAIMode();
+	const mode = changing ? nextOpenAIMode(command, previous) : previous;
+	if (changing) {
+		writeSharedMode(mode);
 		session.clearModeErrors(ctx);
 	}
-};
-
-const togglePolicy = (previousMode: OpenAIMode | undefined, mode: OpenAIMode | undefined): string =>
-	previousMode === "ultrafast" && mode === "off" ? "ultrafast requests" : "priority requests";
-
-const reportToggleResult = (
-	command: string,
-	ctx: ExtensionContext,
-	session: FastModeSession,
-	view: { request: ToggleRequest; previousMode: OpenAIMode | undefined },
-): void => {
-	const policy = session.policy(ctx);
+	const policy = session.policy(ctx, mode);
 	session.updateFooter(ctx, policy);
-	const openai = view.request.toggle === OPENAI_TOGGLE;
-	const mode = openai ? policy.shared : undefined;
-	if (
-		openai &&
-		(mode === "ultrafast" || policy.local !== undefined || command === "status" || command === "")
-	) {
+	if (!changing || mode === "ultrafast" || policy.local !== undefined) {
 		notify(ctx, openAIStatus(ctx, policy));
 		return;
 	}
-	const label = openai ? togglePolicy(view.previousMode, mode) : "fast mode";
-	const on = openai ? mode !== "off" : enabled(view.request.toggle.statePath);
-	notify(ctx, `${view.request.toggle.label} ${label} ${on ? "ON" : "OFF"}`, "info");
-};
-
+	const label = previous === "ultrafast" && mode === "off" ? "ultrafast" : "priority";
+	notify(ctx, `OpenAI ${label} requests ${mode !== "off" ? "ON" : "OFF"}`);
+}
 const runToggleCommand = async (
 	args: string,
 	ctx: ExtensionContext,
@@ -245,13 +233,19 @@ const runToggleCommand = async (
 		notify(ctx, parsed.usage, "warning");
 		return;
 	}
-	const previousMode = request.toggle === OPENAI_TOGGLE ? openAIMode() : undefined;
-	if (parsed.command === "ultrafast" && !ultrafastEligible(ctx.model)) {
+	const { command } = parsed;
+	const { toggle } = request;
+	if (command === "ultrafast" && !ultrafastEligible(ctx.model)) {
 		notify(ctx, ULTRAFAST_UNAVAILABLE, "warning");
 		return;
 	}
-	applyTierState(parsed.command, request, session, ctx);
-	reportToggleResult(parsed.command, ctx, session, { request, previousMode });
+	if (toggle === OPENAI_TOGGLE) {
+		applyOpenAICommand(command, session, ctx);
+		return;
+	}
+	const on = simpleToggle(command, toggle);
+	session.updateFooter(ctx, undefined, { toggle, on });
+	notify(ctx, `${toggle.label} fast mode ${on ? "ON" : "OFF"}`, "info");
 };
 
 const ULTRAFAST_VERBS = new Set(["on", "off", "toggle", "status", "reset"]);
@@ -370,6 +364,9 @@ const nextUltrafastTier = (command: string, current: OpenAIMode): "ultrafast" | 
 	return "ultrafast";
 };
 
+function writeSharedMode(mode: OpenAIMode): void {
+	writeEnabled(OPENAI_TOGGLE.statePath, mode !== "off", mode === "ultrafast" ? mode : undefined);
+}
 const runUltrafastCommand = async (
 	args: string,
 	ctx: ExtensionContext,
@@ -382,28 +379,29 @@ const runUltrafastCommand = async (
 		return;
 	}
 	const { local, command } = parsed;
+	let policy = session.policy(ctx);
 	if (command !== "status") {
-		const policy = session.policy(ctx);
 		const current = local ? policy.mode : policy.shared;
 		const next = nextUltrafastTier(command, current);
 		if (next === "ultrafast" && !ultrafastEligible(ctx.model)) {
 			notify(ctx, ULTRAFAST_UNAVAILABLE, "warning");
 			return;
 		}
-		if (local) {
+		let shared: OpenAIMode;
+		if (local || next === null) {
 			pi.appendEntry(SESSION_MODE_ENTRY, {
 				sessionId: ctx.sessionManager.getSessionId(),
 				mode: next,
 			});
-			session.setLocalMode(next === null ? undefined : next);
-		} else if (next === "ultrafast") {
-			writeEnabled(OPENAI_TOGGLE.statePath, true, "ultrafast");
+			session.setLocalMode(next ?? undefined);
+			shared = policy.shared;
 		} else {
-			writeEnabled(OPENAI_TOGGLE.statePath, false);
+			writeSharedMode(next);
+			shared = next;
 		}
 		session.clearModeErrors(ctx);
+		policy = session.policy(ctx, shared);
 	}
-	const policy = session.policy(ctx);
 	session.updateFooter(ctx, policy);
 	const reply = command === "status" ? session.replyStatus(ctx, policy) : "";
 	notify(ctx, openAIStatus(ctx, policy, reply));

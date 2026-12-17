@@ -8,7 +8,12 @@ import {
 import type * as Breakdown from "./ctx-info/breakdown.ts";
 import { activeTools, prepareCodemodePreview, previewTools } from "./ctx-info/loadout.ts";
 import { getDeferredBranch } from "./session-entries.ts";
-import { PREVIEW_SECTIONS_EVENT, type PreviewSectionsRequest } from "./system-prompt-preview.ts";
+import {
+	buildSystemPrompt,
+	effectiveOptions,
+	PREVIEW_SECTIONS_EVENT,
+	type PreviewSectionsRequest,
+} from "./system-prompt-preview.ts";
 import type {
 	OverlayCustomFactory,
 	OverlayKeybindings,
@@ -38,7 +43,7 @@ interface PreparedPrompt {
 	sections: SystemMessage["sections"];
 	tools: NonNullable<SystemMessage["toolsAdded"]>;
 	leaf: string | null;
-	settledPrompt?: string;
+	settledPrompt?: string | SystemPromptOptions;
 }
 
 type SystemSectionsInput = Pick<
@@ -107,7 +112,16 @@ function matchesPreparedPrompt(
 	if (!isDeepStrictEqual(prepared.key, promptKey(ctx, pi))) {
 		return false;
 	}
-	if (prepared.settledPrompt !== undefined && prepared.settledPrompt !== ctx.getSystemPrompt()) {
+	let settled = prepared.settledPrompt;
+	if (typeof settled === "object") {
+		if (!buildSystemPrompt) {
+			return (
+				isDeepStrictEqual(settled, effectiveOptions(ctx)) && sameContextBoundary(branch, prepared)
+			);
+		}
+		settled = buildSystemPrompt(settled);
+	}
+	if (settled !== undefined && settled !== ctx.getSystemPrompt()) {
 		return false;
 	}
 	return sameContextBoundary(branch, prepared);
@@ -290,6 +304,10 @@ export default function registerCtx(pi: ExtensionAPI): void {
 		if (pending === undefined) {
 			return;
 		}
+		if (!ctx.hasUI || ctx.mode !== "tui") {
+			clearPrompt();
+			return;
+		}
 		const system = getCurrentSystemMessage(pending);
 		pending = undefined;
 		if (system !== undefined) {
@@ -304,8 +322,13 @@ export default function registerCtx(pi: ExtensionAPI): void {
 	});
 	pi.on("agent_settled", (_event, ctx) => {
 		pending = undefined;
+		if (!ctx.hasUI || ctx.mode !== "tui") {
+			clearPrompt();
+			return;
+		}
 		if (prepared && prepared.settledPrompt === undefined) {
-			prepared.settledPrompt = ctx.getSystemPrompt();
+			// Fitch returns normalized copies. Official Pi exposes only the rendered prompt here.
+			prepared.settledPrompt = effectiveOptions(ctx) ?? ctx.getSystemPrompt();
 		}
 	});
 	const clearPrompt = () => {
