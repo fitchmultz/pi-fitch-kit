@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { rmSync } from "node:fs";
-import { mkdir, mkdtemp, truncate, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, stat, truncate, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,6 +24,12 @@ import {
 import { EventStreamCodec } from "@smithy/core/event-streams";
 import { fromUtf8, toUtf8 } from "@smithy/core/serde";
 import { clientVideoCompanionNames } from "../extensions/watch-video-context.ts";
+import {
+	resolveGoogleFilesAuth,
+	UploadedVideoCache,
+	uploadVideoToFilesApi,
+} from "../extensions/watch-video-files.ts";
+import { RouteCapabilityError } from "../extensions/watch-video-options.ts";
 import { jsonList, requireRecord } from "./test-harness.ts";
 
 const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-"));
@@ -232,6 +238,155 @@ function captureFetch(reply: (request: Wire) => Response): typeof fetch {
 		return reply({ url, body: requireRecord(JSON.parse(body.toString()), "native JSON request") });
 	};
 }
+
+const gatewayBase = "https://gateway.ai.cloudflare.com/v1/acct/gw/google-ai-studio";
+const googleBase = "https://generativelanguage.googleapis.com";
+const uploadUrl = `${googleBase}/upload/v1beta/files?upload_id=clip`;
+const fileUri = `${googleBase}/v1beta/files/clip`;
+
+function captureWithFilesApi(
+	reply: (request: Wire) => Response,
+	files: Request[] = [],
+): typeof fetch {
+	const generate = captureFetch(reply);
+	return async (input, init) => {
+		const request = new Request(input, init);
+		const { pathname } = new URL(request.url);
+		if (request.url === uploadUrl) {
+			files.push(request);
+			assert.deepEqual(Buffer.from(await request.arrayBuffer()), clip);
+			return Response.json({ file: { name: "files/clip", uri: fileUri, state: "PROCESSING" } });
+		}
+		if (pathname.endsWith("/upload/v1beta/files")) {
+			files.push(request);
+			return new Response(null, { headers: { "x-goog-upload-url": uploadUrl } });
+		}
+		if (pathname.endsWith("/v1beta/files/clip")) {
+			files.push(request);
+			return Response.json({ name: "files/clip", uri: fileUri, state: "ACTIVE" });
+		}
+		return generate(request);
+	};
+}
+
+await test("Gemini Files API validates the effective Google AI Studio endpoint", async () => {
+	const resolveAuth = (
+		baseUrl: string,
+		headers: Record<string, string> = {},
+		apiKey: string | null = "offline",
+	) =>
+		resolveGoogleFilesAuth(
+			{
+				getApiKeyAndHeaders: async () => ({
+					ok: true,
+					baseUrl,
+					headers,
+					...(apiKey === null ? {} : { apiKey }),
+				}),
+			},
+			google,
+		);
+	for (const base of [googleBase, gatewayBase]) {
+		for (const suffix of ["", "/v1", "/v1alpha/", "/v1beta"]) {
+			assert.equal((await resolveAuth(base + suffix)).apiBase, base);
+		}
+	}
+	for (const url of [
+		"https://example.org/v1beta",
+		vertex.baseUrl,
+		gatewayBase.replace("google-ai-studio", "google-vertex-ai"),
+		gatewayBase.replace("google-ai-studio", "google-ai-studio-other"),
+		gatewayBase.replace("https:", "http:"),
+		`${gatewayBase}?key=offline`,
+		`${googleBase}#fragment`,
+		googleBase.replace("https://", "https://user:pass@"),
+	]) {
+		await assert.rejects(resolveAuth(url), RouteCapabilityError);
+	}
+	const gatewayAuth = await resolveAuth(gatewayBase);
+	assert.notEqual((await resolveAuth(googleBase)).fingerprint, gatewayAuth.fingerprint);
+	assert.deepEqual(gatewayAuth.headers, { "x-goog-api-key": "offline" });
+	for (const name of ["Authorization", "X-Goog-Api-Key"]) {
+		const headers = { [name]: "configured" };
+		assert.deepEqual((await resolveAuth(gatewayBase, headers)).headers, headers);
+	}
+	const gatewayWithProviderKey = await resolveAuth(gatewayBase, {
+		"CF-AIG-Authorization": "Bearer gateway",
+	});
+	assert.deepEqual(gatewayWithProviderKey.headers, {
+		"CF-AIG-Authorization": "Bearer gateway",
+		"x-goog-api-key": "offline",
+	});
+	assert.notEqual(
+		gatewayWithProviderKey.fingerprint,
+		(await resolveAuth(gatewayBase, { "CF-AIG-Authorization": "Bearer gateway" }, "rotated"))
+			.fingerprint,
+	);
+	assert.deepEqual(
+		(await resolveAuth(gatewayBase, { "CF-AIG-Authorization": "Bearer gateway" }, null)).headers,
+		{ "CF-AIG-Authorization": "Bearer gateway" },
+	);
+	await assert.rejects(
+		resolveAuth(googleBase, { "CF-AIG-Authorization": "Bearer gateway" }, null),
+		/require a Google API key/u,
+	);
+});
+
+await test("Cloudflare handles Files API metadata while the binary upload goes directly to Google without auth", async (t) => {
+	const files: Request[] = [];
+	t.mock.method(
+		globalThis,
+		"fetch",
+		captureWithFilesApi(() => assert.fail("unexpected request"), files),
+	);
+	const path = join(cwd, filename);
+	const { size, mtimeMs } = await stat(path);
+	for (const headers of [
+		{ "x-goog-api-key": "offline" },
+		{ "CF-AIG-Authorization": "Bearer offline" },
+	]) {
+		files.length = 0;
+		const cache = new UploadedVideoCache();
+		const { entry } = await uploadVideoToFilesApi({
+			path,
+			size,
+			mtimeMs,
+			format: "mp4",
+			mimeType: "video/mp4",
+			wireMime: "video/mp4",
+			model: google,
+			registry: {
+				getApiKeyAndHeaders: async () => ({
+					ok: true,
+					baseUrl: `${gatewayBase}/v1beta`,
+					headers: { ...headers, "cf-aig-collect-log": "false" },
+				}),
+			},
+			cache,
+			signal: undefined,
+		});
+		assert.equal(entry.uri, fileUri);
+		await cache.cleanupAll();
+		const metadataUrl = `${gatewayBase}/v1beta/files/clip`;
+		assert.deepEqual(
+			files.map(({ method, url }) => [method, url]),
+			[
+				["POST", `${gatewayBase}/upload/v1beta/files`],
+				["POST", uploadUrl],
+				["GET", metadataUrl],
+				["DELETE", metadataUrl],
+			],
+		);
+		for (const request of files) {
+			const binary = request.url === uploadUrl;
+			const expected = new Headers(binary ? {} : headers);
+			for (const key of ["authorization", "x-goog-api-key", "cf-aig-authorization"]) {
+				assert.equal(request.headers.get(key), expected.get(key));
+			}
+			assert.equal(request.headers.get("cf-aig-collect-log"), binary ? null : "false");
+		}
+	}
+});
 
 function sse(events: unknown[], name?: string): Response {
 	const prefix = name === undefined ? "" : `event: ${name}\n`;
@@ -1093,6 +1248,102 @@ await test(
 	},
 );
 
+for (const [route, base] of [
+	["direct", googleBase],
+	["gateway", gatewayBase],
+] as const) {
+	await test(`small agentic Interactions videos use Files API for native calls, replay and delegation (${route})`, async (t) => {
+		const model = registerModel({
+			provider: `video-agentic-${route}`,
+			api: "google-interactions",
+			baseUrl: `${base}/v1beta`,
+			id: "gemini-4-neon",
+			authHeader: true,
+		});
+		t.after(() => registry.unregisterProvider(model.provider));
+		const { session } = await createSession(model);
+		t.after(() => session.dispose());
+		const files: Request[] = [];
+		const requests: Wire[] = [];
+		t.mock.method(
+			globalThis,
+			"fetch",
+			captureWithFilesApi((request) => {
+				requests.push(request);
+				return sse([
+					{ event_type: "step.start", index: 0, step: { type: "model_output" } },
+					{ event_type: "step.delta", index: 0, delta: { type: "text", text: answer } },
+					{ event_type: "step.stop", index: 0 },
+					{
+						event_type: "interaction.completed",
+						interaction: { id: "agentic", status: "completed" },
+					},
+				]);
+			}, files),
+		);
+		const run = (id: string) => {
+			const signal = AbortSignal.timeout(5000);
+			return toolOf(session).execute(
+				id,
+				{ path: filename, processing: "agentic" },
+				signal,
+				undefined,
+				session.extensionRunner.createToolContext(id, signal),
+			);
+		};
+		const native = await run("native");
+		const details = {
+			mode: "native",
+			path: join(cwd, filename),
+			format: "mp4",
+			mimeType: "video/mp4",
+			bytes: clip.length,
+			model: `${model.provider}/${model.id}`,
+			transport: "files_api",
+			fileUri,
+			options: { processing: "agentic" },
+		};
+		assert.deepEqual(native.details, details);
+		const expected = { type: "video", mime_type: "video/mp4", uri: fileUri, processing: "agentic" };
+		const replay = async (active: AgentSession) => {
+			const runner = active.extensionRunner;
+			await runner.emitContext([
+				{
+					role: "toolResult",
+					toolCallId: "native",
+					toolName: "watch_video",
+					isError: false,
+					timestamp: 1,
+					content: native.content,
+					details,
+				},
+			]);
+			const payload = await runner.emitBeforeProviderRequest({
+				input: [
+					{ type: "function_result", call_id: "native", name: "watch_video", result: "Attached" },
+				],
+			});
+			const [step] = jsonList(requireRecord(payload, "payload").input, "input");
+			assert.deepEqual(jsonList(requireRecord(step, "step").result, "result").at(-1), expected);
+		};
+		await replay(session);
+		const { session: resumed } = await createSession(model);
+		t.after(() => resumed.dispose());
+		await replay(resumed);
+		const delegated = await run("codemode/delegated");
+		assert.equal(requireRecord(delegated.details, "delegated video").transport, "files_api");
+		assert.equal(requests.length, 1);
+		const [request] = requests;
+		assert.ok(request);
+		assert.deepEqual(userParts(request.body, "input", "content")[1], expected);
+		const starts = files.filter(({ url }) => url.endsWith("/upload/v1beta/files"));
+		assert.deepEqual(
+			starts.map(({ url }) => url),
+			[`${base}/upload/v1beta/files`, `${base}/upload/v1beta/files`],
+		);
+	});
+}
+
 await test("HTTP 200 video streams use provider codes before error prose", async (t) => {
 	// Official Pi exposes Interactions through its bearer-authenticated quota adapter.
 	const interactions =
@@ -1146,7 +1397,7 @@ await test("HTTP 200 video streams use provider codes before error prose", async
 			sub.mock.method(
 				globalThis,
 				"fetch",
-				captureFetch((request) => {
+				captureWithFilesApi((request) => {
 					requests.push(request);
 					return request.url.pathname.includes("/interactions")
 						? sse([{ event_type: "interaction.created", interaction: { id: "cut" } }])
@@ -1182,7 +1433,7 @@ await test("HTTP 200 video streams use provider codes before error prose", async
 				const backup = requests[1];
 				assert.ok(backup);
 				assert.deepEqual(userParts(backup.body, "contents", "parts")[1], {
-					inlineData: { mimeType: "video/mp4", data },
+					fileData: { mimeType: "video/mp4", fileUri },
 					mediaProcessing: "AGENTIC",
 				});
 			}
@@ -1523,7 +1774,7 @@ await test("delegated fallback selects google/gemini-4-hydrogen with medium reas
 	t.mock.method(
 		globalThis,
 		"fetch",
-		captureFetch((request) => {
+		captureWithFilesApi((request) => {
 			requests.push(request);
 			return sse([
 				{
@@ -1622,7 +1873,7 @@ await test("delegated fallback selects google/gemini-4-hydrogen with medium reas
 	assert.equal(highThinking.thinkingLevel, "HIGH");
 	const agenticParts = userParts(agenticReq.body, "contents", "parts");
 	assert.deepEqual(agenticParts[1], {
-		inlineData: { mimeType: "video/mp4", data },
+		fileData: { mimeType: "video/mp4", fileUri },
 		mediaProcessing: "AGENTIC",
 	});
 
@@ -1753,7 +2004,7 @@ await test("explicit model override delegates from a native-video session and de
 	assert.match(textBlock.text, /thinking applies to delegated calls/u);
 });
 
-await test("oversized clips on direct Google automatically use Gemini Files API, deduplicate parallel uploads, cache URIs across zoom-ins, recover from expired URIs, redact error secrets, clean up on poll failure/shutdown, and fall back from gateway", async (t) => {
+await test("oversized clips use Gemini Files API, deduplicate uploads, cache and refresh URIs, redact errors, clean up and fall back to Cloudflare", async (t) => {
 	// 6 KB valid MP4 (ftyp + free box): base64 is ~8 KB (> 7,000 B inline cap), while JSON + file_uri (~5 KB) fits <= 7,000 B.
 	const paddedBox = Buffer.alloc(6000);
 	paddedBox.writeUInt32BE(6000, 0);
@@ -1769,7 +2020,7 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 	const tightGateway = registerModel({
 		provider: "video-gateway-tight",
 		api: "google-generative-ai",
-		baseUrl: "https://gateway.ai.cloudflare.com/v1/acct/gw/google-ai-studio/v1beta",
+		baseUrl: `${gatewayBase}/v1beta`,
 		id: "google/gemini-4-hydrogen",
 		reasoning: true,
 	});
@@ -1787,7 +2038,7 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 
 	t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
 		const request = new Request(input, init);
-		const url = new URL(request.url);
+		const url = new URL(request.url.replace(gatewayBase, googleBase));
 		if (
 			url.pathname === "/upload/v1beta/files" &&
 			request.method === "POST" &&
@@ -1879,10 +2130,7 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 
 	const { session } = await createSession(stillImage);
 	const ctx = session.extensionRunner.createToolContext("files-api-1", AbortSignal.timeout(10_000));
-	const tightNeon = { ...tightHydrogen, id: "gemini-4-neon" };
-	t.mock.method(ctx.modelRegistry, "getAvailable", () =>
-		startFailure === undefined ? [tightGatewayModel, tightHydrogen] : [tightHydrogen, tightNeon],
-	);
+	t.mock.method(ctx.modelRegistry, "getAvailable", () => [tightGatewayModel, tightHydrogen]);
 
 	// 0a. Files API errors redact echoed API keys and upload_id tokens.
 	startFailure = 400;
@@ -1908,7 +2156,7 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 	await assert.rejects(
 		toolOf(session).execute(
 			"files-api-poll-503",
-			{ path: bigFilename },
+			{ path: bigFilename, model: "google/gemini-4-hydrogen" },
 			AbortSignal.timeout(10_000),
 			undefined,
 			ctx,
@@ -2032,7 +2280,7 @@ await test("oversized clips on direct Google automatically use Gemini Files API,
 	);
 	assert.equal(
 		requireRecord(fallback.details, "fallback").model,
-		`${tightNeon.provider}/${tightNeon.id}`,
+		`${tightGateway.provider}/${tightGateway.id}`,
 	);
 
 	// 6. Session shutdown cleans up all still-tracked uploaded files via DELETE.

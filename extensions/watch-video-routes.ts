@@ -175,20 +175,27 @@ function nativeRoute(model: VideoModel, url: URL): VideoRoute | undefined {
 	}
 }
 
-function googleEndpoint(
-	{ hostname, pathname }: URL,
-	vertex: boolean,
-): "gateway" | "direct" | undefined {
-	if (hostname === "gateway.ai.cloudflare.com") {
-		const providerPath = vertex
-			? /^\/v1\/[^/]+\/[^/]+\/google-vertex-ai(?:\/|$)/u
-			: /^\/v1\/[^/]+\/[^/]+\/google-ai-studio(?:\/|$)/u;
-		return providerPath.test(pathname) ? "gateway" : undefined;
+export function googleAiStudioBase(url: URL | null): string | undefined {
+	if (url?.protocol !== "https:" || url.username + url.password + url.search + url.hash !== "") {
+		return undefined;
 	}
-	const direct = vertex
-		? /^(?:(?:[a-z\d-]+|\{location\})-)?aiplatform\.googleapis\.com$/u.test(hostname)
-		: hostname === "generativelanguage.googleapis.com";
-	return direct ? "direct" : undefined;
+	if (url.origin === "https://generativelanguage.googleapis.com") {
+		return url.origin;
+	}
+	if (url.origin === "https://gateway.ai.cloudflare.com") {
+		const prefix = /^\/v1\/[^/]+\/[^/]+\/google-ai-studio(?=\/|$)/u.exec(url.pathname);
+		if (prefix !== null) {
+			return url.origin + prefix[0];
+		}
+	}
+	return undefined;
+}
+
+function isVertexEndpoint({ hostname, pathname }: URL): boolean {
+	if (hostname === "gateway.ai.cloudflare.com") {
+		return /^\/v1\/[^/]+\/[^/]+\/google-vertex-ai(?:\/|$)/u.test(pathname);
+	}
+	return /^(?:(?:[a-z\d-]+|\{location\})-)?aiplatform\.googleapis\.com$/u.test(hostname);
 }
 
 export const cleanGeminiModelId = (id: string): string =>
@@ -220,18 +227,17 @@ function googleRoute(api: string, id: string, url: URL): VideoRoute | undefined 
 		return undefined;
 	}
 	const vertex = api === "google-vertex";
-	const endpoint = googleEndpoint(url, vertex);
-	if (endpoint === undefined) {
+	if (vertex ? !isVertexEndpoint(url) : googleAiStudioBase(url) === undefined) {
 		return undefined;
 	}
 	return {
 		wire: api === "google-interactions" ? "interactions" : "generate-content",
 		maxRequestBytes: Math.min(
-			endpoint === "gateway" ? 32 * 1024 * 1024 : Infinity,
+			url.hostname === "gateway.ai.cloudflare.com" ? 32 * 1024 * 1024 : Infinity,
 			vertex ? vertexInlineBudget : 100 * MB,
 		),
 		formats: geminiFormats,
-		supportsFilesApi: endpoint === "direct" && !vertex,
+		supportsFilesApi: !vertex,
 		isVertex: vertex,
 	};
 }

@@ -7,7 +7,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { isTransientStatus, sanitizeErrorText, TransientVideoError } from "./watch-video-errors.ts";
 import { parseGeminiDurationSeconds, RouteCapabilityError } from "./watch-video-options.ts";
-import type { VideoFormat } from "./watch-video-routes.ts";
+import { googleAiStudioBase, type VideoFormat } from "./watch-video-routes.ts";
 
 // Google Gemini Files API documented per-file ceiling: 2 GB.
 // https://aistudio.google.com/docs/files
@@ -25,7 +25,7 @@ export type UploadedVideoFile = {
 	bytes: number;
 	durationSec?: number;
 	uploadedAt: number;
-	origin: string;
+	apiBase: string;
 	authFingerprint: string;
 	headers: Record<string, string>;
 };
@@ -48,16 +48,13 @@ export type UploadVideoRequest = {
 };
 
 export type GoogleFilesAuth = {
-	origin: string;
+	apiBase: string;
 	headers: Record<string, string>;
 	fingerprint: string;
 };
 
-type CleanupTarget = {
-	name: string;
-	origin: string;
-	headers: Record<string, string>;
-};
+const fileResourceUrl = (apiBase: string, name: string): string =>
+	`${apiBase}/v1beta/${name.replace(/^\/+/u, "")}`;
 
 class InFlightUpload {
 	readonly promise: Promise<UploadedVideoFile>;
@@ -105,7 +102,7 @@ const abortError = (signal: AbortSignal | undefined): Error =>
 export class UploadedVideoCache {
 	private readonly entries = new Map<string, UploadedVideoFile>();
 	private readonly inFlight = new Map<string, InFlightUpload>();
-	private readonly cleanupTargets = new Map<string, CleanupTarget>();
+	private readonly cleanupTargets = new Map<string, Record<string, string>>();
 
 	get(key: string): UploadedVideoFile | undefined {
 		const hit = this.entries.get(key);
@@ -121,15 +118,15 @@ export class UploadedVideoCache {
 
 	set(key: string, entry: UploadedVideoFile): void {
 		this.entries.set(key, entry);
-		this.trackCleanup(entry.name, entry.origin, entry.headers);
+		this.trackCleanup(entry.name, entry.apiBase, entry.headers);
 	}
 
-	trackCleanup(name: string, origin: string, headers: Record<string, string>): void {
-		this.cleanupTargets.set(name, { name, origin, headers });
+	trackCleanup(name: string, apiBase: string, headers: Record<string, string>): void {
+		this.cleanupTargets.set(fileResourceUrl(apiBase, name), headers);
 	}
 
-	untrackCleanup(name: string): void {
-		this.cleanupTargets.delete(name);
+	untrackCleanup(url: string): void {
+		this.cleanupTargets.delete(url);
 	}
 
 	getInFlight(key: string): InFlightUpload | undefined {
@@ -177,13 +174,9 @@ export class UploadedVideoCache {
 
 	async cleanupAll(): Promise<void> {
 		this.clear();
-		const snapshot = [...this.cleanupTargets.values()];
+		const snapshot = [...this.cleanupTargets];
 		this.cleanupTargets.clear();
-		await Promise.allSettled(
-			snapshot.map((target) =>
-				deleteUploadedFile(target.origin, target.name, target.headers).catch(() => undefined),
-			),
-		);
+		await Promise.allSettled(snapshot.map(([url, headers]) => deleteUploadedFile(url, headers)));
 	}
 }
 
@@ -192,9 +185,12 @@ const hasHeaderCaseInsensitive = (headers: Record<string, string>, name: string)
 	return Object.keys(headers).some((key) => key.toLowerCase() === lower);
 };
 
-const hasGoogleAuthHeader = (headers: Record<string, string>): boolean =>
+const hasGoogleProviderAuthHeader = (headers: Record<string, string>): boolean =>
 	hasHeaderCaseInsensitive(headers, "x-goog-api-key") ||
 	hasHeaderCaseInsensitive(headers, "authorization");
+
+const hasGatewayAuthHeader = (headers: Record<string, string>): boolean =>
+	hasHeaderCaseInsensitive(headers, "cf-aig-authorization");
 
 const copyStringHeaders = (source: Record<string, unknown> | undefined): Record<string, string> => {
 	const result: Record<string, string> = {};
@@ -229,26 +225,31 @@ export async function resolveGoogleFilesAuth(
 	model: Model<Api>,
 ): Promise<GoogleFilesAuth> {
 	const { baseUrl, headers, apiKey } = await readRegistryAuth(registry, model);
-	if (apiKey !== undefined && apiKey.length > 0 && !hasGoogleAuthHeader(headers)) {
-		headers["x-goog-api-key"] = apiKey;
-	}
-	if (!hasGoogleAuthHeader(headers)) {
-		throw new Error(
-			"Gemini Files API upload requires a Google API key or authorization header for this model.",
+	const parsed = URL.parse(baseUrl);
+	const apiBase = googleAiStudioBase(parsed);
+	if (apiBase === undefined) {
+		throw new RouteCapabilityError(
+			"Gemini Files API uploads require a direct Google or Cloudflare AI Gateway Google AI Studio route.",
 		);
 	}
-	const parsed = URL.parse(baseUrl);
-	if (parsed?.protocol !== "https:" || parsed.hostname !== "generativelanguage.googleapis.com") {
-		throw new RouteCapabilityError(
-			"Gemini Files API uploads are only supported on direct https://generativelanguage.googleapis.com routes.",
+	if (apiKey !== undefined && apiKey.length > 0 && !hasGoogleProviderAuthHeader(headers)) {
+		headers["x-goog-api-key"] = apiKey;
+	}
+	const isGateway = parsed?.hostname === "gateway.ai.cloudflare.com";
+	if (!hasGoogleProviderAuthHeader(headers) && !(isGateway && hasGatewayAuthHeader(headers))) {
+		throw new Error(
+			"Gemini Files API uploads require a Google API key, Authorization or cf-aig-authorization header.",
 		);
 	}
 	const authMaterial = Object.entries(headers)
 		.sort(([a], [b]) => a.localeCompare(b))
 		.map(([k, v]) => `${k.toLowerCase()}=${v}`)
 		.join("\n");
-	const fingerprint = createHash("sha256").update(authMaterial).digest("hex").slice(0, 16);
-	return { origin: parsed.origin, headers, fingerprint };
+	const fingerprint = createHash("sha256")
+		.update(`${apiBase}\n${authMaterial}`)
+		.digest("hex")
+		.slice(0, 16);
+	return { apiBase, headers, fingerprint };
 }
 
 const extractDurationSec = (root: Record<string, unknown>): number | undefined =>
@@ -275,13 +276,8 @@ const parseFileResource = (body: unknown): ParsedFileResource => {
 	};
 };
 
-async function deleteUploadedFile(
-	origin: string,
-	name: string,
-	headers: Record<string, string>,
-): Promise<boolean> {
-	const cleanName = name.replace(/^\/+/u, "");
-	const response = await fetch(`${origin}/v1beta/${cleanName}`, {
+async function deleteUploadedFile(url: string, headers: Record<string, string>): Promise<boolean> {
+	const response = await fetch(url, {
 		method: "DELETE",
 		headers,
 		signal: AbortSignal.timeout(FILES_API_DELETE_TIMEOUT_MS),
@@ -295,9 +291,10 @@ async function deleteAndUntrack(
 	name: string,
 ): Promise<void> {
 	try {
-		const removed = await deleteUploadedFile(auth.origin, name, auth.headers);
+		const url = fileResourceUrl(auth.apiBase, name);
+		const removed = await deleteUploadedFile(url, auth.headers);
 		if (removed) {
-			cache.untrackCleanup(name);
+			cache.untrackCleanup(url);
 		}
 	} catch {
 		// Retain cleanup target so session_shutdown can retry deletion.
@@ -344,7 +341,7 @@ async function startResumableUpload(
 	signal: AbortSignal,
 ): Promise<string> {
 	signal.throwIfAborted();
-	const response = await fetch(`${auth.origin}/upload/v1beta/files`, {
+	const response = await fetch(`${auth.apiBase}/upload/v1beta/files`, {
 		method: "POST",
 		headers: {
 			...auth.headers,
@@ -403,8 +400,7 @@ async function pollFileStatusOnce(
 	secrets: readonly string[],
 	signal: AbortSignal,
 ): Promise<ParsedFileResource> {
-	const cleanName = resourceName.replace(/^\/+/u, "");
-	const response = await fetch(`${auth.origin}/v1beta/${cleanName}`, {
+	const response = await fetch(fileResourceUrl(auth.apiBase, resourceName), {
 		method: "GET",
 		headers: auth.headers,
 		signal,
@@ -479,7 +475,7 @@ async function performUpload(
 		auth,
 		signal,
 	);
-	request.cache.trackCleanup(initial.name, auth.origin, auth.headers);
+	request.cache.trackCleanup(initial.name, auth.apiBase, auth.headers);
 	let active: ParsedFileResource;
 	try {
 		active = await waitForActiveFile(auth, initial, signal, request.pollTimeoutMs);
@@ -495,7 +491,7 @@ async function performUpload(
 		bytes: request.size,
 		...(active.durationSec !== undefined ? { durationSec: active.durationSec } : {}),
 		uploadedAt: Date.now(),
-		origin: auth.origin,
+		apiBase: auth.apiBase,
 		authFingerprint: auth.fingerprint,
 		headers: auth.headers,
 	};

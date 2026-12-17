@@ -156,7 +156,7 @@ async function readRemainingInline(
 	return bytes;
 }
 
-async function uploadOversizedMedia(
+async function uploadVideoMedia(
 	info: { size: number; mtimeMs: number },
 	resolvedPath: string,
 	format: VideoFormat,
@@ -189,7 +189,7 @@ async function uploadOversizedMedia(
 
 /**
  * Validate a video file from one descriptor and prepare either inline bytes (fast path)
- * or a Gemini Files API upload (for oversized files up to 2 GB on direct Google routes).
+ * or a Gemini Files API upload for agentic or oversized clips up to 2 GB.
  */
 export async function prepareVideoMedia(
 	request: PrepareVideoMediaRequest,
@@ -233,5 +233,5 @@ export async function prepareVideoMedia(
 	} finally {
 		await file.close();
 	}
-	return await uploadOversizedMedia(uploadInfo, resolvedPath, format, request);
+	return await uploadVideoMedia(uploadInfo, resolvedPath, format, request);
 }

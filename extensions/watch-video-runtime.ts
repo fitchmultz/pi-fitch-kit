@@ -258,6 +258,10 @@ async function completeOrRecoverMedia(
 	}
 }
 
+// Interactions repeats inline video data in every agentic processing signature.
+const useAgenticUpload = (route: VideoRoute, options: VideoIngestionOptions | undefined): boolean =>
+	route.supportsFilesApi === true && options?.processing === "agentic";
+
 async function runDelegatedCandidate(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
@@ -274,6 +278,7 @@ async function runDelegatedCandidate(
 		registry: ctx.modelRegistry,
 		uploadedCache: request.uploadedCache,
 		overheadBytes: questionOverhead,
+		forceFilesApi: useAgenticUpload(entry.route, request.options),
 		signal: request.signal,
 	};
 	const { answer, prepared } = await completeOrRecoverMedia(pi, ctx, entry, request, basePrepare);
@@ -378,6 +383,7 @@ async function executeNativeVideo(
 		registry: ctx.modelRegistry,
 		uploadedCache: caches.uploaded,
 		overheadBytes: estimatedOverhead,
+		forceFilesApi: useAgenticUpload(route, options),
 		signal,
 	});
 	assertStartWithinDuration(options, prepared.durationSec);
@@ -555,12 +561,10 @@ const loadFilesApiContextVideo = async (
 			registry,
 			uploadedCache: caches.uploaded,
 			overheadBytes: 0,
+			forceFilesApi: true,
 			signal: undefined,
 			pollTimeoutMs: CONTEXT_REUPLOAD_POLL_TIMEOUT_MS,
 		});
-		if (prepared.source.kind === "inline") {
-			caches.inline.set(details.path, prepared.source.video);
-		}
 		return prepared.source;
 	} catch (error) {
 		if (error instanceof RouteCapabilityError) {
@@ -591,7 +595,7 @@ const loadContextVideo = async (
 		}
 		throw error;
 	}
-	if (details.transport === "files_api" && details.fileUri !== undefined) {
+	if (details.transport === "files_api" || useAgenticUpload(route, details.options)) {
 		return await loadFilesApiContextVideo(details, activeModel, route, registry, caches);
 	}
 	const cached = caches.inline.get(details.path, details.bytes);
