@@ -872,9 +872,19 @@ await test(
 			const tool = runtime.session.state.tools.find(({ name }) => name === "ask_question");
 			assert.ok(tool);
 			const question = Array.from({ length: 32 }, (_, i) => `Decision line ${i + 1}`).join("\n");
+			const waitForOutput = async (pattern: RegExp, timeoutMs = 2_000): Promise<string> => {
+				const deadline = Date.now() + timeoutMs;
+				while (Date.now() < deadline) {
+					const out = device.output();
+					if (pattern.test(out)) {
+						return out;
+					}
+					await delay(10);
+				}
+				return device.output();
+			};
 			const answer = tool.execute("tui-choice", { question, options: ["Accept", "Decline"] });
-			await delay(35);
-			assert.match(device.output(), /Decision line 1\b/);
+			assert.match(await waitForOutput(/Decision line 1\b/), /Decision line 1\b/);
 			const modifier = process.platform === "darwin" ? "option" : "alt";
 			assert.ok(device.output().includes(`enter/${modifier}+x select`));
 			device.clear();
