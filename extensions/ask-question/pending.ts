@@ -11,7 +11,12 @@ import type { QuestionDraft } from "./form-answers.ts";
 import { formatAnswer } from "./normalize.ts";
 import type { QuestionObserver } from "./question-observer.ts";
 import { exactText } from "./text.ts";
-import type { NormalizedQuestion, QuestionResult, QuestionTimeout } from "./types.ts";
+import type {
+	AskQuestionDetails,
+	NormalizedQuestion,
+	QuestionResult,
+	QuestionTimeout,
+} from "./types.ts";
 import { isRecord, isStringArray, validId } from "./validate.ts";
 
 const PENDING = "fitch-kit-pending-question";
@@ -179,12 +184,18 @@ export function registerPendingQuestions(
 			}
 			sending = request.id;
 			try {
-				pi.sendMessage(
+				pi.sendMessage<AskQuestionDetails & { id: string }>(
 					{
 						customType: REPLY,
 						content: responseText(request, result),
 						display: true,
-						details: { id: request.id },
+						details: {
+							id: request.id,
+							questions,
+							answers: result.answers,
+							cancelled: result.cancelled,
+							timedOut: false,
+						},
 					},
 					{ deliverAs: "steer", triggerTurn: true },
 				);
