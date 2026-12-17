@@ -66,7 +66,6 @@ process.on("exit", () => {
 const { fastRates } = await import("../extensions/fast-mode.ts");
 import {
 	commandFor,
-	drivenCommands,
 	drivenHandlers,
 	handlerFor,
 	requireRecord,
@@ -86,7 +85,7 @@ assert.equal(loaded.extensions.length, 1);
 
 const extension = soleExtension(loaded);
 const handlers = drivenHandlers(extension);
-const commands = drivenCommands(extension);
+const commands = extension.commands;
 /** The provider stream entry the wire capture drives. */
 type StreamEntry = {
 	api: string;
@@ -115,7 +114,7 @@ for (const provider of providers.values()) {
 	assert.equal(typeof provider.streamSimple, "function");
 }
 assert.equal(typeof handlerFor(handlers, "before_provider_request"), "function");
-assert.deepEqual(Object.keys(commands).sort(), [
+assert.deepEqual([...commands.keys()].sort(), [
 	"anthropic-fast",
 	"codex-fast",
 	"fast",
@@ -1243,7 +1242,7 @@ for (const event of subsequentStarts) {
 		undefined,
 	);
 	assert.equal(readFileSync(statePath, "utf8"), ultraState);
-	await commandFor(drivenCommands(freshExtension), "ultrafast").handler("off --session", ctx);
+	await commandFor(freshExtension.commands, "ultrafast").handler("off --session", ctx);
 	assert.equal(await freshInput({}, ctx), undefined);
 	assert.equal(
 		await handlerFor(freshHandlers, "before_provider_request")(
@@ -1596,7 +1595,7 @@ await test("a successful Fitch fallback pauses its tier durably on the active br
 				"ultrafast",
 				"a new session made by forking the paused branch must not inherit its pause",
 			);
-			const reloadCommands = drivenCommands(soleExtension(reloadLoad));
+			const reloadCommands = soleExtension(reloadLoad).commands;
 			await commandFor(reloadCommands, "codex-fast").handler("ultrafast", reopenedCtx);
 			assert.equal(
 				requireRecord(await reloadRequest(), "cleared payload").service_tier,
@@ -1885,7 +1884,7 @@ const anotherFactory = await discoverAndLoadExtensions(
 	agentDir,
 );
 assert.deepEqual(anotherFactory.errors, []);
-await commandFor(drivenCommands(soleExtension(anotherFactory)), "google-tier").handler(
+await commandFor(soleExtension(anotherFactory).commands, "google-tier").handler(
 	"status",
 	uiCtx(gatewayGoogle),
 );

@@ -4,14 +4,20 @@ import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
-import { fauxAssistantMessage, type Model } from "@earendil-works/pi-ai";
+import {
+	createAssistantMessageEventStream,
+	fauxAssistantMessage,
+	fauxProvider,
+	type Model,
+} from "@earendil-works/pi-ai";
 import {
 	discoverAndLoadExtensions,
 	type ModelRegistry,
+	type ExtensionToolContext,
 	SessionManager,
 	type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
-import { soleExtension, toolContextFrom } from "./test-harness.ts";
+import { soleExtension, offlineToolContext } from "./test-harness.ts";
 import { checkVideoBudget, injectVideo } from "../extensions/watch-video-parts.ts";
 import { resolveVideoRoute } from "../extensions/watch-video-routes.ts";
 import {
@@ -113,6 +119,31 @@ const hidden = [
 	["anthropic-messages", minimax, "MiniMax-M2.7"],
 ] as const;
 
+function resultStream(result: ReturnType<ModelRegistry["streamSimple"]>["result"]) {
+	const stream = createAssistantMessageEventStream();
+	stream.result = result;
+	return stream;
+}
+
+async function videoContext({
+	cwd,
+	model,
+	modelRegistry,
+	sessionManager,
+}: {
+	cwd: string;
+	model: ExtensionToolContext["model"];
+	modelRegistry?: Pick<ModelRegistry, "getAvailable" | "streamSimple">;
+	sessionManager?: SessionManager;
+}): Promise<ExtensionToolContext> {
+	const context = await offlineToolContext(cwd, "watch", sessionManager);
+	if (modelRegistry !== undefined) {
+		context.modelRegistry.getAvailable = modelRegistry.getAvailable;
+		context.modelRegistry.streamSimple = modelRegistry.streamSimple;
+	}
+	return { ...context, model };
+}
+
 await test("watch_video records completed usage and never retries an abort or journal failure", async (t) => {
 	const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-usage-"));
 	t.after(() => rm(cwd, { recursive: true, force: true }));
@@ -196,7 +227,7 @@ await test("watch_video records completed usage and never retries an abort or jo
 			responseModel: "kimi-k3-actual",
 			usage,
 		};
-		const ctx = toolContextFrom({
+		const ctx = await videoContext({
 			cwd,
 			model: activeNonVideoModel,
 			modelRegistry: {
@@ -204,12 +235,8 @@ await test("watch_video records completed usage and never retries an abort or jo
 					bedrockFailure === undefined ? fallbackModel : nova,
 					{ ...fallbackModel, provider: "backup" },
 				],
-				streamSimple: (
-					model: typeof nova | typeof fallbackModel,
-					_context: unknown,
-					options: Parameters<ModelRegistry["streamSimple"]>[2],
-				) => ({
-					result: async () => {
+				streamSimple: (model, _context, options) =>
+					resultStream(async () => {
 						attempts += 1;
 						if (scenario === "local") {
 							throw reason;
@@ -246,8 +273,7 @@ await test("watch_video records completed usage and never retries an abort or jo
 							await rm(path); // The caller releases its temporary clip on cancellation.
 						}
 						return message;
-					},
-				}),
+					}),
 			},
 		});
 		loaded.runtime.appendUsage = (record) => {
@@ -669,7 +695,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 	} satisfies Model<"openai-completions">;
 	const smallSession = SessionManager.inMemory(cwd);
 	smallSession.appendMessage({ role: "user", content: "short turn", timestamp: 1 });
-	const smallCtx = toolContextFrom({
+	const smallCtx = await videoContext({
 		cwd,
 		model: nativeMoonshot,
 		sessionManager: smallSession,
@@ -686,7 +712,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 		],
 		timestamp: 1,
 	});
-	const screenshotCtx = toolContextFrom({
+	const screenshotCtx = await videoContext({
 		cwd,
 		model: nativeMoonshot,
 		sessionManager: screenshotSession,
@@ -707,7 +733,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 	);
 
 	// Oversized clip on its own turn still rejects upfront in execute()
-	const tightNativeCtx = toolContextFrom({
+	const tightNativeCtx = await videoContext({
 		cwd,
 		model: { ...nativeMoonshot, inputLimits: { maxRequestBytes: 250 } },
 		sessionManager: smallSession,
@@ -781,7 +807,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 		maxTokens: 4096,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	} satisfies Model<"google-generative-ai">;
-	const delegatedCtx = toolContextFrom({
+	const delegatedCtx = await videoContext({
 		cwd,
 		model: activeNonVideo,
 		modelRegistry: {
@@ -795,12 +821,8 @@ await test("native execute rejects upfront on full context, context rewrites mis
 					baseUrl: minimax,
 				},
 			],
-			streamSimple: (
-				chosen: Model<never>,
-				_context: unknown,
-				options: Parameters<ModelRegistry["streamSimple"]>[2],
-			) => ({
-				result: async () => {
+			streamSimple: (chosen, _context, options) =>
+				resultStream(async () => {
 					assert.equal(chosen.id, "MiniMax-M3");
 					await options?.onPayload?.(
 						{ messages: [{ role: "user", content: [{ type: "text", text: "question" }] }] },
@@ -811,8 +833,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 						provider: "minimax",
 						model: "MiniMax-M3",
 					};
-				},
-			}),
+				}),
 		},
 	});
 	const mkvAnswer = await tool.execute(
@@ -843,22 +864,27 @@ await test("exhausted video fallback keeps Vertex Hydrogen's size limit when Rob
 	const tool = soleExtension(loaded).tools.get("watch_video")?.definition;
 	assert.ok(tool);
 
+	const baseModel = fauxProvider().getModel();
 	const hydrogen = {
+		...baseModel,
 		provider: "cloudflare-ai-gateway",
 		api: "google-vertex",
 		baseUrl: vertexGateway,
 		id: "google/gemini-4-hydrogen",
 	};
 	const robotics = {
+		...baseModel,
 		provider: "google",
 		api: "google-generative-ai",
 		baseUrl: google,
 		id: "gemini-robotics-er-2-preview",
 	};
-	const streamSimple = t.mock.fn();
-	const ctx = toolContextFrom({
+	const streamSimple = t.mock.fn(() =>
+		assert.fail("Rejected video options must not start a stream"),
+	);
+	const ctx = await videoContext({
 		cwd,
-		model: { provider: "openai", api: "openai-completions", id: "gpt-4o" },
+		model: { ...baseModel, provider: "openai", api: "openai-completions", id: "gpt-4o" },
 		modelRegistry: { getAvailable: () => [robotics, hydrogen], streamSimple },
 	});
 	const params = { path, fps: 24, resolution: "high", layers: ["frames"] };
@@ -954,7 +980,7 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 	]) {
 		let delegatedCalls = 0;
 		const session = SessionManager.inMemory(cwd);
-		const ctx = toolContextFrom({
+		const ctx = await videoContext({
 			cwd,
 			model: activeNative,
 			sessionManager: session,
@@ -991,17 +1017,13 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 		let selectedId: string | undefined;
 		let selectedProvider: string | undefined;
 		let selectedReasoning: unknown;
-		const delegatedCtx = toolContextFrom({
+		const delegatedCtx = await videoContext({
 			cwd,
 			model: nonVideo,
 			modelRegistry: {
 				getAvailable: () => [carbon, neonDirect, hydrogenCandidate],
-				streamSimple: (
-					chosen: Model<never>,
-					_context: unknown,
-					options: Parameters<ModelRegistry["streamSimple"]>[2],
-				) => ({
-					result: async () => {
+				streamSimple: (chosen, _context, options) =>
+					resultStream(async () => {
 						selectedId = chosen.id;
 						selectedProvider = chosen.provider;
 						selectedReasoning = options?.reasoning;
@@ -1017,8 +1039,7 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 							provider: chosen.provider,
 							model: chosen.id,
 						};
-					},
-				}),
+					}),
 			},
 		});
 		const delegatedResult = await tool.execute(

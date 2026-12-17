@@ -603,7 +603,7 @@ const nextCwdsForCommand = (
 	if (nextCwd === undefined) {
 		return undefined;
 	}
-	let dirExists = false;
+	let dirExists: boolean;
 	try {
 		dirExists = statSync(nextCwd, { throwIfNoEntry: false })?.isDirectory() === true;
 	} catch {

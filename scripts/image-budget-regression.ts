@@ -11,6 +11,7 @@ import type { Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import {
 	handlerFor,
 	drivenHandlers,
+	loadFactory,
 	makeStoredPng,
 	requireRecord,
 	jsonField,
@@ -159,28 +160,11 @@ if (selected === undefined || selected === "source") {
 	);
 }
 if (selected === undefined || selected === "wire") {
-	const providers = new Map<string, { api: unknown; streamSimple: AnthropicStreamSimple }>();
-	/* oxlint-disable typescript/no-unsafe-type-assertion -- QX-002: the fast-mode entry
-	 * demands the complete ExtensionAPI. This regression drives it with partial recorders;
-	 * the cast lives only at this boundary, matching the harness allowance. */
-	fastMode({
-		registerProvider: (
-			name: string,
-			config: { api: unknown; streamSimple: AnthropicStreamSimple },
-		) => {
-			providers.set(name, config);
-		},
-		registerFlag: (_name: string, _config: unknown) => {
-			return;
-		},
-		registerCommand: (_name: string, _config: unknown) => {
-			return;
-		},
-		on: (_event: string, _handler: unknown) => {
-			return;
-		},
-	} as unknown as Parameters<typeof fastMode>[0]);
-	/* oxlint-enable typescript/no-unsafe-type-assertion */
+	const { runtime } = await loadFactory(agentDir, fastMode);
+	const anthropicFast = runtime.pendingProviderRegistrations.find(
+		({ name }) => name === "anthropic",
+	)?.config;
+	assert.ok(anthropicFast?.streamSimple, "fast-mode must register an anthropic provider");
 	const data = png(600, 600);
 	const wireImageCount = 4;
 	const originals = messages(data, wireImageCount);
@@ -234,10 +218,6 @@ if (selected === undefined || selected === "wire") {
 	assert.equal(jsonList(baseline.body.tools, "body tools").length, 1);
 	for (const fast of [false, true]) {
 		writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled: fast }));
-		const anthropicFast = providers.get("anthropic");
-		if (anthropicFast === undefined) {
-			throw new Error("fast-mode did not register an anthropic provider");
-		}
 		const result = await capture(anthropicFast.streamSimple, {
 			// A replacement hook and fast-mode speed are both included in final accounting.
 			onPayload: (payload) => ({

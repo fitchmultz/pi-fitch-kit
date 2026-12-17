@@ -25,7 +25,12 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { getNativeClipboard, KeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
+import {
+	getNativeClipboard,
+	KeybindingsManager,
+	matchesKey,
+	TUI_KEYBINDINGS,
+} from "@earendil-works/pi-tui";
 import { evaluateExpression } from "../extensions/calculator-eval.ts";
 import {
 	collectCopyableMessages,
@@ -34,13 +39,7 @@ import {
 import { CopyMessagePickerState } from "../extensions/copy-message-state.ts";
 import { EXECUTION_CWD_CHANGED_EVENT } from "../extensions/execution-cwd.ts";
 import type { DeferredImageOptions } from "../extensions/session-entries.ts";
-import {
-	commandFor,
-	drivenCommands,
-	drivenHandlers,
-	requireRecord,
-	soleExtension,
-} from "./test-harness.ts";
+import { commandFor, drivenHandlers, requireRecord, soleExtension } from "./test-harness.ts";
 
 const root = resolve(import.meta.dirname, "..");
 initTheme("dark", false);
@@ -301,11 +300,11 @@ await test("copy-message latest aliases copy the active projection rather than t
 	});
 	sessionManager.appendContextEdit(id, { content: "projected active text" });
 	const branch = t.mock.method(sessionManager, "getBranch");
-	const ctx = { cwd, hasUI: false, mode: "tui", sessionManager };
+	const ctx = { cwd, hasUI: false, mode: "tui", sessionManager } as const;
 	for (const handler of drivenHandlers(extension).session_start ?? []) {
 		await handler({}, ctx);
 	}
-	const copy = commandFor(drivenCommands(extension), "copy-message");
+	const copy = commandFor(extension.commands, "copy-message");
 	for (const selector of ["latest", "last", "newest"]) {
 		await copy.handler(selector, ctx);
 		assert.equal(readClipboard(), "projected active text", selector);
@@ -313,7 +312,7 @@ await test("copy-message latest aliases copy the active projection rather than t
 	assert.equal(branch.mock.callCount(), 0);
 	await copy.handler("1", ctx);
 	assert.equal(readClipboard(), "stored branch text");
-	await commandFor(drivenCommands(extension), "copy-user").handler("", ctx);
+	await commandFor(extension.commands, "copy-user").handler("", ctx);
 	assert.equal(readClipboard(), "stored branch text");
 	assert.deepEqual(
 		branch.mock.calls.map((call) => call.arguments),
@@ -336,6 +335,10 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 
 	try {
+		writeFileSync(
+			join(agentDir, "pi-stash.json"),
+			JSON.stringify({ shortcuts: { stash: "ctrl+s", restore: false } }),
+		);
 		const cwdState: { virtualCwd?: string; error?: string } = {};
 		let emitCwdChanged: (() => void) | undefined;
 		const loader = new DefaultResourceLoader({
@@ -380,6 +383,10 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 			ext.path.endsWith("/extensions/copy-message.ts"),
 		);
 		assert.ok(stashExt !== undefined && copyExt !== undefined);
+		assert.deepEqual([...stashExt.shortcuts.keys()], ["ctrl+s"]);
+		const binding = stashExt.shortcuts.get("ctrl+s");
+		assert.ok(binding);
+		assert.equal(matchesKey("\x13", binding.shortcut), true);
 
 		const stashFile = (dir: string): string =>
 			join(agentDir, "pi-stash", `${hash("sha256", dir, "hex").slice(0, 16)}.json`);
@@ -517,8 +524,8 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 		});
 		assert.equal(branchOptions.length, 0, "stash startup must not scan session branch entries");
 
-		const stashCmd = commandFor(drivenCommands(stashExt), "stash");
-		const stashListCmd = commandFor(drivenCommands(stashExt), "stash-list");
+		const stashCmd = commandFor(stashExt.commands, "stash");
+		const stashListCmd = commandFor(stashExt.commands, "stash-list");
 
 		const standaloneLock = `${stashFile(cwdA)}.lock`;
 		mkdirSync(standaloneLock, { recursive: true, mode: 0o700 });
@@ -613,7 +620,7 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 		assert.equal(editorText, "first B draft");
 
 		const clearCtx = makeCtx();
-		await stashListCmd.handler("", {
+		const confirmClear = {
 			...clearCtx,
 			ui: {
 				...clearCtx.ui,
@@ -623,7 +630,8 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 					return true;
 				},
 			},
-		});
+		};
+		await stashListCmd.handler("", confirmClear);
 		assert.deepEqual(JSON.parse(readFileSync(stashFile(cwdB), "utf8")), { cwd: cwdB, drafts: [] });
 		assert.deepEqual(JSON.parse(readFileSync(stashFile(cwdA), "utf8")), {
 			cwd: cwdA,
@@ -637,7 +645,7 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 			drafts: ["draft in project A"],
 		});
 
-		const copyCmd = commandFor(drivenCommands(copyExt), "copy-message");
+		const copyCmd = commandFor(copyExt.commands, "copy-message");
 		branchOptions.length = 0;
 		baseManager.appendMessage({
 			role: "user",

@@ -19,7 +19,6 @@ import type {
 	createAgentSession as CreateAgentSessionFn,
 	DefaultResourceLoader,
 	ExtensionAPI,
-	ExtensionUIContext,
 	initTheme as InitThemeFn,
 	ModelRuntime,
 	SessionManager,
@@ -31,6 +30,9 @@ import type {
 	InMemoryCredentialStore as InMemoryCredentialStoreCtor,
 } from "@earendil-works/pi-ai";
 import type {
+	TuiMainScreen,
+	Component,
+	ProcessTerminal,
 	getCapabilities as GetCapabilitiesFn,
 	setCapabilities as SetCapabilitiesFn,
 	stripTerminalSequences as StripTerminalSequencesFn,
@@ -72,6 +74,8 @@ const isHostAi = (module: unknown): module is HostAi =>
 
 /** The host-selected pi-tui surface the footer assertions need. */
 type HostTui = {
+	TuiMainScreen: typeof TuiMainScreen;
+	ProcessTerminal: typeof ProcessTerminal;
 	getCapabilities: typeof GetCapabilitiesFn;
 	setCapabilities: typeof SetCapabilitiesFn;
 	stripTerminalSequences: typeof StripTerminalSequencesFn;
@@ -80,17 +84,16 @@ type HostTui = {
 const isHostTui = (module: unknown): module is HostTui =>
 	typeof module === "object" &&
 	module !== null &&
+	"TuiMainScreen" in module &&
+	typeof module.TuiMainScreen === "function" &&
+	"ProcessTerminal" in module &&
+	typeof module.ProcessTerminal === "function" &&
 	"getCapabilities" in module &&
 	"setCapabilities" in module &&
 	"stripTerminalSequences" in module &&
 	"visibleWidth" in module;
 
-/** The subset of the installed footer component this regression exercises. */
-type FooterComponent = {
-	render: (width: number) => string[];
-	invalidate: () => void;
-	dispose?: () => void;
-};
+type FooterComponent = Component & { dispose?: () => void };
 // As with write-prompt-boundary, an optional package root supports a focused
 // read-only host probe. Normal checks consume the selected node_modules graph.
 const sdkPath =
@@ -288,15 +291,7 @@ try {
 		tools: [],
 	}));
 	const ui = session.extensionRunner.createContext().ui;
-	/** The footer factory signature the clean-footer extension installs. */
-	type FooterFactory = (
-		tui: { requestRender: () => void },
-		theme: typeof ui.theme,
-		footerData: {
-			getAvailableProviderCount: () => number;
-			getExtensionStatuses: () => Map<string, string>;
-		},
-	) => FooterComponent;
+	const tui = new tuiModule.TuiMainScreen(new tuiModule.ProcessTerminal());
 	const statuses = new Map<string, string>();
 	let providerCount = 1;
 	let themeFgCalls = 0;
@@ -313,34 +308,24 @@ try {
 			return value;
 		},
 	});
-	/* oxlint-disable typescript/no-unsafe-type-assertion -- QX-002: the setFooter stub
-	 * drives the real footer factory with partial TUI/footer-data fixtures; the cast
-	 * lives only at this boundary, matching the harness allowance. */
 	await session.bindExtensions({
 		mode: "tui",
 		uiContext: {
 			...ui,
-			setFooter: (factory: FooterFactory | undefined) => {
+			setFooter: (factory) => {
 				footer?.dispose?.();
-				footer = factory?.(
-					{
-						requestRender: () => {
-							return;
-						},
-					},
-					countingTheme,
-					{
-						getAvailableProviderCount: () => providerCount,
-						getExtensionStatuses: () => statuses,
-					},
-				);
+				footer = factory?.(tui, countingTheme, {
+					getGitBranch: () => null,
+					onBranchChange: () => () => undefined,
+					getAvailableProviderCount: () => providerCount,
+					getExtensionStatuses: () => statuses,
+				});
 			},
-		} as unknown as ExtensionUIContext,
+		},
 		onError: (error: { error: string }) => {
 			throw new Error(error.error);
 		},
 	});
-	/* oxlint-enable typescript/no-unsafe-type-assertion */
 	const currentFooter = (): FooterComponent => {
 		if (footer === undefined) {
 			throw new Error("footer not installed");

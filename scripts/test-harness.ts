@@ -3,18 +3,24 @@ import { basename } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import type {
 	Extension,
+	ExtensionCommandContext,
+	ExtensionFactory,
 	ExtensionToolContext,
-	ExtensionUIContext,
+	LoadExtensionsResult,
+	SessionManager,
 	RegisteredCommand,
 } from "@earendil-works/pi-coding-agent";
 
 /** A registered event handler as the loose callable a regression drives. */
 export type DrivenHandler = (...args: unknown[]) => Promise<unknown>;
 
-/** A registered slash command as the loose callable a regression drives. */
-export type DrivenCommand = {
-	handler: (args: string, ctx: unknown) => Promise<void>;
-	getArgumentCompletions?: RegisteredCommand["getArgumentCompletions"];
+/** The common surface of command fixtures; each scenario supplies its own UI and model. */
+type CommandFixture = {
+	sessionManager: { getBranch: () => readonly unknown[] };
+} & ({ hasUI: false } | { hasUI: boolean; ui: Pick<ExtensionCommandContext["ui"], "notify"> });
+
+type DrivenCommand = Pick<RegisteredCommand, "getArgumentCompletions"> & {
+	handler: (args: string, ctx: CommandFixture) => Promise<void>;
 };
 
 /** A resolved-later gate for sequencing assertions. */
@@ -88,25 +94,58 @@ export const soleExtension = (loaded: { extensions: Extension[] }): Extension =>
 export const drivenHandlers = (extension: Extension): Record<string, DrivenHandler[]> =>
 	Object.fromEntries(extension.handlers);
 
-/* oxlint-disable typescript/no-unsafe-type-assertion -- QX-002: Pi's command and tool contexts
- * are structurally complete or nominal (ModelRegistry's private runtime), so unit-style
- * regressions drive them with deliberate partial fixtures. The narrowing casts live only in
- * this module; scripts pass raw partial objects instead of casting at call sites. */
+/** Load the same imported factory as the test, with Pi's real registration API. */
+export async function loadFactory(
+	agentDir: string,
+	factory: ExtensionFactory,
+): Promise<LoadExtensionsResult> {
+	const { DefaultResourceLoader, SettingsManager } =
+		await import("@earendil-works/pi-coding-agent");
+	const loader = new DefaultResourceLoader({
+		cwd: agentDir,
+		agentDir,
+		settingsManager: SettingsManager.inMemory({}),
+		extensionFactories: [factory],
+		noExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await loader.reload();
+	const loaded = loader.getExtensions();
+	if (loaded.errors.length > 0) {
+		throw new Error(JSON.stringify(loaded.errors));
+	}
+	return loaded;
+}
 
-/** The commands of a loaded extension, keyed by command name. */
-export const drivenCommands = (extension: Extension): Record<string, DrivenCommand> =>
-	Object.fromEntries(extension.commands) as unknown as Record<string, DrivenCommand>;
-
-/** A partial Pi tool-execute context fixture carrying only the confirm UI a
- * tool reads; executed paths must not touch the remaining members. */
-export const toolContext = (ui?: Pick<ExtensionUIContext, "confirm">): ExtensionToolContext =>
-	(ui === undefined ? {} : { hasUI: true, ui }) as unknown as ExtensionToolContext;
-
-/** A richer partial tool-execute context fixture a regression builds itself. */
-export const toolContextFrom = (fixture: Record<string, unknown>): ExtensionToolContext =>
-	fixture as unknown as ExtensionToolContext;
-
-/* oxlint-enable typescript/no-unsafe-type-assertion */
+/** Real tool contexts without loading user settings, credentials or a network catalog. */
+export async function offlineToolContext(
+	cwd: string,
+	callId: string,
+	manager?: SessionManager,
+): Promise<ExtensionToolContext> {
+	const { InMemoryCredentialStore } = await import("@earendil-works/pi-ai");
+	const { createExtensionRuntime, ExtensionRunner, ModelRegistry, ModelRuntime, SessionManager } =
+		await import("@earendil-works/pi-coding-agent");
+	const runtime = createExtensionRuntime();
+	runtime.getThinkingLevel = () => "off";
+	const models = await ModelRuntime.create({
+		credentials: new InMemoryCredentialStore(),
+		modelsPath: null,
+		allowModelNetwork: false,
+		refreshOnCreate: false,
+	});
+	const runner = new ExtensionRunner(
+		[],
+		runtime,
+		cwd,
+		manager ?? SessionManager.inMemory(cwd),
+		new ModelRegistry(models),
+	);
+	return runner.createToolContext(callId, undefined);
+}
 
 /** The sole handler registered for one event, failing loudly when absent. */
 export const handlerFor = (
@@ -136,15 +175,17 @@ export const discoveredPromptNames = (root: string): string[] => {
 };
 
 /** The command registered under one name, failing loudly when absent. */
-export const commandFor = (
-	commands: Record<string, DrivenCommand>,
-	name: string,
-): DrivenCommand => {
-	const command = commands[name];
+export const commandFor = (commands: Extension["commands"], name: string): DrivenCommand => {
+	const command = commands.get(name);
 	if (command === undefined) {
 		throw new Error(`missing command registration: ${name}`);
 	}
-	return command;
+	return {
+		...command,
+		handler: (args, ctx) =>
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-002: drive a registered command with its scenario's partial UI and session.
+			command.handler(args, ctx as ExtensionCommandContext),
+	};
 };
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);

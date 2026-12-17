@@ -9,9 +9,15 @@ npm ci --ignore-scripts
 npm run check:compat
 ```
 
-- `npm run check` (`scripts/run-gates.ts`) runs `tsc --noEmit`, declaration checking (`tsconfig.declarations.json`), `oxlint --deny-warnings .`, `oxfmt --check .`, and all regression, boundary, lifecycle, and structural validator suites under `node --test`.
+- `npm run check` (`scripts/run-gates.ts`) runs `tsc --noEmit`, declaration checking (`tsconfig.declarations.json`), `oxlint --type-aware --deny-warnings .`, `oxfmt --check .`, and all regression, boundary, lifecycle, and structural validator suites under `node --test`.
 - `npm run smoke` (`scripts/package-smoke.ts`) loads the checkout through the selected Pi host's `DefaultResourceLoader` and offline CLI to verify prompt, extension, tool, hook, footer, and `calm` theme registration without diagnostics.
 - `npm run check:compat` runs `check` plus `smoke` against the installed host graph. CI (`.github/workflows/pi-compatibility.yml`) qualifies both latest stable official Pi and current Fitch Pi across Node 24 and 26 on Ubuntu using each host's independent SDK, declaration, and CLI graphs without running paid providers. Audit the locked development cohort separately from any globally installed `pi` binary.
+
+## Source coverage
+
+Compare the maintained sources from `git ls-files` plus new files with `npm run lint -- --debug=files` and `npm exec -- tsc --listFilesOnly`. Check both compiler projects with `--showConfig` and verify `npm exec -- tsc -p tsconfig.declarations.json --listFilesOnly` includes handwritten declarations and their consumers. `oxlint --print-config` shows overrides, not the effective rules for a file. Check changed profiles with a temporary violation that needs a type imported from the project.
+
+Add new suites to `scripts/run-gates.ts` and keep test-only paths in `.oxlintrc.json` aligned. Use `await test(...)` or await the registered suite as a group; always await nested subtests. The [adoption record](engineering-records.md) distinguishes test support from production tooling.
 
 ## Live writer quality checks (opt-in)
 

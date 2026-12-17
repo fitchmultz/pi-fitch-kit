@@ -26,12 +26,12 @@ const testFiles = [
 ] as const;
 
 /** One acceptance gate and the command that runs it. */
-type Gate = { name: string; command: readonly string[] };
+type Gate = { name: string; command: readonly [string, ...string[]] };
 
 const gates: readonly Gate[] = [
 	{ name: "typecheck", command: ["tsc", "--noEmit"] },
 	{ name: "declarations", command: ["tsc", "--noEmit", "-p", "tsconfig.declarations.json"] },
-	{ name: "lint", command: ["oxlint", "--deny-warnings", "."] },
+	{ name: "lint", command: ["oxlint", "--type-aware", "--deny-warnings", "."] },
 	{ name: "format", command: ["oxfmt", "--check", "."] },
 	{ name: "tests", command: ["node", "--test", ...testFiles] },
 ];
@@ -44,9 +44,6 @@ delete testEnv.PI_INTERCOM_PARENT_SESSION_ID;
 for (const gate of gates) {
 	console.log(`\n=== ${gate.name} ===`);
 	const [command, ...args] = gate.command;
-	if (command === undefined) {
-		continue;
-	}
 	const result = spawnSync(command, args, {
 		stdio: "inherit",
 		env: gate.name === "tests" ? testEnv : process.env,

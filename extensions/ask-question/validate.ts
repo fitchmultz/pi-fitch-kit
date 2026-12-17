@@ -5,8 +5,10 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Check for a non-blank identifier string of at most 128 characters. */
-export function validId(value: unknown): value is string {
+/** Validate ID contents, narrowing the type only when the input is unknown. */
+export function validId(value: string): boolean;
+export function validId(value: unknown): value is string;
+export function validId(value: unknown): boolean {
 	return typeof value === "string" && value.trim().length > 0 && value.length <= 128;
 }
 
