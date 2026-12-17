@@ -12,9 +12,9 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import { getDeferredSystemMessages } from "./session-entries.ts";
 import { isPreviewSectionsRequest, PREVIEW_SECTIONS_EVENT } from "./system-prompt-preview.ts";
 
-import type { RenderDecorator } from "./emphasis/render.ts";
-import type { ThemeLike } from "./emphasis/style.ts";
-import { replyGuidance } from "./emphasis/guidance.ts";
+import { decorate } from "./emphasis/markdown.ts";
+import { renderDecorator, type RenderDecorator } from "./emphasis/render.ts";
+import { createPalette, replyGuidance, type ThemeLike } from "./emphasis/style.ts";
 
 function inheritedReplyStyle(ctx: ExtensionContext): string | undefined {
 	if (ctx.sessionManager.getHeader()?.parentSession === undefined) {
@@ -58,12 +58,9 @@ export default function emphasis(pi: ExtensionAPI): void {
 		});
 	};
 	ensurePreviewSubscription();
-	const loadRenderer = registerRenderer(pi, () => currentTheme?.());
-	pi.on("session_start", async (_event, ctx) => {
+	registerRenderer(pi, () => currentTheme?.());
+	pi.on("session_start", (_event, ctx) => {
 		currentTheme = ctx.mode === "tui" ? () => ctx.ui.theme : undefined;
-		if (ctx.mode === "tui") {
-			await loadRenderer();
-		}
 		ensurePreviewSubscription();
 	});
 	pi.on("session_shutdown", () => {
@@ -82,10 +79,7 @@ export default function emphasis(pi: ExtensionAPI): void {
 	});
 }
 
-function registerRenderer(
-	pi: ExtensionAPI,
-	getTheme: () => ThemeLike | undefined,
-): () => Promise<void> {
+function registerRenderer(pi: ExtensionAPI, getTheme: () => ThemeLike | undefined): void {
 	const portablePi: ExtensionAPI & {
 		registerMarkdownRenderDecorator?: (create: (theme: Theme) => RenderDecorator) => void;
 	} = pi;
@@ -93,35 +87,20 @@ function registerRenderer(
 	const boldColor =
 		configuredColor === undefined || configuredColor.length === 0 ? "mdLink" : configuredColor;
 	if (typeof portablePi.registerMarkdownRenderDecorator === "function") {
-		let create: ((theme: Theme) => RenderDecorator) | undefined;
-		portablePi.registerMarkdownRenderDecorator(
-			(theme) =>
-				create?.(theme) ?? {
-					headingPrefix: () => undefined,
-					strongPrefix: () => undefined,
-					text: () => undefined,
-				},
+		portablePi.registerMarkdownRenderDecorator((theme) =>
+			renderDecorator(createPalette(theme, boldColor)),
 		);
-		return async () => {
-			const { renderDecorator } = await import("./emphasis/render.ts");
-			const { createPalette } = await import("./emphasis/style.ts");
-			create = (theme) => renderDecorator(createPalette(theme, boldColor));
-		};
+	} else {
+		pi.registerMarkdownTransformer(
+			(markdown, context) => {
+				const currentTheme = getTheme();
+				if (currentTheme === undefined || context.messageType !== "assistant") {
+					return markdown;
+				}
+				// Official Pi's theme is a stable proxy. The current color values can change without a new object.
+				return decorate(markdown, createPalette(currentTheme, boldColor));
+			},
+			{ messageTypes: ["assistant"] },
+		);
 	}
-	let transform: ((markdown: string, theme: ThemeLike) => string) | undefined;
-	pi.registerMarkdownTransformer(
-		(markdown, context) => {
-			const theme = getTheme();
-			return theme && context.messageType === "assistant"
-				? (transform?.(markdown, theme) ?? markdown)
-				: markdown;
-		},
-		{ messageTypes: ["assistant"] },
-	);
-	return async () => {
-		const { decorate } = await import("./emphasis/markdown.ts");
-		const { createPalette } = await import("./emphasis/style.ts");
-		// Official Pi's theme is a stable proxy; resolve colors on every call.
-		transform = (markdown, theme) => decorate(markdown, createPalette(theme, boldColor));
-	};
 }

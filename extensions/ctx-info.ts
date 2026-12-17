@@ -8,12 +8,7 @@ import {
 import type * as Breakdown from "./ctx-info/breakdown.ts";
 import { activeTools, prepareCodemodePreview, previewTools } from "./ctx-info/loadout.ts";
 import { getDeferredBranch } from "./session-entries.ts";
-import {
-	buildSystemPrompt,
-	effectiveOptions,
-	PREVIEW_SECTIONS_EVENT,
-	type PreviewSectionsRequest,
-} from "./system-prompt-preview.ts";
+import { PREVIEW_SECTIONS_EVENT, type PreviewSectionsRequest } from "./system-prompt-preview.ts";
 import type {
 	OverlayCustomFactory,
 	OverlayKeybindings,
@@ -43,7 +38,7 @@ interface PreparedPrompt {
 	sections: SystemMessage["sections"];
 	tools: NonNullable<SystemMessage["toolsAdded"]>;
 	leaf: string | null;
-	settledPrompt?: string | SystemPromptOptions;
+	settledPrompt?: string;
 }
 
 type SystemSectionsInput = Pick<
@@ -112,16 +107,7 @@ function matchesPreparedPrompt(
 	if (!isDeepStrictEqual(prepared.key, promptKey(ctx, pi))) {
 		return false;
 	}
-	let settled = prepared.settledPrompt;
-	if (typeof settled === "object") {
-		if (!buildSystemPrompt) {
-			return (
-				isDeepStrictEqual(settled, effectiveOptions(ctx)) && sameContextBoundary(branch, prepared)
-			);
-		}
-		settled = buildSystemPrompt(settled);
-	}
-	if (settled !== undefined && settled !== ctx.getSystemPrompt()) {
+	if (prepared.settledPrompt !== undefined && prepared.settledPrompt !== ctx.getSystemPrompt()) {
 		return false;
 	}
 	return sameContextBoundary(branch, prepared);
@@ -327,8 +313,7 @@ export default function registerCtx(pi: ExtensionAPI): void {
 			return;
 		}
 		if (prepared && prepared.settledPrompt === undefined) {
-			// Fitch returns normalized copies. Official Pi exposes only the rendered prompt here.
-			prepared.settledPrompt = effectiveOptions(ctx) ?? ctx.getSystemPrompt();
+			prepared.settledPrompt = ctx.getSystemPrompt();
 		}
 	});
 	const clearPrompt = () => {
