@@ -185,9 +185,11 @@ const hasHeaderCaseInsensitive = (headers: Record<string, string>, name: string)
 	return Object.keys(headers).some((key) => key.toLowerCase() === lower);
 };
 
-const hasGoogleAuthHeader = (headers: Record<string, string>): boolean =>
+const hasGoogleProviderAuthHeader = (headers: Record<string, string>): boolean =>
 	hasHeaderCaseInsensitive(headers, "x-goog-api-key") ||
-	hasHeaderCaseInsensitive(headers, "authorization") ||
+	hasHeaderCaseInsensitive(headers, "authorization");
+
+const hasGatewayAuthHeader = (headers: Record<string, string>): boolean =>
 	hasHeaderCaseInsensitive(headers, "cf-aig-authorization");
 
 const copyStringHeaders = (source: Record<string, unknown> | undefined): Record<string, string> => {
@@ -223,19 +225,21 @@ export async function resolveGoogleFilesAuth(
 	model: Model<Api>,
 ): Promise<GoogleFilesAuth> {
 	const { baseUrl, headers, apiKey } = await readRegistryAuth(registry, model);
-	const apiBase = googleAiStudioBase(URL.parse(baseUrl));
+	const parsed = URL.parse(baseUrl);
+	const apiBase = googleAiStudioBase(parsed);
 	if (apiBase === undefined) {
 		throw new RouteCapabilityError(
 			"Gemini Files API uploads require a direct Google or Cloudflare AI Gateway Google AI Studio route.",
 		);
 	}
-	if (!hasGoogleAuthHeader(headers)) {
-		if (apiKey === undefined || apiKey.length === 0) {
-			throw new Error(
-				"Gemini Files API uploads require a Google API key, Authorization or cf-aig-authorization header.",
-			);
-		}
+	if (apiKey !== undefined && apiKey.length > 0 && !hasGoogleProviderAuthHeader(headers)) {
 		headers["x-goog-api-key"] = apiKey;
+	}
+	const isGateway = parsed?.hostname === "gateway.ai.cloudflare.com";
+	if (!hasGoogleProviderAuthHeader(headers) && !(isGateway && hasGatewayAuthHeader(headers))) {
+		throw new Error(
+			"Gemini Files API uploads require a Google API key, Authorization or cf-aig-authorization header.",
+		);
 	}
 	const authMaterial = Object.entries(headers)
 		.sort(([a], [b]) => a.localeCompare(b))

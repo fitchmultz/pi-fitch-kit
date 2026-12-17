@@ -270,9 +270,20 @@ function captureWithFilesApi(
 }
 
 await test("Gemini Files API validates the effective Google AI Studio endpoint", async () => {
-	const resolveAuth = (baseUrl: string, headers: Record<string, string> = {}) =>
+	const resolveAuth = (
+		baseUrl: string,
+		headers: Record<string, string> = {},
+		apiKey: string | null = "offline",
+	) =>
 		resolveGoogleFilesAuth(
-			{ getApiKeyAndHeaders: async () => ({ ok: true, baseUrl, headers, apiKey: "offline" }) },
+			{
+				getApiKeyAndHeaders: async () => ({
+					ok: true,
+					baseUrl,
+					headers,
+					...(apiKey === null ? {} : { apiKey }),
+				}),
+			},
 			google,
 		);
 	for (const base of [googleBase, gatewayBase]) {
@@ -295,10 +306,30 @@ await test("Gemini Files API validates the effective Google AI Studio endpoint",
 	const gatewayAuth = await resolveAuth(gatewayBase);
 	assert.notEqual((await resolveAuth(googleBase)).fingerprint, gatewayAuth.fingerprint);
 	assert.deepEqual(gatewayAuth.headers, { "x-goog-api-key": "offline" });
-	for (const name of ["Authorization", "CF-AIG-Authorization", "X-Goog-Api-Key"]) {
+	for (const name of ["Authorization", "X-Goog-Api-Key"]) {
 		const headers = { [name]: "configured" };
 		assert.deepEqual((await resolveAuth(gatewayBase, headers)).headers, headers);
 	}
+	const gatewayWithProviderKey = await resolveAuth(gatewayBase, {
+		"CF-AIG-Authorization": "Bearer gateway",
+	});
+	assert.deepEqual(gatewayWithProviderKey.headers, {
+		"CF-AIG-Authorization": "Bearer gateway",
+		"x-goog-api-key": "offline",
+	});
+	assert.notEqual(
+		gatewayWithProviderKey.fingerprint,
+		(await resolveAuth(gatewayBase, { "CF-AIG-Authorization": "Bearer gateway" }, "rotated"))
+			.fingerprint,
+	);
+	assert.deepEqual(
+		(await resolveAuth(gatewayBase, { "CF-AIG-Authorization": "Bearer gateway" }, null)).headers,
+		{ "CF-AIG-Authorization": "Bearer gateway" },
+	);
+	await assert.rejects(
+		resolveAuth(googleBase, { "CF-AIG-Authorization": "Bearer gateway" }, null),
+		/require a Google API key/u,
+	);
 });
 
 await test("Cloudflare handles Files API metadata while the binary upload goes directly to Google without auth", async (t) => {
