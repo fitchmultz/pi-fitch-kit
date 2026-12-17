@@ -1,13 +1,18 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { copyToClipboard } from "@earendil-works/pi-coding-agent";
+import { copyToClipboard, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { getNativeClipboard } from "@earendil-works/pi-tui";
 import {
+	collectCopyableMessages,
+	collectProjectedMessages,
 	type CopyableMessage,
 	type CopyBranchManager,
 	type CopyFormat,
+	defaultVisibleMessages,
 	formatMessageForCopy,
 	getMostRecentUserMessage,
+	latestDefaultMessage,
+	messageByDefaultNumber,
 } from "./copy-message-content.ts";
 import { compactPreview, roleLabel } from "./copy-message-display.ts";
 
@@ -106,6 +111,34 @@ export async function copySelectedMessage(
 	} catch (error) {
 		notify(error instanceof Error ? error.message : "Failed to copy to clipboard", "error");
 	}
+}
+
+export function messagesForCopy(ctx: ExtensionCommandContext, latest: boolean): CopyableMessage[] {
+	return latest ? collectProjectedMessages(ctx) : collectCopyableMessages(ctx);
+}
+
+export async function copySelectedBySelector(
+	notify: Notify,
+	messages: CopyableMessage[],
+	selector: "latest" | { number: number },
+	format: CopyFormat,
+): Promise<void> {
+	if (selector === "latest") {
+		const latest = latestDefaultMessage(messages);
+		if (latest !== undefined) {
+			await copySelectedMessage(notify, latest, formatMessageForCopy(latest, format));
+		}
+		return;
+	}
+	const selected = messageByDefaultNumber(messages, selector.number);
+	if (selected === undefined) {
+		notify(
+			`No default visible message #${selector.number} (found ${defaultVisibleMessages(messages).length})`,
+			"warning",
+		);
+		return;
+	}
+	await copySelectedMessage(notify, selected, formatMessageForCopy(selected, format));
 }
 
 export async function copyMostRecentUserMessage(

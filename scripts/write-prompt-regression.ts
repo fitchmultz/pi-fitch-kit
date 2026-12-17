@@ -25,16 +25,11 @@ const agentDir = mkdtempSync(join(tmpdir(), "pi-kit-write-prompt-"));
 process.on("exit", () => rmSync(agentDir, { recursive: true, force: true }));
 process.env.PI_CODING_AGENT_DIR = agentDir;
 
-const {
-	default: writePrompt,
-	parseModelRef,
-	boxedTask,
-	compactRewriterPrefix,
-	estimateContextTokens,
-	flattenToolHistory,
-	formatPreviewMeta,
-	WRITE_PROMPT_FILE,
-} = await import("../extensions/write-prompt.ts");
+const { default: writePrompt, boxedTask } = await import("../extensions/write-prompt.ts");
+const { parseModelRef, WRITE_PROMPT_FILE } = await import("../extensions/write-prompt-config.ts");
+const { formatPreviewMeta } = await import("../extensions/write-prompt-dialog.ts");
+const { compactRewriterPrefix, estimateContextTokens, flattenToolHistory } =
+	await import("../extensions/write-prompt-history.ts");
 
 assert.deepEqual(parseModelRef("anthropic/claude-opus-5"), {
 	provider: "anthropic",

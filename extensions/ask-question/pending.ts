@@ -7,8 +7,6 @@ import {
 	type KeyId,
 } from "@earendil-works/pi-tui";
 import { getDeferredBranch } from "../session-entries.ts";
-import { askWithDialogs } from "./ask-dialogs.ts";
-import { askWithKeyboard } from "./ask-keyboard.ts";
 import type { QuestionDraft } from "./form-answers.ts";
 import { formatAnswer } from "./normalize.ts";
 import type { QuestionObserver } from "./question-observer.ts";
@@ -149,7 +147,9 @@ export function registerPendingQuestions(
 			const { questions } = request;
 			const result =
 				ctx.mode === "tui"
-					? await askWithKeyboard({
+					? await (
+							await import("./ask-keyboard.ts")
+						).askWithKeyboard({
 							questions,
 							ui: ctx.ui,
 							pi,
@@ -167,7 +167,9 @@ export function registerPendingQuestions(
 							timeout: noTimeout,
 							signal: controller.signal,
 						})
-					: await askWithDialogs(questions, ctx.ui, noTimeout, controller.signal);
+					: await (
+							await import("./ask-dialogs.ts")
+						).askWithDialogs(questions, ctx.ui, noTimeout, controller.signal);
 			if (
 				controller.signal.aborted ||
 				request.sessionId !== ctx.sessionManager.getSessionId() ||

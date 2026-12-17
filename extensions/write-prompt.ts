@@ -12,7 +12,7 @@ import {
 	sessionPrefixSnapshot,
 	writerSessionId,
 } from "./write-prompt-config.ts";
-import { pickAction, type PreviewMeta } from "./write-prompt-dialog.ts";
+import type { PreviewMeta } from "./write-prompt-dialog.ts";
 import {
 	runWriter,
 	writerSystemPrompt,
@@ -20,14 +20,6 @@ import {
 	type WriterRequest,
 	type WriterRunMeta,
 	type WriterRunPrompt,
-} from "./write-prompt-writer.ts";
-
-export { WRITE_PROMPT_FILE, parseModelRef } from "./write-prompt-config.ts";
-export { formatPreviewMeta } from "./write-prompt-dialog.ts";
-export {
-	compactRewriterPrefix,
-	estimateContextTokens,
-	flattenToolHistory,
 } from "./write-prompt-writer.ts";
 
 const runPrompts = new WeakMap<object, WriterRunPrompt>();
@@ -322,6 +314,7 @@ function rewriteFactory(session: RewriteSession): Rewrite {
 
 /** Runs the post-draft action menu until the user finishes. */
 async function draftMenu(session: RewriteSession, draft: string, rewrite: Rewrite): Promise<void> {
+	const { pickAction } = await import("./write-prompt-dialog.ts");
 	const { ctx, command, source } = session;
 	let current = draft;
 	while (true) {
@@ -408,6 +401,7 @@ function registerSideQuestion(pi: ExtensionAPI): void {
 				return;
 			}
 			const answerMenu = async (answer: string): Promise<void> => {
+				const { pickAction } = await import("./write-prompt-dialog.ts");
 				let current = answer;
 				while (true) {
 					const meta = previewMetaFor(ctx, latestRun);

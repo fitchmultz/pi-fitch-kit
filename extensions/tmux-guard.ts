@@ -1,10 +1,12 @@
 import { isAbsolute } from "node:path";
 import {
 	type ExtensionAPI,
+	type ExtensionContext,
 	isToolCallEventType,
 	type ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
 import { resolveAgainstDir, resolveExecutionCwd } from "./execution-cwd.ts";
+import { FAST_TRIGGER_RE } from "./tmux-guard-trigger.ts";
 
 /** Inspects script source using `unbash` for shell-string subprocess calls and shared tmux argv checks. */
 export const inspectScriptSource = async (
@@ -23,14 +25,17 @@ export const inspectShellCommand = async (
 	cwd: string,
 	depth = 0,
 ): Promise<string | undefined> => {
-	const { inspectShellWithCwds } = await import("./tmux-guard-inspect.ts");
-	return await inspectShellWithCwds(command, [cwd], depth);
+	if (!FAST_TRIGGER_RE.test(command)) {
+		return undefined;
+	}
+	const { inspectTriggeredShell } = await import("./tmux-guard-inspect.ts");
+	return await inspectTriggeredShell(command, [cwd], depth);
 };
 
+type ShellCall = { command: string; cwdOverride: string | undefined };
+
 /** Extracts the shell command and optional `cwd` override from `bash` or `background_command`. */
-const shellCall = (
-	event: ToolCallEvent,
-): { command: string; cwdOverride: string | undefined } | undefined => {
+const shellCall = (event: ToolCallEvent): ShellCall | undefined => {
 	if (isToolCallEventType("bash", event)) {
 		return { command: event.input.command, cwdOverride: undefined };
 	}
@@ -78,16 +83,12 @@ const resolveCallTargetDir = (
  * runtimes such as `Bun.spawnSync` ignore `process.env` mutations unless `env` is passed.
  */
 export default function tmuxGuard(pi: ExtensionAPI): void {
-	pi.on("tool_call", async (event, ctx) => {
-		const call = shellCall(event);
-		if (call === undefined) {
-			return;
-		}
+	const inspectCall = async (call: ShellCall, ctx: ExtensionContext) => {
 		const resolved = resolveExecutionCwd(pi, ctx);
 		const target = resolveCallTargetDir(resolved, ctx.cwd, call.cwdOverride);
 		const tracker = { usedRelativeLookup: false };
-		const { inspectShellWithCwds } = await import("./tmux-guard-inspect.ts");
-		const directHit = await inspectShellWithCwds(
+		const { inspectTriggeredShell } = await import("./tmux-guard-inspect.ts");
+		const directHit = await inspectTriggeredShell(
 			call.command,
 			[target.ok ? target.cwd : ctx.cwd],
 			0,
@@ -100,6 +101,14 @@ export default function tmuxGuard(pi: ExtensionAPI): void {
 		}
 		if (!target.ok && tracker.usedRelativeLookup) {
 			return { block: true, reason: target.reason };
+		}
+		return;
+	};
+
+	pi.on("tool_call", (event, ctx) => {
+		const call = shellCall(event);
+		if (call !== undefined && FAST_TRIGGER_RE.test(call.command)) {
+			return inspectCall(call, ctx);
 		}
 		return;
 	});

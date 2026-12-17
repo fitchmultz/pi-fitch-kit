@@ -1,20 +1,7 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import {
-	copyMostRecentUserMessage,
-	copySelectedMessage,
-	type Notify,
-} from "./copy-message-clipboard.ts";
-import {
-	collectCopyableMessages,
-	collectProjectedMessages,
-	type CopyableMessage,
-	type CopyFormat,
-	defaultVisibleMessages,
-	formatMessageForCopy,
-	latestDefaultMessage,
-	messageByDefaultNumber,
-} from "./copy-message-content.ts";
+import type { Notify } from "./copy-message-clipboard.ts";
+import type { CopyableMessage, CopyFormat } from "./copy-message-content.ts";
 import type { CopyMessagePickerState, PickerInputResult } from "./copy-message-state.ts";
 
 const COPY_METADATA_FLAGS = ["--with-meta", "--with-metadata", "--with-role"];
@@ -75,6 +62,12 @@ class PickerSession {
 		this.generation++;
 		this.activePicker?.abort();
 		this.activePicker = undefined;
+	}
+
+	async loadClipboard() {
+		const current = this.generation;
+		const clipboard = await import("./copy-message-clipboard.ts");
+		return current === this.generation ? clipboard : undefined;
 	}
 
 	notifications(ctx: ExtensionCommandContext): Notify {
@@ -184,38 +177,18 @@ async function pickMessage(
 	);
 }
 
-async function copySelectedBySelector(
-	notify: Notify,
-	messages: CopyableMessage[],
-	selector: "latest" | { number: number },
-	format: CopyFormat,
-): Promise<void> {
-	if (selector === "latest") {
-		const latest = latestDefaultMessage(messages);
-		if (latest !== undefined) {
-			await copySelectedMessage(notify, latest, formatMessageForCopy(latest, format));
-		}
-		return;
-	}
-	const selected = messageByDefaultNumber(messages, selector.number);
-	if (selected === undefined) {
-		notify(
-			`No default visible message #${selector.number} (found ${defaultVisibleMessages(messages).length})`,
-			"warning",
-		);
-		return;
-	}
-	await copySelectedMessage(notify, selected, formatMessageForCopy(selected, format));
-}
-
 async function copyMessageCommand(
 	session: PickerSession,
 	parsed: ParsedCopyMessageArgs,
 	ctx: ExtensionCommandContext,
 ): Promise<void> {
+	const clipboard = await session.loadClipboard();
+	if (clipboard === undefined) {
+		return;
+	}
 	const notify = session.notifications(ctx);
 	const latest = parsed.selector === "latest";
-	const messages = latest ? collectProjectedMessages(ctx) : collectCopyableMessages(ctx);
+	const messages = clipboard.messagesForCopy(ctx, latest);
 	if (messages.length === 0) {
 		notify(
 			`No copyable messages found in the ${latest ? "active context" : "current branch"}`,
@@ -224,7 +197,7 @@ async function copyMessageCommand(
 		return;
 	}
 	if (parsed.selector !== undefined) {
-		await copySelectedBySelector(notify, messages, parsed.selector, parsed.format);
+		await clipboard.copySelectedBySelector(notify, messages, parsed.selector, parsed.format);
 		return;
 	}
 	if (ctx.mode !== "tui") {
@@ -240,7 +213,7 @@ async function copyMessageCommand(
 		if (selected === null || controller.signal.aborted) {
 			return;
 		}
-		await copySelectedMessage(notify, selected.message, selected.text);
+		await clipboard.copySelectedMessage(notify, selected.message, selected.text);
 	} finally {
 		session.endPicker(controller);
 	}
@@ -262,7 +235,12 @@ export default function copyMessageExtension(pi: ExtensionAPI): void {
 		description: "Copy the most recent user message to the clipboard",
 		getArgumentCompletions: (argumentPrefix) => copyArgumentCompletions(argumentPrefix, false),
 		handler: async (args, ctx) => {
-			await copyMostRecentUserMessage(ctx, session.notifications(ctx), parseCopyArgs(args).format);
+			const clipboard = await session.loadClipboard();
+			await clipboard?.copyMostRecentUserMessage(
+				ctx,
+				session.notifications(ctx),
+				parseCopyArgs(args).format,
+			);
 		},
 	});
 }
