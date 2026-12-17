@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import * as codingAgent from "@earendil-works/pi-coding-agent";
 import {
 	getCurrentSystemMessage,
@@ -8,13 +9,12 @@ import { type BreakdownInput, buildBreakdown, sanitizeLabel } from "./ctx-info/b
 import { activeTools, prepareCodemodePreview, previewTools } from "./ctx-info/loadout.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 import { PREVIEW_SECTIONS_EVENT, type PreviewSectionsRequest } from "./system-prompt-preview.ts";
-import {
-	CtxOverlay,
-	type OverlayCustomFactory,
-	type OverlayKeybindings,
-	type OverlayTheme,
-	type OverlayTui,
-	type Snapshot,
+import type {
+	OverlayCustomFactory,
+	OverlayKeybindings,
+	OverlayTheme,
+	OverlayTui,
+	Snapshot,
 } from "./ctx-info/overlay.ts";
 
 export type { OverlayCustomFactory, OverlayKeybindings, OverlayTheme, OverlayTui };
@@ -33,7 +33,7 @@ type CtxCommandContext = ExtensionCommandContext;
 type CtxSessionContext = Pick<ExtensionContext, "sessionManager" | "model" | "getSystemPrompt">;
 
 interface PreparedPrompt {
-	key: string;
+	key: ReturnType<typeof promptKey>;
 	text: string;
 	sections: SystemMessage["sections"];
 	tools: NonNullable<SystemMessage["toolsAdded"]>;
@@ -74,13 +74,15 @@ function resolveHostSectionsBuilder(module: unknown): SystemPromptSectionsBuilde
 
 const hostBuildSystemPromptSections = resolveHostSectionsBuilder(codingAgent);
 
-function promptKey(ctx: CtxSessionContext, tools: ReturnType<typeof activeTools>): string {
-	return JSON.stringify([
-		ctx.sessionManager.getSessionId(),
-		ctx.model?.provider,
-		ctx.model?.id,
-		tools,
-	]);
+// Pi returns fresh tool metadata with shared schema references. Keep the snapshot
+// and compare it only when /ctx opens or refreshes, never serialize it per request.
+function promptKey(ctx: CtxSessionContext, pi: ExtensionAPI) {
+	return {
+		sessionId: ctx.sessionManager.getSessionId(),
+		provider: ctx.model?.provider,
+		model: ctx.model?.id,
+		tools: activeTools(pi),
+	};
 }
 
 function sameContextBoundary(branch: readonly SessionEntry[], prepared: PreparedPrompt): boolean {
@@ -99,10 +101,10 @@ function sameContextBoundary(branch: readonly SessionEntry[], prepared: Prepared
 function matchesPreparedPrompt(
 	ctx: CtxSessionContext,
 	prepared: PreparedPrompt,
-	tools: ReturnType<typeof activeTools>,
+	pi: ExtensionAPI,
 	branch: readonly SessionEntry[],
 ): boolean {
-	if (prepared.key !== promptKey(ctx, tools)) {
+	if (!isDeepStrictEqual(prepared.key, promptKey(ctx, pi))) {
 		return false;
 	}
 	if (prepared.settledPrompt !== undefined && prepared.settledPrompt !== ctx.getSystemPrompt()) {
@@ -233,7 +235,7 @@ function takeSnapshot(
 	const branch = getDeferredBranch(ctx.sessionManager);
 	const projection = buildSessionProjection(branch, ctx.sessionManager.getLeafId());
 	const observed =
-		prepared !== undefined && matchesPreparedPrompt(ctx, prepared, activeTools(pi), branch)
+		prepared !== undefined && matchesPreparedPrompt(ctx, prepared, pi, branch)
 			? prepared
 			: undefined;
 	const input: BreakdownInput = {
@@ -291,7 +293,7 @@ export default function registerCtx(pi: ExtensionAPI): void {
 		pending = undefined;
 		if (system !== undefined) {
 			prepared = {
-				key: promptKey(ctx, activeTools(pi)),
+				key: promptKey(ctx, pi),
 				text: getSystemMessageText(system),
 				sections: system.sections,
 				tools: system.toolsAdded ?? [],
@@ -325,6 +327,7 @@ export default function registerCtx(pi: ExtensionAPI): void {
 				ctx.ui.notify("/ctx requires interactive mode", "warning");
 				return;
 			}
+			const { CtxOverlay } = await import("./ctx-info/overlay.ts");
 			const codemodePreview = await getCodemodePreview();
 			const readSnapshot = () => takeSnapshot(ctx, pi, codemodePreview, prepared);
 			const snapshot = readSnapshot();

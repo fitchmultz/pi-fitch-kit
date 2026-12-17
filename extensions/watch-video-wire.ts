@@ -1,4 +1,8 @@
-import { RouteCapabilityError, type VideoIngestionOptions } from "./watch-video-options.ts";
+import {
+	isRecord,
+	RouteCapabilityError,
+	type VideoIngestionOptions,
+} from "./watch-video-options.ts";
 import {
 	buildGenerateContentVideoPart,
 	buildInteractionsVideoPart,
@@ -10,7 +14,6 @@ import {
 	applyWireVideoPlan,
 	type EncodedMedia,
 	type EncodedToolVideo,
-	isRecord,
 	isUnknownArray,
 	matchByCallOrOrdinal,
 	type OmittedToolVideo,

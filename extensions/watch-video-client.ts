@@ -6,34 +6,22 @@ import {
 	collectClientVideoReferences,
 	type ContextMessage,
 	omitClientVideo,
-} from "./watch-video-context.ts";
-import {
-	assertSameClientVideo,
-	checkClientVideoDecoders,
-	clientVideoAudioBudget,
-	type ClientVideoSource,
-	metadataParameters,
-	probeClientVideo,
-	readClientVideo,
-	readParameters,
-} from "./watch-video-decode.ts";
+} from "./watch-video-client-context.ts";
+import type { ClientVideoSource } from "./watch-video-decode.ts";
 import { videoFormatForPath } from "./watch-video-media.ts";
 import {
 	assertRouteSupportsVideoOptions,
 	type VideoIngestionOptions,
 } from "./watch-video-options.ts";
-import type { ClientVideoRead } from "./watch-video-parts.ts";
+import { clientVideoCallId, type ClientVideoRead } from "./watch-video-parts.ts";
 import {
 	type ClientVideoRoute,
 	hasModelApi,
 	isClientVideoModel,
 	resolveClientVideoRoute,
 } from "./watch-video-routes.ts";
-import {
-	clientVideoCallId,
-	type FitVideoRead,
-	injectOpenAIClientVideo,
-} from "./watch-video-wire-apply.ts";
+import { metadataParameters, readParameters } from "./watch-video-schema.ts";
+import type { FitVideoRead } from "./watch-video-wire-apply.ts";
 
 type AttachClientVideo = {
 	path: string;
@@ -115,6 +103,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 		if (details === undefined) {
 			throw new Error("Unknown video reference. Call watch_video to attach the clip first.");
 		}
+		const { assertSameClientVideo, probeClientVideo } = await import("./watch-video-decode.ts");
 		const cached = sources.get(id);
 		if (cached !== undefined) {
 			await assertSameClientVideo(cached);
@@ -205,6 +194,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 						throw new Error("Native video is unavailable on this route.");
 					}
 					const source = await sourceFor(params.video_id, signal);
+					const { readClientVideo } = await import("./watch-video-decode.ts");
 					const read = await readClientVideo(source, params, route.maxRequestBytes, signal);
 					if (read === undefined) {
 						return result(noMedia);
@@ -242,6 +232,8 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 			if (route === undefined) {
 				return { delegate: true };
 			}
+			const { checkClientVideoDecoders, probeClientVideo } =
+				await import("./watch-video-decode.ts");
 			const missing = await checkClientVideoDecoders(signal);
 			if (missing !== undefined) {
 				return { delegate: true, reason: missing };
@@ -303,15 +295,18 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 			return requestRoute === undefined ? omitClientVideo(messages, attached) : undefined;
 		},
 		async inject(payload: unknown): Promise<Record<string, unknown> | undefined> {
-			return requestRoute === undefined
-				? undefined
-				: await injectOpenAIClientVideo(
-						payload,
-						references,
-						reads,
-						{ bytes: requestRoute.maxRequestBytes, audio: clientVideoAudioBudget },
-						pending,
-					);
+			if (requestRoute === undefined) {
+				return undefined;
+			}
+			const { clientVideoAudioBudget, injectOpenAIClientVideo } =
+				await import("./watch-video-wire-apply.ts");
+			return await injectOpenAIClientVideo(
+				payload,
+				references,
+				reads,
+				{ bytes: requestRoute.maxRequestBytes, audio: clientVideoAudioBudget },
+				pending,
+			);
 		},
 	};
 }

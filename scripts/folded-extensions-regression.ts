@@ -593,14 +593,16 @@ await test("/ctx counts cold Codemode loadout descriptions and captures later pr
 		assert.equal(ctxExtension.handlers.has("before_agent_start"), false);
 		const calculator = session.state.tools.find((tool) => tool.name === "calculator");
 		assert.ok(calculator);
-		assert.match(calculator.description, /Codemode:/);
+		// Official Pi 1.10.0 uses "Codemode: "; Fitch Pi #799 uses "Codemode returns ".
+		const codemodeFooter = /Codemode(?::| returns) /;
+		assert.match(calculator.description, codemodeFooter);
 		const calculatorCount = Math.ceil(
 			(calculator.name + calculator.description + JSON.stringify(calculator.parameters)).length / 4,
 		);
 		assert.match(cold, new RegExp(`\\bcalculator\\s+${calculatorCount}\\b`));
 		const read = session.state.tools.find((tool) => tool.name === "read");
 		assert.ok(read);
-		assert.match(read.description, /Codemode:/);
+		assert.match(read.description, codemodeFooter);
 		const count = Math.ceil(
 			(read.name + read.description + JSON.stringify(read.parameters)).length / 4,
 		);
@@ -637,6 +639,11 @@ await test("/ctx counts cold Codemode loadout descriptions and captures later pr
 		assert.notEqual(guidanceCount, 12);
 		assert.match(prepared, new RegExp(`posthorse\\s+${guidanceCount}\\b`));
 		assert.match(prepared, /reply_style\s+\d+/);
+		assert.match(prepared, /last prepared request prompt/);
+		session.setActiveToolsByName(
+			session.getActiveToolNames().filter((name) => name !== "calculator"),
+		);
+		assert.match(await readOverlay(loader, session), /current Pi prompt/);
 	} finally {
 		session.dispose();
 	}
@@ -866,8 +873,12 @@ await test(
 			assert.ok(tool);
 			const question = Array.from({ length: 32 }, (_, i) => `Decision line ${i + 1}`).join("\n");
 			const answer = tool.execute("tui-choice", { question, options: ["Accept", "Decline"] });
-			await delay(35);
-			assert.match(device.output(), /Decision line 1\b/);
+			await t.waitFor(
+				() => {
+					assert.match(device.output(), /Decision line 1\b/);
+				},
+				{ interval: 10, timeout: 2_000 },
+			);
 			const modifier = process.platform === "darwin" ? "option" : "alt";
 			assert.ok(device.output().includes(`enter/${modifier}+x select`));
 			device.clear();
@@ -1075,18 +1086,18 @@ await test(
 	},
 );
 
-await test("calculator, watch-video-media, and ctx-info defer heavy imports and setup until invoked", async () => {
+await test("extension startup defers command UIs, media processing and calculation", async () => {
 	const probeScript = [
 		"import { registerHooks } from 'node:module';",
 		"const loaded = [];",
 		"registerHooks({",
 		"  resolve(specifier, context, nextResolve) {",
-		"    loaded.push(specifier);",
+		"    if (!context.parentURL?.includes('/node_modules/')) loaded.push(specifier);",
 		"    return nextResolve(specifier, context);",
 		"  },",
 		"});",
 		"const calcMod = await import('./extensions/calculator.ts');",
-		"await import('./extensions/watch-video-media.ts');",
+		"for (const spec of (await import('./package.json', { with: { type: 'json' } })).default.pi.extensions) await import(spec);",
 		"const loadedAtStartup = [...loaded];",
 		"let tool;",
 		"calcMod.default({ registerTool(def) { tool = def; } });",
@@ -1112,6 +1123,15 @@ await test("calculator, watch-video-media, and ctx-info defer heavy imports and 
 				spec === "file-type" ||
 				spec === "decimal.js" ||
 				spec === "expr-eval-fork" ||
+				spec.endsWith("question-form.ts") ||
+				spec.endsWith("copy-message-view.ts") ||
+				spec.endsWith("stash-picker.ts") ||
+				spec.endsWith("ctx-info/overlay.ts") ||
+				spec.endsWith("tmux-guard-inspect.ts") ||
+				spec.endsWith("watch-video-decode.ts") ||
+				spec.endsWith("watch-video-files.ts") ||
+				spec.endsWith("watch-video-wire.ts") ||
+				spec.endsWith("watch-video-wire-apply.ts") ||
 				spec.endsWith("calculator-eval.ts"),
 		),
 		false,
@@ -1128,14 +1148,17 @@ await test("calculator, watch-video-media, and ctx-info defer heavy imports and 
 	const ctxProbeScript = [
 		"const { default: registerCtx } = await import('./extensions/ctx-info.ts');",
 		"let codemodeSpreads = 0;",
+		"let schemaReads = 0;",
+		"const hooks = new Map();",
+		"const parameters = { toJSON() { schemaReads++; return {}; } };",
 		"const registered = new Map();",
 		"const basePi = {",
-		"  on() { return () => undefined; },",
+		"  on(name, handler) { hooks.set(name, handler); return () => undefined; },",
 		"  registerCommand(name, def) { registered.set(name, def); },",
 		"  registerMessageRenderer() { throw new Error('preview must not register a host message renderer'); },",
 		"  registerTool() {},",
-		"  getActiveTools() { return []; },",
-		"  getAllTools() { return []; },",
+		"  getActiveTools() { return ['test']; },",
+		"  getAllTools() { return [{ name: 'test', description: 'tool', parameters }]; },",
 		"  events: { emit() {}, on() { return () => undefined; } },",
 		"};",
 		"const fakePi = new Proxy(basePi, {",
@@ -1159,6 +1182,11 @@ await test("calculator, watch-video-media, and ctx-info defer heavy imports and 
 		"  sessionManager: { getSessionId: () => 's1', getBranch: () => [], getLeafId: () => null },",
 		"  ui: { custom: async () => null, notify() {} },",
 		"};",
+		"for (let i = 0; i < 2; i++) {",
+		"  hooks.get('context_with_system')({ messages: [{ role: 'system', content: 'sys', timestamp: i }] });",
+		"  hooks.get('before_provider_request')({}, tuiCtx);",
+		"}",
+		"if (schemaReads !== 0) throw new Error('provider requests serialized the tool schemas');",
 		"await registered.get('ctx').handler('', tuiCtx);",
 		"const spreadsAfterFirstTuiCtx = codemodeSpreads;",
 		"await registered.get('ctx').handler('', tuiCtx);",

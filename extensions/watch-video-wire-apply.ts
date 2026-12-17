@@ -1,4 +1,4 @@
-import type { VideoIngestionOptions } from "./watch-video-options.ts";
+import { isRecord, type VideoIngestionOptions } from "./watch-video-options.ts";
 import {
 	buildGenerateContentVideoPart,
 	buildInteractionsVideoPart,
@@ -32,12 +32,9 @@ export type WireVideoPlan = {
 	omitted: readonly OmittedToolVideo[];
 };
 
-export const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
-
 export const isUnknownArray = (value: unknown): value is unknown[] => Array.isArray(value);
 
-export const clientVideoCallId = (id: string): string => id.split("|", 1)[0] ?? id;
+export const clientVideoAudioBudget = 64 * 1024 * 1024;
 
 const appendClientVideoReferences = (
 	items: readonly unknown[],

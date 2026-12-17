@@ -5,7 +5,7 @@ import { extname, resolve } from "node:path";
 import { buffer } from "node:stream/consumers";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { type UploadedVideoCache, uploadVideoToFilesApi } from "./watch-video-files.ts";
+import type { UploadedVideoCache } from "./watch-video-files.ts";
 import { RouteCapabilityError } from "./watch-video-options.ts";
 import { checkVideoBudget, type VideoMediaSource, videoWireMime } from "./watch-video-parts.ts";
 import type { VideoFile, VideoFormat, VideoRoute } from "./watch-video-routes.ts";
@@ -163,6 +163,7 @@ async function uploadOversizedMedia(
 	request: PrepareVideoMediaRequest,
 ): Promise<PreparedVideoMedia> {
 	const mimeType = videoMimes[format];
+	const { uploadVideoToFilesApi } = await import("./watch-video-files.ts");
 	const { entry, cached } = await uploadVideoToFilesApi({
 		path: resolvedPath,
 		format,

@@ -15,7 +15,7 @@ import {
 	latestDefaultMessage,
 	messageByDefaultNumber,
 } from "./copy-message-content.ts";
-import { CopyMessagePickerState, type PickerInputResult } from "./copy-message-state.ts";
+import type { CopyMessagePickerState, PickerInputResult } from "./copy-message-state.ts";
 
 const COPY_METADATA_FLAGS = ["--with-meta", "--with-metadata", "--with-role"];
 const COPY_LATEST_SELECTORS = ["latest", "last", "newest"];
@@ -171,6 +171,7 @@ async function pickMessage(
 	initialFormat: CopyFormat,
 	signal: AbortSignal,
 ): Promise<PickResult> {
+	const { CopyMessagePickerState } = await import("./copy-message-state.ts");
 	if (signal.aborted) {
 		return null;
 	}
