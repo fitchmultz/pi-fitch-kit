@@ -442,5 +442,5 @@ export function replyGuidance(): string {
   - **Yellow (asks, decisions, risks):** ${pills(v.warning.core)}.
   - **Solid red (risky/costly):** ${pills(v.danger.core)}.
   - **Green / Cyan / Blue / Context (optional):** ${pills(v.success.core)}; ${pills(v.mode.core)}; ${pills(v.owner.core)}; ${pills(CONTEXT_WORDS)}.
-- **Closing line & copyable text.** Let one required final status line carry the closing pill ([[Done]], [[In progress]], or [[Needs you]]) without duplicating it. Omit pills and tree glyphs inside paths, commands, code, literal output, copy-paste blocks, and external drafts.`;
+- **Closing line & copyable text.** When instructions require a final status line, let it carry the closing pill ([[Done]], [[In progress]], or [[Needs you]]) without duplicating it. Omit pills and tree glyphs inside paths, commands, code, literal output, copy-paste blocks, and external drafts.`;
 }
