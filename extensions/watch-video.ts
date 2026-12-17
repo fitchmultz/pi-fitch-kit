@@ -21,7 +21,7 @@ export default function watchVideo(pi: ExtensionAPI): void {
 		name,
 		label: "Watch video",
 		description:
-			"Inspect a local video in-session on supported routes, including GPT-6.3 Astra over OpenAI API-key or Cloudflare AI Gateway (automatic frame/audio reads, optional fps override). Oversized native frames split into adjacent full-resolution tiles; read the remaining crops one per turn. Otherwise delegates to Gemini 4 (default google/gemini-4-hydrogen, thinking 'medium'), including on ChatGPT sign-in and Codex. Gemini supports static clipping (start/end/fps/layers), resolution, agentic processing, and Files API uploads up to 2 GB for agentic or oversized clips on direct Google and Cloudflare AI Gateway's Google AI Studio routes. Pass model to delegate explicitly.",
+			"Inspect a local video in-session on supported routes, including GPT-6.3 Astra over OpenAI API-key or Cloudflare AI Gateway (automatic frame/audio reads, optional fps override). Oversized native frames split into adjacent full-resolution tiles; read the remaining crops one per turn. Otherwise delegates to Gemini 4 (default google/gemini-4-hydrogen, thinking 'medium'), including on ChatGPT sign-in and Codex. Gemini 3/4 defaults to high resolution. On supported Gemini 4 and 3.5+ routes, Gemini automatically chooses one pass or timeline navigation. Set start/end/fps/layers for static processing. Direct Google and Cloudflare AI Gateway's Google AI Studio routes upload auto, agentic and oversized clips via the Files API (up to 2 GB). Pass model to delegate explicitly.",
 		parameters,
 		async execute(toolCallId, params, signal, _onUpdate, ctx) {
 			const resolvedCwd = resolveExecutionCwd(pi, ctx);

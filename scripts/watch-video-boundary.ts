@@ -23,12 +23,18 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { EventStreamCodec } from "@smithy/core/event-streams";
 import { fromUtf8, toUtf8 } from "@smithy/core/serde";
-import { clientVideoCompanionNames } from "../extensions/watch-video-context.ts";
+import {
+	clientVideoCompanionNames,
+	isNativeVideoDetails,
+	toolResultWirePayload,
+} from "../extensions/watch-video-context.ts";
+import { isVideoFormat } from "../extensions/watch-video-media.ts";
 import {
 	resolveGoogleFilesAuth,
 	UploadedVideoCache,
 	uploadVideoToFilesApi,
 } from "../extensions/watch-video-files.ts";
+import { resolveVideoRoute } from "../extensions/watch-video-routes.ts";
 import { RouteCapabilityError } from "../extensions/watch-video-options.ts";
 import { jsonList, requireRecord } from "./test-harness.ts";
 
@@ -213,14 +219,26 @@ function executeVideo(
 	path = filename,
 	question?: string,
 	callId = "verify",
+	processing?: "static",
 ) {
 	const signal = AbortSignal.timeout(5000);
 	const context = session.extensionRunner.createToolContext(callId, signal);
-	return toolOf(session).execute(callId, { path, question }, signal, undefined, context);
+	return toolOf(session).execute(
+		callId,
+		{ path, question, processing },
+		signal,
+		undefined,
+		context,
+	);
 }
 
-function executeDelegatedVideo(session: AgentSession, path = filename, question?: string) {
-	return executeVideo(session, path, question, "codemode/verify");
+function executeDelegatedVideo(
+	session: AgentSession,
+	path = filename,
+	question?: string,
+	processing?: "static",
+) {
+	return executeVideo(session, path, question, "codemode/verify", processing);
 }
 
 type Wire = { url: URL; body: Record<string, unknown> };
@@ -572,7 +590,7 @@ await test("Astra runs client video end to end on Fitch Pi and delegates on host
 	t.mock.method(
 		globalThis,
 		"fetch",
-		captureFetch((request) => {
+		captureWithFilesApi((request) => {
 			requests.push(request);
 			switch (requests.length) {
 				case 1:
@@ -755,7 +773,7 @@ await test("Astra delegates for missing decoders or reports how to restore nativ
 	t.mock.method(
 		globalThis,
 		"fetch",
-		captureFetch(() => {
+		captureWithFilesApi(() => {
 			requests++;
 			return sse([
 				{
@@ -879,7 +897,11 @@ await test("watch_video stays directly exposed across non-video and video models
 		captureFetch((request) => {
 			requests.push(request);
 			if (requests.length === 1) {
-				return callTool("watch_video", { path: filename, question: "What happens?" });
+				return callTool("watch_video", {
+					path: filename,
+					question: "What happens?",
+					processing: "static",
+				});
 			}
 			if (requests.length === 2) {
 				// Delegated fallback request to the configured Gemini 4 route (google = gemini-4-carbon, or neon on Fitch Pi).
@@ -1056,13 +1078,20 @@ await test("local file and base64 request budgets reject before the provider sen
 });
 
 const inline = { inlineData: { mimeType: "video/mp4", data } };
-const nativeVideo = { type: "video", mime_type: "video/mp4", data };
+const highResolution = { mediaResolution: { level: "MEDIA_RESOLUTION_HIGH" } };
+const nativeVideo = {
+	type: "video",
+	mime_type: "video/mp4",
+	data,
+	processing: "static",
+	resolution: "high",
+};
 const wireFixtures = [
 	{
 		model: google,
 		turns: "contents",
 		parts: "parts",
-		part: inline,
+		part: { ...inline, ...highResolution },
 		path: /:streamGenerateContent$/u,
 	},
 	{
@@ -1105,7 +1134,12 @@ for (const fixture of wireFixtures) {
 				}),
 			);
 			await assert.rejects(
-				executeDelegatedVideo(session, filename, "What color is it?"),
+				executeDelegatedVideo(
+					session,
+					filename,
+					"What color is it?",
+					model === google || model === neon ? "static" : undefined,
+				),
 				(error: Error) =>
 					error.message.startsWith("Video analysis failed") &&
 					error.message.includes("Provider error: 400") &&
@@ -1145,7 +1179,7 @@ await test(
 						type: "function_call",
 						name: "watch_video",
 						id: callId,
-						arguments: { path: filename },
+						arguments: { path: filename, processing: "static" },
 					},
 				},
 				{ event_type: "step.stop", index: 0 },
@@ -1248,101 +1282,250 @@ await test(
 	},
 );
 
+async function replayNativeVideo(session: AgentSession, details: unknown) {
+	assert.ok(isNativeVideoDetails(details, isVideoFormat));
+	const model = session.model;
+	assert.ok(model);
+	const route = resolveVideoRoute(model);
+	assert.ok(route);
+	const runner = session.extensionRunner;
+	const message = {
+		role: "toolResult" as const,
+		toolCallId: "native",
+		toolName: "watch_video",
+		isError: false,
+		timestamp: 1,
+		content: [{ type: "text" as const, text: "Attached" }],
+		details,
+	};
+	assert.deepEqual(await runner.emitContext([message]), [message]);
+	const payload = await runner.emitBeforeProviderRequest(
+		toolResultWirePayload(route.wire, model.id, "native", "Attached"),
+	);
+	return requireRecord(payload, "native request");
+}
+
+function geminiToolVideo(payload: Record<string, unknown>): unknown {
+	if ("input" in payload) {
+		const [step] = jsonList(payload.input, "input");
+		return jsonList(requireRecord(step, "step").result, "result").at(-1);
+	}
+	const [part] = userParts(payload, "contents", "parts");
+	const response = requireRecord(requireRecord(part, "part").functionResponse, "function response");
+	return jsonList(response.parts, "response parts").at(-1);
+}
+
 for (const [route, base] of [
 	["direct", googleBase],
 	["gateway", gatewayBase],
 ] as const) {
-	await test(`small agentic Interactions videos use Files API for native calls, replay and delegation (${route})`, async (t) => {
-		const model = registerModel({
-			provider: `video-agentic-${route}`,
-			api: "google-interactions",
-			baseUrl: `${base}/v1beta`,
-			id: "gemini-4-neon",
-			authHeader: true,
-		});
-		t.after(() => registry.unregisterProvider(model.provider));
-		const { session } = await createSession(model);
-		t.after(() => session.dispose());
-		const files: Request[] = [];
-		const requests: Wire[] = [];
-		t.mock.method(
-			globalThis,
-			"fetch",
-			captureWithFilesApi((request) => {
-				requests.push(request);
-				return sse([
-					{ event_type: "step.start", index: 0, step: { type: "model_output" } },
-					{ event_type: "step.delta", index: 0, delta: { type: "text", text: answer } },
-					{ event_type: "step.stop", index: 0 },
-					{
-						event_type: "interaction.completed",
-						interaction: { id: "agentic", status: "completed" },
-					},
-				]);
-			}, files),
-		);
-		const run = (id: string) => {
-			const signal = AbortSignal.timeout(5000);
-			return toolOf(session).execute(
-				id,
-				{ path: filename, processing: "agentic" },
-				signal,
-				undefined,
-				session.extensionRunner.createToolContext(id, signal),
-			);
-		};
-		const native = await run("native");
-		const details = {
-			mode: "native",
-			path: join(cwd, filename),
-			format: "mp4",
-			mimeType: "video/mp4",
-			bytes: clip.length,
-			model: `${model.provider}/${model.id}`,
-			transport: "files_api",
-			fileUri,
-			options: { processing: "agentic" },
-		};
-		assert.deepEqual(native.details, details);
-		const expected = { type: "video", mime_type: "video/mp4", uri: fileUri, processing: "agentic" };
-		const replay = async (active: AgentSession) => {
-			const runner = active.extensionRunner;
-			await runner.emitContext([
-				{
-					role: "toolResult",
-					toolCallId: "native",
-					toolName: "watch_video",
-					isError: false,
-					timestamp: 1,
-					content: native.content,
-					details,
-				},
-			]);
-			const payload = await runner.emitBeforeProviderRequest({
-				input: [
-					{ type: "function_result", call_id: "native", name: "watch_video", result: "Attached" },
-				],
+	for (const [api, options] of [
+		["google-interactions", {}],
+		["google-generative-ai", {}],
+		["google-interactions", { processing: "agentic" }],
+	] as const) {
+		const mode = "processing" in options ? options.processing : "auto";
+		await test(`small ${mode} videos use Files API for native calls, replay and delegation (${route}, ${api})`, async (t) => {
+			const model = registerModel({
+				provider: `video-${mode}-${route}`,
+				api,
+				baseUrl: `${base}/v1beta`,
+				id: "gemini-4-neon",
+				authHeader: true,
 			});
-			const [step] = jsonList(requireRecord(payload, "payload").input, "input");
-			assert.deepEqual(jsonList(requireRecord(step, "step").result, "result").at(-1), expected);
-		};
-		await replay(session);
-		const { session: resumed } = await createSession(model);
-		t.after(() => resumed.dispose());
-		await replay(resumed);
-		const delegated = await run("codemode/delegated");
-		assert.equal(requireRecord(delegated.details, "delegated video").transport, "files_api");
-		assert.equal(requests.length, 1);
-		const [request] = requests;
-		assert.ok(request);
-		assert.deepEqual(userParts(request.body, "input", "content")[1], expected);
-		const starts = files.filter(({ url }) => url.endsWith("/upload/v1beta/files"));
-		assert.deepEqual(
-			starts.map(({ url }) => url),
-			[`${base}/upload/v1beta/files`, `${base}/upload/v1beta/files`],
-		);
-	});
+			t.after(() => registry.unregisterProvider(model.provider));
+			const { session } = await createSession(model);
+			t.after(() => session.dispose());
+			const files: Request[] = [];
+			const requests: Wire[] = [];
+			const interactions = api === "google-interactions";
+			t.mock.method(
+				globalThis,
+				"fetch",
+				captureWithFilesApi((request) => {
+					requests.push(request);
+					return interactions
+						? sse([
+								{ event_type: "step.start", index: 0, step: { type: "model_output" } },
+								{ event_type: "step.delta", index: 0, delta: { type: "text", text: answer } },
+								{ event_type: "step.stop", index: 0 },
+								{
+									event_type: "interaction.completed",
+									interaction: { id: "video", status: "completed" },
+								},
+							])
+						: sse([
+								{
+									candidates: [
+										{ content: { role: "model", parts: [{ text: answer }] }, finishReason: "STOP" },
+									],
+								},
+							]);
+				}, files),
+			);
+			const run = (id: string) => {
+				const signal = AbortSignal.timeout(5000);
+				return toolOf(session).execute(
+					id,
+					{ path: filename, ...options },
+					signal,
+					undefined,
+					session.extensionRunner.createToolContext(id, signal),
+				);
+			};
+			const native = await run("native");
+			const details = {
+				mode: "native",
+				path: join(cwd, filename),
+				format: "mp4",
+				mimeType: "video/mp4",
+				bytes: clip.length,
+				model: `${model.provider}/${model.id}`,
+				transport: "files_api",
+				fileUri,
+				...(mode === "agentic" ? { options } : {}),
+			};
+			assert.deepEqual(native.details, details);
+			assert.ok(
+				JSON.stringify(native.content).includes(
+					`high res, ${mode} processing; via Gemini Files API`,
+				),
+			);
+			const expected = interactions
+				? {
+						type: "video",
+						mime_type: "video/mp4",
+						uri: fileUri,
+						processing: mode,
+						resolution: "high",
+					}
+				: {
+						fileData: { mimeType: "video/mp4", fileUri },
+						...highResolution,
+						mediaProcessing: "AUTO",
+					};
+			assert.deepEqual(geminiToolVideo(await replayNativeVideo(session, native.details)), expected);
+			const { session: resumed } = await createSession(model);
+			t.after(() => resumed.dispose());
+			assert.deepEqual(geminiToolVideo(await replayNativeVideo(resumed, native.details)), expected);
+			assert.deepEqual(native.details, details);
+			const delegated = await run("codemode/delegated");
+			const result = requireRecord(delegated.details, "delegated video");
+			assert.equal(result.transport, "files_api");
+			assert.deepEqual(result.options, mode === "agentic" ? options : undefined);
+			assert.equal(requests.length, 1);
+			const [request] = requests;
+			assert.ok(request);
+			const parts = interactions
+				? userParts(request.body, "input", "content")
+				: userParts(request.body, "contents", "parts");
+			assert.deepEqual(parts[1], expected);
+			const starts = files.filter(({ url }) => url.endsWith("/upload/v1beta/files"));
+			assert.deepEqual(
+				starts.map(({ url }) => url),
+				[`${base}/upload/v1beta/files`, `${base}/upload/v1beta/files`],
+			);
+		});
+	}
 }
+
+await test("native replay applies only the active model's defaults, including for legacy inline clips", async (t) => {
+	const { session } = await createSession(hydrogen);
+	t.after(() => session.dispose());
+	const files: Request[] = [];
+	t.mock.method(
+		globalThis,
+		"fetch",
+		captureWithFilesApi(() => assert.fail("unexpected request"), files),
+	);
+	const native = await executeVideo(session);
+	const details = requireRecord(native.details, "native");
+	assert.equal(details.options, undefined);
+	assert.equal(details.transport, "files_api");
+	const gemini2 = registerModel({
+		...google,
+		provider: "video-gemini2-test",
+		id: "gemini-2.5-flash",
+	});
+	t.after(() => registry.unregisterProvider(gemini2.provider));
+	await session.setModel(gemini2);
+	const two = await replayNativeVideo(session, details);
+	assert.deepEqual(userParts(two, "contents", "parts").at(-1), {
+		fileData: { mimeType: "video/mp4", fileUri },
+	});
+	const vertex4 = registerModel({ ...vertex, provider: "video-vertex4-test", id: "gemini-4-neon" });
+	t.after(() => registry.unregisterProvider(vertex4.provider));
+	await session.setModel(vertex4);
+	assert.deepEqual(geminiToolVideo(await replayNativeVideo(session, details)), {
+		...inline,
+		...highResolution,
+	});
+	const bedrock = registerModel({
+		provider: "video-replay-bedrock",
+		api: "bedrock-converse-stream",
+		id: "amazon.nova-lite-v1:0",
+		baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
+	});
+	t.after(() => registry.unregisterProvider(bedrock.provider));
+	await session.setModel(bedrock);
+	const [block] = userParts(await replayNativeVideo(session, details), "messages", "content");
+	const result = requireRecord(requireRecord(block, "block").toolResult, "tool result");
+	assert.deepEqual(jsonList(result.content, "content").at(-1), {
+		video: { format: "mp4", source: { bytes: clip } },
+	});
+	assert.equal(details.options, undefined);
+	const previous = await executeVideo(session);
+	assert.equal(requireRecord(previous.details, "prior video").transport, "inline");
+	const { session: resumed } = await createSession(hydrogen);
+	t.after(() => resumed.dispose());
+	assert.deepEqual(geminiToolVideo(await replayNativeVideo(resumed, previous.details)), {
+		fileData: { mimeType: "video/mp4", fileUri },
+		...highResolution,
+		mediaProcessing: "AUTO",
+	});
+	assert.equal(files.filter(({ url }) => url === uploadUrl).length, 2);
+});
+
+await test("resolution and processing overrides are independent on native Gemini", async (t) => {
+	const { session } = await createSession(hydrogen);
+	t.after(() => session.dispose());
+	const files: Request[] = [];
+	t.mock.method(
+		globalThis,
+		"fetch",
+		captureWithFilesApi(() => assert.fail("unexpected request"), files),
+	);
+	const signal = AbortSignal.timeout(5000);
+	const ctx = session.extensionRunner.createToolContext("native", signal);
+	const attach = async (options: Record<string, string>) => {
+		const result = await toolOf(session).execute(
+			"native",
+			{ path: filename, ...options },
+			signal,
+			undefined,
+			ctx,
+		);
+		assert.deepEqual(requireRecord(result.details, "native").options, options);
+		return geminiToolVideo(await replayNativeVideo(session, result.details));
+	};
+	const low = { mediaResolution: { level: "MEDIA_RESOLUTION_LOW" } };
+	assert.deepEqual(await attach({ processing: "static" }), { ...inline, ...highResolution });
+	assert.deepEqual(await attach({ processing: "static", resolution: "low" }), {
+		...inline,
+		...low,
+	});
+	assert.equal(files.length, 0);
+	assert.deepEqual(await attach({ resolution: "low" }), {
+		fileData: { mimeType: "video/mp4", fileUri },
+		...low,
+		mediaProcessing: "AUTO",
+	});
+	assert.deepEqual(await attach({ processing: "auto" }), {
+		fileData: { mimeType: "video/mp4", fileUri },
+		...highResolution,
+		mediaProcessing: "AUTO",
+	});
+});
 
 await test("HTTP 200 video streams use provider codes before error prose", async (t) => {
 	// Official Pi exposes Interactions through its bearer-authenticated quota adapter.
@@ -1368,7 +1551,7 @@ await test("HTTP 200 video streams use provider codes before error prose", async
 			sub.mock.method(
 				globalThis,
 				"fetch",
-				captureFetch((request) => {
+				captureWithFilesApi((request) => {
 					requests.push(request);
 					return request.url.pathname.endsWith("/chat/completions")
 						? completion({ content: answer })
@@ -1382,7 +1565,11 @@ await test("HTTP 200 video streams use provider codes before error prose", async
 				await assert.rejects(result, /Video analysis failed/u);
 			}
 			assert.equal(requests.length, retry ? 2 : 1);
-			assert.ok(JSON.stringify(requests[0]?.body).includes(data));
+			const uploaded = model === interactions || model === google;
+			assert.ok(JSON.stringify(requests[0]?.body).includes(uploaded ? fileUri : data));
+			if (retry) {
+				assert.ok(JSON.stringify(requests[1]?.body).includes(data));
+			}
 		});
 	const invalid = "Invalid input: upstream returned HTTP 503";
 	const deadline = "Deadline expired before operation could complete.";
@@ -1434,6 +1621,7 @@ await test("HTTP 200 video streams use provider codes before error prose", async
 				assert.ok(backup);
 				assert.deepEqual(userParts(backup.body, "contents", "parts")[1], {
 					fileData: { mimeType: "video/mp4", fileUri },
+					...highResolution,
 					mediaProcessing: "AGENTIC",
 				});
 			}
@@ -1727,7 +1915,7 @@ await test("provider failure messages preserve structured codes and sanitized ex
 	);
 
 	await assert.rejects(
-		executeDelegatedVideo(googleSession, filename, "Check Google safety prompt block"),
+		executeDelegatedVideo(googleSession, filename, "Check Google safety prompt block", "static"),
 		(error: Error) => {
 			assert.match(error.message, /Provider error: SAFETY HARM_CATEGORY_DANGEROUS_CONTENT/u);
 			return true;
@@ -1822,7 +2010,6 @@ await test("delegated fallback selects google/gemini-4-hydrogen with medium reas
 			start: "0:02",
 			end: "0:04.5",
 			fps: 2,
-			resolution: "high",
 			layers: ["frames"],
 			thinking: "low",
 		},
@@ -1874,6 +2061,7 @@ await test("delegated fallback selects google/gemini-4-hydrogen with medium reas
 	const agenticParts = userParts(agenticReq.body, "contents", "parts");
 	assert.deepEqual(agenticParts[1], {
 		fileData: { mimeType: "video/mp4", fileUri },
+		...highResolution,
 		mediaProcessing: "AGENTIC",
 	});
 
@@ -1946,7 +2134,7 @@ await test("explicit model override delegates from a native-video session and de
 	t.mock.method(
 		globalThis,
 		"fetch",
-		captureFetch((request) => {
+		captureWithFilesApi((request) => {
 			requests.push(request);
 			return sse([
 				{

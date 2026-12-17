@@ -14,6 +14,7 @@ import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { ContextMessage } from "./watch-video-client-context.ts";
 import {
+	applyRouteVideoDefaults,
 	formatDisplayTimestamp,
 	formatIngestionSummary,
 	isRecord,
@@ -205,11 +206,15 @@ const isMediaSource = (value: ContextVideoLoadResult): value is VideoMediaSource
 const isOmitOutcome = (value: ContextVideoLoadResult): value is { omitReason: string } =>
 	value !== undefined && "omitReason" in value;
 
+type ActiveVideoRoute = VideoRoute & { modelId: string };
+
 const resolveContextVideoOmission = async (
 	details: NativeVideoDetails,
-	activeRoute: VideoRoute | undefined,
+	activeRoute: ActiveVideoRoute | undefined,
 	loadVideo: (details: NativeVideoDetails) => Promise<ContextVideoLoadResult>,
-): Promise<{ source?: VideoMediaSource; reason?: string }> => {
+): Promise<
+	{ source: VideoMediaSource; options: VideoIngestionOptions | undefined } | { reason: string }
+> => {
 	if (activeRoute === undefined) {
 		return {
 			reason:
@@ -221,7 +226,9 @@ const resolveContextVideoOmission = async (
 			reason: `this route does not accept .${details.format} inline; supported: ${activeRoute.formats.join(", ")}`,
 		};
 	}
-	const loaded = await loadVideo(details);
+	// Keep route defaults transient: loading and wire injection must use the same options.
+	const options = applyRouteVideoDefaults(activeRoute, activeRoute.modelId, details.options);
+	const loaded = await loadVideo(options === undefined ? details : { ...details, options });
 	if (isOmitOutcome(loaded)) {
 		return { reason: loaded.omitReason };
 	}
@@ -232,9 +239,9 @@ const resolveContextVideoOmission = async (
 		};
 	}
 	if (isMediaSource(loaded)) {
-		return { source: loaded };
+		return { source: loaded, options };
 	}
-	return { source: { kind: "inline", video: loaded } };
+	return { source: { kind: "inline", video: loaded }, options };
 };
 
 const toPreparedToolVideo = (
@@ -254,7 +261,7 @@ export async function collectContextVideos(
 	messages: readonly ContextMessage[],
 	toolName: string,
 	isFormat: (fmt: string) => fmt is VideoFormat,
-	activeRoute: VideoRoute | undefined,
+	activeRoute: ActiveVideoRoute | undefined,
 	loadVideo: (details: NativeVideoDetails) => Promise<ContextVideoLoadResult>,
 ): Promise<{ videos: PreparedToolVideo[]; messages?: ContextMessage[] }> {
 	const prepared: PreparedToolVideo[] = [];
@@ -273,7 +280,7 @@ export async function collectContextVideos(
 			continue;
 		}
 		const outcome = await resolveContextVideoOmission(message.details, activeRoute, loadVideo);
-		if (outcome.reason !== undefined) {
+		if ("reason" in outcome) {
 			anyMessageChanged = true;
 			rewritten.push({
 				...message,
@@ -283,16 +290,9 @@ export async function collectContextVideos(
 			});
 			continue;
 		}
-		if (outcome.source !== undefined) {
-			prepared.push(
-				toPreparedToolVideo(
-					message.toolCallId,
-					currentOrdinal,
-					outcome.source,
-					message.details.options,
-				),
-			);
-		}
+		prepared.push(
+			toPreparedToolVideo(message.toolCallId, currentOrdinal, outcome.source, outcome.options),
+		);
 		rewritten.push(message);
 	}
 	return anyMessageChanged ? { videos: prepared, messages: rewritten } : { videos: prepared };

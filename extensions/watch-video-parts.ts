@@ -1,6 +1,7 @@
 import {
 	formatGeminiOffset,
 	hasStaticVideoMetadata,
+	isDynamicVideoProcessing,
 	isRecord,
 	RouteCapabilityError,
 	toGeminiContentLayer,
@@ -67,9 +68,6 @@ export function videoWireMime(
 }
 
 const buildInteractionsProcessing = (options: VideoIngestionOptions): unknown => {
-	if (options.processing === "agentic") {
-		return "agentic";
-	}
 	if (hasStaticVideoMetadata(options)) {
 		const staticConfig: Record<string, unknown> = { type: "static" };
 		if (options.startSec !== undefined) {
@@ -86,7 +84,7 @@ const buildInteractionsProcessing = (options: VideoIngestionOptions): unknown =>
 		}
 		return staticConfig;
 	}
-	return options.processing === "static" ? "static" : undefined;
+	return options.processing;
 };
 
 export function buildInteractionsVideoPart(
@@ -141,8 +139,8 @@ export function buildGenerateContentVideoPart(
 			level: options.resolution === "high" ? "MEDIA_RESOLUTION_HIGH" : "MEDIA_RESOLUTION_LOW",
 		};
 	}
-	if (options?.processing === "agentic") {
-		part.mediaProcessing = "AGENTIC";
+	if (isDynamicVideoProcessing(options?.processing)) {
+		part.mediaProcessing = options.processing.toUpperCase();
 	}
 	if (options !== undefined && hasStaticVideoMetadata(options)) {
 		part.videoMetadata = buildGenerateContentVideoMetadata(options);

@@ -38,9 +38,11 @@ import {
 	videoMimes,
 } from "./watch-video-media.ts";
 import {
+	applyRouteVideoDefaults,
 	assertRouteSupportsVideoOptions,
 	DEFAULT_DELEGATED_THINKING,
 	formatDisplayTimestamp,
+	isDynamicVideoProcessing,
 	normalizeVideoIngestionOptions,
 	RouteCapabilityError,
 	type VideoIngestionOptions,
@@ -258,9 +260,11 @@ async function completeOrRecoverMedia(
 	}
 }
 
-// Interactions repeats inline video data in every agentic processing signature.
-const useAgenticUpload = (route: VideoRoute, options: VideoIngestionOptions | undefined): boolean =>
-	route.supportsFilesApi === true && options?.processing === "agentic";
+// Auto can select agentic processing, which repeats inline data in every signature.
+const requiresFilesApiUpload = (
+	route: VideoRoute,
+	options: VideoIngestionOptions | undefined,
+): boolean => route.supportsFilesApi === true && isDynamicVideoProcessing(options?.processing);
 
 async function runDelegatedCandidate(
 	pi: ExtensionAPI,
@@ -269,7 +273,8 @@ async function runDelegatedCandidate(
 	request: DelegatedVideoRequest,
 ): Promise<DelegatedVideoResult> {
 	const questionOverhead = Buffer.byteLength(JSON.stringify(request.prompt));
-	assertRouteSupportsVideoOptions(entry.route, entry.model.id, request.options, "delegated");
+	const options = applyRouteVideoDefaults(entry.route, entry.model.id, request.options);
+	assertRouteSupportsVideoOptions(entry.route, entry.model.id, options, "delegated");
 	const basePrepare: PrepareVideoMediaRequest = {
 		path: request.path,
 		cwd: request.cwd,
@@ -278,10 +283,16 @@ async function runDelegatedCandidate(
 		registry: ctx.modelRegistry,
 		uploadedCache: request.uploadedCache,
 		overheadBytes: questionOverhead,
-		forceFilesApi: useAgenticUpload(entry.route, request.options),
+		forceFilesApi: requiresFilesApiUpload(entry.route, options),
 		signal: request.signal,
 	};
-	const { answer, prepared } = await completeOrRecoverMedia(pi, ctx, entry, request, basePrepare);
+	const { answer, prepared } = await completeOrRecoverMedia(
+		pi,
+		ctx,
+		entry,
+		{ ...request, options },
+		basePrepare,
+	);
 	return {
 		answer,
 		bytes: mediaByteCount(prepared.source),
@@ -352,7 +363,8 @@ async function executeNativeVideo(
 	input: NativeVideoExecutionInput,
 	caches: { inline: VideoContextCache; uploaded: UploadedVideoCache },
 ) {
-	const { toolCallId, params, cwd, requested, options, model, route, signal, ctx } = input;
+	const { toolCallId, params, cwd, requested, model, route, signal, ctx } = input;
+	const options = applyRouteVideoDefaults(route, model.id, input.options);
 	assertRouteSupportsVideoOptions(route, model.id, options, "native");
 	const resolvedPath = resolve(cwd, params.path.replace(/^~(?=\/|$)/u, homedir()));
 	const format = videoFormatForPath(resolvedPath, route.formats);
@@ -383,7 +395,7 @@ async function executeNativeVideo(
 		registry: ctx.modelRegistry,
 		uploadedCache: caches.uploaded,
 		overheadBytes: estimatedOverhead,
-		forceFilesApi: useAgenticUpload(route, options),
+		forceFilesApi: requiresFilesApiUpload(route, options),
 		signal,
 	});
 	assertStartWithinDuration(options, prepared.durationSec);
@@ -420,7 +432,7 @@ async function executeNativeVideo(
 		...optionalFields({
 			fileUri: prepared.source.kind === "file_uri" ? prepared.source.uri : undefined,
 			durationSec: prepared.durationSec,
-			options,
+			options: input.options,
 		}),
 	};
 	return { content: [{ type: "text" as const, text: attachmentNotice }], details };
@@ -595,7 +607,7 @@ const loadContextVideo = async (
 		}
 		throw error;
 	}
-	if (details.transport === "files_api" || useAgenticUpload(route, details.options)) {
+	if (details.transport === "files_api" || requiresFilesApiUpload(route, details.options)) {
 		return await loadFilesApiContextVideo(details, activeModel, route, registry, caches);
 	}
 	const cached = caches.inline.get(details.path, details.bytes);
@@ -692,7 +704,10 @@ export function createVideoRuntime(
 		async context(messages, name, ctx) {
 			const route = resolveVideoRoute(ctx.model);
 			const activeModel = hasModelApi(ctx.model) ? ctx.model : undefined;
-			const activeRoute = activeModel !== undefined ? route : undefined;
+			const activeRoute =
+				activeModel !== undefined && route !== undefined
+					? { ...route, modelId: activeModel.id }
+					: undefined;
 			const collected = await collectContextVideos(
 				messages,
 				name,
