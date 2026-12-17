@@ -11,14 +11,19 @@ import type { QuestionDraft } from "./form-answers.ts";
 import { formatAnswer } from "./normalize.ts";
 import type { QuestionObserver } from "./question-observer.ts";
 import { exactText } from "./text.ts";
-import type { NormalizedQuestion, QuestionResult, QuestionTimeout } from "./types.ts";
+import type {
+	AskQuestionDetails,
+	NormalizedQuestion,
+	QuestionResult,
+	QuestionTimeout,
+} from "./types.ts";
 import { isRecord, isStringArray, validId } from "./validate.ts";
 
 const PENDING = "fitch-kit-pending-question";
 const REPLY = "fitch-kit-question-reply";
 type Pending = { sessionId: string; id: string; questions: NormalizedQuestion[] };
 type PendingQuestions = {
-	queue: (ctx: ExtensionContext, questions: NormalizedQuestion[]) => void;
+	queue: (ctx: ExtensionContext, questions: NormalizedQuestion[]) => string;
 	setBlocking: (ctx: ExtensionContext, value: boolean) => void;
 };
 
@@ -179,12 +184,18 @@ export function registerPendingQuestions(
 			}
 			sending = request.id;
 			try {
-				pi.sendMessage(
+				pi.sendMessage<AskQuestionDetails & { id: string; pending?: false }>(
 					{
 						customType: REPLY,
 						content: responseText(request, result),
 						display: true,
-						details: { id: request.id },
+						details: {
+							id: request.id,
+							questions,
+							answers: result.answers,
+							cancelled: result.cancelled,
+							timedOut: false,
+						},
 					},
 					{ deliverAs: "steer", triggerTurn: true },
 				);
@@ -261,11 +272,12 @@ export function registerPendingQuestions(
 	}
 
 	return {
-		queue(ctx: ExtensionContext, questions: NormalizedQuestion[]): void {
+		queue(ctx: ExtensionContext, questions: NormalizedQuestion[]): string {
 			const request = { id: randomUUID(), sessionId: ctx.sessionManager.getSessionId(), questions };
 			pi.appendEntry(PENDING, request);
 			pending.set(request.id, request);
 			refresh(ctx);
+			return request.id;
 		},
 		setBlocking(ctx: ExtensionContext, value: boolean): void {
 			blocking = value;

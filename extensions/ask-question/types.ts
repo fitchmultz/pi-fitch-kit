@@ -26,15 +26,14 @@ export type Answer = {
 	handoff?: "done" | "unable";
 };
 
-/** Structured details attached to a finished ask_question tool result. */
+/** Pending results carry the request ID used by the eventual reply. */
 export type AskQuestionDetails = {
 	questions: NormalizedQuestion[];
 	answers: Answer[];
 	cancelled: boolean;
 	timedOut: boolean;
-	pending?: boolean;
 	handoff?: "done" | "unable";
-};
+} & ({ pending: true; id: string } | { pending?: false });
 
 /** Outcome of asking one question set through any UI mode. */
 export type QuestionResult = {
