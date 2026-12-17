@@ -184,7 +184,7 @@ export function registerPendingQuestions(
 			}
 			sending = request.id;
 			try {
-				pi.sendMessage<AskQuestionDetails>(
+				pi.sendMessage<AskQuestionDetails & { id: string; pending?: false }>(
 					{
 						customType: REPLY,
 						content: responseText(request, result),

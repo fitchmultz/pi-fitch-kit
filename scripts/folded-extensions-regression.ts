@@ -398,7 +398,7 @@ await test("pending questions survive reload, follow the active branch and close
 	const ui = session.extensionRunner.createContext().ui;
 	const dialogs: string[] = [];
 	let widget = "";
-	let choice: string | undefined = "JSON";
+	const choices: (string | undefined)[] = [];
 	let hold: Promise<string | undefined> | undefined;
 	const send = t.mock.method(session, "sendCustomMessage", async () => {
 		/* delivered below */
@@ -413,8 +413,9 @@ await test("pending questions survive reload, follow the active branch and close
 				},
 				select: async (title) => {
 					dialogs.push(title);
-					return hold ?? choice;
+					return hold ?? choices.shift();
 				},
+				input: async () => "  YAML  ",
 			},
 			onError: ({ error }) => assert.fail(error),
 		});
@@ -429,7 +430,13 @@ await test("pending questions survive reload, follow the active branch and close
 		const context = toolContextFrom({ ...session.extensionRunner.createCommandContext() });
 		const result = await tool.execute(
 			"steer",
-			{ delivery: "steer", question: "Format?", options: ["CSV", "JSON"] },
+			{
+				delivery: "steer",
+				questions: [
+					{ question: "Format?", options: ["CSV", "JSON"] },
+					{ question: "Destination?", options: ["Local", "Cloud"] },
+				],
+			},
 			undefined,
 			undefined,
 			context,
@@ -464,6 +471,7 @@ await test("pending questions survive reload, follow the active branch and close
 		});
 		assert.match(widget, /Format\?/);
 		hold = undefined;
+		choices.push("JSON", "Local");
 		await answer();
 		await answer();
 		assert.equal(send.mock.callCount(), 1);
@@ -476,7 +484,10 @@ await test("pending questions survive reload, follow the active branch and close
 		assert.deepEqual(reply.details, {
 			id,
 			questions: queued.questions,
-			answers: [{ id: "question_1", question: "Format?", answer: "JSON", wasCustom: false }],
+			answers: [
+				{ id: "question_1", question: "Format?", answer: "JSON", wasCustom: false },
+				{ id: "question_2", question: "Destination?", answer: "Local", wasCustom: false },
+			],
 			cancelled: false,
 			timedOut: false,
 		});
@@ -484,7 +495,7 @@ await test("pending questions survive reload, follow the active branch and close
 		assert.match(widget, /Format\?/, "aborting before delivery restores the question");
 		await session.reload();
 		assert.match(widget, /Format\?/, "queue admission alone is not proof of delivery");
-		choice = undefined;
+		choices.push("Type a custom answer", undefined);
 		await answer();
 		const cancel = send.mock.calls[1]?.arguments[0];
 		assert.ok(cancel);
@@ -492,7 +503,7 @@ await test("pending questions survive reload, follow the active branch and close
 		assert.deepEqual(cancel.details, {
 			id,
 			questions: queued.questions,
-			answers: [],
+			answers: [{ id: "question_1", question: "Format?", answer: "YAML", wasCustom: true }],
 			cancelled: true,
 			timedOut: false,
 		});
