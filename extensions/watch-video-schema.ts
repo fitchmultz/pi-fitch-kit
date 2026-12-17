@@ -33,7 +33,7 @@ export const parameters = Type.Object(
 			Type.Enum(["low", "high"], {
 				type: "string",
 				description:
-					"Per-frame detail on Gemini 3/4: 'low' (default, 70 tok/frame) for general scenes; 'high' (280 tok/frame) for dense text, code, or small UI elements.",
+					"Gemini 3/4 defaults to 'high' (280 tokens/frame) for text and small UI elements. Use 'low' (70 tokens/frame) for general scenes.",
 			}),
 		),
 		layers: Type.Optional(
@@ -43,10 +43,10 @@ export const parameters = Type.Object(
 			}),
 		),
 		processing: Type.Optional(
-			Type.Enum(["static", "agentic"], {
+			Type.Enum(["auto", "static", "agentic"], {
 				type: "string",
 				description:
-					"Only Gemini supports start, end, layers and processing. Use 'static' (default, one pass, fastest for short clips) or 'agentic' (navigate long recordings over 5 min or target specific moments). Do not combine 'agentic' with start, end, fps or layers.",
+					"On supported Gemini 4 and 3.5+ Files API routes, 'auto' (default) lets Gemini choose one pass ('static') for short clips or timeline navigation ('agentic') for longer ones. Omit start, end, fps and layers with 'auto' or 'agentic'; setting any of them selects static processing on Gemini.",
 			}),
 		),
 		thinking: Type.Optional(

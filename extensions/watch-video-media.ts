@@ -189,7 +189,7 @@ async function uploadVideoMedia(
 
 /**
  * Validate a video file from one descriptor and prepare either inline bytes (fast path)
- * or a Gemini Files API upload for agentic or oversized clips up to 2 GB.
+ * or a Gemini Files API upload for automatic processing, agentic processing or oversized clips up to 2 GB.
  */
 export async function prepareVideoMedia(
 	request: PrepareVideoMediaRequest,

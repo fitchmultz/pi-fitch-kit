@@ -27,6 +27,7 @@ import {
 	VideoContextCache,
 } from "../extensions/watch-video-context.ts";
 import {
+	applyRouteVideoDefaults,
 	assertRouteSupportsVideoOptions,
 	formatIngestionSummary,
 	normalizeVideoIngestionOptions,
@@ -332,7 +333,7 @@ await test("Fireworks rejects clips that would exceed Node's string limit before
 	);
 });
 
-await test("Google Interactions uses default video processing and honors configurable request byte ceilings", () => {
+await test("Google Interactions supports inline static video and configurable request byte ceilings", () => {
 	const model = { api: "google-interactions", baseUrl: gateway, id: "google/gemini-4-neon" };
 	const route = resolveVideoRoute(model);
 	assert.ok(route);
@@ -350,6 +351,7 @@ await test("Google Interactions uses default video processing and honors configu
 		},
 		route,
 		{ bytes, format: "mp4", mimeType: "video/mp4" },
+		applyRouteVideoDefaults(route, model.id, { processing: "static" }),
 	);
 	assert.equal(payload.store, false);
 	assert.deepEqual(payload.input, [
@@ -357,7 +359,13 @@ await test("Google Interactions uses default video processing and honors configu
 			type: "user_input",
 			content: [
 				{ type: "text", text: "Summarize" },
-				{ type: "video", mime_type: "video/mp4", data: bytes.toString("base64") },
+				{
+					type: "video",
+					mime_type: "video/mp4",
+					data: bytes.toString("base64"),
+					resolution: "high",
+					processing: "static",
+				},
 			],
 		},
 	]);
@@ -730,7 +738,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 		[threeGpToolResult],
 		"watch_video",
 		(fmt): fmt is "mp4" | "3gp" => fmt === "mp4" || fmt === "3gp",
-		{ wire: "completions", maxRequestBytes: 10_000_000, formats: ["mp4"] },
+		{ modelId: "kimi-k3", wire: "completions", maxRequestBytes: 10_000_000, formats: ["mp4"] },
 		async () => undefined,
 	);
 	assert.equal(unsupportedCollected.videos.length, 0);
@@ -740,7 +748,12 @@ await test("native execute rejects upfront on full context, context rewrites mis
 		[threeGpToolResult],
 		"watch_video",
 		(fmt): fmt is "mp4" | "3gp" => fmt === "mp4" || fmt === "3gp",
-		{ wire: "minimax", maxRequestBytes: 64_000_000, formats: ["mp4", "3gp"] },
+		{
+			modelId: "MiniMax-M3",
+			wire: "minimax",
+			maxRequestBytes: 64_000_000,
+			formats: ["mp4", "3gp"],
+		},
 		async () => undefined,
 	);
 	assert.equal(missingCollected.videos.length, 0);
@@ -953,7 +966,13 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 				},
 			},
 		});
-		const res = await tool.execute("call-native", { path: mp4Path }, undefined, undefined, ctx);
+		const res = await tool.execute(
+			"call-native",
+			{ path: mp4Path, processing: "static" },
+			undefined,
+			undefined,
+			ctx,
+		);
 		assert.equal(delegatedCalls, 0);
 		assert.equal(
 			typeof res.details === "object" && res.details !== null && Reflect.get(res.details, "mode"),
@@ -961,7 +980,7 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 		);
 	}
 
-	// Non-video route picks google/gemini-4-hydrogen over Neon and Carbon and sends reasoning: "high".
+	// Non-video route picks google/gemini-4-hydrogen over Neon and Carbon.
 	for (const [hydrogenCandidate, wireDraft] of [
 		[hydrogen, { contents: [{ role: "user", parts: [{ text: "question" }] }] }],
 		[
@@ -1004,7 +1023,7 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 		});
 		const delegatedResult = await tool.execute(
 			"call-hydrogen",
-			{ path: mp4Path },
+			{ path: mp4Path, processing: "static" },
 			undefined,
 			undefined,
 			delegatedCtx,
@@ -1016,7 +1035,7 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 
 		await tool.execute(
 			"call-hydrogen-low",
-			{ path: mp4Path, thinking: "low" },
+			{ path: mp4Path, processing: "static", thinking: "low" },
 			undefined,
 			undefined,
 			delegatedCtx,
@@ -1025,7 +1044,7 @@ await test("rankFallbackCandidate prefers google/gemini-4-hydrogen, delegated co
 
 		await tool.execute(
 			"call-hydrogen-high",
-			{ path: mp4Path, thinking: "high" },
+			{ path: mp4Path, processing: "static", thinking: "high" },
 			undefined,
 			undefined,
 			delegatedCtx,
@@ -1139,6 +1158,45 @@ await test("injectToolResultVideos filters Interactions delta payloads before bu
 	);
 });
 
+await test("Gemini video defaults follow model and route capabilities without changing explicit options", () => {
+	const high = { resolution: "high" };
+	const automatic = { ...high, processing: "auto" };
+	for (const [api, baseUrl, id, expected] of [
+		["google-generative-ai", google, "gemini-2.5-flash", undefined],
+		["google-generative-ai", google, "gemini-3.1-pro-preview", high],
+		// Robotics ER 2 builds on Gemini 3.5 Flash: https://ai.google.dev/gemini-api/docs/robotics-overview
+		["google-generative-ai", google, "gemini-robotics-er-2-preview", high],
+		["google-generative-ai", google, "gemini-3.5-flash-lite", automatic],
+		["google-interactions", gateway, "google/gemini-4-neon", automatic],
+		["google-vertex", vertex, "gemini-4-hydrogen", high],
+		["bedrock-converse-stream", bedrock, "amazon.nova-lite-v1:0", undefined],
+	] as const) {
+		const route = resolveVideoRoute({ api, baseUrl, id });
+		assert.ok(route);
+		assert.deepEqual(applyRouteVideoDefaults(route, id, undefined), expected, id);
+	}
+	const id = "gemini-4-hydrogen";
+	const route = resolveVideoRoute({ api: "google-generative-ai", baseUrl: google, id });
+	assert.ok(route);
+	assert.deepEqual(applyRouteVideoDefaults(route, id, { resolution: "low" }), {
+		resolution: "low",
+		processing: "auto",
+	});
+	for (const options of [
+		{ startSec: 0 },
+		{ endSec: 1 },
+		{ fps: 1 },
+		{ layers: ["frames"] },
+		{ processing: "static" },
+		{ processing: "agentic" },
+	] as const) {
+		assert.deepEqual(applyRouteVideoDefaults(route, id, Object.freeze(options)), {
+			...high,
+			...options,
+		});
+	}
+});
+
 await test("timestamp parsing, video ingestion option validation, and route capability assertions reject invalid or unsupported combinations", () => {
 	assert.equal(parseTimestampSeconds(0, "start"), 0);
 	assert.equal(parseTimestampSeconds(12.5, "start"), 12.5);
@@ -1192,18 +1250,14 @@ await test("timestamp parsing, video ingestion option validation, and route capa
 	assert.throws(() => normalizeVideoIngestionOptions({ fps: 0 }), /Invalid fps/u);
 	assert.throws(() => normalizeVideoIngestionOptions({ fps: Infinity }), /Invalid fps/u);
 	assert.throws(() => normalizeVideoIngestionOptions({ layers: [] }), /Invalid layers/u);
-	assert.throws(
-		() => normalizeVideoIngestionOptions({ processing: "agentic", fps: 2 }),
-		/cannot be combined with static options/u,
-	);
-	assert.throws(
-		() => normalizeVideoIngestionOptions({ processing: "agentic", start: 5 }),
-		/cannot be combined with static options/u,
-	);
-	assert.throws(
-		() => normalizeVideoIngestionOptions({ processing: "agentic", layers: ["frames"] }),
-		/cannot be combined with static options/u,
-	);
+	for (const processing of ["auto", "agentic"] as const) {
+		for (const option of [{ start: 0 }, { end: 5 }, { fps: 2 }, { layers: ["frames"] }] as const) {
+			assert.throws(
+				() => normalizeVideoIngestionOptions({ processing, ...option }),
+				/cannot be combined with static options/u,
+			);
+		}
+	}
 
 	const geminiDirect = resolveVideoRoute({
 		api: "google-interactions",
@@ -1283,24 +1337,35 @@ await test("timestamp parsing, video ingestion option validation, and route capa
 			),
 		RouteCapabilityError,
 	);
-	assert.throws(
-		() =>
-			assertRouteSupportsVideoOptions(
-				geminiVertex,
-				"gemini-4-neon",
-				{ processing: "agentic" },
-				"native",
-			),
-		RouteCapabilityError,
-	);
-	assert.doesNotThrow(() =>
+	for (const processing of ["auto", "agentic"] as const) {
+		const options = { processing };
+		assertRouteSupportsVideoOptions(geminiDirect, "gemini-4-neon", options, "native");
+		assert.throws(
+			() =>
+				assertRouteSupportsVideoOptions(
+					geminiDirect,
+					"gemini-4-neon",
+					{ ...options, startSec: 0 },
+					"native",
+				),
+			/cannot be combined with static options/u,
+		);
+		assertRouteSupportsVideoOptions(geminiVertex, "gemini-4-neon", options, "delegated");
 		assertRouteSupportsVideoOptions(
-			geminiVertex,
-			"gemini-4-neon",
-			{ processing: "agentic" },
-			"delegated",
-		),
-	);
+			{ wire: "openai-responses-video-read", maxRequestBytes: 1000, formats: ["mp4"] },
+			"gpt-6.3-astra",
+			options,
+			"native",
+		);
+		assert.throws(
+			() => assertRouteSupportsVideoOptions(geminiVertex, "gemini-4-neon", options, "native"),
+			/Vertex AI tool-result parts/u,
+		);
+		assert.throws(
+			() => assertRouteSupportsVideoOptions(geminiDirect, "gemini-3.1-pro", options, "delegated"),
+			/requires a Gemini 4/u,
+		);
+	}
 });
 
 await test("wire builders serialize Gemini static/agentic options and Files API URIs across Interactions and GenerateContent without base64 budgeting", () => {

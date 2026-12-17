@@ -8,7 +8,7 @@ import {
 
 export type VideoResolution = "low" | "high";
 export type VideoLayer = "frames" | "audio" | "transcript";
-export type VideoProcessingMode = "static" | "agentic";
+export type VideoProcessingMode = "auto" | "static" | "agentic";
 export type VideoThinkingLevel = "low" | "medium" | "high" | "xhigh";
 
 export const DEFAULT_DELEGATED_THINKING: VideoThinkingLevel = "medium";
@@ -44,8 +44,8 @@ const isVideoResolution = (value: unknown): value is VideoResolution =>
 const isVideoLayer = (value: unknown): value is VideoLayer =>
 	value === "frames" || value === "audio" || value === "transcript";
 
-const isVideoProcessingMode = (value: unknown): value is VideoProcessingMode =>
-	value === "static" || value === "agentic";
+export const isDynamicVideoProcessing = (value: unknown): value is "auto" | "agentic" =>
+	value === "auto" || value === "agentic";
 
 const roundMicros = (seconds: number): number => Math.round(seconds * 1_000_000) / 1_000_000;
 
@@ -194,11 +194,7 @@ export function normalizeVideoIngestionOptions(
 		...(layers !== undefined ? { layers } : {}),
 		...(processing !== undefined ? { processing } : {}),
 	};
-	if (processing === "agentic" && hasStaticVideoMetadata(options)) {
-		throw new Error(
-			"processing: 'agentic' cannot be combined with static options (start, end, fps, layers). Use processing: 'static' (default) with slicing/fps/layers, or omit them for agentic mode.",
-		);
-	}
+	assertProcessingOptions(options);
 	return Object.keys(options).length > 0 ? options : undefined;
 }
 
@@ -209,7 +205,7 @@ const isOptionalValidResolution = (value: unknown): boolean =>
 	value === undefined || isVideoResolution(value);
 
 const isOptionalValidProcessing = (value: unknown): boolean =>
-	value === undefined || isVideoProcessingMode(value);
+	value === undefined || value === "static" || isDynamicVideoProcessing(value);
 
 const isOptionalValidLayers = (value: unknown): boolean =>
 	value === undefined ||
@@ -230,6 +226,37 @@ export const hasStaticVideoMetadata = (options: VideoIngestionOptions | undefine
 		options.endSec !== undefined ||
 		options.fps !== undefined ||
 		options.layers !== undefined);
+
+function assertProcessingOptions(options: VideoIngestionOptions): void {
+	if (isDynamicVideoProcessing(options.processing) && hasStaticVideoMetadata(options)) {
+		throw new RouteCapabilityError(
+			`processing: '${options.processing}' cannot be combined with static options (start, end, fps, layers). Omit processing to use those options.`,
+		);
+	}
+}
+
+export function applyRouteVideoDefaults(
+	route: VideoRoute,
+	modelId: string,
+	options: VideoIngestionOptions | undefined,
+): VideoIngestionOptions | undefined {
+	if (route.wire !== "interactions" && route.wire !== "generate-content") {
+		return options;
+	}
+	if (isGemini2Model(modelId)) {
+		return options;
+	}
+	const effective = { ...options, resolution: options?.resolution ?? "high" };
+	if (
+		effective.processing === undefined &&
+		!hasStaticVideoMetadata(options) &&
+		route.supportsFilesApi === true &&
+		supportsGeminiAgenticVideo(modelId)
+	) {
+		effective.processing = "auto";
+	}
+	return effective;
+}
 
 const optionNames = (options: VideoIngestionOptions): string[] => {
 	const labels: Array<[unknown, string]> = [
@@ -254,16 +281,17 @@ const assertGeminiModelSupportsOptions = (
 			`Per-video resolution requires a Gemini 3 or Gemini 4 route (not ${modelId}).`,
 		);
 	}
-	const needsAgenticCapable = options.processing === "agentic" || options.layers !== undefined;
-	if (needsAgenticCapable && !supportsGeminiAgenticVideo(modelId)) {
-		const feature = options.processing === "agentic" ? "processing: 'agentic'" : "layers";
+	const { processing } = options;
+	const dynamic = isDynamicVideoProcessing(processing);
+	if ((dynamic || options.layers !== undefined) && !supportsGeminiAgenticVideo(modelId)) {
+		const feature = dynamic ? `processing: '${processing}'` : "layers";
 		throw new RouteCapabilityError(
 			`${feature} requires a Gemini 4 (or supported Gemini 3.5+/3.6/3.8) route (not ${modelId}).`,
 		);
 	}
-	if (options.processing === "agentic" && route.isVertex === true && context === "native") {
+	if (dynamic && route.isVertex === true && context === "native") {
 		throw new RouteCapabilityError(
-			"processing: 'agentic' is not supported on Vertex AI tool-result parts. Pass model (e.g. 'gemini-4-hydrogen') for delegated analysis or use a direct Gemini API route.",
+			`processing: '${processing}' is not supported on Vertex AI tool-result parts. Pass model (e.g. 'gemini-4-hydrogen') for delegated analysis or use a direct Gemini API route.`,
 		);
 	}
 };
@@ -277,15 +305,16 @@ export function assertRouteSupportsVideoOptions(
 	if (options === undefined) {
 		return;
 	}
+	assertProcessingOptions(options);
 	if (route.wire === "openai-responses-video-read") {
 		if (
 			optionNames(options).length === 1 &&
-			(options.fps !== undefined || options.processing === "agentic")
+			(options.fps !== undefined || isDynamicVideoProcessing(options.processing))
 		) {
 			return;
 		}
 		throw new RouteCapabilityError(
-			"Native Astra supports fps or processing: 'agentic' alone. Omit other video options or use Gemini.",
+			"Native Astra supports one video option at a time: fps or processing ('auto' or 'agentic'). Omit other options or use Gemini.",
 		);
 	}
 	if (options.fps !== undefined && options.fps > 24) {
