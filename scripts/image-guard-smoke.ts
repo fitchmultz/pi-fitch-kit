@@ -4,7 +4,9 @@ import { createHook } from "node:async_hooks";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { mock } from "node:test";
 import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 import {
 	commandFor,
 	drivenCommands,
@@ -78,15 +80,26 @@ if (guardExtension === undefined || writer === undefined) {
 	throw new Error("expected the guard and writer extensions to load");
 }
 const { handlers } = guardExtension;
-let workers = 0;
+let sawNativeWorker = false;
 const workerHook = createHook({
 	init(_id: number, type: string) {
 		if (type === "WORKER") {
-			workers += 1;
+			sawNativeWorker = true;
 		}
 	},
 });
 workerHook.enable();
+// A warm worker can decode multiple captures. Count resize requests, not thread starts.
+const dispatch = mock.method(Worker.prototype, "postMessage");
+const decodeCount = (): number =>
+	dispatch.mock.calls.filter((call) => {
+		const message: unknown = call.arguments[0];
+		return typeof message === "object" && message !== null && "inputBytes" in message;
+	}).length;
+process.once("exit", () => {
+	dispatch.mock.restore();
+	workerHook.disable();
+});
 
 const SMALL_PNG =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -161,13 +174,14 @@ for (const count of [4, 10]) {
 	const deltas = [];
 	for (let pass = 0; pass < 3; pass++) {
 		const outgoing = structuredClone(originals);
-		const before = workers;
+		const before = decodeCount();
 		await prepareClaudeImages(anthropicModel, outgoing, budgetCache);
-		const delta = workers - before;
+		const delta = decodeCount() - before;
 		deltas.push(delta);
 		assert.deepEqual(outgoing, originals, "in-limit captures and chronology stay intact");
 		if (pass === 0) {
-			assert.equal(delta, count, "cold control must use the real native workers");
+			assert.ok(sawNativeWorker, "cold control must create a native worker");
+			assert.equal(delta, count, "cold control must dispatch one decode per capture");
 		} else if (count === 4) {
 			assert.equal(delta, 0, "admitted captures must reuse every real resize result");
 		} else {
@@ -187,18 +201,18 @@ const lifecycleOriginals = captures.slice(0, 4).map((data, timestamp) => ({
 	content: [{ type: "image", data, mimeType: "image/png" }],
 }));
 {
-	const beforeCold = workers;
+	const beforeCold = decodeCount();
 	await context({ messages: structuredClone(lifecycleOriginals) }, { model: anthropicModel });
-	assert.equal(workers - beforeCold, 4, "loaded guard decodes each capture once");
-	const beforeWarm = workers;
+	assert.equal(decodeCount() - beforeCold, 4, "loaded guard decodes each capture once");
+	const beforeWarm = decodeCount();
 	await context({ messages: structuredClone(lifecycleOriginals) }, { model: anthropicModel });
-	assert.equal(workers - beforeWarm, 0, "loaded guard reuses cached results");
+	assert.equal(decodeCount() - beforeWarm, 0, "loaded guard reuses cached results");
 }
 for (const event of ["session_start", "session_compact"]) {
 	await runHandlers(event);
-	const before = workers;
+	const before = decodeCount();
 	await context({ messages: structuredClone(lifecycleOriginals) }, { model: anthropicModel });
-	assert.equal(workers - before, 4, `${event} must discard cached results`);
+	assert.equal(decodeCount() - before, 4, `${event} must discard cached results`);
 }
 console.log(JSON.stringify({ nativeCache: cacheReceipts, sdkPath }));
 
@@ -213,18 +227,18 @@ for (const [timestamp, data] of captures.slice(0, 4).entries()) {
 		content: [{ type: "image", data, mimeType: "image/png" }],
 	});
 }
-const beforeGuard = workers;
+const beforeGuard = decodeCount();
 await context(
 	{ messages: writerSession.buildSessionContext().messages },
 	{ model: anthropicModel },
 );
-assert.equal(workers - beforeGuard, 4, "the guard decodes each capture once");
+assert.equal(decodeCount() - beforeGuard, 4, "the guard decodes each capture once");
 let writerRequest: unknown;
 let writerCompletions = 0;
 loaded.runtime.appendUsage = () => {
 	writerCompletions++;
 };
-const beforeWriter = workers;
+const beforeWriter = decodeCount();
 await commandFor(drivenCommands(writer), "draft").handler("reuse guard results", {
 	hasUI: true,
 	mode: "rpc",
@@ -253,7 +267,7 @@ await commandFor(drivenCommands(writer), "draft").handler("reuse guard results",
 		select: async () => "Deny",
 	},
 });
-assert.equal(workers - beforeWriter, 0, "the writer reuses the guard's native results");
+assert.equal(decodeCount() - beforeWriter, 0, "the writer reuses the guard's native results");
 assert.equal(writerCompletions, 1, "the guarded writer run completes");
 assert.deepEqual(
 	jsonList(requireRecord(writerRequest, "writer request").messages, "writer request messages")
@@ -268,7 +282,7 @@ assert.deepEqual(
 const nonAnthropic = [
 	{ role: "user", content: [{ type: "image", data: "invalid", mimeType: "image/png" }] },
 ];
-const beforeNonClaude = workers;
+const beforeNonClaude = decodeCount();
 assert.equal(
 	await context(
 		{ messages: nonAnthropic },
@@ -279,7 +293,7 @@ assert.equal(
 const nonAnthropicFirst = nonAnthropic.at(0);
 assert.ok(nonAnthropicFirst !== undefined, "the non-anthropic fixture must carry a message");
 assert.equal(messageContent(nonAnthropicFirst).at(0)?.type, "image");
-assert.equal(workers, beforeNonClaude);
+assert.equal(decodeCount(), beforeNonClaude);
 
 const unchanged = [
 	{ role: "user", content: [{ type: "image", data: SMALL_PNG, mimeType: "image/png" }] },
@@ -325,7 +339,7 @@ const custom = [
 		timestamp: 0,
 	},
 ];
-const beforeCustom = workers;
+const beforeCustom = decodeCount();
 const customMessages = contextResult(
 	await context({ messages: custom }, { model: anthropicModel }),
 );
@@ -338,7 +352,7 @@ assert.match(
 );
 assert.equal(customContent.at(1)?.type, "image");
 assert.equal(
-	workers,
+	decodeCount(),
 	beforeCustom,
 	"reuse resized data and its coordinate note without another native decode",
 );
@@ -381,7 +395,7 @@ assert.match(
 	contentText(requireRecord(invalidContent.at(0), "first content item")),
 	/Image omitted/,
 );
-const beforeRetry = workers;
+const beforeRetry = decodeCount();
 const retry = [
 	{ role: "user", content: [{ type: "image", data: "invalid", mimeType: "image/png" }] },
 ];
@@ -393,7 +407,7 @@ assert.match(
 	/Image omitted/,
 );
 assert.equal(
-	workers - beforeRetry,
+	decodeCount() - beforeRetry,
 	1,
 	"failed decoding must be retried, never retained as a successful cache entry",
 );
@@ -493,7 +507,7 @@ await runHandlers("session_start");
 const officialCatalogMessages = [
 	{ role: "user", content: [{ type: "image", data: WIDE_PNG, mimeType: "image/png" }] },
 ];
-const beforeOfficialCatalog = workers;
+const beforeOfficialCatalog = decodeCount();
 const officialCatalogResult = contextResult(
 	await context(
 		{ messages: officialCatalogMessages },
@@ -512,7 +526,7 @@ const officialCatalogResult = contextResult(
 	),
 );
 assert.equal(
-	workers - beforeOfficialCatalog,
+	decodeCount() - beforeOfficialCatalog,
 	1,
 	"official catalog inputLimits shape (maxPerRequest + resize only) must still run the kit image guard",
 );
@@ -525,7 +539,7 @@ assert.notEqual(
 const nativeBudgetMessages = [
 	{ role: "user", content: [{ type: "image", data: WIDE_PNG, mimeType: "image/png" }] },
 ];
-const beforeNativeBudget = workers;
+const beforeNativeBudget = decodeCount();
 assert.equal(
 	await context(
 		{ messages: nativeBudgetMessages },
@@ -550,9 +564,9 @@ assert.equal(
 	"Claude models with native maxDimension/maxBase64Bytes must skip 2000px extension downscaling",
 );
 assert.equal(
-	workers - beforeNativeBudget,
+	decodeCount() - beforeNativeBudget,
 	0,
-	"native image budget skip spawns zero resize workers",
+	"native image budget skip dispatches zero decodes",
 );
 assert.equal(nativeBudgetMessages[0]?.content[0]?.data, WIDE_PNG);
 
@@ -572,7 +586,6 @@ assert.equal(
 	requireRecord(messageContent(compactionUser).at(0), "first content item").type,
 	"text",
 );
-workerHook.disable();
 
 console.log(
 	JSON.stringify({
