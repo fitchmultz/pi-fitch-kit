@@ -237,6 +237,10 @@ await test("bundled emphasis styles assistant replies and adds TUI guidance", as
 		);
 		const style = systemPromptOptions.sections.reply_style ?? "";
 		assert.match(style, /Status pills/);
+		assert.match(
+			style,
+			/When instructions require a final status line, let it carry the closing pill/,
+		);
 		assert.match(style, /\[\[Needs you\]\]/);
 		assert.match(style, /\[\[Decision\]\]/);
 		assert.doesNotMatch(style, /\[\[Blocked\]\]/);
