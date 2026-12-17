@@ -12,7 +12,11 @@ import type { Static } from "typebox";
 import { formatAnswer, normalize, summarize } from "./normalize.ts";
 import { registerPendingQuestions } from "./pending.ts";
 import type { QuestionObserver } from "./question-observer.ts";
-import { AskQuestionParams, prepareAskQuestionArguments } from "./schema.ts";
+import {
+	AskQuestionParams,
+	prepareAskQuestionArguments,
+	readAskQuestionArguments,
+} from "./schema.ts";
 import { exactText } from "./text.ts";
 import {
 	HANDOFF_OPTIONS,
@@ -25,7 +29,7 @@ import {
 	type QuestionResult,
 	type QuestionTimeout,
 } from "./types.ts";
-import { isRecord, isStringArray } from "./validate.ts";
+import { isRecord, isStringArray, validId } from "./validate.ts";
 
 function createQuestionTimeout(): {
 	timeout: QuestionTimeout;
@@ -59,10 +63,14 @@ function createQuestionTimeout(): {
  * reads it. The header shows the questions that have text and their ids.
  */
 function renderAskCall(args: unknown, theme: Theme): Component {
-	const questions = normalize(prepareAskQuestionArguments(args));
+	let text = theme.fg("toolTitle", theme.bold("ask_question "));
+	const input = readAskQuestionArguments(args);
+	if (isRecord(input) && input.dismissId !== undefined) {
+		return new Text(text + theme.fg("accent", "dismiss"), 0, 0);
+	}
+	const questions = normalize(input);
 	const count = questions.length;
 	const labels = questions.map((question) => replaceControlCharacters(question.id)).join(", ");
-	let text = theme.fg("toolTitle", theme.bold("ask_question "));
 	text += theme.fg("muted", `${count} question${count !== 1 ? "s" : ""}`);
 	if (labels !== "") {
 		text += theme.fg("dim", ` (${labels})`);
@@ -76,6 +84,7 @@ type RenderableDetails = {
 	cancelled?: boolean;
 	timedOut?: boolean;
 	pending?: boolean;
+	dismissed?: boolean;
 };
 
 function isRenderableQuestion(value: unknown): value is Pick<NormalizedQuestion, "id"> {
@@ -132,12 +141,15 @@ function renderAskResult(result: AgentToolResult<unknown>, theme: Theme): Compon
 	if (details.pending === true) {
 		return new Text(theme.fg("muted", "Question queued"), 0, 0);
 	}
+	if (typeof details.dismissed === "boolean") {
+		return new Text(theme.fg("muted", renderResultText(result)), 0, 0);
+	}
 	const hasMultiSelect = details.answers.some((answer) => answer.selectedOptions !== undefined);
+	const answerText = (text: string) => (hasMultiSelect ? exactText(text) : new Text(text, 0, 0));
 	if (details.timedOut === true) {
 		const content = result.content[0];
 		const raw = content?.type === "text" ? content.text : TIMEOUT_MESSAGE;
-		const text = theme.fg("warning", sanitizeLines(raw));
-		return hasMultiSelect ? exactText(text) : new Text(text, 0, 0);
+		return answerText(theme.fg("warning", sanitizeLines(raw)));
 	}
 	if (details.cancelled === true) {
 		return new Text(theme.fg("warning", "Cancelled"), 0, 0);
@@ -148,11 +160,16 @@ function renderAskResult(result: AgentToolResult<unknown>, theme: Theme): Compon
 		const summary = replaceControlCharacters(formatAnswer(answer));
 		return `${theme.fg("success", "✓ ")}${theme.fg("accent", id)}: ${summary}`;
 	});
-	const text = lines.join("\n");
-	return hasMultiSelect ? exactText(text) : new Text(text, 0, 0);
+	return answerText(lines.join("\n"));
 }
 
 function questionsFor(params: Static<typeof AskQuestionParams>): NormalizedQuestion[] {
+	if (params.dismissId !== undefined) {
+		if (!validId(params.dismissId) || Object.keys(params).length !== 1) {
+			throw new Error("Send dismissId alone with the request ID from the pending question.");
+		}
+		return [];
+	}
 	const questions = normalize(params);
 	const [step] = questions;
 	if (!step) {
@@ -175,9 +192,10 @@ function questionsFor(params: Static<typeof AskQuestionParams>): NormalizedQuest
 function completed(
 	questions: NormalizedQuestion[],
 	result: QuestionResult,
-	timedOut: boolean,
+	timeoutExpired: boolean,
 ): AgentToolResult<AskQuestionDetails> {
 	const answers = new Map(result.answers.map((answer) => [answer.id, answer]));
+	const timedOut = result.cancelled && timeoutExpired;
 	const cancelled = result.cancelled && !timedOut;
 	const handoff = result.answers[0]?.handoff;
 	return {
@@ -227,6 +245,26 @@ export function createAskQuestionTool(
 				};
 			}
 
+			if (params.dismissId !== undefined) {
+				const id = params.dismissId;
+				const outcome = pending.dismiss(ctx, id);
+				const text = {
+					dismissed: "Question dismissed. No answer or approval.",
+					sending: "Question not dismissed: a reply is already queued.",
+					missing: "No pending question with that ID on this branch.",
+				}[outcome];
+				return {
+					content: [{ type: "text", text }],
+					details: {
+						id,
+						dismissed: outcome === "dismissed",
+						questions,
+						answers: [],
+						cancelled: true,
+						timedOut: false,
+					},
+				};
+			}
 			observer.identify(ctx);
 			if (params.delivery === "steer") {
 				const id = pending.queue(ctx, questions);
@@ -234,7 +272,7 @@ export function createAskQuestionTool(
 					content: [
 						{
 							type: "text",
-							text: "Question pending. Continue only independent, authorized work. The answer or cancellation will arrive separately.",
+							text: `Question pending. Continue only independent, authorized work. The reply arrives separately. Dismiss if no longer needed: ask_question({dismissId:"${id}"})`,
 						},
 					],
 					details: { id, questions, answers: [], pending: true, cancelled: false, timedOut: false },
@@ -260,8 +298,7 @@ export function createAskQuestionTool(
 						: await (
 								await import("./ask-dialogs.ts")
 							).askWithDialogs(questions, ctx.ui, timeout, questionSignal, handoff);
-				const timedOut = result.cancelled && timeoutSignal.aborted && signal?.aborted !== true;
-				return completed(questions, result, timedOut);
+				return completed(questions, result, timeoutSignal.aborted && signal?.aborted !== true);
 			} finally {
 				dispose();
 				pending.setBlocking(ctx, false);

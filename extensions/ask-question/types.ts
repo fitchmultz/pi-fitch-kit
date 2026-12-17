@@ -26,14 +26,18 @@ export type Answer = {
 	handoff?: "done" | "unable";
 };
 
-/** Pending results carry the request ID used by the eventual reply. */
+/** Pending results carry the request ID used by the eventual reply or dismissal. */
 export type AskQuestionDetails = {
 	questions: NormalizedQuestion[];
 	answers: Answer[];
 	cancelled: boolean;
 	timedOut: boolean;
 	handoff?: "done" | "unable";
-} & ({ pending: true; id: string } | { pending?: false });
+} & (
+	| { pending: true; id: string; dismissed?: never }
+	| { pending?: false; dismissed: boolean; id: string; cancelled: true; answers: [] }
+	| { pending?: false; dismissed?: never }
+);
 
 /** Outcome of asking one question set through any UI mode. */
 export type QuestionResult = {

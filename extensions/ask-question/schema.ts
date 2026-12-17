@@ -26,6 +26,9 @@ const QuestionSchema = Type.Object(
 
 export const AskQuestionParams = Type.Object(
 	{
+		dismissId: Type.Optional(
+			Type.String({ description: "Withdraw a pending request by ID. Send this field alone." }),
+		),
 		delivery: Type.Optional(
 			StringEnum(["wait", "steer"], {
 				description:
@@ -95,7 +98,7 @@ function omitNullOptionals(input: unknown, schema: TObject): unknown {
  * whole list text, or a `questions` entry it rejects. Only a string that is a JSON list of the
  * right items changes: text for `options`, objects for `questions`. Pi validates the result.
  */
-export function prepareAskQuestionArguments(args: unknown): Static<typeof AskQuestionParams> {
+export function readAskQuestionArguments(args: unknown): unknown {
 	const input = withListField(omitNullOptionals(args, AskQuestionParams), "questions", isRecord);
 	let prepared: unknown;
 	if (isRecord(input) && Array.isArray(input.questions) && input.questions.length > 0) {
@@ -111,10 +114,15 @@ export function prepareAskQuestionArguments(args: unknown): Static<typeof AskQue
 	}
 	// Pi expects the preparer to return typed parameters. Convert normal scalar
 	// values too, so normalization doesn't remove the host's usual coercion.
-	const converted: unknown = Convert(AskQuestionParams, prepared);
+	return Convert(AskQuestionParams, prepared);
+}
+
+/** Validate only the complete call, never the partial arguments Pi streams to the renderer. */
+export function prepareAskQuestionArguments(args: unknown): Static<typeof AskQuestionParams> {
+	const converted = readAskQuestionArguments(args);
 	if (!Check(AskQuestionParams, converted)) {
 		throw new Error(
-			"Invalid ask_question arguments: send a question or questions[] with valid options.",
+			"Invalid ask_question arguments: send question or questions[] with valid options, or dismissId alone.",
 		);
 	}
 	return converted;

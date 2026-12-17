@@ -21,9 +21,11 @@ import { isRecord, isStringArray, validId } from "./validate.ts";
 
 const PENDING = "fitch-kit-pending-question";
 const REPLY = "fitch-kit-question-reply";
+const DISMISSAL = "fitch-kit-question-dismissal";
 type Pending = { sessionId: string; id: string; questions: NormalizedQuestion[] };
 type PendingQuestions = {
 	queue: (ctx: ExtensionContext, questions: NormalizedQuestion[]) => string;
+	dismiss: (ctx: ExtensionContext, id: string) => "dismissed" | "sending" | "missing";
 	setBlocking: (ctx: ExtensionContext, value: boolean) => void;
 };
 
@@ -45,23 +47,28 @@ function isPending(data: unknown): data is Pending {
 	);
 }
 
+function isReply(entry: { customType: string; details?: unknown }): entry is {
+	customType: typeof REPLY;
+	details: { id: string };
+} {
+	return entry.customType === REPLY && isRecord(entry.details) && validId(entry.details.id);
+}
+
 function pendingOnBranch(ctx: ExtensionContext): Map<string, Pending> {
 	const pending = new Map<string, Pending>();
 	const sessionId = ctx.sessionManager.getSessionId();
 	for (const entry of getDeferredBranch(ctx.sessionManager)) {
-		if (
-			entry.type === "custom" &&
-			entry.customType === PENDING &&
-			isPending(entry.data) &&
-			entry.data.sessionId === sessionId
-		) {
-			pending.set(entry.data.id, entry.data);
-		} else if (
-			entry.type === "custom_message" &&
-			entry.customType === REPLY &&
-			isRecord(entry.details) &&
-			validId(entry.details.id)
-		) {
+		if (entry.type === "custom") {
+			if (
+				entry.customType === PENDING &&
+				isPending(entry.data) &&
+				entry.data.sessionId === sessionId
+			) {
+				pending.set(entry.data.id, entry.data);
+			} else if (entry.customType === DISMISSAL && validId(entry.data)) {
+				pending.delete(entry.data);
+			}
+		} else if (entry.type === "custom_message" && isReply(entry)) {
 			pending.delete(entry.details.id);
 		}
 	}
@@ -81,14 +88,14 @@ function isFunctionKey(key: string): key is Extract<KeyId, `f${number}`> {
 
 const noTimeout: QuestionTimeout = { deadline: 0, active: false, stop: () => false };
 
-/** Pending state lives in the journal. The delivered reply itself closes the question, not a queue receipt. */
+/** Only a delivered reply or an explicit dismissal closes a request in the journal. */
 export function registerPendingQuestions(
 	pi: ExtensionAPI,
 	observer: QuestionObserver,
 ): PendingQuestions {
 	let pending = new Map<string, Pending>();
 	const drafts = new Map<string, QuestionDraft>();
-	let active: AbortController | undefined;
+	let active: { id: string; controller: AbortController } | undefined;
 	let blocking = false;
 	let sending: string | undefined;
 	const key = process.env.PI_ANSWER_KEY?.toLowerCase() ?? "f8";
@@ -146,7 +153,8 @@ export function registerPendingQuestions(
 			return;
 		}
 		const controller = new AbortController();
-		active = controller;
+		const form = { id: request.id, controller };
+		active = form;
 		refresh(ctx);
 		try {
 			const { questions } = request;
@@ -204,7 +212,7 @@ export function registerPendingQuestions(
 				throw error;
 			}
 		} finally {
-			if (active === controller) {
+			if (active === form) {
 				active = undefined;
 				refresh(ctx);
 			}
@@ -212,7 +220,7 @@ export function registerPendingQuestions(
 	}
 
 	function reset(ctx: ExtensionContext, restore: boolean): void {
-		active?.abort();
+		active?.controller.abort();
 		drafts.clear();
 		active = undefined;
 		sending = undefined;
@@ -230,12 +238,7 @@ export function registerPendingQuestions(
 		return exactText(message.content.split("\n").map(replaceControlCharacters).join("\n"));
 	});
 	pi.on("message_end", ({ message }, ctx) => {
-		if (
-			message.role === "custom" &&
-			message.customType === REPLY &&
-			isRecord(message.details) &&
-			validId(message.details.id)
-		) {
+		if (message.role === "custom" && isReply(message)) {
 			pending.delete(message.details.id);
 			drafts.delete(message.details.id);
 			if (sending === message.details.id) {
@@ -279,10 +282,28 @@ export function registerPendingQuestions(
 			refresh(ctx);
 			return request.id;
 		},
+		dismiss(ctx, id) {
+			if (sending === id) {
+				return "sending";
+			}
+			if (!pending.has(id)) {
+				return "missing";
+			}
+			pi.appendEntry(DISMISSAL, id);
+			pending.delete(id);
+			if (active?.id === id) {
+				active.controller.abort();
+				active = undefined;
+			}
+			// Aborting the keyboard form synchronously saves its draft.
+			drafts.delete(id);
+			refresh(ctx);
+			return "dismissed";
+		},
 		setBlocking(ctx: ExtensionContext, value: boolean): void {
 			blocking = value;
 			if (value) {
-				active?.abort();
+				active?.controller.abort();
 			}
 			refresh(ctx);
 		},
