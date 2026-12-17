@@ -38,6 +38,7 @@ import { UploadedVideoCache, uploadVideoToFilesApi } from "../extensions/watch-v
 const google = "https://generativelanguage.googleapis.com/v1beta";
 const vertex = "https://{location}-aiplatform.googleapis.com";
 const gateway = "https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/google-ai-studio/v1beta";
+const vertexGateway = "https://gateway.ai.cloudflare.com/v1/account/gateway/google-vertex-ai";
 const bedrock = "https://bedrock-runtime.us-east-1.amazonaws.com";
 const alibaba = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
 const moonshot = "https://api.moonshot.ai/v1";
@@ -296,7 +297,7 @@ await test("Google AI Ultra is not treated as an API-key Interactions video rout
 await test("Vertex uses its inline part budget and keeps the Cloudflare gateway ceiling", () => {
 	const model = { api: "google-vertex", baseUrl: vertex, id: "gemini-3.1-pro-preview" };
 	assert.equal(resolveVideoRoute(model)?.maxRequestBytes, 256_000_000);
-	const vertexGateway = "https://gateway.ai.cloudflare.com/v1/account/gateway/google-vertex-ai";
+	assert.equal(resolveVideoRoute({ ...model, baseUrl: vertexGateway })?.supportsFilesApi, false);
 	assert.equal(
 		resolveVideoRoute({ ...model, baseUrl: vertexGateway })?.maxRequestBytes,
 		32 * 1024 * 1024,
@@ -814,7 +815,7 @@ await test("native execute rejects upfront on full context, context rewrites mis
 	assert.equal(fallbackUsage.length, 1);
 });
 
-await test("exhausted video fallback keeps Hydrogen's size limit when Robotics rejects layers", async (t) => {
+await test("exhausted video fallback keeps Vertex Hydrogen's size limit when Robotics rejects layers", async (t) => {
 	const cwd = await mkdtemp(join(tmpdir(), "pi-watch-video-oversize-"));
 	t.after(() => rm(cwd, { recursive: true, force: true }));
 	const path = join(cwd, "clip.mp4");
@@ -831,8 +832,8 @@ await test("exhausted video fallback keeps Hydrogen's size limit when Robotics r
 
 	const hydrogen = {
 		provider: "cloudflare-ai-gateway",
-		api: "google-interactions",
-		baseUrl: gateway,
+		api: "google-vertex",
+		baseUrl: vertexGateway,
 		id: "google/gemini-4-hydrogen",
 	};
 	const robotics = {
@@ -1231,7 +1232,7 @@ await test("timestamp parsing, video ingestion option validation, and route capa
 	assert.equal(geminiDirect.supportsFilesApi, true);
 	assert.equal(geminiVertex.supportsFilesApi, false);
 	assert.equal(geminiVertex.isVertex, true);
-	assert.equal(geminiGateway.supportsFilesApi, false);
+	assert.equal(geminiGateway.supportsFilesApi, true);
 	for (const context of ["native", "delegated"] as const) {
 		assertRouteSupportsVideoOptions(geminiDirect, "gemini-4-hydrogen", { fps: 24 }, context);
 		assert.throws(

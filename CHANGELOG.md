@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use the Gemini Files API up to 2 GB on Cloudflare AI Gateway Google AI Studio routes and for all `processing: "agentic"` clips, keeping video bytes out of agentic processing signatures and preventing premature SSE cutoffs.
+
 - Add `/reframe <text>` to rewrite a request with precise domain vocabulary using the active session model and thinking level directly (bypassing writer defaults and `write-prompt.json` overrides), keeping intent and verbatim code intact without injecting hindsight internals or unrequested constraints.
 
 - Keep working while a decision is pending. Press F8 or use `/answer` to reply, even after a restart. Manual steps still wait for you to confirm what happened. (PFK-239)
