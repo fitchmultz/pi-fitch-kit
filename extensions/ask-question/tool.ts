@@ -229,7 +229,7 @@ export function createAskQuestionTool(
 
 			observer.identify(ctx);
 			if (params.delivery === "steer") {
-				pending.queue(ctx, questions);
+				const id = pending.queue(ctx, questions);
 				return {
 					content: [
 						{
@@ -237,7 +237,7 @@ export function createAskQuestionTool(
 							text: "Question pending. Continue only independent, authorized work. The answer or cancellation will arrive separately.",
 						},
 					],
-					details: { questions, answers: [], pending: true, cancelled: false, timedOut: false },
+					details: { id, questions, answers: [], pending: true, cancelled: false, timedOut: false },
 				};
 			}
 			pending.setBlocking(ctx, true);

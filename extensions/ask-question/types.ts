@@ -26,8 +26,10 @@ export type Answer = {
 	handoff?: "done" | "unable";
 };
 
-/** Structured details attached to a finished ask_question tool result. */
+/** Structured details for ask_question tool results and delayed replies. */
 export type AskQuestionDetails = {
+	/** Shared request ID for a pending question and its eventual reply. */
+	id?: string;
 	questions: NormalizedQuestion[];
 	answers: Answer[];
 	cancelled: boolean;

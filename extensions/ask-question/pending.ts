@@ -23,7 +23,7 @@ const PENDING = "fitch-kit-pending-question";
 const REPLY = "fitch-kit-question-reply";
 type Pending = { sessionId: string; id: string; questions: NormalizedQuestion[] };
 type PendingQuestions = {
-	queue: (ctx: ExtensionContext, questions: NormalizedQuestion[]) => void;
+	queue: (ctx: ExtensionContext, questions: NormalizedQuestion[]) => string;
 	setBlocking: (ctx: ExtensionContext, value: boolean) => void;
 };
 
@@ -184,7 +184,7 @@ export function registerPendingQuestions(
 			}
 			sending = request.id;
 			try {
-				pi.sendMessage<AskQuestionDetails & { id: string }>(
+				pi.sendMessage<AskQuestionDetails>(
 					{
 						customType: REPLY,
 						content: responseText(request, result),
@@ -272,11 +272,12 @@ export function registerPendingQuestions(
 	}
 
 	return {
-		queue(ctx: ExtensionContext, questions: NormalizedQuestion[]): void {
+		queue(ctx: ExtensionContext, questions: NormalizedQuestion[]): string {
 			const request = { id: randomUUID(), sessionId: ctx.sessionManager.getSessionId(), questions };
 			pi.appendEntry(PENDING, request);
 			pending.set(request.id, request);
 			refresh(ctx);
+			return request.id;
 		},
 		setBlocking(ctx: ExtensionContext, value: boolean): void {
 			blocking = value;

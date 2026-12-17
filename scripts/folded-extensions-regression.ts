@@ -434,7 +434,9 @@ await test("pending questions survive reload, follow the active branch and close
 			undefined,
 			context,
 		);
-		assert.equal(requireRecord(result.details, "pending").pending, true);
+		const queued = requireRecord(result.details, "pending");
+		assert.equal(queued.pending, true);
+		const id = jsonString(queued.id, "pending request ID");
 		assert.match(widget, /Format\?/);
 		assert.deepEqual(dialogs, []);
 		const pending = journal.getLeafId();
@@ -471,6 +473,13 @@ await test("pending questions survive reload, follow the active branch and close
 		assert.ok(reply);
 		assert.deepEqual(options, { deliverAs: "steer", triggerTurn: true });
 		assert.match(jsonString(reply.content, "answer"), /Format\?\nJSON/);
+		assert.deepEqual(reply.details, {
+			id,
+			questions: queued.questions,
+			answers: [{ id: "question_1", question: "Format?", answer: "JSON", wasCustom: false }],
+			cancelled: false,
+			timedOut: false,
+		});
 		await session.extensionRunner.emit({ type: "agent_settled", aborted: true });
 		assert.match(widget, /Format\?/, "aborting before delivery restores the question");
 		await session.reload();
@@ -480,6 +489,13 @@ await test("pending questions survive reload, follow the active branch and close
 		const cancel = send.mock.calls[1]?.arguments[0];
 		assert.ok(cancel);
 		assert.match(jsonString(cancel.content, "cancellation"), /cancelled.*No answer or approval/);
+		assert.deepEqual(cancel.details, {
+			id,
+			questions: queued.questions,
+			answers: [],
+			cancelled: true,
+			timedOut: false,
+		});
 		journal.appendCustomMessageEntry(
 			cancel.customType,
 			cancel.content,
