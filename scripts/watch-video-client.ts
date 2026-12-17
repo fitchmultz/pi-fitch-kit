@@ -694,8 +694,13 @@ await test(
 			await writeFile(
 				join(folder, "ffprobe"),
 				`#!${process.execPath}
-process.on("SIGTERM", () => require("node:fs").writeFileSync(process.argv.at(-1) + ".sigterm", "sent"));
-require("node:fs").writeFileSync(process.argv.at(-1) + ".pid", String(process.pid));
+const { renameSync, writeFileSync } = require("node:fs");
+const input = process.argv.at(-1);
+process.on("SIGTERM", () => writeFileSync(input + ".sigterm", "sent"));
+const pidPath = input + ".pid";
+const pidTmp = pidPath + ".tmp";
+writeFileSync(pidTmp, String(process.pid));
+renameSync(pidTmp, pidPath);
 setInterval(() => {}, 60_000);
 `,
 				{ mode: 0o755 },
@@ -706,7 +711,7 @@ setInterval(() => {}, 60_000);
 			await Promise.all([writeFile(deadline, ""), writeFile(canceled, "")]);
 			const controller = new AbortController();
 			const deadlineFailure = assert.rejects(
-				probeClientVideo(deadline, undefined, undefined, 500),
+				probeClientVideo(deadline, undefined, undefined, 1_500),
 				{
 					message: /^Video decoding timed out\./u,
 				},
@@ -714,21 +719,34 @@ setInterval(() => {}, 60_000);
 			const canceledFailure = assert.rejects(probeClientVideo(canceled, controller.signal), {
 				name: "AbortError",
 			});
-			for (let attempt = 0; attempt < 100; attempt++) {
-				try {
-					await readFile(`${canceled}.pid`);
-					break;
-				} catch {
+			const waitForPid = async () => {
+				for (let attempt = 0; attempt < 100; attempt++) {
+					try {
+						const raw = await readFile(`${canceled}.pid`, "utf8");
+						const pid = Number(raw.trim());
+						if (Number.isInteger(pid) && pid > 0) {
+							return;
+						}
+					} catch (error) {
+						if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+							throw error;
+						}
+					}
 					await delay(20);
 				}
-			}
-			controller.abort();
-			await canceledFailure;
+				assert.fail("ffprobe did not publish a valid PID after 100 attempts");
+			};
 			const assertKilled = async (path: string) => {
 				const pid = Number(await readFile(`${path}.pid`, "utf8"));
 				assert.ok(Number.isInteger(pid) && pid > 0);
 				assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 			};
+			try {
+				await waitForPid();
+			} finally {
+				controller.abort();
+				await canceledFailure;
+			}
 			await assertKilled(canceled);
 			await assert.rejects(readFile(`${canceled}.sigterm`), { code: "ENOENT" });
 			await deadlineFailure;
