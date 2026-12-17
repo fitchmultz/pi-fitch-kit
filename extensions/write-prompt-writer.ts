@@ -12,14 +12,6 @@ import {
 } from "./anthropic-image-guard.ts";
 import { getDeferredSystemMessages } from "./session-entries.ts";
 import type { WriterCandidate } from "./write-prompt-config.ts";
-import {
-	compactRewriterPrefix,
-	estimateContextTokens,
-	flattenToolHistory,
-	REWRITER_MAX_PREFIX_TOKENS,
-} from "./write-prompt-history.ts";
-
-export { compactRewriterPrefix, estimateContextTokens, flattenToolHistory };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
@@ -412,6 +404,16 @@ async function completeCandidate(
 	signal?: AbortSignal,
 ): Promise<CandidateCompletion | undefined> {
 	const thinkingLevel = writerThinking(ctx, route);
+	// Keep the command snapshot and cancellable loader synchronous. History work starts here.
+	const {
+		compactRewriterPrefix,
+		estimateContextTokens,
+		flattenToolHistory,
+		REWRITER_MAX_PREFIX_TOKENS,
+	} = await import("./write-prompt-history.ts");
+	if (isAborted(signal)) {
+		return undefined;
+	}
 	const includeImages = route.includeImages ?? true;
 	const prefixMessages = request.boundPrefix
 		? compactRewriterPrefix(

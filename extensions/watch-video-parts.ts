@@ -38,8 +38,6 @@ export const buildOpenAIClientVideoReference = (
 	video_id: videoId,
 });
 
-export const clientVideoCallId = (id: string): string => id.split("|", 1)[0] ?? id;
-
 export function checkVideoBudget(size: number, overhead: number, limit: number): void {
 	if (Math.ceil(size / 3) * 4 + overhead > limit) {
 		const available = Math.max(0, Math.floor((limit - overhead) / 4) * 3);

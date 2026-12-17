@@ -12,12 +12,8 @@ import {
 	type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { soleExtension, toolContextFrom } from "./test-harness.ts";
-import {
-	checkVideoBudget,
-	injectVideo,
-	resolveVideoRoute,
-	RouteCapabilityError,
-} from "../extensions/watch-video.ts";
+import { checkVideoBudget, injectVideo } from "../extensions/watch-video-parts.ts";
+import { resolveVideoRoute } from "../extensions/watch-video-routes.ts";
 import {
 	buildGenerateContentVideoPart,
 	buildInteractionsVideoPart,
@@ -35,6 +31,7 @@ import {
 	formatIngestionSummary,
 	normalizeVideoIngestionOptions,
 	parseTimestampSeconds,
+	RouteCapabilityError,
 } from "../extensions/watch-video-options.ts";
 import { UploadedVideoCache, uploadVideoToFilesApi } from "../extensions/watch-video-files.ts";
 

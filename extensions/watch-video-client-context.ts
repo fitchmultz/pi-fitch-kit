@@ -1,7 +1,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ContextEvent } from "@earendil-works/pi-coding-agent";
 import type { ClientVideoReference } from "./watch-video-decode.ts";
-import { isOptionalValidFps, isRecord } from "./watch-video-options.ts";
+import { isOptionalValidFps, isRecord } from "./watch-video-guards.ts";
 
 export type ContextMessage = ContextEvent["messages"][number];
 

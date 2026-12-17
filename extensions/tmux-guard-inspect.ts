@@ -34,6 +34,7 @@ import {
 	resolveStaticCdTarget,
 	shellQuoteToken,
 } from "./tmux-guard-script.ts";
+import { FAST_TRIGGER_RE } from "./tmux-guard-trigger.ts";
 
 /** Bounds cyclic shell invocations (e.g. `sh a.sh` invoking `sh a.sh`). */
 const MAX_INSPECT_DEPTH = 3;
@@ -47,8 +48,6 @@ const WRITE_REDIR_OPS = new Set<RedirectOperator>([">", ">>", ">|", "&>", "&>>"]
 const APPEND_REDIR_OPS = new Set<RedirectOperator>([">>", "&>>"]);
 const READ_REDIR_OPS = new Set<RedirectOperator>(["<", "<>"]);
 
-const FAST_TRIGGER_RE =
-	/(?:tmux|pkill|killall|kill-ser|kill-ses|\b(?:bun|node|deno|tsx|python3?|sh|bash|zsh|dash|ksh|ruby|perl|eval|trap|env|exec|xargs)\b)/;
 const FALLBACK_DANGER_RE =
 	/(?:tmux[\s\S]*?(?:kill-ser|kill-ses[\s\S]*?-a)|(?:pkill|killall)[\s\S]*?tmux)/;
 
@@ -731,15 +730,22 @@ export const inspectScriptWithCwds = async (
 			: undefined,
 	);
 
-export const inspectShellWithCwds = async (
+const inspectShellWithCwds = async (
+	command: string,
+	cwds: readonly string[],
+	depth: number,
+	onRelativeLookup?: () => void,
+): Promise<string | undefined> =>
+	FAST_TRIGGER_RE.test(command)
+		? inspectTriggeredShell(command, cwds, depth, onRelativeLookup)
+		: undefined;
+
+export const inspectTriggeredShell = async (
 	command: string,
 	cwds: readonly string[],
 	depth: number,
 	onRelativeLookup?: () => void,
 ): Promise<string | undefined> => {
-	if (!FAST_TRIGGER_RE.test(command)) {
-		return undefined;
-	}
 	const { forEachChild, parse } = await import("unbash");
 	let ast: ParsedScript;
 	try {

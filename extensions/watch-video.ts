@@ -5,16 +5,6 @@ import { omitClientVideoDeclarations } from "./watch-video-client-context.ts";
 import type { VideoRuntime } from "./watch-video-runtime.ts";
 import { parameters } from "./watch-video-schema.ts";
 
-export { readVideo } from "./watch-video-media.ts";
-export { RouteCapabilityError } from "./watch-video-options.ts";
-export { checkVideoBudget, injectVideo } from "./watch-video-parts.ts";
-export {
-	resolveVideoRoute,
-	type VideoFile,
-	type VideoFormat,
-	type VideoRoute,
-} from "./watch-video-routes.ts";
-
 const name = "watch_video";
 
 export default function watchVideo(pi: ExtensionAPI): void {

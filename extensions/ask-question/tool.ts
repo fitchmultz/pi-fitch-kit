@@ -9,8 +9,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, Text, type Component } from "@earendil-works/pi-tui";
 import type { Static } from "typebox";
-import { askWithDialogs } from "./ask-dialogs.ts";
-import { askWithKeyboard } from "./ask-keyboard.ts";
 import { formatAnswer, normalize, summarize } from "./normalize.ts";
 import { registerPendingQuestions } from "./pending.ts";
 import type { QuestionObserver } from "./question-observer.ts";
@@ -248,7 +246,9 @@ export function createAskQuestionTool(
 			try {
 				const result =
 					ctx.mode === "tui"
-						? await askWithKeyboard({
+						? await (
+								await import("./ask-keyboard.ts")
+							).askWithKeyboard({
 								questions,
 								ui: ctx.ui,
 								pi,
@@ -257,7 +257,9 @@ export function createAskQuestionTool(
 								timeout,
 								signal: questionSignal,
 							})
-						: await askWithDialogs(questions, ctx.ui, timeout, questionSignal, handoff);
+						: await (
+								await import("./ask-dialogs.ts")
+							).askWithDialogs(questions, ctx.ui, timeout, questionSignal, handoff);
 				const timedOut = result.cancelled && timeoutSignal.aborted && signal?.aborted !== true;
 				return completed(questions, result, timedOut);
 			} finally {

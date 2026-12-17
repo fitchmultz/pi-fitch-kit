@@ -5,7 +5,7 @@ import {
 	getSystemMessageText,
 	type SystemMessage,
 } from "@earendil-works/pi-ai";
-import { type BreakdownInput, buildBreakdown, sanitizeLabel } from "./ctx-info/breakdown.ts";
+import type * as Breakdown from "./ctx-info/breakdown.ts";
 import { activeTools, prepareCodemodePreview, previewTools } from "./ctx-info/loadout.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 import { PREVIEW_SECTIONS_EVENT, type PreviewSectionsRequest } from "./system-prompt-preview.ts";
@@ -42,7 +42,7 @@ interface PreparedPrompt {
 }
 
 type SystemSectionsInput = Pick<
-	BreakdownInput,
+	Breakdown.BreakdownInput,
 	"contextFiles" | "skills" | "projectContextSection" | "skillsSection" | "sections"
 >;
 
@@ -113,7 +113,7 @@ function matchesPreparedPrompt(
 	return sameContextBoundary(branch, prepared);
 }
 
-function invocableSkills(skills: readonly Skill[]): BreakdownInput["skills"] {
+function invocableSkills(skills: readonly Skill[]): Breakdown.BreakdownInput["skills"] {
 	return skills
 		.filter((skill) => formatSkillsForPrompt([skill]).length > 0)
 		.map((skill) => ({
@@ -230,6 +230,7 @@ function takeSnapshot(
 	pi: ExtensionAPI,
 	codemodePreview: CodemodePreview,
 	prepared: PreparedPrompt | undefined,
+	{ buildBreakdown, sanitizeLabel }: typeof Breakdown,
 ): Snapshot {
 	const base = ctx.getSystemPromptOptions();
 	const branch = getDeferredBranch(ctx.sessionManager);
@@ -238,7 +239,7 @@ function takeSnapshot(
 		prepared !== undefined && matchesPreparedPrompt(ctx, prepared, pi, branch)
 			? prepared
 			: undefined;
-	const input: BreakdownInput = {
+	const input: Breakdown.BreakdownInput = {
 		...(observed === undefined ? previewPrompt(ctx, pi, base) : observedPrompt(base, observed)),
 		tools: snapshotTools(pi, base, codemodePreview, observed),
 		// The projection counts the active branch and compaction window without hydrating archived images.
@@ -328,8 +329,9 @@ export default function registerCtx(pi: ExtensionAPI): void {
 				return;
 			}
 			const { CtxOverlay } = await import("./ctx-info/overlay.ts");
+			const breakdown = await import("./ctx-info/breakdown.ts");
 			const codemodePreview = await getCodemodePreview();
-			const readSnapshot = () => takeSnapshot(ctx, pi, codemodePreview, prepared);
+			const readSnapshot = () => takeSnapshot(ctx, pi, codemodePreview, prepared, breakdown);
 			const snapshot = readSnapshot();
 			await ctx.ui.custom(
 				(tui: OverlayTui, theme: OverlayTheme, keybindings: OverlayKeybindings, done) =>

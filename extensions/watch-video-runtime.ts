@@ -47,7 +47,8 @@ import {
 	type VideoThinkingLevel,
 } from "./watch-video-options.ts";
 import { checkVideoBudget, injectVideo, type VideoMediaSource } from "./watch-video-parts.ts";
-import { hasModelApi, resolveVideoRoute, type VideoRoute } from "./watch-video-routes.ts";
+import { hasModelApi } from "./watch-video-guards.ts";
+import { resolveVideoRoute, type VideoRoute } from "./watch-video-routes.ts";
 import type { WatchVideoParams } from "./watch-video-schema.ts";
 import {
 	injectToolResultVideos,

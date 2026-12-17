@@ -1098,6 +1098,18 @@ await test("extension startup defers command UIs, media processing and calculati
 		"});",
 		"const calcMod = await import('./extensions/calculator.ts');",
 		"for (const spec of (await import('./package.json', { with: { type: 'json' } })).default.pi.extensions) await import(spec);",
+		"const { default: registerGuard, inspectShellCommand } = await import('./extensions/tmux-guard.ts');",
+		"let guard;",
+		"registerGuard({ on(name, handler) { if (name === 'tool_call') guard = handler; } });",
+		"for (const toolName of ['bash', 'background_command']) {",
+		"  await guard({ type: 'tool_call', toolName, input: { command: 'git status' } }, { cwd: process.cwd() });",
+		"}",
+		"await inspectShellCommand('git status', process.cwd());",
+		"const { prepareClaudeImages, fitClaudeRequest } = await import('./extensions/anthropic-image-guard.ts');",
+		"const model = { api: 'anthropic-messages', id: 'claude-test' };",
+		"const messages = [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }];",
+		"await prepareClaudeImages(model, messages);",
+		"await fitClaudeRequest(model, { messages });",
 		"const loadedAtStartup = [...loaded];",
 		"let tool;",
 		"calcMod.default({ registerTool(def) { tool = def; } });",
@@ -1117,25 +1129,38 @@ await test("extension startup defers command UIs, media processing and calculati
 	const afterCalcSpecs = Array.isArray(parsed.loadedAfterCalc)
 		? parsed.loadedAfterCalc.map(String)
 		: [];
-	assert.equal(
-		startupSpecs.some(
+	const deferred = [
+		"anthropic-image-resize.ts",
+		"ask-dialogs.ts",
+		"ask-keyboard.ts",
+		"question-form.ts",
+		"copy-message-clipboard.ts",
+		"copy-message-content.ts",
+		"copy-message-view.ts",
+		"ctx-info/breakdown.ts",
+		"stash-picker.ts",
+		"ctx-info/overlay.ts",
+		"tmux-guard-inspect.ts",
+		"watch-video-decode.ts",
+		"watch-video-files.ts",
+		"watch-video-media.ts",
+		"watch-video-parts.ts",
+		"watch-video-options.ts",
+		"watch-video-routes.ts",
+		"watch-video-wire.ts",
+		"watch-video-wire-apply.ts",
+		"write-prompt-dialog.ts",
+		"write-prompt-history.ts",
+		"calculator-eval.ts",
+	];
+	assert.deepEqual(
+		startupSpecs.filter(
 			(spec) =>
-				spec === "file-type" ||
-				spec === "decimal.js" ||
-				spec === "expr-eval-fork" ||
-				spec.endsWith("question-form.ts") ||
-				spec.endsWith("copy-message-view.ts") ||
-				spec.endsWith("stash-picker.ts") ||
-				spec.endsWith("ctx-info/overlay.ts") ||
-				spec.endsWith("tmux-guard-inspect.ts") ||
-				spec.endsWith("watch-video-decode.ts") ||
-				spec.endsWith("watch-video-files.ts") ||
-				spec.endsWith("watch-video-wire.ts") ||
-				spec.endsWith("watch-video-wire-apply.ts") ||
-				spec.endsWith("calculator-eval.ts"),
+				["file-type", "decimal.js", "expr-eval-fork", "unbash"].includes(spec) ||
+				deferred.some((file) => spec.endsWith(file)),
 		),
-		false,
-		`startup must not eagerly import heavy modules: ${startupSpecs.join(", ")}`,
+		[],
+		"startup, plain shell calls and text requests must not load heavy modules",
 	);
 	assert.equal(
 		afterCalcSpecs.some((spec) => spec.endsWith("calculator-eval.ts")),

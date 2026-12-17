@@ -1,3 +1,4 @@
+import { isOptionalValidFps, isRecord, isValidFps } from "./watch-video-guards.ts";
 import {
 	isGemini2Model,
 	supportsGeminiAgenticVideo,
@@ -32,14 +33,10 @@ export type RawVideoIngestionInput = {
 
 export class RouteCapabilityError extends Error {}
 
-export const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
+export { isRecord };
 
 const isNonNegativeNumber = (value: unknown): value is number =>
 	typeof value === "number" && Number.isFinite(value) && value >= 0;
-
-const isValidFps = (value: unknown): value is number =>
-	typeof value === "number" && Number.isFinite(value) && value > 0;
 
 const isVideoResolution = (value: unknown): value is VideoResolution =>
 	value === "low" || value === "high";
@@ -207,9 +204,6 @@ export function normalizeVideoIngestionOptions(
 
 const isOptionalNonNegative = (value: unknown): boolean =>
 	value === undefined || isNonNegativeNumber(value);
-
-export const isOptionalValidFps = (value: unknown): boolean =>
-	value === undefined || isValidFps(value);
 
 const isOptionalValidResolution = (value: unknown): boolean =>
 	value === undefined || isVideoResolution(value);

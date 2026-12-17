@@ -8,18 +8,10 @@ import {
 	omitClientVideo,
 } from "./watch-video-client-context.ts";
 import type { ClientVideoSource } from "./watch-video-decode.ts";
-import { videoFormatForPath } from "./watch-video-media.ts";
-import {
-	assertRouteSupportsVideoOptions,
-	type VideoIngestionOptions,
-} from "./watch-video-options.ts";
-import { clientVideoCallId, type ClientVideoRead } from "./watch-video-parts.ts";
-import {
-	type ClientVideoRoute,
-	hasModelApi,
-	isClientVideoModel,
-	resolveClientVideoRoute,
-} from "./watch-video-routes.ts";
+import { hasModelApi, isClientVideoModel } from "./watch-video-guards.ts";
+import type { VideoIngestionOptions } from "./watch-video-options.ts";
+import type { ClientVideoRead } from "./watch-video-parts.ts";
+import type { ClientVideoRoute } from "./watch-video-routes.ts";
 import { metadataParameters, readParameters } from "./watch-video-schema.ts";
 import type { FitVideoRead } from "./watch-video-wire-apply.ts";
 
@@ -45,6 +37,7 @@ type ClientVideo = {
 	inject: (payload: unknown) => Promise<Record<string, unknown> | undefined>;
 };
 
+const clientVideoCallId = (id: string): string => id.split("|", 1)[0] ?? id;
 const readNotice =
 	"Video slice decoded. If its media has rolled out of context, use your observations. Do not reread just to keep all tiles in context.";
 const tileReplay =
@@ -85,6 +78,7 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 		) {
 			return undefined;
 		}
+		const { resolveClientVideoRoute } = await import("./watch-video-routes.ts");
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 		return resolveClientVideoRoute(model, auth, ctx.modelRegistry.isUsingOAuth(model));
 	};
@@ -238,6 +232,8 @@ export function createClientVideo(pi: ExtensionAPI, watchToolName: string): Clie
 			if (missing !== undefined) {
 				return { delegate: true, reason: missing };
 			}
+			const { assertRouteSupportsVideoOptions } = await import("./watch-video-options.ts");
+			const { videoFormatForPath } = await import("./watch-video-media.ts");
 			assertRouteSupportsVideoOptions(route, "gpt-6.3-astra", options, "native");
 			try {
 				videoFormatForPath(path, route.formats);

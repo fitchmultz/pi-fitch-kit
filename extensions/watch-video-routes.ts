@@ -1,6 +1,6 @@
 import { constants as bufferConstants } from "node:buffer";
-import type { Api, Model } from "@earendil-works/pi-ai";
-import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { isClientVideoModel, type VideoModel } from "./watch-video-guards.ts";
 
 export type VideoFormat = "mp4" | "mov" | "webm" | "mpeg" | "avi" | "mkv" | "wmv" | "3gp" | "flv";
 
@@ -23,15 +23,6 @@ export type VideoFile = {
 	format: VideoFormat;
 	mimeType: string;
 };
-
-type VideoModel = Pick<Model<Api>, "baseUrl" | "id" | "inputLimits"> & {
-	api: string;
-	provider?: string;
-};
-
-// ExtensionContext provides Pi's registry model with an untyped API parameter.
-export const hasModelApi = (model: ExtensionContext["model"]): model is Model<Api> =>
-	typeof model?.api === "string";
 
 const geminiModels = new Set([
 	"gemini-2.5-flash",
@@ -103,15 +94,6 @@ export function resolveVideoRoute(model: VideoModel | undefined): VideoRoute | u
 	const modelLimit = model.inputLimits?.maxRequestBytes ?? route.maxRequestBytes;
 	return { ...route, maxRequestBytes: Math.min(modelLimit, route.maxRequestBytes) };
 }
-
-export const isClientVideoModel = (model: VideoModel): boolean =>
-	model.api === "openai-responses" &&
-	/^(?:openai\/)?gpt-6\.3-astra$/u.test(model.id) &&
-	model.provider !== "openai-codex" &&
-	model.provider !== "chatgpt-rotate" &&
-	model.provider !== "azure" &&
-	model.provider !== "azure-openai-responses" &&
-	model.provider !== "azure-openai";
 
 type ClientVideoAuth = Awaited<ReturnType<ModelRegistry["getApiKeyAndHeaders"]>>;
 
