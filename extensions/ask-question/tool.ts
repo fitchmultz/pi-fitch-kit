@@ -9,7 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, Text, type Component } from "@earendil-works/pi-tui";
 import type { Static } from "typebox";
-import { formatAnswer, normalize } from "./normalize.ts";
+import { formatAnswer, normalize, summarize } from "./normalize.ts";
 import { registerPendingQuestions } from "./pending.ts";
 import type { QuestionObserver } from "./question-observer.ts";
 import { AskQuestionParams, prepareAskQuestionArguments } from "./schema.ts";
@@ -17,12 +17,41 @@ import { exactText } from "./text.ts";
 import {
 	HANDOFF_OPTIONS,
 	QUESTION_TIMEOUT_MINUTES,
+	QUESTION_TIMEOUT_MS,
 	TIMEOUT_MESSAGE,
 	type Answer,
 	type AskQuestionDetails,
 	type NormalizedQuestion,
+	type QuestionResult,
+	type QuestionTimeout,
 } from "./types.ts";
 import { isRecord, isStringArray } from "./validate.ts";
+
+function createQuestionTimeout(): {
+	timeout: QuestionTimeout;
+	signal: AbortSignal;
+	dispose: () => void;
+} {
+	const controller = new AbortController();
+	const deadline = Date.now() + QUESTION_TIMEOUT_MS;
+	const timer = setTimeout(() => controller.abort(), QUESTION_TIMEOUT_MS);
+	let active = true;
+	const timeout: QuestionTimeout = {
+		deadline,
+		get active() {
+			return active;
+		},
+		stop() {
+			if (!active) {
+				return false;
+			}
+			active = false;
+			clearTimeout(timer);
+			return true;
+		},
+	};
+	return { timeout, signal: controller.signal, dispose: () => clearTimeout(timer) };
+}
 
 /**
  * Pi draws the call from the model's arguments before it validates them, so arguments or list
@@ -143,6 +172,26 @@ function questionsFor(params: Static<typeof AskQuestionParams>): NormalizedQuest
 	return questions;
 }
 
+function completed(
+	questions: NormalizedQuestion[],
+	result: QuestionResult,
+	timedOut: boolean,
+): AgentToolResult<AskQuestionDetails> {
+	const answers = new Map(result.answers.map((answer) => [answer.id, answer]));
+	const cancelled = result.cancelled && !timedOut;
+	const handoff = result.answers[0]?.handoff;
+	return {
+		content: [{ type: "text", text: summarize(questions, answers, cancelled, timedOut) }],
+		details: {
+			questions,
+			answers: result.answers,
+			cancelled,
+			timedOut,
+			...(handoff === undefined ? {} : { handoff }),
+		},
+	};
+}
+
 /** Build the registered ask_question tool bound to one observer. */
 export function createAskQuestionTool(
 	pi: ExtensionAPI,
@@ -192,10 +241,29 @@ export function createAskQuestionTool(
 				};
 			}
 			pending.setBlocking(ctx, true);
+			const { timeout, signal: timeoutSignal, dispose } = createQuestionTimeout();
+			const questionSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 			try {
-				const { askBlocking } = await import("./execute.ts");
-				return await askBlocking({ pi, ctx, observer, questions, handoff, signal });
+				const result =
+					ctx.mode === "tui"
+						? await (
+								await import("./ask-keyboard.ts")
+							).askWithKeyboard({
+								questions,
+								ui: ctx.ui,
+								pi,
+								observer,
+								presentation: { mode: handoff ? "handoff" : "wait" },
+								timeout,
+								signal: questionSignal,
+							})
+						: await (
+								await import("./ask-dialogs.ts")
+							).askWithDialogs(questions, ctx.ui, timeout, questionSignal, handoff);
+				const timedOut = result.cancelled && timeoutSignal.aborted && signal?.aborted !== true;
+				return completed(questions, result, timedOut);
 			} finally {
+				dispose();
 				pending.setBlocking(ctx, false);
 			}
 		},

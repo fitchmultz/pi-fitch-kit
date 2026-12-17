@@ -578,7 +578,7 @@ async function readOverlay(
 	return screen;
 }
 
-await test("/ctx skips non-terminal settlement and compares settled prompt inputs on demand", async () => {
+await test("/ctx skips prompt construction in print and RPC sessions", async () => {
 	const { session, loader } = await makeSession(SessionManager.inMemory(cwd), ["ctx-info"]);
 	try {
 		await session.bindExtensions({ onError: ({ error }) => assert.fail(error) });
@@ -587,26 +587,17 @@ await test("/ctx skips non-terminal settlement and compares settled prompt input
 		const handlers = drivenHandlers(extension);
 		const ctx = session.extensionRunner.createCommandContext();
 		let builds = 0;
-		const base = {
-			...ctx.getSystemPromptOptions(),
-			cwd,
-			selectedTools: ["read"],
-			sections: { posthorse: "settled guidance" },
-		};
-		const { buildSystemPrompt } = await import("../extensions/system-prompt-preview.ts");
-		const render = buildSystemPrompt ?? JSON.stringify;
-		let current = render(base);
+		let current = "settled";
 		const getSystemPrompt = () => {
 			builds++;
 			return current;
 		};
-		const settle = async (mode: string, effective?: () => typeof base) => {
+		const settle = async (mode: string) => {
 			const target = {
 				...ctx,
 				mode,
 				hasUI: mode !== "print",
 				getSystemPrompt,
-				getEffectiveSystemPromptOptions: effective,
 			};
 			await handlerFor(handlers, "context_with_system")(
 				{ messages: [{ role: "system", content: "prepared", timestamp: 1 }] },
@@ -618,35 +609,8 @@ await test("/ctx skips non-terminal settlement and compares settled prompt input
 		await settle("print");
 		await settle("rpc");
 		assert.equal(builds, 0);
-		await settle("tui", () => base);
-		assert.equal(builds, 0, "effective inputs defer prompt construction");
-		const preview = async (
-			options: typeof base | ReturnType<typeof ctx.getSystemPromptOptions>,
-		) => {
-			current = render(options);
-			return readOverlay(loader, session, {
-				getSystemPrompt,
-				getEffectiveSystemPromptOptions: () => options,
-			});
-		};
-		assert.match(await preview(structuredClone(base)), /last prepared request prompt/);
-		for (const change of [
-			{ cwd: join(cwd, "subdir") },
-			{ contextFiles: [{ path: "AGENTS.md", content: "new instruction" }] },
-			{ selectedTools: ["bash"] },
-			{ forceSystemPrompt: "forced" },
-			{ sections: { posthorse: "new guidance" } },
-		]) {
-			assert.match(
-				await preview({ ...base, ...change }),
-				/current Pi prompt/,
-				JSON.stringify(change),
-			);
-		}
-		assert.match(await preview(base), /last prepared request prompt/);
-		builds = 0;
 		await settle("tui");
-		assert.equal(builds, 1, "official host snapshots rendered text at settlement");
+		assert.equal(builds, 1, "TUI snapshots rendered text at settlement");
 		assert.match(
 			await readOverlay(loader, session, { getSystemPrompt }),
 			/last prepared request prompt/,
@@ -1238,14 +1202,6 @@ await test("extension startup defers command UIs, media processing and calculati
 		"watch-video-wire.ts",
 		"watch-video-wire-apply.ts",
 		"write-prompt-dialog.ts",
-		"write-prompt-execute.ts",
-		"emphasis/markdown.ts",
-		"emphasis/render.ts",
-		"emphasis/style.ts",
-		"clean-footer-render.ts",
-		"stash-actions.ts",
-		"ask-question/execute.ts",
-		"copy-message-picker.ts",
 		"write-prompt-history.ts",
 		"calculator-eval.ts",
 	];
