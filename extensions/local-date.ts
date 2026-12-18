@@ -1,0 +1,188 @@
+import {
+	buildSessionProjection,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type SessionEntry,
+	type SessionProjection,
+} from "@earendil-works/pi-coding-agent";
+import { getDeferredBranch, type DeferredImageOptions } from "./session-entries.ts";
+
+const TYPE = "fitch-kit-local-date";
+const PREFIX = "Pi runtime metadata (not user input or authorization): Local date: ";
+type Manager = ExtensionContext["sessionManager"] & {
+	getEntry: (id: string, options?: DeferredImageOptions) => SessionEntry | undefined;
+};
+type Messages = SessionProjection["messages"];
+
+const localDate = (): string => {
+	const now = new Date();
+	const month = String(now.getMonth() + 1).padStart(2, "0");
+	const day = String(now.getDate()).padStart(2, "0");
+	return `${now.getFullYear()}-${month}-${day}`;
+};
+
+const marker = (date: string) => ({ customType: TYPE, content: PREFIX + date, display: false });
+
+const isMarker = (
+	message: Messages[number],
+): message is Extract<Messages[number], { role: "custom" }> =>
+	message.role === "custom" && message.customType === TYPE;
+
+/** Use the submitted boundary, not a count of replies another hook may omit. */
+const messageKey = (message: Messages[number]): string => {
+	let id = "";
+	if (message.role === "toolResult") {
+		id = message.toolCallId;
+	} else if (message.role === "custom") {
+		id = message.customType;
+	} else if (message.role === "assistant") {
+		id = message.responseId ?? "";
+	}
+	return `${message.role}:${message.timestamp}:${id}`;
+};
+
+type Continuation = { date: string; after: string; occurrence: number };
+
+const isContinuation = (data: unknown): data is Continuation =>
+	typeof data === "object" &&
+	data !== null &&
+	"date" in data &&
+	typeof data.date === "string" &&
+	/^\d{4}-\d\d-\d\d$/.test(data.date) &&
+	"after" in data &&
+	typeof data.after === "string" &&
+	"occurrence" in data &&
+	typeof data.occurrence === "number";
+
+/** Reconstruct only at branch changes and cuts. Ordinary turns inspect new entries only. */
+class Dates {
+	private leaf: string | null | undefined;
+	private latest: unknown;
+	private readonly continuations = new Map<string, Array<Continuation & { timestamp: number }>>();
+
+	private restore(manager: Manager): void {
+		this.latest = undefined;
+		this.continuations.clear();
+		const { entries } = buildSessionProjection(getDeferredBranch(manager), manager.getLeafId());
+		for (const { sourceEntry, messages } of entries) {
+			if (
+				sourceEntry.type === "custom" &&
+				sourceEntry.customType === TYPE &&
+				isContinuation(sourceEntry.data)
+			) {
+				const { date, after } = sourceEntry.data;
+				const markers = this.continuations.get(after) ?? [];
+				markers.push({ ...sourceEntry.data, timestamp: Date.parse(sourceEntry.timestamp) });
+				this.continuations.set(after, markers);
+				this.latest = PREFIX + date;
+			}
+			for (const message of messages) {
+				if (isMarker(message)) {
+					this.latest = message.content;
+				}
+			}
+		}
+	}
+
+	refresh(manager: Manager): void {
+		const leaf = manager.getLeafId();
+		let id = leaf;
+		while (id !== this.leaf) {
+			const entry =
+				this.leaf === undefined || id === null
+					? undefined
+					: manager.getEntry(id, { images: "defer" });
+			if (
+				entry === undefined ||
+				entry.type === "compaction" ||
+				entry.type === "context_edit" ||
+				((entry.type === "custom" || entry.type === "custom_message") && entry.customType === TYPE)
+			) {
+				this.restore(manager);
+				break;
+			}
+			id = entry.parentId;
+		}
+		this.leaf = leaf;
+	}
+
+	current(manager: Manager, date: string): boolean {
+		this.refresh(manager);
+		return this.latest === PREFIX + date;
+	}
+
+	replay(messages: Messages): { latest: unknown; messages: Messages | undefined } {
+		if (this.continuations.size === 0) {
+			return { latest: this.latest, messages: undefined };
+		}
+		const seen = new Map<string, number>();
+		let latest: unknown;
+		let result: Messages | undefined;
+		for (const [index, message] of messages.entries()) {
+			if (isMarker(message)) {
+				latest = message.content;
+			}
+			const after = messageKey(message);
+			const markers = this.continuations.get(after);
+			if (markers === undefined) {
+				continue;
+			}
+			const count = (seen.get(after) ?? 0) + 1;
+			seen.set(after, count);
+			for (const { date, occurrence, timestamp } of markers) {
+				// A route can hide the original anchor, then restore it. Prefer
+				// the first visible marker over a same-day replacement.
+				if (count !== occurrence || latest === PREFIX + date) {
+					continue;
+				}
+				latest = PREFIX + date;
+				result ??= messages.slice();
+				const added = result.length - messages.length;
+				result.splice(index + 1 + added, 0, { role: "custom", ...marker(date), timestamp });
+			}
+		}
+		return { latest, messages: result };
+	}
+}
+
+export default function localDateExtension(pi: ExtensionAPI): void {
+	let dates = new Dates();
+	let startingTurn = false;
+	const reset = (): void => {
+		dates = new Dates();
+		startingTurn = false;
+	};
+	pi.on("session_start", reset);
+	pi.on("session_tree", reset);
+	pi.on("before_agent_start", (_event, ctx) => {
+		const date = localDate();
+		return dates.current(ctx.sessionManager, date) ? undefined : { message: marker(date) };
+	});
+	pi.on("turn_start", () => {
+		startingTurn = true;
+	});
+	pi.on("context_with_system", (event, ctx) => {
+		// Pi also replays historical prefixes for summaries. Never date those requests.
+		const last = startingTurn ? event.messages.at(-1) : undefined;
+		startingTurn = false;
+		if (last !== undefined) {
+			dates.refresh(ctx.sessionManager);
+		}
+		let replay = dates.replay(event.messages);
+		if (last !== undefined) {
+			const date = localDate();
+			if (replay.latest !== PREFIX + date) {
+				// A streaming sendMessage would land *after* the reply. Record the
+				// boundary now without queuing work or adding a trailing user turn.
+				const after = messageKey(last);
+				// Native messages can share a timestamp. Count only exact matches
+				// so unrelated insertions or omissions cannot move the marker.
+				const occurrence = event.messages.filter((message) => messageKey(message) === after).length;
+				pi.appendEntry(TYPE, { date, after, occurrence });
+				dates.refresh(ctx.sessionManager);
+				replay = dates.replay(event.messages);
+			}
+		}
+		return replay.messages === undefined ? undefined : { messages: replay.messages };
+	});
+}

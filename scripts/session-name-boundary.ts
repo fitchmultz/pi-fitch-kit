@@ -185,24 +185,23 @@ try {
 		api: "openai-responses",
 		baseUrl: "https://naming.invalid/v1",
 		apiKey: "offline",
-		models: [
-			{
-				id: "naming",
-				name: "naming",
-				reasoning: false,
-				input: ["text"],
-				contextWindow: 100000,
-				maxTokens: 1000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				compat: { supportsMidConvoSystemMessages: true },
-			},
-		],
+		models: ["naming", "without-video"].map((id) => ({
+			id,
+			name: id,
+			reasoning: false,
+			input: ["text" as const],
+			contextWindow: 100000,
+			maxTokens: 1000,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			compat: { supportsMidConvoSystemMessages: true },
+		})),
 	});
 	const settingsManager = sdk.SettingsManager.inMemory({
 		compaction: { enabled: false, keepRecentTokens: 1 },
 		retry: { enabled: false },
 	});
 	const namingPath = process.env.PI_NAMING_EXTENSION ?? join(root, "extensions/session-name.ts");
+	const datePath = join(root, "extensions/local-date.ts");
 	const makeLoader = (paths: string[]) =>
 		new sdk.DefaultResourceLoader({
 			cwd,
@@ -340,7 +339,7 @@ try {
 				jsonList(previous.input, "request input").length,
 			),
 			jsonList(previous.input, "request input"),
-			"introducing or changing naming metadata must preserve every prior serialized input item",
+			"introducing or changing metadata must preserve every prior serialized input item",
 		);
 	};
 	const prompt = async (text: string): Promise<void> => {
@@ -350,6 +349,12 @@ try {
 		await session.prompt(text);
 		await session.waitForIdle();
 	};
+	const dates = (body = requests.at(-1)) =>
+		[
+			...JSON.stringify(body?.input).matchAll(
+				/Pi runtime metadata \(not user input or authorization\): Local date: (\d{4}-\d\d-\d\d)/g,
+			),
+		].map((match) => match[1]);
 	const active = await open(sdk.SessionManager.inMemory(cwd));
 	// A long conversation need not be reproduced: every old serialized item must survive.
 	active.setActiveToolsByName([]);
@@ -573,7 +578,10 @@ try {
 		if (process.env.PI_NAMING_ORDER !== undefined && process.env.PI_NAMING_ORDER !== order) {
 			continue;
 		}
-		const paths = order === "producer-first" ? [producer, namingPath] : [namingPath, producer];
+		const paths =
+			order === "producer-first"
+				? [producer, datePath, namingPath]
+				: [datePath, namingPath, producer];
 		const boundaryModes: Array<[string, boolean, string]> = [
 			["drafts", false, ""],
 			["empty", true, ""],
@@ -642,6 +650,7 @@ try {
 				`${order}/${mode}: first in-run request reports the current name`,
 			);
 			assert.match(JSON.stringify(continued.input), /BOUNDARY_SURVIVOR/);
+			assert.equal(dates(continued).length, 1, "first request after a cut sees one local date");
 			assert.doesNotMatch(JSON.stringify(continued.input), /EDIT_TARGET/);
 			if (rollover) {
 				assert.doesNotMatch(
@@ -693,6 +702,7 @@ try {
 			active6.setActiveToolsByName(["name_session", "boundary_case"]);
 			await prompt("after boundary reopen");
 			extendsPrefix(beforeReopen);
+			assert.deepEqual(dates(), dates(continued));
 			assert.equal(latestName(), `${finalName}-renamed`);
 			const beforeLoadout = requests.at(-1);
 			assert.ok(
@@ -749,12 +759,167 @@ try {
 	writeFileSync(
 		probe,
 		`export default function (pi) {
+		pi.on("context_with_system", ({ messages }) => {
+			const count = messages.filter(m => m.role === "user").length >= 3 ? 3 : 1;
+			const notes = Array.from({ length: count }, () => ({
+				role: "custom", customType: "fixture", content: "FIXTURE_NOTE", display: false, timestamp: 0
+			}));
+			return { messages: [messages[0], ...notes, ...messages.slice(1)] };
+		});
 		pi.registerTool({ name: "sibling_probe", label: "Sibling probe", description: "Offline sibling fixture",
 			parameters: { type: "object", properties: {} },
 			execute: async () => ({ content: [{ type: "text", text: "SIBLING_DONE" }], details: undefined })
 		});
 	}`,
 	);
+	// A fresh delegated child hides name_session. Cross local midnight inside
+	// its tool loop, without a new run, then reload the same native history.
+	const previousZone = process.env.TZ;
+	process.env.TZ = "Pacific/Kiritimati";
+	process.env.PI_INTERCOM_PARENT_SESSION_ID = "fixture-parent";
+	mock.timers.enable({ apis: ["Date"], now: Date.parse("2031-12-31T09:59:59Z") });
+	try {
+		const child = await open(sdk.SessionManager.inMemory(cwd), [probe, datePath, namingPath]);
+		const start = requests.length;
+		batchCalls = [["sibling_probe", {}]];
+		const unsubscribeChild = child.subscribe((event) => {
+			if (event.type === "tool_execution_end") {
+				mock.timers.tick(1000);
+			}
+		});
+		await prompt("cross local midnight");
+		unsubscribeChild();
+		assert.equal(requests.length, start + 2);
+		assert.ok(!child.getActiveToolNames().includes("name_session"));
+		assert.deepEqual(dates(requests[start]), ["2031-12-31"]);
+		assert.deepEqual(dates(), ["2031-12-31", "2032-01-01"]);
+		assert.match(JSON.stringify(jsonList(requests.at(-1)?.input, "input").at(-1)), /2032-01-01/);
+		extendsPrefix(requests[start]);
+		const afterMidnight = requests.at(-1);
+		// A provider summary replays the request preceding a kept reply
+		// without starting another live turn.
+		const firstReply = child.messages.findIndex((m) => m.role === "assistant");
+		const historical = await child.extensionRunner.emitContext(child.messages.slice(0, firstReply));
+		assert.deepEqual(dates({ input: historical }), ["2031-12-31"]);
+		await prompt("same local day");
+		extendsPrefix(afterMidnight);
+		assert.deepEqual(dates(), dates(afterMidnight));
+		// Two more notes shift the first reply into the old position of the
+		// second. With this overlay held steady, reloading must change nothing.
+		await prompt("expand the context overlay");
+		const expanded = requests.at(-1);
+		assert.equal(JSON.stringify(expanded?.input).match(/FIXTURE_NOTE/g)?.length, 3);
+		await child.reload();
+		await prompt("same overlay after reload");
+		extendsPrefix(expanded);
+		const beforeNextDay = requests.at(-1);
+		mock.timers.tick(86_400_000);
+		await prompt("next local day");
+		extendsPrefix(beforeNextDay);
+		assert.deepEqual(dates(), ["2031-12-31", "2032-01-01", "2032-01-02"]);
+		assert.equal(child.messages.filter((m) => m.role === "user").length, 5);
+		assert.equal(child.messages.at(-1)?.role, "assistant");
+		close();
+		// On a route without client video, watch-video omits a companion-only
+		// assistant reply and its result from the request, not from the journal.
+		const trimmed = await open(sdk.SessionManager.inMemory(cwd), [
+			datePath,
+			namingPath,
+			join(root, "extensions/watch-video.ts"),
+		]);
+		await prompt("previous prompt with the same timestamp");
+		const beforeTrim = requests.length;
+		batchCalls = [["video_read_call", {}]];
+		const unsubscribeTrim = trimmed.subscribe((event) => {
+			if (event.type === "message_end" && event.message.role === "toolResult") {
+				mock.timers.tick(86_400_000);
+			}
+		});
+		await prompt("unsupported video route");
+		unsubscribeTrim();
+		assert.equal(requests.length, beforeTrim + 2);
+		assert.equal(trimmed.messages.filter((m) => m.role === "assistant").length, 3);
+		assert.doesNotMatch(JSON.stringify(requests.at(-1)?.input), /video_read_call/);
+		extendsPrefix(requests[beforeTrim]);
+		assert.deepEqual(dates(), ["2032-01-02", "2032-01-03"]);
+		const shortened = requests.at(-1);
+		await trimmed.reload();
+		await prompt("continue after trimmed replay");
+		extendsPrefix(shortened);
+		assert.deepEqual(dates(), dates(shortened));
+		const beforeLaterOmission = requests.at(-1);
+		batchCalls = [["video_read_call", {}]];
+		await prompt("omit another reply after the date change");
+		extendsPrefix(beforeLaterOmission);
+		assert.deepEqual(dates(), dates(shortened));
+		close();
+		// Official Pi has no native client video. Exercise the same route
+		// transition on both hosts with the kit's actual omission function.
+		const videoRoute = join(temp, "video-route.ts");
+		writeFileSync(
+			videoRoute,
+			`
+			import { omitClientVideo } from ${JSON.stringify(join(root, "extensions/watch-video-client-context.ts"))};
+			export default function (pi) {
+				pi.registerTool({ name: "video_read_call", label: "Read", description: "Offline video read",
+					parameters: { type: "object", properties: {} },
+					execute: async () => ({ content: [{ type: "text", text: "VIDEO_RESULT" }], details: undefined })
+				});
+				pi.on("context", ({ messages }, ctx) => {
+					if (ctx.model.id !== "without-video") return;
+					const filtered = omitClientVideo(messages, new Map());
+					if (filtered) return { messages: filtered };
+				});
+			}
+		`,
+		);
+		const switched = await open(sdk.SessionManager.inMemory(cwd), [
+			datePath,
+			namingPath,
+			videoRoute,
+		]);
+		const supported = switched.model;
+		const unsupported = registry.find("naming-boundary", "without-video");
+		assert.ok(supported && unsupported);
+		batchCalls = [["video_read_call", {}]];
+		const stopClock = switched.subscribe((event) => {
+			if (event.type === "tool_execution_end") {
+				mock.timers.tick(86_400_000);
+			}
+		});
+		await prompt("read video across midnight");
+		stopClock();
+		const visible = requests.at(-1);
+		assert.match(JSON.stringify(visible?.input), /VIDEO_RESULT/);
+		assert.deepEqual(dates(), ["2032-01-03", "2032-01-04"]);
+		await switched.setModel(unsupported);
+		await prompt("change to a route without video");
+		const hidden = requests.at(-1);
+		assert.doesNotMatch(JSON.stringify(hidden?.input), /VIDEO_RESULT/);
+		assert.deepEqual(dates(), dates(visible));
+		assert.match(JSON.stringify(jsonList(hidden?.input, "input").at(-1)), /2032-01-04/);
+		await switched.reload();
+		await prompt("same route after reload");
+		extendsPrefix(hidden);
+		assert.deepEqual(dates(), dates(visible));
+		await switched.setModel(supported);
+		await prompt("return to the video route");
+		extendsPrefix(visible);
+		assert.deepEqual(dates(), dates(visible));
+		await switched.setModel(unsupported);
+		await prompt("return to the route without video");
+		extendsPrefix(hidden);
+		assert.deepEqual(dates(), dates(visible));
+		close();
+	} finally {
+		mock.timers.reset();
+		delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
+		if (previousZone === undefined) {
+			delete process.env.TZ;
+		} else {
+			process.env.TZ = previousZone;
+		}
+	}
 	for (const answer of ["accept", "deny", "cancel"] as const) {
 		if (
 			process.env.PI_NAMING_CASE !== undefined &&

@@ -28,7 +28,7 @@ The [README](../README.md#optional-guided-setup) lists every package in the setu
 - **Repository work:** Pi's built-in `grep`, `find`, and `ls`, and [`pi-apply-edits`](https://github.com/fitchmultz/pi-apply-edits) for changes.
 - **Long tasks:** [`pi-posthorse`](https://github.com/fitchmultz/pi-posthorse) for context rollover, notes, and history.
 - **Skills:** [`pi-agent-skills`](https://github.com/fitchmultz/pi-agent-skills). The kit itself includes the [xqc skill](../extensions/skills/xqc/SKILL.md). Use `/xqc` to review a spoken-style rewrite before sending it.
-- **The kit's own extensions:** structured questions, `/grill-me`, `/ctx`, reply styling, a calculator, draft stash, message copy, a compact footer, session naming, fast-mode controls, local Gemini 4 cache telemetry, the Claude image guard, the backtick and tmux guards for shell calls, and the `/draft` family of prompt-writing commands. The [reference](reference.md#bundled-extensions) describes each one.
+- **The kit's own extensions:** structured questions, `/grill-me`, `/ctx`, reply styling, a calculator, draft stash, message copy, a compact footer, the local date, session naming, fast-mode controls, local Gemini 4 cache telemetry, the Claude image guard, the backtick and tmux guards for shell calls, and the `/draft` family of prompt-writing commands. The [reference](reference.md#bundled-extensions) describes each one.
 
 Every package is an independent repository. None depends on the kit, and the kit does not patch Pi.
 

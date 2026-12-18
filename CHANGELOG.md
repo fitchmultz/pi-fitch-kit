@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Agents and subagents get the local date automatically, including when a task crosses midnight, without changing the cached prompt prefix. (PIF-402)
+
 - Keep answers to questions asked through Codemode in the session journal, including replies sent later with `/answer`. (PIF-401)
 
 - Pi can dismiss a pending question when it finds the answer itself, so you don’t have to cancel it. (PFK-242)
