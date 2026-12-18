@@ -30,7 +30,7 @@ Review the rewritten request before sending it. To ask about the current task wi
 - Use `/ctx` to see what’s filling the context window, `/copy-message` to find an earlier reply, and `/clean-footer` to switch footers.
 - Ask Pi to calculate statistics, inspect a local video, or review a project with one of the [audit prompts](docs/reference.md#command-guide).
 
-The kit also names sessions, resizes images for Claude, and blocks backtick command substitutions and unisolated `tmux kill-server` calls.
+The kit also gives agents and subagents the [local date](docs/reference.md#local-date), names sessions, resizes images for Claude, and blocks backtick command substitutions and unisolated `tmux kill-server` calls.
 
 ## Optional guided setup
 

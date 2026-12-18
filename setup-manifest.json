@@ -21,6 +21,7 @@
       "extensions/emphasis.ts",
       "extensions/fast-mode.ts",
       "extensions/gemini-cache-telemetry.ts",
+      "extensions/local-date.ts",
       "extensions/session-name.ts",
       "extensions/setup-models.ts",
       "extensions/stash.ts",
