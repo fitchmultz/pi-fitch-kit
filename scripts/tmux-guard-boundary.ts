@@ -50,7 +50,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { inspectScriptSource, inspectShellCommand } from "../extensions/tmux-guard.ts";
-import { isRecord, jsonList, requireRecord } from "./test-harness.ts";
+import { disposeSession, isRecord, jsonList, requireRecord } from "./test-harness.ts";
 
 /** The host-selected Pi SDK surface this boundary regression drives. */
 type HostSdk = {
@@ -732,20 +732,23 @@ try {
 		}),
 	);
 } finally {
-	session?.dispose();
-	process.env.PATH = originalPath;
-	for (const [key, value] of [
-		["BASH_ENV", originalBashEnv],
-		["ENV", originalEnv],
-		["TMUX", originalTmux],
-		["TMUX_PANE", originalTmuxPane],
-		["TMUX_TMPDIR", originalTmuxTmpdir],
-	] as const) {
-		delete process.env[key];
-		if (value !== undefined) {
-			process.env[key] = value;
+	try {
+		await disposeSession(session);
+	} finally {
+		process.env.PATH = originalPath;
+		for (const [key, value] of [
+			["BASH_ENV", originalBashEnv],
+			["ENV", originalEnv],
+			["TMUX", originalTmux],
+			["TMUX_PANE", originalTmuxPane],
+			["TMUX_TMPDIR", originalTmuxTmpdir],
+		] as const) {
+			delete process.env[key];
+			if (value !== undefined) {
+				process.env[key] = value;
+			}
 		}
+		globalThis.fetch = originalFetch;
+		rmSync(temp, { recursive: true, force: true });
 	}
-	globalThis.fetch = originalFetch;
-	rmSync(temp, { recursive: true, force: true });
 }

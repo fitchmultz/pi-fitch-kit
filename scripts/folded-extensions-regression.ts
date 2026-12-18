@@ -36,6 +36,7 @@ import {
 } from "../extensions/system-prompt-preview.ts";
 import {
 	commandFor,
+	disposeSession,
 	drivenHandlers,
 	handlerFor,
 	jsonField,
@@ -186,7 +187,7 @@ await test("setup reports working-directory support only when the host ships it"
 			stderr.trim() === "true",
 		);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -248,7 +249,7 @@ await test("bundled emphasis styles assistant replies and adds TUI guidance", as
 		assert.match(style, /\[\[Decision\]\]/);
 		assert.doesNotMatch(style, /\[\[Blocked\]\]/);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -280,7 +281,7 @@ await test("/ctx without a UI reports the terminal requirement in print and head
 			["/ctx requires interactive mode\n"],
 		);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -312,7 +313,7 @@ await test("ask_question prepares the question list without validating ignored s
 			timedOut: false,
 		});
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -349,7 +350,7 @@ await test("ask_question treats null optional arguments as omitted", async () =>
 			{ questions: [{ question: "Which venue?" }] },
 		);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -390,7 +391,7 @@ await test("ask_question opens without the selected cwd and generates an ID when
 			{ id: "question_1", question: "Which venue?", answer: "Cinema", wasCustom: true },
 		]);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -485,7 +486,7 @@ await test("Codemode journals only completed answers and pending receipts before
 		}
 		assert.deepEqual(dialogs.slice(4), ["Color?", "Where?"]);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -622,7 +623,7 @@ await test("pending questions survive reload, follow the active branch and close
 		await answer();
 		assert.equal(send.mock.callCount(), 2);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -736,7 +737,7 @@ await test("dismiss only the requested pending question, never a queued reply", 
 		await call({ dismissId: first });
 		assert.match(widget, /Second\?/);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -780,7 +781,7 @@ await test("only an explicit manual handoff response completes the step", async 
 		assert.equal(cancelled.cancelled, true);
 		assert.equal(cancelled.handoff, undefined);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -869,7 +870,7 @@ await test("/ctx skips prompt construction in print and RPC sessions", async () 
 		current = "changed";
 		assert.match(await readOverlay(loader, session, { getSystemPrompt }), /current Pi prompt/);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -948,7 +949,7 @@ await test("/ctx counts cold Codemode loadout descriptions and captures later pr
 		);
 		assert.match(await readOverlay(loader, session), /current Pi prompt/);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -962,7 +963,7 @@ await test("/ctx opens when the selected execution directory was removed", async
 		await session.bindExtensions({ onError: ({ error }) => assert.fail(error) });
 		assert.match(await readOverlay(loader, session), /\bread\s+\d+/);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });
 
@@ -1015,7 +1016,7 @@ async function headless(fork: boolean): Promise<{
 			error: result.isError === true,
 		};
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 }
 
@@ -1645,6 +1646,6 @@ await test("emphasis render fast-path, tone map, and preview-listener shutdown c
 			"grill-me must unsubscribe PREVIEW_SECTIONS_EVENT on session_shutdown",
 		);
 	} finally {
-		session.dispose();
+		await disposeSession(session);
 	}
 });

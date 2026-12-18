@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { requireRecord } from "./test-harness.ts";
+import { disposeSession, requireRecord } from "./test-harness.ts";
 import type {
 	createAgentSession as CreateAgentSessionFn,
 	DefaultResourceLoader,
@@ -568,8 +568,11 @@ Preserve tenant isolation. Do not introduce new dependencies.
 				}),
 			);
 		} finally {
-			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-			session.dispose();
+			try {
+				await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			} finally {
+				await disposeSession(session);
+			}
 		}
 	};
 
