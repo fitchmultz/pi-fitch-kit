@@ -86,6 +86,8 @@ In the picker, search or filter (`Ctrl+U`, `Ctrl+A`, `Ctrl+T`, `Alt+C`), peek (`
 
 Pending questions have no timer. `/answer` opens the oldest one on the current session branch. F8 and intervening blocking questions preserve unfinished answers in memory. Returning to a branch, resuming Pi or reloading restores unanswered questions from the journal, without unsent drafts. A fork does not inherit them. An interrupted reply that never reached the conversation leaves the question open.
 
+When Codemode or another tool asks a question, the kit saves the completed answer or pending request ID in the session journal. This lets extensions recognize your decision even if the script leaves it out of its output. The journal entry doesn’t add a second message to the conversation.
+
 Set `PI_ANSWER_KEY` to `f1` through `f12` to change the shortcut, or `off` to use only the command and mouse. PocketMux’s Answer action uses the default F8.
 
 In the TUI, use Page Up, Page Down, or the mouse wheel to scroll. Click an option or use the arrow keys and Enter. Ctrl+O lets you read the conversation. In that view, Ctrl+O or Esc returns to the question and a separately bound tool-output shortcut still works.

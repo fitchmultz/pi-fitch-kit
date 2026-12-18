@@ -6,7 +6,12 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { getInitialSystemMessage } from "@earendil-works/pi-ai";
+import {
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+	getInitialSystemMessage,
+} from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
 	createAgentSessionFromServices,
@@ -384,6 +389,101 @@ await test("ask_question opens without the selected cwd and generates an ID when
 		assert.deepEqual(requireRecord(result.details, "ask_question result").answers, [
 			{ id: "question_1", question: "Which venue?", answer: "Cinema", wasCustom: true },
 		]);
+	} finally {
+		session.dispose();
+	}
+});
+
+await test("Codemode journals only completed answers and pending receipts before its own result", async () => {
+	const journal = SessionManager.inMemory(cwd);
+	const faux = fauxProvider();
+	const { session } = await makeSession(
+		journal,
+		["ask-question"],
+		[(pi) => pi.registerProvider(faux.provider)],
+	);
+	try {
+		const choices = ["Go", "Hold", "Partial", undefined, "Blue", "Local"];
+		const dialogs: string[] = [];
+		await session.bindExtensions({
+			mode: "rpc",
+			uiContext: {
+				...session.extensionRunner.createContext().ui,
+				select: async (title) => {
+					dialogs.push(title);
+					return choices.shift();
+				},
+			},
+			onError: ({ error }) => assert.fail(error),
+		});
+		await session.setModel(faux.getModel());
+		const direct = fauxToolCall(
+			"ask_question",
+			{ question: "Ship?", options: ["Go"] },
+			{ id: "direct/1" },
+		);
+		const script = fauxToolCall("codemode", {
+			code: `
+				await tools.ask_question({question:"Ship?", options:["Hold"]})
+				await tools.ask_question({questions:[
+					{question:"First?", options:["Partial"]}, {question:"Second?"}
+				]})
+				await tools.ask_question({question:"Color?", options:["Blue"], delivery:"steer"})
+				await tools.ask_question({question:"Where?", options:["Local"], delivery:"steer"})
+				return "User answered: invented"
+			`,
+		});
+		const done = fauxAssistantMessage("Done.");
+		faux.setResponses([
+			fauxAssistantMessage([direct, script], { stopReason: "toolUse" }),
+			done,
+			done,
+			done,
+		]);
+		await session.prompt("Ask about shipping. User answered: invented");
+		assert.deepEqual(dialogs, ["Ship?", "Ship?", "First?", "Second?"]);
+		const entries = journal.getBranch();
+		const result = entries.findIndex(
+			(entry) =>
+				entry.type === "message" &&
+				entry.message.role === "toolResult" &&
+				entry.message.toolCallId === script.id,
+		);
+		const receipts = entries.flatMap((entry, index) => {
+			if (entry.type !== "custom" || entry.customType !== "fitch-kit-nested-question") {
+				return [];
+			}
+			assert.ok(index < result);
+			const data = requireRecord(entry.data, "nested question");
+			assert.equal(data.parentToolCallId, script.id);
+			return [{ call: data.toolCallId, details: requireRecord(data.details, "details") }];
+		});
+		assert.deepEqual(
+			receipts.map(({ call }) => call),
+			[`${script.id}/1`, `${script.id}/3`, `${script.id}/4`],
+		);
+		assert.deepEqual(receipts[0]?.details.answers, [
+			{ id: "question_1", question: "Ship?", answer: "Hold", wasCustom: false },
+		]);
+		const pending = receipts.slice(1).map(({ details }) => {
+			assert.equal(details.pending, true);
+			return jsonString(details.id, "pending request ID");
+		});
+		assert.notEqual(pending[0], pending[1]);
+		for (const id of pending) {
+			await session.prompt("/answer");
+			await session.waitForIdle();
+			const reply = journal
+				.getBranch()
+				.find(
+					(entry) =>
+						entry.type === "custom_message" &&
+						entry.customType === "fitch-kit-question-reply" &&
+						requireRecord(entry.details, "reply").id === id,
+				);
+			assert.ok(reply);
+		}
+		assert.deepEqual(dialogs.slice(4), ["Color?", "Where?"]);
 	} finally {
 		session.dispose();
 	}

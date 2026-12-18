@@ -216,6 +216,31 @@ export function createAskQuestionTool(
 	observer: QuestionObserver,
 ): ToolDefinition<typeof AskQuestionParams, AskQuestionDetails> {
 	const pending = registerPendingQuestions(pi, observer);
+	// Pi's nested call history omits results. Match only this tool's own details
+	// at the live hook, where Pi supplies the parent ID, before the script resumes.
+	const issued = new WeakSet<object>();
+	function questionResult(result: AgentToolResult<AskQuestionDetails>) {
+		const { details } = result;
+		if (
+			!details.cancelled &&
+			!details.timedOut &&
+			(details.pending === true || details.answers.length > 0)
+		) {
+			issued.add(details);
+		}
+		return result;
+	}
+	pi.on("tool_result", ({ toolName, parentToolCallId, toolCallId, isError, details }) => {
+		if (
+			toolName === "ask_question" &&
+			isRecord(details) &&
+			issued.delete(details) &&
+			parentToolCallId !== undefined &&
+			!isError
+		) {
+			pi.appendEntry("fitch-kit-nested-question", { parentToolCallId, toolCallId, details });
+		}
+	});
 	return defineTool<typeof AskQuestionParams, AskQuestionDetails>({
 		name: "ask_question",
 		label: "Ask Question",
@@ -268,7 +293,7 @@ export function createAskQuestionTool(
 			observer.identify(ctx);
 			if (params.delivery === "steer") {
 				const id = pending.queue(ctx, questions);
-				return {
+				return questionResult({
 					content: [
 						{
 							type: "text",
@@ -276,7 +301,7 @@ export function createAskQuestionTool(
 						},
 					],
 					details: { id, questions, answers: [], pending: true, cancelled: false, timedOut: false },
-				};
+				});
 			}
 			pending.setBlocking(ctx, true);
 			const { timeout, signal: timeoutSignal, dispose } = createQuestionTimeout();
@@ -298,7 +323,9 @@ export function createAskQuestionTool(
 						: await (
 								await import("./ask-dialogs.ts")
 							).askWithDialogs(questions, ctx.ui, timeout, questionSignal, handoff);
-				return completed(questions, result, timeoutSignal.aborted && signal?.aborted !== true);
+				return questionResult(
+					completed(questions, result, timeoutSignal.aborted && signal?.aborted !== true),
+				);
 			} finally {
 				dispose();
 				pending.setBlocking(ctx, false);
