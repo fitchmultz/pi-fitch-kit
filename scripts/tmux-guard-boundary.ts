@@ -732,20 +732,23 @@ try {
 		}),
 	);
 } finally {
-	await disposeSession(session);
-	process.env.PATH = originalPath;
-	for (const [key, value] of [
-		["BASH_ENV", originalBashEnv],
-		["ENV", originalEnv],
-		["TMUX", originalTmux],
-		["TMUX_PANE", originalTmuxPane],
-		["TMUX_TMPDIR", originalTmuxTmpdir],
-	] as const) {
-		delete process.env[key];
-		if (value !== undefined) {
-			process.env[key] = value;
+	try {
+		await disposeSession(session);
+	} finally {
+		process.env.PATH = originalPath;
+		for (const [key, value] of [
+			["BASH_ENV", originalBashEnv],
+			["ENV", originalEnv],
+			["TMUX", originalTmux],
+			["TMUX_PANE", originalTmuxPane],
+			["TMUX_TMPDIR", originalTmuxTmpdir],
+		] as const) {
+			delete process.env[key];
+			if (value !== undefined) {
+				process.env[key] = value;
+			}
 		}
+		globalThis.fetch = originalFetch;
+		rmSync(temp, { recursive: true, force: true });
 	}
-	globalThis.fetch = originalFetch;
-	rmSync(temp, { recursive: true, force: true });
 }

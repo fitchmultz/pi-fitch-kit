@@ -296,6 +296,18 @@ globalThis.fetch = async (
 	});
 };
 let session: AgentSession | undefined;
+const close = async (): Promise<void> => {
+	const current = session;
+	if (current === undefined) {
+		throw new Error("no open session");
+	}
+	session = undefined;
+	try {
+		await current.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+	} finally {
+		await disposeSession(current);
+	}
+};
 let loader: DefaultResourceLoader | undefined;
 const notices: Array<{ text: string; level: string | undefined }> = [];
 const actions: Array<string | (() => string | Promise<string>)> = [];
@@ -643,15 +655,6 @@ try {
 			},
 		});
 		return created;
-	};
-	const close = async (): Promise<void> => {
-		const current = session;
-		if (current === undefined) {
-			throw new Error("no open session");
-		}
-		await current.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-		await disposeSession(current);
-		session = undefined;
 	};
 	const wirePrompt = (body: Record<string, unknown>): string => {
 		const head = requireRecord(
@@ -1739,12 +1742,13 @@ try {
 		}),
 	);
 } finally {
-	if (session !== undefined) {
-		const current = session;
-		await current.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-		await disposeSession(current);
+	try {
+		if (session !== undefined) {
+			await close();
+		}
+	} finally {
+		globalThis.fetch = originalFetch;
+		socket.mock.restore();
+		rmSync(temp, { recursive: true, force: true });
 	}
-	globalThis.fetch = originalFetch;
-	socket.mock.restore();
-	rmSync(temp, { recursive: true, force: true });
 }

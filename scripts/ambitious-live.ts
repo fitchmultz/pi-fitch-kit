@@ -568,8 +568,11 @@ Preserve tenant isolation. Do not introduce new dependencies.
 				}),
 			);
 		} finally {
-			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-			await disposeSession(session);
+			try {
+				await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			} finally {
+				await disposeSession(session);
+			}
 		}
 	};
 

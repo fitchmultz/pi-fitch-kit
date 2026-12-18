@@ -163,6 +163,11 @@ globalThis.fetch = async (
 	);
 };
 let session: AgentSession | undefined;
+const close = async (): Promise<void> => {
+	const current = session;
+	session = undefined;
+	await disposeSession(current);
+};
 try {
 	const sdkModule: unknown = await import(pathToFileURL(join(host, "dist/index.js")).href);
 	if (!isHostSdk(sdkModule)) {
@@ -290,10 +295,6 @@ try {
 			},
 		});
 		return created;
-	};
-	const close = async (): Promise<void> => {
-		await disposeSession(session);
-		session = undefined;
 	};
 	const metadata = () => {
 		if (session === undefined) {
@@ -1022,8 +1023,11 @@ try {
 		}),
 	);
 } finally {
-	await disposeSession(session);
-	globalThis.fetch = originalFetch;
-	socket.mock.restore();
-	rmSync(temp, { recursive: true, force: true });
+	try {
+		await close();
+	} finally {
+		globalThis.fetch = originalFetch;
+		socket.mock.restore();
+		rmSync(temp, { recursive: true, force: true });
+	}
 }

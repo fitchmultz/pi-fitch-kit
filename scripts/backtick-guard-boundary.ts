@@ -315,7 +315,10 @@ try {
 		}),
 	);
 } finally {
-	await disposeSession(session);
-	globalThis.fetch = originalFetch;
-	rmSync(temp, { recursive: true, force: true });
+	try {
+		await disposeSession(session);
+	} finally {
+		globalThis.fetch = originalFetch;
+		rmSync(temp, { recursive: true, force: true });
+	}
 }

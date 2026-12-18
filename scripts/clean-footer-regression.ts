@@ -692,26 +692,35 @@ try {
 		}),
 	);
 } finally {
-	await session?.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-	footer?.dispose?.();
-	await disposeSession(session);
-	mock.restoreAll();
-	syncBuiltinESMExports();
-	setCapabilities(previousCapabilities);
-	if (previousHome === undefined) {
-		delete process.env.HOME;
-	} else {
-		process.env.HOME = previousHome;
+	try {
+		try {
+			await session?.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+		} finally {
+			footer?.dispose?.();
+		}
+	} finally {
+		try {
+			await disposeSession(session);
+		} finally {
+			mock.restoreAll();
+			syncBuiltinESMExports();
+			setCapabilities(previousCapabilities);
+			if (previousHome === undefined) {
+				delete process.env.HOME;
+			} else {
+				process.env.HOME = previousHome;
+			}
+			if (previousAgentDir === undefined) {
+				delete process.env.PI_CODING_AGENT_DIR;
+			} else {
+				process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+			}
+			if (previousOffline === undefined) {
+				delete process.env.PI_OFFLINE;
+			} else {
+				process.env.PI_OFFLINE = previousOffline;
+			}
+			rmSync(temp, { recursive: true, force: true });
+		}
 	}
-	if (previousAgentDir === undefined) {
-		delete process.env.PI_CODING_AGENT_DIR;
-	} else {
-		process.env.PI_CODING_AGENT_DIR = previousAgentDir;
-	}
-	if (previousOffline === undefined) {
-		delete process.env.PI_OFFLINE;
-	} else {
-		process.env.PI_OFFLINE = previousOffline;
-	}
-	rmSync(temp, { recursive: true, force: true });
 }
