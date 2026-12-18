@@ -185,18 +185,16 @@ try {
 		api: "openai-responses",
 		baseUrl: "https://naming.invalid/v1",
 		apiKey: "offline",
-		models: [
-			{
-				id: "naming",
-				name: "naming",
-				reasoning: false,
-				input: ["text"],
-				contextWindow: 100000,
-				maxTokens: 1000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				compat: { supportsMidConvoSystemMessages: true },
-			},
-		],
+		models: ["naming", "without-video"].map((id) => ({
+			id,
+			name: id,
+			reasoning: false,
+			input: ["text" as const],
+			contextWindow: 100000,
+			maxTokens: 1000,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			compat: { supportsMidConvoSystemMessages: true },
+		})),
 	});
 	const settingsManager = sdk.SettingsManager.inMemory({
 		compaction: { enabled: false, keepRecentTokens: 1 },
@@ -854,6 +852,64 @@ try {
 		await prompt("omit another reply after the date change");
 		extendsPrefix(beforeLaterOmission);
 		assert.deepEqual(dates(), dates(shortened));
+		close();
+		// Official Pi has no native client video. Exercise the same route
+		// transition on both hosts with the kit's actual omission function.
+		const videoRoute = join(temp, "video-route.ts");
+		writeFileSync(
+			videoRoute,
+			`
+			import { omitClientVideo } from ${JSON.stringify(join(root, "extensions/watch-video-client-context.ts"))};
+			export default function (pi) {
+				pi.registerTool({ name: "video_read_call", label: "Read", description: "Offline video read",
+					parameters: { type: "object", properties: {} },
+					execute: async () => ({ content: [{ type: "text", text: "VIDEO_RESULT" }], details: undefined })
+				});
+				pi.on("context", ({ messages }, ctx) => {
+					if (ctx.model.id !== "without-video") return;
+					const filtered = omitClientVideo(messages, new Map());
+					if (filtered) return { messages: filtered };
+				});
+			}
+		`,
+		);
+		const switched = await open(sdk.SessionManager.inMemory(cwd), [
+			datePath,
+			namingPath,
+			videoRoute,
+		]);
+		const supported = switched.model;
+		const unsupported = registry.find("naming-boundary", "without-video");
+		assert.ok(supported && unsupported);
+		batchCalls = [["video_read_call", {}]];
+		const stopClock = switched.subscribe((event) => {
+			if (event.type === "tool_execution_end") {
+				mock.timers.tick(86_400_000);
+			}
+		});
+		await prompt("read video across midnight");
+		stopClock();
+		const visible = requests.at(-1);
+		assert.match(JSON.stringify(visible?.input), /VIDEO_RESULT/);
+		assert.deepEqual(dates(), ["2032-01-03", "2032-01-04"]);
+		await switched.setModel(unsupported);
+		await prompt("change to a route without video");
+		const hidden = requests.at(-1);
+		assert.doesNotMatch(JSON.stringify(hidden?.input), /VIDEO_RESULT/);
+		assert.deepEqual(dates(), dates(visible));
+		assert.match(JSON.stringify(jsonList(hidden?.input, "input").at(-1)), /2032-01-04/);
+		await switched.reload();
+		await prompt("same route after reload");
+		extendsPrefix(hidden);
+		assert.deepEqual(dates(), dates(visible));
+		await switched.setModel(supported);
+		await prompt("return to the video route");
+		extendsPrefix(visible);
+		assert.deepEqual(dates(), dates(visible));
+		await switched.setModel(unsupported);
+		await prompt("return to the route without video");
+		extendsPrefix(hidden);
+		assert.deepEqual(dates(), dates(visible));
 		close();
 	} finally {
 		mock.timers.reset();

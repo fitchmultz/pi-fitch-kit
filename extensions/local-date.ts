@@ -23,6 +23,11 @@ const localDate = (): string => {
 
 const marker = (date: string) => ({ customType: TYPE, content: PREFIX + date, display: false });
 
+const isMarker = (
+	message: Messages[number],
+): message is Extract<Messages[number], { role: "custom" }> =>
+	message.role === "custom" && message.customType === TYPE;
+
 /** Use the submitted boundary, not a count of replies another hook may omit. */
 const messageKey = (message: Messages[number]): string => {
 	let id = "";
@@ -72,7 +77,7 @@ class Dates {
 				this.latest = PREFIX + date;
 			}
 			for (const message of messages) {
-				if (message.role === "custom" && message.customType === TYPE) {
+				if (isMarker(message)) {
 					this.latest = message.content;
 				}
 			}
@@ -106,13 +111,17 @@ class Dates {
 		return this.latest === PREFIX + date;
 	}
 
-	replay(messages: Messages): Messages | undefined {
+	replay(messages: Messages): { latest: unknown; messages: Messages | undefined } {
 		if (this.continuations.size === 0) {
-			return;
+			return { latest: this.latest, messages: undefined };
 		}
 		const seen = new Map<string, number>();
+		let latest: unknown;
 		let result: Messages | undefined;
 		for (const [index, message] of messages.entries()) {
+			if (isMarker(message)) {
+				latest = message.content;
+			}
 			const after = messageKey(message);
 			const markers = this.continuations.get(after);
 			if (markers === undefined) {
@@ -121,15 +130,18 @@ class Dates {
 			const count = (seen.get(after) ?? 0) + 1;
 			seen.set(after, count);
 			for (const { date, occurrence, timestamp } of markers) {
-				if (count !== occurrence) {
+				// A route can hide the original anchor, then restore it. Prefer
+				// the first visible marker over a same-day replacement.
+				if (count !== occurrence || latest === PREFIX + date) {
 					continue;
 				}
+				latest = PREFIX + date;
 				result ??= messages.slice();
 				const added = result.length - messages.length;
 				result.splice(index + 1 + added, 0, { role: "custom", ...marker(date), timestamp });
 			}
 		}
-		return result;
+		return { latest, messages: result };
 	}
 }
 
@@ -151,11 +163,15 @@ export default function localDateExtension(pi: ExtensionAPI): void {
 	});
 	pi.on("context_with_system", (event, ctx) => {
 		// Pi also replays historical prefixes for summaries. Never date those requests.
-		if (startingTurn) {
-			startingTurn = false;
+		const last = startingTurn ? event.messages.at(-1) : undefined;
+		startingTurn = false;
+		if (last !== undefined) {
+			dates.refresh(ctx.sessionManager);
+		}
+		let replay = dates.replay(event.messages);
+		if (last !== undefined) {
 			const date = localDate();
-			const last = event.messages.at(-1);
-			if (last !== undefined && !dates.current(ctx.sessionManager, date)) {
+			if (replay.latest !== PREFIX + date) {
 				// A streaming sendMessage would land *after* the reply. Record the
 				// boundary now without queuing work or adding a trailing user turn.
 				const after = messageKey(last);
@@ -164,9 +180,9 @@ export default function localDateExtension(pi: ExtensionAPI): void {
 				const occurrence = event.messages.filter((message) => messageKey(message) === after).length;
 				pi.appendEntry(TYPE, { date, after, occurrence });
 				dates.refresh(ctx.sessionManager);
+				replay = dates.replay(event.messages);
 			}
 		}
-		const messages = dates.replay(event.messages);
-		return messages === undefined ? undefined : { messages };
+		return replay.messages === undefined ? undefined : { messages: replay.messages };
 	});
 }
