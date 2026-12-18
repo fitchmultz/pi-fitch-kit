@@ -50,7 +50,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { inspectScriptSource, inspectShellCommand } from "../extensions/tmux-guard.ts";
-import { isRecord, jsonList, requireRecord } from "./test-harness.ts";
+import { disposeSession, isRecord, jsonList, requireRecord } from "./test-harness.ts";
 
 /** The host-selected Pi SDK surface this boundary regression drives. */
 type HostSdk = {
@@ -732,7 +732,7 @@ try {
 		}),
 	);
 } finally {
-	session?.dispose();
+	await disposeSession(session);
 	process.env.PATH = originalPath;
 	for (const [key, value] of [
 		["BASH_ENV", originalBashEnv],

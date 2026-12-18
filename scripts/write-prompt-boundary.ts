@@ -38,7 +38,14 @@ import type {
 	ThinkingContent,
 	ToolCall,
 } from "@earendil-works/pi-ai";
-import { gate, isRecord, jsonList, jsonString, requireRecord } from "./test-harness.ts";
+import {
+	disposeSession,
+	gate,
+	isRecord,
+	jsonList,
+	jsonString,
+	requireRecord,
+} from "./test-harness.ts";
 
 /** The host-selected Pi SDK surface this writer boundary drives. */
 type HostSdk = {
@@ -643,7 +650,7 @@ try {
 			throw new Error("no open session");
 		}
 		await current.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-		current.dispose();
+		await disposeSession(current);
 		session = undefined;
 	};
 	const wirePrompt = (body: Record<string, unknown>): string => {
@@ -1735,7 +1742,7 @@ try {
 	if (session !== undefined) {
 		const current = session;
 		await current.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-		current.dispose();
+		await disposeSession(current);
 	}
 	globalThis.fetch = originalFetch;
 	socket.mock.restore();

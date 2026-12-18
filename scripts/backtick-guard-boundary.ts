@@ -36,7 +36,7 @@ import type {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { isRecord, jsonList, requireRecord } from "./test-harness.ts";
+import { disposeSession, isRecord, jsonList, requireRecord } from "./test-harness.ts";
 
 /** The host-selected Pi SDK surface this boundary regression drives. */
 type HostSdk = {
@@ -315,9 +315,7 @@ try {
 		}),
 	);
 } finally {
-	if (session !== undefined) {
-		session.dispose();
-	}
+	await disposeSession(session);
 	globalThis.fetch = originalFetch;
 	rmSync(temp, { recursive: true, force: true });
 }

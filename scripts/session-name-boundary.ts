@@ -21,7 +21,7 @@ import type {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { gate, jsonList, requireRecord } from "./test-harness.ts";
+import { disposeSession, gate, jsonList, requireRecord } from "./test-harness.ts";
 
 /** The host-selected Pi SDK surface this boundary regression drives. */
 type HostSdk = {
@@ -291,10 +291,8 @@ try {
 		});
 		return created;
 	};
-	const close = (): void => {
-		if (session !== undefined) {
-			session.dispose();
-		}
+	const close = async (): Promise<void> => {
+		await disposeSession(session);
 		session = undefined;
 	};
 	const metadata = () => {
@@ -437,12 +435,12 @@ try {
 			.map((e) => JSON.stringify(e))
 			.join("\n") + "\n",
 	);
-	close();
+	await close();
 	await open(sdk.SessionManager.open(file, temp));
 	await prompt("after reopen");
 	assert.equal(latestName(), "manual-name");
 	assert.equal(metadata().length, 1);
-	close();
+	await close();
 	const active3 = await open(sdk.SessionManager.forkFrom(file, cwd, temp));
 	await prompt("after native file fork");
 	assert.equal(latestName(), active3.sessionManager.getSessionName() ?? null);
@@ -479,7 +477,7 @@ try {
 	console.log(
 		"PASS native summary-free retain-none compaction: first request metadata and stable followup prefix",
 	);
-	close();
+	await close();
 	await open(sdk.SessionManager.inMemory(cwd));
 	await prompt("fresh unnamed");
 	assert.equal(latestName(), null);
@@ -488,7 +486,7 @@ try {
 	console.log(
 		"PASS serialized prefix: late enable, naming tool loop, unchanged and /name; native reload/tree/edit/compact/overflow-retry/reopen/fork/fresh",
 	);
-	close();
+	await close();
 	const threshold = await open(sdk.SessionManager.create(cwd, temp));
 	threshold.setSessionName("threshold");
 	await prompt("start the session");
@@ -536,7 +534,7 @@ try {
 	assert.equal(metadata().length, 1, "post-reply compaction restores the name before settlement");
 	console.log("PASS interrupted run: pre-prompt and post-reply compaction each restore one name");
 	threshold.setAutoCompactionEnabled(false);
-	close();
+	await close();
 	const producer = join(temp, "boundary-producer.ts");
 	writeFileSync(
 		producer,
@@ -697,7 +695,7 @@ try {
 				.map((line) => requireRecord(JSON.parse(line), "persisted entry"));
 			assert.equal(persisted.filter((e) => e.type === "compaction").length, rollover ? 1 : 0);
 			const beforeReopen = requests.at(-1);
-			close();
+			await close();
 			const active6 = await open(sdk.SessionManager.open(saved, temp), paths);
 			active6.setActiveToolsByName(["name_session", "boundary_case"]);
 			await prompt("after boundary reopen");
@@ -752,7 +750,7 @@ try {
 			console.log(
 				`PASS ${order}/${mode}: mid-conversation tool update preserves full system/input prefix`,
 			);
-			close();
+			await close();
 		}
 	}
 	const probe = join(temp, "sibling-probe.ts");
@@ -819,7 +817,7 @@ try {
 		assert.deepEqual(dates(), ["2031-12-31", "2032-01-01", "2032-01-02"]);
 		assert.equal(child.messages.filter((m) => m.role === "user").length, 5);
 		assert.equal(child.messages.at(-1)?.role, "assistant");
-		close();
+		await close();
 		// A sibling extension omits a tool-only assistant reply and its result
 		// from one model's request, not from the journal.
 		const routeProbe = join(temp, "route-probe.ts");
@@ -869,7 +867,7 @@ try {
 		await prompt("omit another reply after the date change");
 		extendsPrefix(beforeLaterOmission);
 		assert.deepEqual(dates(), dates(shortened));
-		close();
+		await close();
 		const switched = await open(sdk.SessionManager.inMemory(cwd), routePaths);
 		const unfiltered = switched.model;
 		assert.ok(unfiltered);
@@ -902,7 +900,7 @@ try {
 		await prompt("return to the filtered route");
 		extendsPrefix(hidden);
 		assert.deepEqual(dates(), dates(visible));
-		close();
+		await close();
 	} finally {
 		mock.timers.reset();
 		delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
@@ -1009,7 +1007,7 @@ try {
 			answer === "cancel" ? "release-coordinator" : "planning-coordinator",
 		);
 		console.log(`PASS batch-${answer}: parallel sibling, serialized naming in call order`);
-		close();
+		await close();
 	}
 	console.log(
 		JSON.stringify({
@@ -1024,9 +1022,7 @@ try {
 		}),
 	);
 } finally {
-	if (session !== undefined) {
-		session.dispose();
-	}
+	await disposeSession(session);
 	globalThis.fetch = originalFetch;
 	socket.mock.restore();
 	rmSync(temp, { recursive: true, force: true });

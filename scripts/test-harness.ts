@@ -23,6 +23,13 @@ type DrivenCommand = Pick<RegisteredCommand, "getArgumentCompletions"> & {
 	handler: (args: string, ctx: CommandFixture) => Promise<void>;
 };
 
+/** Official Pi disposes synchronously; Fitch Pi can return pending runtime cleanup. */
+export async function disposeSession(
+	session: { dispose: () => void | Promise<void> } | undefined,
+): Promise<void> {
+	await session?.dispose();
+}
+
 /** A resolved-later gate for sequencing assertions. */
 export const gate = (): { promise: Promise<null>; open: () => void } => {
 	const { promise, resolve } = Promise.withResolvers<null>();

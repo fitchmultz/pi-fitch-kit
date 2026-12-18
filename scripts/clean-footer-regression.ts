@@ -38,7 +38,7 @@ import type {
 	stripTerminalSequences as StripTerminalSequencesFn,
 	visibleWidth as VisibleWidthFn,
 } from "@earendil-works/pi-tui";
-import { jsonField, jsonString, requireRecord } from "./test-harness.ts";
+import { disposeSession, jsonField, jsonString, requireRecord } from "./test-harness.ts";
 
 /** The host-selected Pi SDK surface this footer regression drives. */
 type HostSdk = {
@@ -694,7 +694,7 @@ try {
 } finally {
 	await session?.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 	footer?.dispose?.();
-	session?.dispose();
+	await disposeSession(session);
 	mock.restoreAll();
 	syncBuiltinESMExports();
 	setCapabilities(previousCapabilities);
