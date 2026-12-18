@@ -322,7 +322,25 @@ await test(
 	},
 );
 
-await test("non-Gemini-4 turns do not create telemetry", async (t) => {
+for (const model of ["gemini-helium", "models/gemini-helium", "gemini-4-helium"]) {
+	await test(`GenerateContent records cache usage for ${model}`, async (t) => {
+		const { cwd, session, close } = await openSession(t, "google-generative-ai", model);
+		const path = join(cwd, "telemetry.jsonl");
+		setEnv(t, override, path);
+		const bodies = mockGoogle(t, () => generateContent(120));
+		await session.prompt(secretPrompt);
+		await close();
+		assert.equal(bodies.length, 1);
+		const rows = await rowsAt(path);
+		assert.equal(rows.length, 1);
+		assert.equal(rows[0]?.model, model);
+		assert.equal(rows[0].inputShape, "full");
+		assert.equal(rows[0].rawTotalCachedTokens, 120);
+		assert.equal(rows[0].cacheRead, 120);
+	});
+}
+
+await test("Gemini 2.5 turns do not create telemetry", async (t) => {
 	const { cwd, session, close } = await openSession(t, "google-generative-ai", "gemini-2.5-flash");
 	const path = join(cwd, "telemetry.jsonl");
 	setEnv(t, override, path);
