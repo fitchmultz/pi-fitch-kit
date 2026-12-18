@@ -23,36 +23,56 @@ const localDate = (): string => {
 
 const marker = (date: string) => ({ customType: TYPE, content: PREFIX + date, display: false });
 
-/** A continuation can cross midnight without another before_agent_start. */
-type Continuation = { reply: number; date: string; timestamp: number };
+/** Use the submitted boundary, not a count of replies another hook may omit. */
+const messageKey = (message: Messages[number]): string => {
+	let id = "";
+	if (message.role === "toolResult") {
+		id = message.toolCallId;
+	} else if (message.role === "custom") {
+		id = message.customType;
+	} else if (message.role === "assistant") {
+		id = message.responseId ?? "";
+	}
+	return `${message.role}:${message.timestamp}:${id}`;
+};
+
+type Continuation = { date: string; after: string; occurrence: number };
+
+const isContinuation = (data: unknown): data is Continuation =>
+	typeof data === "object" &&
+	data !== null &&
+	"date" in data &&
+	typeof data.date === "string" &&
+	/^\d{4}-\d\d-\d\d$/.test(data.date) &&
+	"after" in data &&
+	typeof data.after === "string" &&
+	"occurrence" in data &&
+	typeof data.occurrence === "number";
 
 /** Reconstruct only at branch changes and cuts. Ordinary turns inspect new entries only. */
 class Dates {
 	private leaf: string | null | undefined;
 	private latest: unknown;
-	private continuations: Continuation[] = [];
+	private readonly continuations = new Map<string, Array<Continuation & { timestamp: number }>>();
 
 	private restore(manager: Manager): void {
 		this.latest = undefined;
-		this.continuations = [];
+		this.continuations.clear();
 		const { entries } = buildSessionProjection(getDeferredBranch(manager), manager.getLeafId());
-		let reply = 0;
 		for (const { sourceEntry, messages } of entries) {
-			if (sourceEntry.type === "custom" && sourceEntry.customType === TYPE) {
-				const date: unknown = sourceEntry.data;
-				if (typeof date === "string" && /^\d{4}-\d\d-\d\d$/.test(date)) {
-					this.continuations.push({
-						reply,
-						date,
-						timestamp: Date.parse(sourceEntry.timestamp),
-					});
-					this.latest = PREFIX + date;
-				}
+			if (
+				sourceEntry.type === "custom" &&
+				sourceEntry.customType === TYPE &&
+				isContinuation(sourceEntry.data)
+			) {
+				const { date, after } = sourceEntry.data;
+				const markers = this.continuations.get(after) ?? [];
+				markers.push({ ...sourceEntry.data, timestamp: Date.parse(sourceEntry.timestamp) });
+				this.continuations.set(after, markers);
+				this.latest = PREFIX + date;
 			}
 			for (const message of messages) {
-				if (message.role === "assistant") {
-					reply++;
-				} else if (message.role === "custom" && message.customType === TYPE) {
+				if (message.role === "custom" && message.customType === TYPE) {
 					this.latest = message.content;
 				}
 			}
@@ -87,29 +107,28 @@ class Dates {
 	}
 
 	replay(messages: Messages): Messages | undefined {
-		if (this.continuations.length === 0) {
+		if (this.continuations.size === 0) {
 			return;
 		}
-		// Earlier hooks can add or omit context. Match by reply number, never
-		// by a position in the journal or in a previous request.
-		const result: Messages = [];
-		const pending = this.continuations.values();
-		let next = pending.next().value;
-		let reply = 0;
-		const appendDates = (): void => {
-			while (next?.reply === reply) {
-				result.push({ role: "custom", ...marker(next.date), timestamp: next.timestamp });
-				next = pending.next().value;
+		const seen = new Map<string, number>();
+		let result: Messages | undefined;
+		for (const [index, message] of messages.entries()) {
+			const after = messageKey(message);
+			const markers = this.continuations.get(after);
+			if (markers === undefined) {
+				continue;
 			}
-		};
-		for (const message of messages) {
-			if (message.role === "assistant") {
-				appendDates();
-				reply++;
+			const count = (seen.get(after) ?? 0) + 1;
+			seen.set(after, count);
+			for (const { date, occurrence, timestamp } of markers) {
+				if (count !== occurrence) {
+					continue;
+				}
+				result ??= messages.slice();
+				const added = result.length - messages.length;
+				result.splice(index + 1 + added, 0, { role: "custom", ...marker(date), timestamp });
 			}
-			result.push(message);
 		}
-		appendDates();
 		return result;
 	}
 }
@@ -135,10 +154,15 @@ export default function localDateExtension(pi: ExtensionAPI): void {
 		if (startingTurn) {
 			startingTurn = false;
 			const date = localDate();
-			if (!dates.current(ctx.sessionManager, date)) {
+			const last = event.messages.at(-1);
+			if (last !== undefined && !dates.current(ctx.sessionManager, date)) {
 				// A streaming sendMessage would land *after* the reply. Record the
 				// boundary now without queuing work or adding a trailing user turn.
-				pi.appendEntry(TYPE, date);
+				const after = messageKey(last);
+				// Native messages can share a timestamp. Count only exact matches
+				// so unrelated insertions or omissions cannot move the marker.
+				const occurrence = event.messages.filter((message) => messageKey(message) === after).length;
+				pi.appendEntry(TYPE, { date, after, occurrence });
 				dates.refresh(ctx.sessionManager);
 			}
 		}

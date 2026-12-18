@@ -798,6 +798,11 @@ try {
 		assert.match(JSON.stringify(jsonList(requests.at(-1)?.input, "input").at(-1)), /2032-01-01/);
 		extendsPrefix(requests[start]);
 		const afterMidnight = requests.at(-1);
+		// A provider summary replays the request preceding a kept reply
+		// without starting another live turn.
+		const firstReply = child.messages.findIndex((m) => m.role === "assistant");
+		const historical = await child.extensionRunner.emitContext(child.messages.slice(0, firstReply));
+		assert.deepEqual(dates({ input: historical }), ["2031-12-31"]);
 		await prompt("same local day");
 		extendsPrefix(afterMidnight);
 		assert.deepEqual(dates(), dates(afterMidnight));
@@ -816,6 +821,39 @@ try {
 		assert.deepEqual(dates(), ["2031-12-31", "2032-01-01", "2032-01-02"]);
 		assert.equal(child.messages.filter((m) => m.role === "user").length, 5);
 		assert.equal(child.messages.at(-1)?.role, "assistant");
+		close();
+		// On a route without client video, watch-video omits a companion-only
+		// assistant reply and its result from the request, not from the journal.
+		const trimmed = await open(sdk.SessionManager.inMemory(cwd), [
+			datePath,
+			namingPath,
+			join(root, "extensions/watch-video.ts"),
+		]);
+		await prompt("previous prompt with the same timestamp");
+		const beforeTrim = requests.length;
+		batchCalls = [["video_read_call", {}]];
+		const unsubscribeTrim = trimmed.subscribe((event) => {
+			if (event.type === "message_end" && event.message.role === "toolResult") {
+				mock.timers.tick(86_400_000);
+			}
+		});
+		await prompt("unsupported video route");
+		unsubscribeTrim();
+		assert.equal(requests.length, beforeTrim + 2);
+		assert.equal(trimmed.messages.filter((m) => m.role === "assistant").length, 3);
+		assert.doesNotMatch(JSON.stringify(requests.at(-1)?.input), /video_read_call/);
+		extendsPrefix(requests[beforeTrim]);
+		assert.deepEqual(dates(), ["2032-01-02", "2032-01-03"]);
+		const shortened = requests.at(-1);
+		await trimmed.reload();
+		await prompt("continue after trimmed replay");
+		extendsPrefix(shortened);
+		assert.deepEqual(dates(), dates(shortened));
+		const beforeLaterOmission = requests.at(-1);
+		batchCalls = [["video_read_call", {}]];
+		await prompt("omit another reply after the date change");
+		extendsPrefix(beforeLaterOmission);
+		assert.deepEqual(dates(), dates(shortened));
 		close();
 	} finally {
 		mock.timers.reset();
