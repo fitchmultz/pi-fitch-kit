@@ -2,25 +2,19 @@
 
 ## Unreleased
 
+- The kit no longer provides `watch_video`. Video support now comes from Fitch Pi.
+
 - Agents and subagents get the local date automatically, including when a task crosses midnight, without changing the cached prompt prefix. (PIF-402)
 
 - Keep answers to questions asked through Codemode in the session journal, including replies sent later with `/answer`. (PIF-401)
 
 - Pi can dismiss a pending question when it finds the answer itself, so you don’t have to cancel it. (PFK-242)
 
-- `watch_video` defaults to high resolution on Gemini 3/4. On supported Gemini 4 and 3.5+ Files API routes, Gemini automatically chooses a single pass or timeline navigation unless you set static options or specify a processing mode.
-
-- Use the Gemini Files API up to 2 GB on Cloudflare AI Gateway Google AI Studio routes and for all `processing: "agentic"` clips, keeping video bytes out of agentic processing signatures and preventing premature SSE cutoffs.
-
 - Add `/reframe <text>` to rewrite a request with precise domain vocabulary using the active session model and thinking level directly (bypassing writer defaults and `write-prompt.json` overrides), keeping intent and verbatim code intact without injecting hindsight internals or unrequested constraints.
 
 - Keep working while a decision is pending. Press F8 or use `/answer` to reply, even after a restart. Manual steps still wait for you to confirm what happened. (PFK-239)
 
 - Fitch Pi restarts keep the latest shared Fast or Ultrafast setting. A conflict between `--fast` and `--ultrafast` no longer blocks messages on other providers or in other sessions. (PIF-362)
-
-- Show the preferred video route’s size limit in `watch_video` even when a later fallback rejects the requested options.
-
-- `watch_video` tries the next eligible route when a Gemini Interactions stream cuts out. If none remains, it reports the interruption instead of suggesting an access or size problem. (PIF-360)
 
 - Preserve the selected Claude effort when Pi hides thinking, with or without Fast mode. (PFK-237)
 
@@ -34,13 +28,12 @@
 
 - Keep Anthropic Fast on cache-sharing forks of unsaved sessions, but skip it after a model fallback and on provider summary requests. (PSA-246)
 
-- Limit `watch_video` to supported native video routes and reject unknown arguments. Question dialogs show `option` instead of `alt` on macOS.
+- Question dialogs show `option` instead of `alt` on macOS.
 
-- Verify user-wide model routes before offering them at setup. When a native video decoder is missing, use an available video provider or explain how to install the decoder. Count usage reported for failed and cancelled writer calls.
-- Require Pi 1.9.0 or later. When using Google AI Ultra, `watch_video` delegates to a configured video-capable route. Bundled extensions no longer skip registration for retired standalones; `/fitch-setup` removes those packages (PEA-243).
+- Verify user-wide model routes before offering them at setup. Count usage reported for failed and cancelled writer calls.
+- Require Pi 1.9.0 or later. Bundled extensions no longer skip registration for retired standalones; `/fitch-setup` removes those packages (PEA-243).
 
 - Remove the 1,800-character limit and shortening retry loop on `/ambitious` so all rewrite commands use native provider limits with no kit-specific size cap.
-- Expand `watch_video` with Gemini video ingestion controls (`start`/`end` in seconds or `MM:SS`/`HH:MM:SS`, `fps`, `resolution`, `layers`, `processing`), delegated `thinking` (default `"medium"`) and `model` overrides (bare ID or `provider/id`), `/google-tier` support on delegated Google calls, and automatic resumable Gemini Files API uploads up to 2 GB with session URI caching and shutdown cleanup.
 - Add local Gemini 4 cache telemetry that distinguishes continuation replays and missing cached-token fields without changing requests or growing session journals.
 - Add four standalone audit prompt templates under `prompts/audit/`: `/agent-readiness`, `/agent-text-ablation`, `/bug-history-property-tests`, and `/implicit-invariants`.
 - Fold reply styling, `ask_question`, `/grill-me`, and `/ctx` into the kit (`PFK-220`). `/ctx` reports when a terminal UI is required, and `ask_question` ignores single-question fields when it receives a question list. Setup removes the standalone `pi-change-working-dir` only when the host provides the enabled built-in replacement.
@@ -50,7 +43,7 @@
 - Refuse shell calls (directly, from `codemode`, or through `background_command`) that run unisolated `tmux kill-server`, `tmux kill-session -a`, `pkill tmux`, or `killall tmux`—including inside `sh -c`, `eval`, `trap`, inline scripts, heredocs, and local script files passed to `bun`/`node`/`python`. Explicit non-default `-L <name>` or `-S <path>` sockets and targeted single-session kills continue to run; `TMUX_TMPDIR` alone is no longer treated as isolation. See the [tmux guard reference](docs/reference.md#tmux-guard).
 - Hide the Google service-tier footer status when Standard is active, and shorten the Flex and Priority footer labels to `Google flex` and `Google priority`.
 - Scroll long prompt drafts with the mouse wheel in fullscreen Pi. Use the wheel over the action list to move the selection, or click an action to choose it.
-- Require Pi 1.8.0 or later, and record sidecar model usage for `watch_video`, `/draft`, `/ambitious`, `/unreasonable`, `/ste`, and `/side-question` on the active session through `pi.appendUsage()`.
+- Require Pi 1.8.0 or later, and record sidecar model usage for `/draft`, `/ambitious`, `/unreasonable`, `/ste`, and `/side-question` on the active session through `pi.appendUsage()`.
 - Suggest arguments for `/anthropic-fast`, `/codex-fast`, `/fast`, `/xai-fast`, `/ultrafast`, and `/google-tier` using Pi's fuzzy matching.
 
 - Strip `thinking` blocks and text signatures when `write-prompt` flattens assistant history so off-transcript writer calls do not replay invalid reasoning signatures. (PFK-208)

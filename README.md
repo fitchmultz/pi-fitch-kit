@@ -28,7 +28,7 @@ Review the rewritten request before sending it. To ask about the current task wi
 - Press **F8** to answer a pending question, or use `/grill-me on` to have Pi ask one question at a time before starting.
 - Save an unfinished draft with **Ctrl+Shift+S** and restore it with **Ctrl+Shift+R**.
 - Use `/ctx` to see what’s filling the context window, `/copy-message` to find an earlier reply, and `/clean-footer` to switch footers.
-- Ask Pi to calculate statistics, inspect a local video, or review a project with one of the [audit prompts](docs/reference.md#command-guide).
+- Ask Pi to calculate statistics or review a project with one of the [audit prompts](docs/reference.md#command-guide).
 
 The kit also gives agents and subagents the [local date](docs/reference.md#local-date), names sessions, resizes images for Claude, and blocks backtick command substitutions and unisolated `tmux kill-server` calls.
 
@@ -51,7 +51,7 @@ On macOS, [macuse](https://github.com/fitchmultz/macuse) optionally adds native 
 
 Apple Silicon macOS, Linux, and Android/Termux are tested. Windows support is best-effort; please file an issue or PR for Windows bugs. Setup checks each package’s requirements, which can be higher than the kit’s. Extensions run with your operating-system permissions.
 
-[Writing commands](docs/reference.md#writer-provider-model-and-thinking) send your request and session context to the configured writer before review. It may use another provider; `/reframe` uses the active model. [Video analysis](docs/reference.md#video-analysis) needs a compatible model and can send clips to another configured provider. [Fast modes](docs/reference.md#fast-modes) depend on the provider, can cost more, and are off by default.
+[Writing commands](docs/reference.md#writer-provider-model-and-thinking) send your request and session context to the configured writer before review. It may use another provider; `/reframe` uses the active model. [Fast modes](docs/reference.md#fast-modes) depend on the provider, can cost more, and are off by default.
 
 ## More docs
 

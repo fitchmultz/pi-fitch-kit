@@ -50,12 +50,11 @@ const selectedTier = (): GoogleTier | undefined => {
 	}
 };
 
-/** Apply the shared Google request tier to a provider payload when eligible. */
-export function applyGoogleTierToPayload(
-	payload: unknown,
-	model: FastModel,
+function requestTier(
+	{ payload }: BeforeProviderRequestEvent,
 	ctx: ExtensionContext,
 ): Record<string, unknown> | undefined {
+	const { model } = ctx;
 	if (!eligible(model) || isDelegatedSubagent(ctx) || !isRecord(payload)) {
 		return undefined;
 	}
@@ -74,11 +73,6 @@ export function applyGoogleTierToPayload(
 	// Pi's Google hook receives SDK parameters; the SDK moves this onto the wire.
 	return { ...payload, config: { ...config, serviceTier: tier } };
 }
-
-const requestTier = (
-	event: BeforeProviderRequestEvent,
-	ctx: ExtensionContext,
-): Record<string, unknown> | undefined => applyGoogleTierToPayload(event.payload, ctx.model, ctx);
 
 const updateFooter = (ctx: ExtensionContext, selected?: GoogleTier): void => {
 	if (!ctx.hasUI) {

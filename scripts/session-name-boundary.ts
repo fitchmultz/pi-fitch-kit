@@ -185,7 +185,7 @@ try {
 		api: "openai-responses",
 		baseUrl: "https://naming.invalid/v1",
 		apiKey: "offline",
-		models: ["naming", "without-video"].map((id) => ({
+		models: ["naming", "filtered"].map((id) => ({
 			id,
 			name: id,
 			reasoning: false,
@@ -820,26 +820,43 @@ try {
 		assert.equal(child.messages.filter((m) => m.role === "user").length, 5);
 		assert.equal(child.messages.at(-1)?.role, "assistant");
 		close();
-		// On a route without client video, watch-video omits a companion-only
-		// assistant reply and its result from the request, not from the journal.
-		const trimmed = await open(sdk.SessionManager.inMemory(cwd), [
-			datePath,
-			namingPath,
-			join(root, "extensions/watch-video.ts"),
-		]);
+		// A sibling extension omits a tool-only assistant reply and its result
+		// from one model's request, not from the journal.
+		const routeProbe = join(temp, "route-probe.ts");
+		writeFileSync(
+			routeProbe,
+			`export default function (pi) {
+				pi.registerTool({ name: "route_probe", label: "Probe", description: "Offline route probe",
+					parameters: { type: "object", properties: {} },
+					execute: async () => ({ content: [{ type: "text", text: "ROUTE_RESULT" }], details: undefined })
+				});
+				pi.on("context", ({ messages }, ctx) => {
+					if (ctx.model.id !== "filtered") return;
+					return { messages: messages.filter(m => {
+						if (m.role === "toolResult") return m.toolName !== "route_probe";
+						return m.role !== "assistant" || !m.content.some(c => c.type === "toolCall" && c.name === "route_probe");
+					}) };
+				});
+			}`,
+		);
+		const filtered = registry.find("naming-boundary", "filtered");
+		assert.ok(filtered);
+		const routePaths = [datePath, namingPath, routeProbe];
+		const trimmed = await open(sdk.SessionManager.inMemory(cwd), routePaths);
+		await trimmed.setModel(filtered);
 		await prompt("previous prompt with the same timestamp");
 		const beforeTrim = requests.length;
-		batchCalls = [["video_read_call", {}]];
+		batchCalls = [["route_probe", {}]];
 		const unsubscribeTrim = trimmed.subscribe((event) => {
 			if (event.type === "message_end" && event.message.role === "toolResult") {
 				mock.timers.tick(86_400_000);
 			}
 		});
-		await prompt("unsupported video route");
+		await prompt("filtered route");
 		unsubscribeTrim();
 		assert.equal(requests.length, beforeTrim + 2);
 		assert.equal(trimmed.messages.filter((m) => m.role === "assistant").length, 3);
-		assert.doesNotMatch(JSON.stringify(requests.at(-1)?.input), /video_read_call/);
+		assert.doesNotMatch(JSON.stringify(requests.at(-1)?.input), /route_probe|ROUTE_RESULT/);
 		extendsPrefix(requests[beforeTrim]);
 		assert.deepEqual(dates(), ["2032-01-02", "2032-01-03"]);
 		const shortened = requests.at(-1);
@@ -848,66 +865,41 @@ try {
 		extendsPrefix(shortened);
 		assert.deepEqual(dates(), dates(shortened));
 		const beforeLaterOmission = requests.at(-1);
-		batchCalls = [["video_read_call", {}]];
+		batchCalls = [["route_probe", {}]];
 		await prompt("omit another reply after the date change");
 		extendsPrefix(beforeLaterOmission);
 		assert.deepEqual(dates(), dates(shortened));
 		close();
-		// Official Pi has no native client video. Exercise the same route
-		// transition on both hosts with the kit's actual omission function.
-		const videoRoute = join(temp, "video-route.ts");
-		writeFileSync(
-			videoRoute,
-			`
-			import { omitClientVideo } from ${JSON.stringify(join(root, "extensions/watch-video-client-context.ts"))};
-			export default function (pi) {
-				pi.registerTool({ name: "video_read_call", label: "Read", description: "Offline video read",
-					parameters: { type: "object", properties: {} },
-					execute: async () => ({ content: [{ type: "text", text: "VIDEO_RESULT" }], details: undefined })
-				});
-				pi.on("context", ({ messages }, ctx) => {
-					if (ctx.model.id !== "without-video") return;
-					const filtered = omitClientVideo(messages, new Map());
-					if (filtered) return { messages: filtered };
-				});
-			}
-		`,
-		);
-		const switched = await open(sdk.SessionManager.inMemory(cwd), [
-			datePath,
-			namingPath,
-			videoRoute,
-		]);
-		const supported = switched.model;
-		const unsupported = registry.find("naming-boundary", "without-video");
-		assert.ok(supported && unsupported);
-		batchCalls = [["video_read_call", {}]];
+		const switched = await open(sdk.SessionManager.inMemory(cwd), routePaths);
+		const unfiltered = switched.model;
+		assert.ok(unfiltered);
+		batchCalls = [["route_probe", {}]];
 		const stopClock = switched.subscribe((event) => {
 			if (event.type === "tool_execution_end") {
 				mock.timers.tick(86_400_000);
 			}
 		});
-		await prompt("read video across midnight");
+		await prompt("call the probe across midnight");
 		stopClock();
 		const visible = requests.at(-1);
-		assert.match(JSON.stringify(visible?.input), /VIDEO_RESULT/);
+		assert.match(JSON.stringify(visible?.input), /ROUTE_RESULT/);
 		assert.deepEqual(dates(), ["2032-01-03", "2032-01-04"]);
-		await switched.setModel(unsupported);
-		await prompt("change to a route without video");
+		await switched.setModel(filtered);
+		await prompt("change to the filtered route");
 		const hidden = requests.at(-1);
-		assert.doesNotMatch(JSON.stringify(hidden?.input), /VIDEO_RESULT/);
+		assert.doesNotMatch(JSON.stringify(hidden?.input), /ROUTE_RESULT/);
 		assert.deepEqual(dates(), dates(visible));
 		assert.match(JSON.stringify(jsonList(hidden?.input, "input").at(-1)), /2032-01-04/);
 		await switched.reload();
 		await prompt("same route after reload");
 		extendsPrefix(hidden);
 		assert.deepEqual(dates(), dates(visible));
-		await switched.setModel(supported);
-		await prompt("return to the video route");
+		await switched.setModel(unfiltered);
+		await prompt("return to the unfiltered route");
 		extendsPrefix(visible);
 		assert.deepEqual(dates(), dates(visible));
-		await switched.setModel(unsupported);
-		await prompt("return to the route without video");
+		await switched.setModel(filtered);
+		await prompt("return to the filtered route");
 		extendsPrefix(hidden);
 		assert.deepEqual(dates(), dates(visible));
 		close();
