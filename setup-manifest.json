@@ -26,7 +26,6 @@
       "extensions/setup-models.ts",
       "extensions/stash.ts",
       "extensions/tmux-guard.ts",
-      "extensions/watch-video.ts",
       "extensions/write-prompt.ts"
     ],
     "prompts": ["prompts/*.md", "prompts/audit/*.md"],

@@ -9,7 +9,7 @@ Git-only package for official Pi and Fitch Pi ≥1.9.0. Pi loads the session ext
 ## Architecture and code map
 
 - `package.json#pi` lists each entry. Under `extensions/`, start with `ask-question.ts` → `ask-question/pending.ts`, `stash.ts` → `stash-state.ts`, and `write-prompt.ts` → `write-prompt-history.ts` for interaction and saved state.
-- Provider hooks: `extensions/fast-mode.ts`, `extensions/google-tier.ts`, `extensions/watch-video.ts` and its route/wire helpers.
+- Provider hooks: `extensions/fast-mode.ts` and `extensions/google-tier.ts`.
 - `prompts/fitch-setup.md` reads `setup-manifest.json`, checks routes via `extensions/setup-models.ts`, and previews changes against `examples/settings.json`. `scripts/validate.ts` checks agreement.
 
 ## Documentation map
@@ -31,7 +31,6 @@ Git-only package for official Pi and Fitch Pi ≥1.9.0. Pi loads the session ext
 - **Footer (`clean-footer.ts`):** Keep cumulative token, cache, and cost counters out; wrap whole status items without truncation and keep unchanged redraws free of history rescans.
 - **Fast modes (`fast-mode.ts`, `google-tier.ts`):** Follow [`docs/reference.md#fast-modes`](docs/reference.md#fast-modes) for delegated-child suppression (including the same-model inherited-`cacheSessionId` Anthropic Fast exception and `/ultrafast ... --session` overrides). Never opt in on install; keep Google/OpenAI/xAI on payload hooks without provider overrides, and keep Anthropic's `anthropic-messages` override atomic (never send `speed` without the beta header).
 - **Session naming (`session-name.ts`):** Keep name metadata inert at run/turn boundaries (preserving prompt-prefix cache stability) and require user confirmation before removing `coordinator` or numbered subagent identifiers.
-- **Video (`watch-video.ts`):** Expose `watch_video` directly across routes and Codemode; attach clips in-context via `before_provider_request` on verified video routes without persisting video bytes to `.jsonl`, delegate to a configured video-capable route (`google/gemini-4-hydrogen` preferred, `medium` reasoning by default, honoring `/google-tier` outside headless delegated children) when native video is unavailable or `model` is specified, and default Gemini 3/4 to high resolution. On agentic-capable Gemini Files API routes, default to `processing: "auto"` unless `start`, `end`, `fps` or `layers` selects static processing. Journal only explicit options and reapply defaults for the active route on replay. Stream auto, agentic and oversized clips up to 2 GB via the Gemini Files API on direct Google and Cloudflare AI Gateway's `/google-ai-studio` routes with session URI caching and shutdown cleanup.
 - **Writer commands (`write-prompt.ts`):** Keep `/draft`, `/ambitious`, `/unreasonable`, `/ste`, `/reframe`, `/xqc`, and `/side-question` off the main transcript with toolless native streaming and isolated draft entry types; `/unreasonable`, `/ste`, and `/reframe` never widen scope or authority, `/reframe` always runs on the active session model (bypassing writer defaults and `write-prompt.json`), and `/side-question` never sends to the session.
 
 ## Verification

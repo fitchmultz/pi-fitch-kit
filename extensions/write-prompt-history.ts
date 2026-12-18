@@ -115,14 +115,11 @@ function toolResultMessage(
 		};
 	}
 	const texts: string[] = [];
-	const images: piAi.ImageContent[] = [];
 	let totalChars = 0;
 	for (const part of message.content) {
 		if (part.type === "text") {
 			texts.push(part.text);
 			totalChars += part.text.length;
-		} else {
-			images.push(part);
 		}
 	}
 	if (totalChars <= maxResultChars) {
@@ -133,9 +130,14 @@ function toolResultMessage(
 		};
 	}
 	const truncated = truncateMiddle(texts.join("\n"), maxResultChars, `${message.toolName} output`);
+	const attachments = message.content.filter((part) => part.type !== "text");
 	return {
 		role: "user",
-		content: [{ type: "text", text: `[${label}]` }, { type: "text", text: truncated }, ...images],
+		content: [
+			{ type: "text", text: `[${label}]` },
+			{ type: "text", text: truncated },
+			...attachments,
+		],
 		timestamp: message.timestamp,
 	};
 }

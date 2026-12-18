@@ -320,8 +320,7 @@
         "scripts/*-smoke.ts",
         "scripts/ambitious-live.ts",
         "scripts/stash-process-fixture.ts",
-        "scripts/test-harness.ts",
-        "scripts/watch-video-client.ts"
+        "scripts/test-harness.ts"
       ],
       "rules": {
         "typescript/no-unnecessary-condition": [

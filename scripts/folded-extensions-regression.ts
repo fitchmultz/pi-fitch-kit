@@ -1444,14 +1444,6 @@ await test("extension startup defers command UIs, media processing and calculati
 		"stash-picker.ts",
 		"ctx-info/overlay.ts",
 		"tmux-guard-inspect.ts",
-		"watch-video-decode.ts",
-		"watch-video-files.ts",
-		"watch-video-media.ts",
-		"watch-video-parts.ts",
-		"watch-video-options.ts",
-		"watch-video-routes.ts",
-		"watch-video-wire.ts",
-		"watch-video-wire-apply.ts",
 		"write-prompt-dialog.ts",
 		"write-prompt-history.ts",
 		"calculator-eval.ts",
@@ -1459,7 +1451,7 @@ await test("extension startup defers command UIs, media processing and calculati
 	assert.deepEqual(
 		startupSpecs.filter(
 			(spec) =>
-				["file-type", "decimal.js", "expr-eval-fork", "unbash"].includes(spec) ||
+				["decimal.js", "expr-eval-fork", "unbash"].includes(spec) ||
 				deferred.some((file) => spec.endsWith(file)),
 		),
 		[],

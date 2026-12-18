@@ -417,13 +417,9 @@ try {
 		"calculator",
 		"fitch_setup_models",
 		"name_session",
-		"watch_video",
 	].sort();
 	if (JSON.stringify(toolNames) !== JSON.stringify(expectedToolNames)) {
 		throw new Error(`Unexpected kit tools: ${JSON.stringify(toolNames)}`);
-	}
-	if (kitTools.find(({ name }) => name === "watch_video")?.exposure !== "direct") {
-		throw new Error("watch_video must remain directly exposed across model routes");
 	}
 	const askQuestion = kitTools.find(({ name }) => name === "ask_question");
 	assert.ok(askQuestion);
@@ -599,8 +595,8 @@ try {
 			(total, extension) => total + (extension.handlers.get(event)?.length ?? 0),
 			0,
 		);
-		if (count !== 5) {
-			throw new Error(`Expected five ${event} handlers, got ${count}`);
+		if (count !== 4) {
+			throw new Error(`Expected four ${event} handlers, got ${count}`);
 		}
 	}
 
