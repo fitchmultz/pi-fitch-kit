@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Record local cache telemetry for `gemini-helium` just as for its `gemini-4-helium` alias.
+
 - The kit no longer provides `watch_video`. Video support now comes from Fitch Pi.
 
 - Agents and subagents get the local date automatically, including when a task crosses midnight, without changing the cached prompt prefix. (PIF-402)

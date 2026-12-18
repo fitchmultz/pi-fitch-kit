@@ -9,7 +9,8 @@ type GoogleApi = "google-interactions" | "google-generative-ai";
 const isGoogleApi = (api: unknown): api is GoogleApi =>
 	api === "google-interactions" || api === "google-generative-ai";
 
-const isGemini4 = (model: string): boolean => /(?:^|\/)gemini(?:-live)?-4(?:$|[.-])/i.test(model);
+const tracksModel = (model: string): boolean =>
+	/(?:^|\/)gemini-(?:helium$|(?:live-)?4(?:$|[.-]))/i.test(model);
 
 // Fitch Pi exposes this via pi-ai's cache-warming module; official Pi does not.
 const GOOGLE_IMPLICIT_CACHE_UNCACHED_TAIL_TOKENS = 2_050;
@@ -204,7 +205,7 @@ function hashChanges(request: RequestSample, previous?: PreviousTurn) {
 
 function requestRoute(value: unknown, current: { id: string; api: unknown } | undefined) {
 	const payload = record(value);
-	if (payload !== undefined && typeof payload.model === "string" && isGemini4(payload.model)) {
+	if (payload !== undefined && typeof payload.model === "string" && tracksModel(payload.model)) {
 		// The selected model can be virtual. Identify the physical route from its payload.
 		if (Array.isArray(payload.contents)) {
 			return { api: "google-generative-ai" as const, model: payload.model };
@@ -213,7 +214,7 @@ function requestRoute(value: unknown, current: { id: string; api: unknown } | un
 			return { api: "google-interactions" as const, model: payload.model };
 		}
 	}
-	if (current !== undefined && isGoogleApi(current.api) && isGemini4(current.id)) {
+	if (current !== undefined && isGoogleApi(current.api) && tracksModel(current.id)) {
 		return { api: current.api, model: current.id };
 	}
 	return;
@@ -355,7 +356,7 @@ export default function geminiCacheTelemetry(pi: ExtensionAPI): void {
 
 	pi.on("provider_stream_event", (event, ctx) => {
 		const { api, model, provider } = event;
-		if (!isGoogleApi(api) || !isGemini4(model)) {
+		if (!isGoogleApi(api) || !tracksModel(model)) {
 			return;
 		}
 		selectSession(ctx.sessionManager.getSessionId());
@@ -376,7 +377,7 @@ export default function geminiCacheTelemetry(pi: ExtensionAPI): void {
 		const rawUsage = streamUsage(stream, message);
 		resetTurn();
 		const { provider, api, model, stopReason, usage } = message;
-		if (!isGoogleApi(api) || !isGemini4(model)) {
+		if (!isGoogleApi(api) || !tracksModel(model)) {
 			return;
 		}
 		const observations = requestObservations(
