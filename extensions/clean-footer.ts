@@ -474,7 +474,7 @@ function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
 	});
 }
 
-export default function cleanFooter(pi: ExtensionAPI): void {
+function cleanFooter(pi: ExtensionAPI): void {
 	let enabled = true;
 	let snapshot = new FooterSnapshot();
 
@@ -521,3 +521,5 @@ export default function cleanFooter(pi: ExtensionAPI): void {
 		},
 	});
 }
+
+export default Object.assign(cleanFooter, { supportsLiveSteering: true as const });

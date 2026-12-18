@@ -145,7 +145,7 @@ class Dates {
 	}
 }
 
-export default function localDateExtension(pi: ExtensionAPI): void {
+function localDateExtension(pi: ExtensionAPI): void {
 	let dates = new Dates();
 	let startingTurn = false;
 	const reset = (): void => {
@@ -186,3 +186,5 @@ export default function localDateExtension(pi: ExtensionAPI): void {
 		return replay.messages === undefined ? undefined : { messages: replay.messages };
 	});
 }
+
+export default Object.assign(localDateExtension, { supportsLiveSteering: true as const });

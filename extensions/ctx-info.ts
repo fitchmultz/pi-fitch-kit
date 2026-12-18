@@ -273,7 +273,7 @@ function snapshotTools(
 		: observed.tools.filter((tool) => !hidden.includes(tool.name));
 }
 
-export default function registerCtx(pi: ExtensionAPI): void {
+function registerCtx(pi: ExtensionAPI): void {
 	let codemodePreviewPromise: Promise<CodemodePreview> | undefined;
 	const getCodemodePreview = (): Promise<CodemodePreview> => {
 		codemodePreviewPromise ??= prepareCodemodePreview(pi);
@@ -356,3 +356,5 @@ export default function registerCtx(pi: ExtensionAPI): void {
 		},
 	});
 }
+
+export default Object.assign(registerCtx, { supportsLiveSteering: true as const });
