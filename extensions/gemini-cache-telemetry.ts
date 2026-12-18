@@ -310,7 +310,7 @@ class TelemetryWrites {
 	}
 }
 
-export default function geminiCacheTelemetry(pi: ExtensionAPI): void {
+function geminiCacheTelemetry(pi: ExtensionAPI): void {
 	let sessionId: string | undefined;
 	let inFlight: InFlight | undefined;
 	let stream: StreamSample | undefined;
@@ -419,3 +419,5 @@ export default function geminiCacheTelemetry(pi: ExtensionAPI): void {
 	// Keep accepting terminal messages while the old instance flushes and Pi tears it down.
 	pi.on("session_shutdown", () => writes.flush());
 }
+
+export default Object.assign(geminiCacheTelemetry, { supportsLiveSteering: true as const });

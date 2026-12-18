@@ -4,7 +4,7 @@ import { createQuestionObserver } from "./ask-question/question-observer.ts";
 import { createAskQuestionTool } from "./ask-question/tool.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 
-export default function askQuestion(pi: ExtensionAPI): void {
+function askQuestion(pi: ExtensionAPI): void {
 	const observer = createQuestionObserver(pi);
 	const tool = createAskQuestionTool(pi, observer);
 	pi.registerTool(tool);
@@ -24,3 +24,5 @@ export default function askQuestion(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", reconcileExposure);
 	registerGrillMe(pi);
 }
+
+export default Object.assign(askQuestion, { supportsLiveSteering: true as const });

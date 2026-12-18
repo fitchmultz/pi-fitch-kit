@@ -429,7 +429,7 @@ const reconcileRecovery = (
 	};
 };
 
-export default function sessionName(pi: ExtensionAPI): void {
+function sessionName(pi: ExtensionAPI): void {
 	const tracker = new BranchTracker();
 	const queue = new NamingQueue();
 	const state: SessionNameState = { pi, tracker };
@@ -525,3 +525,5 @@ export default function sessionName(pi: ExtensionAPI): void {
 		}
 	});
 }
+
+export default Object.assign(sessionName, { supportsLiveSteering: true as const });

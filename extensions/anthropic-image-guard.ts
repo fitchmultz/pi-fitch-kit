@@ -124,7 +124,7 @@ export async function prepareClaudeImages(
 	return resizeContextImages(captures, cache);
 }
 
-export default function anthropicImageGuard(pi: ExtensionAPI): void {
+function anthropicImageGuard(pi: ExtensionAPI): void {
 	// A fresh instance per load keeps reloaded code from inheriting an older cache shape.
 	const cache = new ImageGuardCache();
 	shareImageCache(cache);
@@ -139,3 +139,5 @@ export default function anthropicImageGuard(pi: ExtensionAPI): void {
 		return;
 	});
 }
+
+export default Object.assign(anthropicImageGuard, { supportsLiveSteering: true as const });

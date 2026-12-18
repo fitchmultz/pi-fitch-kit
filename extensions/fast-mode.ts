@@ -407,7 +407,7 @@ const runUltrafastCommand = async (
 	notify(ctx, openAIStatus(ctx, policy, reply));
 };
 
-export default function fastMode(pi: ExtensionAPI): void {
+function fastMode(pi: ExtensionAPI): void {
 	const session = new FastModeSession((type, data) => pi.appendEntry(type, data));
 
 	pi.registerFlag("fast", {
@@ -499,3 +499,5 @@ export default function fastMode(pi: ExtensionAPI): void {
 	});
 	refreshListeners.push(registerGoogleTier(pi));
 }
+
+export default Object.assign(fastMode, { supportsLiveSteering: true as const });
