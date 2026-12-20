@@ -4,7 +4,15 @@
 // breakage that static validation cannot see. Requires `npm install` first.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -110,12 +118,17 @@ try {
 	const cliAgentDir = join(temp, "cli-agent");
 	mkdirSync(join(cliAgentDir, "themes"), { recursive: true });
 	writeFileSync(join(cliAgentDir, "settings.json"), JSON.stringify({ theme: "calm" }));
+	// The official bundled CLI supplies virtual modules, unlike the SDK. Load a
+	// built entry outside the checkout so local devDependencies cannot mask a missing peer.
+	const consumer = join(temp, "consumer");
+	cpSync(join(root, "dist"), join(consumer, "dist"), { recursive: true });
+	cpSync(join(root, "package.json"), join(consumer, "package.json"));
 	const themeProbe = join(temp, "theme-probe.ts");
 	writeFileSync(
 		themeProbe,
 		`export default function (pi) {
 		pi.on("session_start", (_event, ctx) => {
-			pi.appendEntry("kit-theme-smoke", { name: ctx.ui.theme.name });
+			pi.appendEntry("kit-theme-smoke", { name: ctx.ui.theme.name, ask: pi.getAllTools().some(tool => tool.name === "ask_question") });
 		});
 	}\n`,
 	);
@@ -142,11 +155,12 @@ try {
 				"--no-session",
 				"--no-extensions",
 				"-e",
+				join(consumer, "dist/extensions/ask-question.js"),
+				"-e",
 				themeProbe,
 				"--no-skills",
 				"--no-prompt-templates",
 				"--no-context-files",
-				"--no-tools",
 				"--no-approve",
 				"--provider",
 				"openai",
@@ -186,8 +200,13 @@ try {
 			jsonField(response, "data", "response data").entries,
 			"theme probe entries",
 		).find((entry) => requireRecord(entry, "theme entry").customType === "kit-theme-smoke");
-		const observed =
-			isRecord(smokeEntry) && isRecord(smokeEntry.data) ? smokeEntry.data.name : undefined;
+		const data = jsonField(requireRecord(smokeEntry, "theme entry"), "data", "theme probe data");
+		assert.equal(
+			data.ask,
+			true,
+			`CLI failed to load ask_question without local peers: ${result.stderr}`,
+		);
+		const observed = data.name;
 		if (typeof observed !== "string") {
 			throw new Error("Native theme probe did not observe the active theme");
 		}

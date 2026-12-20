@@ -3,44 +3,45 @@ import { fileURLToPath } from "node:url";
 import type * as Agent from "@earendil-works/pi-coding-agent";
 import type * as Tui from "@earendil-works/pi-tui";
 
-// Resolve through Pi's ESM aliases: official Pi's Jiti and the import-only SDK
-// export give us files. The bundled loader also maps non-file aliases in require().
-function entry(name: string): string {
-	const url = import.meta.resolve(name);
-	return url.startsWith("file:") ? fileURLToPath(url) : name;
+// Native Pi maps require() to the host's modules, including non-file aliases.
+// The official bundled CLI exposes its peers only to Jiti imports, not resolve().
+function entry(name: string): string | undefined {
+	try {
+		const url = import.meta.resolve(name);
+		return url.startsWith("file:") ? fileURLToPath(url) : name;
+	} catch {
+		return undefined;
+	}
 }
 
-const agentEntry = entry("@earendil-works/pi-coding-agent");
-const tuiEntry = entry("@earendil-works/pi-tui");
 const load = createRequire(import.meta.url);
 const loadAgent: (id: string) => typeof Agent = load;
 const loadTui: (id: string) => typeof Tui = load;
 const loadConfig: (id: string) => Pick<typeof Agent, "getAgentDir"> = load;
-let agent: typeof Agent | undefined;
-let ui: typeof Tui | undefined;
+let agent =
+	entry("@earendil-works/pi-coding-agent") ?? (await import("@earendil-works/pi-coding-agent"));
+let ui = entry("@earendil-works/pi-tui") ?? (await import("@earendil-works/pi-tui"));
 let config: Pick<typeof Agent, "getAgentDir"> | undefined;
 
 // Renderers, keyboard handlers and writer snapshots must stay synchronous.
 export function codingAgent(): typeof Agent {
-	agent ??= loadAgent(agentEntry);
+	if (typeof agent === "string") {
+		agent = loadAgent(agent);
+	}
 	return agent;
 }
 
 export function tui(): typeof Tui {
-	ui ??= loadTui(tuiEntry);
+	if (typeof ui === "string") {
+		ui = loadTui(ui);
+	}
 	return ui;
 }
 
 export function getAgentDir(): string {
 	if (config === undefined) {
-		let configEntry;
-		try {
-			configEntry = entry("@earendil-works/pi-coding-agent/headless");
-		} catch {
-			// Official Pi has one SDK and has already loaded it.
-			configEntry = agentEntry;
-		}
-		config = loadConfig(configEntry);
+		const headless = entry("@earendil-works/pi-coding-agent/headless");
+		config = headless === undefined ? codingAgent() : loadConfig(headless);
 	}
 	return config.getAgentDir();
 }
