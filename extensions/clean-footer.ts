@@ -5,12 +5,7 @@ import type {
 	ReadonlyFooterDataProvider,
 	Theme,
 } from "@earendil-works/pi-coding-agent";
-import {
-	replaceControlCharacters,
-	truncateToWidth,
-	visibleWidth,
-	wrapTextWithAnsi,
-} from "@earendil-works/pi-tui";
+import { tui } from "./host.ts";
 import { getDeferredEntries } from "./session-entries.ts";
 
 type SessionManager = ExtensionContext["sessionManager"];
@@ -51,7 +46,7 @@ const trimmedOrUndefined = (text: string | undefined): string | undefined => {
 	if (text === undefined) {
 		return undefined;
 	}
-	const trimmed = replaceControlCharacters(text).trim();
+	const trimmed = tui().replaceControlCharacters(text).trim();
 	return trimmed === "" ? undefined : trimmed;
 };
 
@@ -277,7 +272,7 @@ function packItems(items: string[], width: number, theme: Theme): string[] {
 	let current = "";
 	for (const item of items) {
 		const candidate = current === "" ? item : current + separator + item;
-		if (current !== "" && visibleWidth(candidate) > width) {
+		if (current !== "" && tui().visibleWidth(candidate) > width) {
 			lines.push(current);
 			current = item;
 		} else {
@@ -291,15 +286,15 @@ function packItems(items: string[], width: number, theme: Theme): string[] {
 }
 
 function modelLabels({ ctx, footerData }: FooterFrame): { short: string; full: string } {
-	const model = replaceControlCharacters(ctx.model?.id.split("/").pop() ?? "no-model");
+	const model = tui().replaceControlCharacters(ctx.model?.id.split("/").pop() ?? "no-model");
 	const persistent: unknown = Reflect.get(ctx, "persistent");
 	const thinking =
 		ctx.model?.reasoning === true
-			? ` • ${persistent === true ? "persistent" : replaceControlCharacters(ctx.thinkingLevel ?? "off")}`
+			? ` • ${persistent === true ? "persistent" : tui().replaceControlCharacters(ctx.thinkingLevel ?? "off")}`
 			: "";
 	const provider =
 		footerData.getAvailableProviderCount() > 1 && ctx.model !== undefined
-			? `(${replaceControlCharacters(ctx.model.provider)}) `
+			? `(${tui().replaceControlCharacters(ctx.model.provider)}) `
 			: "";
 	return { short: model + thinking, full: provider + model + thinking };
 }
@@ -309,7 +304,7 @@ function nameSlot(lines: string[], needed: number, width: number, reserved: numb
 	let row = 0;
 	let space = 0;
 	for (const [index, line] of lines.entries()) {
-		const remaining = width - visibleWidth(line) - 2 - (index === 0 ? reserved : 0);
+		const remaining = width - tui().visibleWidth(line) - 2 - (index === 0 ? reserved : 0);
 		if (remaining > space) {
 			row = index;
 			space = remaining;
@@ -329,23 +324,24 @@ function namedRows(
 	context?: string,
 ): string[] {
 	const lines = [...rows];
-	const reserved = context === undefined ? 0 : visibleWidth(context) + 2;
-	const needed = visibleWidth(name);
+	const reserved = context === undefined ? 0 : tui().visibleWidth(context) + 2;
+	const needed = tui().visibleWidth(name);
 	const { row, space } = nameSlot(lines, needed, width, reserved);
 	const ownRow = space < Math.min(4, needed);
 	if (name !== "" && !ownRow) {
-		const text = theme.fg("accent", truncateToWidth(name, space, "…"));
+		const text = theme.fg("accent", tui().truncateToWidth(name, space, "…"));
 		lines[row] = `${text}  ${lines[row] ?? ""}`;
 	}
 	if (context !== undefined) {
 		const left = lines[0] ?? "";
-		lines[0] = left + " ".repeat(width - visibleWidth(context) - visibleWidth(left)) + context;
+		lines[0] =
+			left + " ".repeat(width - tui().visibleWidth(context) - tui().visibleWidth(left)) + context;
 	}
 	if (ownRow) {
-		lines.unshift(theme.fg("accent", truncateToWidth(name, width, "…")));
+		lines.unshift(theme.fg("accent", tui().truncateToWidth(name, width, "…")));
 	}
 	return lines.flatMap((line) =>
-		visibleWidth(line) > width ? wrapTextWithAnsi(line, width) : [line],
+		tui().visibleWidth(line) > width ? tui().wrapTextWithAnsi(line, width) : [line],
 	);
 }
 
@@ -428,10 +424,10 @@ function renderFooter(
 		items.unshift(theme.fg("dim", `CH${snapshot.latestCacheHitRate.toFixed(1)}%`));
 	}
 
-	const reserved = visibleWidth(context) + 2;
-	const header = visibleWidth(short) + reserved <= width;
-	const nameWidth = name !== "" ? visibleWidth(name) + 2 : 0;
-	const label = visibleWidth(full) + nameWidth + reserved <= width ? full : short;
+	const reserved = tui().visibleWidth(context) + 2;
+	const header = tui().visibleWidth(short) + reserved <= width;
+	const nameWidth = name !== "" ? tui().visibleWidth(name) + 2 : 0;
+	const label = tui().visibleWidth(full) + nameWidth + reserved <= width ? full : short;
 	const model = theme.fg("dim", label);
 	const lines = header
 		? [model, ...packItems(items, width, theme)]

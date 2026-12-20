@@ -1,8 +1,4 @@
-import {
-	replaceControlCharacters,
-	stripTerminalSequences,
-	truncateToWidth,
-} from "@earendil-works/pi-tui";
+import { tui } from "./host.ts";
 
 export const MAX_STASHED_DRAFTS = 10;
 
@@ -66,6 +62,7 @@ export function clampSelectedIndex(index: number, length: number): number {
 }
 
 export function previewDraft(draft: string, maxLength = 72): string {
+	const { replaceControlCharacters, stripTerminalSequences, truncateToWidth } = tui();
 	const flattened = replaceControlCharacters(stripTerminalSequences(draft))
 		.replace(/\s+/g, " ")
 		.trim();

@@ -1,9 +1,8 @@
 import * as piAi from "@earendil-works/pi-ai";
-import * as codingAgent from "@earendil-works/pi-coding-agent";
-import {
-	BorderedLoader,
-	type BuildSystemPromptOptions,
-	type ExtensionCommandContext,
+import { codingAgent } from "./host.ts";
+import type {
+	BuildSystemPromptOptions,
+	ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
 import {
 	fitClaudeRequest,
@@ -200,8 +199,10 @@ export type WriterRunPrompt = {
 
 const isPromptBuilder = (value: unknown): value is (options: BuildSystemPromptOptions) => string =>
 	typeof value === "function";
-const hostBuilder: unknown = Reflect.get(codingAgent, "buildSystemPrompt");
-export const buildSystemPrompt = isPromptBuilder(hostBuilder) ? hostBuilder : undefined;
+export function promptBuilder(): ((options: BuildSystemPromptOptions) => string) | undefined {
+	const hostBuilder: unknown = Reflect.get(codingAgent(), "buildSystemPrompt");
+	return isPromptBuilder(hostBuilder) ? hostBuilder : undefined;
+}
 
 function effectiveOptions(ctx: WriterPromptContext): BuildSystemPromptOptions | undefined {
 	const get: unknown = Reflect.get(ctx, "getEffectiveSystemPromptOptions");
@@ -301,6 +302,7 @@ function liveWriterPrompt(
 	if (options.forceSystemPrompt !== undefined) {
 		return options.forceSystemPrompt === prompt ? { prompt, forced: true } : undefined;
 	}
+	const buildSystemPrompt = promptBuilder();
 	if (buildSystemPrompt === undefined) {
 		return hookWriterPrompt(options, run.render(), prompt);
 	}
@@ -425,11 +427,11 @@ async function completeCandidate(
 		: flattenToolHistory(route.prefix);
 	const outgoing = [...prefixMessages, ...flattenToolHistory([...request.history, pending])];
 	const estimatedInputTokens = estimateContextTokens(route.systemPrompt, outgoing, includeImages);
-	await prepareClaudeImages(route.model, outgoing, sharedImageCache());
+	const prepared = await prepareClaudeImages(route.model, outgoing, sharedImageCache());
 	if (isAborted(signal)) {
 		return undefined;
 	}
-	const context = { systemPrompt: route.systemPrompt, messages: outgoing };
+	const context = { systemPrompt: route.systemPrompt, messages: prepared ?? outgoing };
 	const options = {
 		cacheRetention: "short" as const,
 		reasoningSummary: null,
@@ -622,6 +624,7 @@ export async function runWriter(
 		return await complete(ctx.signal);
 	}
 	return ctx.ui.custom<string | undefined>((tui, theme, _kb, done) => {
+		const { BorderedLoader } = codingAgent();
 		const view = new BorderedLoader(tui, theme, status.loader);
 		// Escape aborts the native signal immediately. Close once, after any final usage is recorded.
 		view.onAbort = () => {

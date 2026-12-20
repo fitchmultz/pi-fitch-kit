@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
-import * as codingAgent from "@earendil-works/pi-coding-agent";
+import type * as codingAgent from "@earendil-works/pi-coding-agent";
+import { codingAgent as sdk } from "./host.ts";
+import { onReadOnlyContext } from "./hook-options.ts";
 import {
 	getCurrentSystemMessage,
 	getSystemMessageText,
@@ -26,8 +28,6 @@ type Skill = codingAgent.Skill;
 type SessionEntry = codingAgent.SessionEntry;
 type SystemPromptOptions = ReturnType<CtxCommandContext["getSystemPromptOptions"]>;
 type SystemPromptSectionsBuilder = (input: SystemPromptOptions) => Record<string, string>;
-
-const { buildSessionProjection, estimateTokens, formatSkillsForPrompt } = codingAgent;
 
 type CtxCommandContext = ExtensionCommandContext;
 type CtxSessionContext = Pick<ExtensionContext, "sessionManager" | "model" | "getSystemPrompt">;
@@ -72,8 +72,6 @@ function resolveHostSectionsBuilder(module: unknown): SystemPromptSectionsBuilde
 	};
 }
 
-const hostBuildSystemPromptSections = resolveHostSectionsBuilder(codingAgent);
-
 // Pi returns fresh tool metadata with shared schema references. Keep the snapshot
 // and compare it only when /ctx opens or refreshes, never serialize it per request.
 function promptKey(ctx: CtxSessionContext, pi: ExtensionAPI) {
@@ -115,7 +113,7 @@ function matchesPreparedPrompt(
 
 function invocableSkills(skills: readonly Skill[]): Breakdown.BreakdownInput["skills"] {
 	return skills
-		.filter((skill) => formatSkillsForPrompt([skill]).length > 0)
+		.filter((skill) => sdk().formatSkillsForPrompt([skill]).length > 0)
 		.map((skill) => ({
 			name: skill.name,
 			description: skill.description,
@@ -172,7 +170,7 @@ function fallbackSectionsOnOfficialHost(options: SystemPromptOptions): SystemSec
 	const skillFileReadTool = resolveSkillFileReadTool(options);
 	const builtSkills =
 		skillFileReadTool !== undefined && skills.length > 0
-			? formatSkillsForPrompt(skills, skillFileReadTool).trim()
+			? sdk().formatSkillsForPrompt(skills, skillFileReadTool).trim()
 			: "";
 	const customSections = options.sections ?? {};
 	const projectContextBody =
@@ -196,6 +194,7 @@ function fallbackSectionsInput(options: SystemPromptOptions): SystemSectionsInpu
 	if (options.forceSystemPrompt !== undefined) {
 		return { contextFiles: [], skills: [], projectContextSection: "", skillsSection: "" };
 	}
+	const hostBuildSystemPromptSections = resolveHostSectionsBuilder(sdk());
 	if (hostBuildSystemPromptSections !== undefined) {
 		return preparedSectionsInput(options, hostBuildSystemPromptSections(options));
 	}
@@ -234,6 +233,7 @@ function takeSnapshot(
 ): Snapshot {
 	const base = ctx.getSystemPromptOptions();
 	const branch = getDeferredBranch(ctx.sessionManager);
+	const { buildSessionProjection, estimateTokens } = sdk();
 	const projection = buildSessionProjection(branch, ctx.sessionManager.getLeafId());
 	const observed =
 		prepared !== undefined && matchesPreparedPrompt(ctx, prepared, pi, branch)
@@ -281,7 +281,7 @@ function registerCtx(pi: ExtensionAPI): void {
 	};
 	let prepared: PreparedPrompt | undefined;
 	let pending: codingAgent.ContextWithSystemEvent["messages"] | undefined;
-	pi.on("context_with_system", (event) => {
+	onReadOnlyContext(pi, (event) => {
 		pending = event.messages;
 	});
 	pi.on("before_provider_request", (_event, ctx) => {

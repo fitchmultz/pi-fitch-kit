@@ -425,6 +425,21 @@ assert.equal(emptyQueueVisits, 0, "Empty pending queue must not iterate/copy con
 // This exercises the registered handler with real native entries, not exported cache internals.
 const contextHook = extension.handlers.get("context_with_system")?.[0];
 assert.ok(contextHook);
+{
+	const sessionManager = SessionManager.inMemory(process.cwd());
+	const id = sessionManager.appendCompaction("", null, 0);
+	const system = Object.freeze({ role: "system", content: "prompt" });
+	const assistant = Object.freeze({ role: "assistant", content: Object.freeze([]) });
+	const recovery = Object.freeze({
+		role: "custom",
+		customType: "pi-session-name",
+		details: Object.freeze({ recoveryCompactionId: id }),
+	});
+	const messages = Object.freeze([system, assistant, recovery]);
+	assert.deepEqual(await contextHook({ messages }, { sessionManager }), {
+		messages: [system, recovery, assistant],
+	});
+}
 for (const count of [781, 43_000]) {
 	const boundaryManager = SessionManager.inMemory(process.cwd());
 	for (let i = 0; i < count; i++) {

@@ -1,9 +1,10 @@
-import {
-	buildSessionProjection,
-	type ExtensionAPI,
-	type ExtensionContext,
-	type SessionEntry,
-	type SessionProjection,
+import { codingAgent } from "./host.ts";
+import { onReadOnlyContext } from "./hook-options.ts";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	SessionEntry,
+	SessionProjection,
 } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch, type DeferredImageOptions } from "./session-entries.ts";
 
@@ -63,7 +64,10 @@ class Dates {
 	private restore(manager: Manager): void {
 		this.latest = undefined;
 		this.continuations.clear();
-		const { entries } = buildSessionProjection(getDeferredBranch(manager), manager.getLeafId());
+		const { entries } = codingAgent().buildSessionProjection(
+			getDeferredBranch(manager),
+			manager.getLeafId(),
+		);
 		for (const { sourceEntry, messages } of entries) {
 			if (
 				sourceEntry.type === "custom" &&
@@ -161,7 +165,7 @@ function localDateExtension(pi: ExtensionAPI): void {
 	pi.on("turn_start", () => {
 		startingTurn = true;
 	});
-	pi.on("context_with_system", (event, ctx) => {
+	onReadOnlyContext(pi, (event, ctx) => {
 		// Pi also replays historical prefixes for summaries. Never date those requests.
 		const last = startingTurn ? event.messages.at(-1) : undefined;
 		startingTurn = false;

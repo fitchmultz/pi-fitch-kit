@@ -1,4 +1,5 @@
-import { Marked, type Token } from "@earendil-works/pi-tui";
+import type { Marked, Token } from "@earendil-works/pi-tui";
+import { tui } from "../host.ts";
 import {
 	actionIconFor,
 	ATX_HEADING_PREFIX,
@@ -521,6 +522,7 @@ export function decorate(markdown: string, palette: Palette): string {
 	// Pi converts tabs to three spaces before parsing.
 	const source = markdown.replace(/\t/g, "   ");
 	const edits = new MarkdownEdits(source, palette);
+	const { Marked } = tui();
 	edits.walk((fallbackParser ??= new Marked()).lexer(source), [0, source.length], {
 		headingDepth: 0,
 		inBold: false,

@@ -9,12 +9,9 @@ import type {
 } from "@earendil-works/pi-ai";
 // ponytail: Pi's Jiti root alias maps @earendil-works/pi-ai to its extension view and breaks api/* subpaths. Use the supported compat factory.
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/compat";
-import {
-	type ExtensionContext,
-	getAgentDir,
-	type SessionEntry,
-} from "@earendil-works/pi-coding-agent";
-import { type AutocompleteItem, fuzzyFilter } from "@earendil-works/pi-tui";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, tui } from "./host.ts";
+import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { fitClaudeRequest, sharedImageCache } from "./anthropic-image-guard.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredBranch, getDeferredEntries } from "./session-entries.ts";
@@ -33,7 +30,10 @@ const ANTHROPIC_FAST_MODEL_PREFIXES = ["claude-opus-5", "claude-opus-4-8"];
 // github-copilot or opencode also serve Opus over anthropic-messages but are
 // not overridden and stay stock.
 export const ANTHROPIC_FAST_PROVIDERS = ["anthropic", "cloudflare-ai-gateway"];
-const OPENAI_PROVIDERS = new Set(["openai", "openai-codex", "chatgpt-rotate"]);
+const OPENAI = "openai";
+const ROTATE = "chatgpt-rotate";
+export const ULTRAFAST_PROVIDERS = [OPENAI, ROTATE];
+const OPENAI_PROVIDERS = new Set([...ULTRAFAST_PROVIDERS, "openai-codex"]);
 // OpenAI Fast pricing supports these o-series models, not the whole family.
 const OPENAI_PRIORITY_O_MODELS = new Set(["o3", "o3-2025-04-16", "o4-mini", "o4-mini-2025-04-16"]);
 const ULTRAFAST_MODEL_IDS = new Set(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"]);
@@ -159,7 +159,7 @@ export function completeCommandOptions(
 	if (/\s/.test(query)) {
 		return null;
 	}
-	const matches = fuzzyFilter([...options], query, (item) => item.label);
+	const matches = tui().fuzzyFilter([...options], query, (item) => item.label);
 	return matches.length > 0 ? matches : null;
 }
 
@@ -205,13 +205,13 @@ export function createStateWatcher(
 function nativeUltrafastRoute(model: NonNullable<FastModel>): boolean {
 	const baseUrl = (model.baseUrl ?? "").replace(/\/+$/, "");
 	switch (model.provider ?? "") {
-		case "openai":
+		case OPENAI:
 			return (
 				model.api === "openai-responses" &&
 				(NATIVE_OPENAI_BASE_URLS.has(baseUrl) ||
 					(model.id === "gpt-6.1-sol" && baseUrl === "https://eu.api.openai.com/v1"))
 			);
-		case "chatgpt-rotate":
+		case ROTATE:
 			return model.api === "openai-responses"
 				? baseUrl === "https://api.openai.com/v1"
 				: model.api === "openai-codex-responses" && NATIVE_CODEX_BASE_URLS.has(baseUrl);

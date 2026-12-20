@@ -1,11 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-	replaceControlCharacters,
-	truncateToWidth,
-	visibleWidth,
-	type KeyId,
-} from "@earendil-works/pi-tui";
+import type { KeyId } from "@earendil-works/pi-tui";
+import { tui } from "../host.ts";
 import { getDeferredBranch } from "../session-entries.ts";
 import type { QuestionDraft } from "./form-answers.ts";
 import { formatAnswer } from "./normalize.ts";
@@ -111,6 +107,7 @@ export function registerPendingQuestions(
 			ctx.ui.setWidget(PENDING, undefined);
 			return;
 		}
+		const { replaceControlCharacters, truncateToWidth, visibleWidth } = tui();
 		const question = replaceControlCharacters(
 			request.questions[0]?.question.replace(/\s+/g, " ") ?? "",
 		);
@@ -235,7 +232,7 @@ export function registerPendingQuestions(
 		if (typeof message.content !== "string") {
 			return;
 		}
-		return exactText(message.content.split("\n").map(replaceControlCharacters).join("\n"));
+		return exactText(message.content.split("\n").map(tui().replaceControlCharacters).join("\n"));
 	});
 	pi.on("message_end", ({ message }, ctx) => {
 		if (message.role === "custom" && isReply(message)) {

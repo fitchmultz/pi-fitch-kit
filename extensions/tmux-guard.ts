@@ -1,9 +1,8 @@
 import { isAbsolute } from "node:path";
-import {
-	type ExtensionAPI,
-	type ExtensionContext,
-	isToolCallEventType,
-	type ToolCallEvent,
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
 import { resolveAgainstDir, resolveExecutionCwd } from "./execution-cwd.ts";
 import { FAST_TRIGGER_RE } from "./tmux-guard-trigger.ts";
@@ -36,17 +35,11 @@ type ShellCall = { command: string; cwdOverride: string | undefined };
 
 /** Extracts the shell command and optional `cwd` override from `bash` or `background_command`. */
 const shellCall = (event: ToolCallEvent): ShellCall | undefined => {
-	if (isToolCallEventType("bash", event)) {
+	if (event.toolName === "bash" && typeof event.input.command === "string") {
 		return { command: event.input.command, cwdOverride: undefined };
 	}
 	// Fitch Pi's detached shell tool. Its status and cancel calls carry no command.
-	if (
-		isToolCallEventType<"background_command", { command?: unknown; cwd?: unknown }>(
-			"background_command",
-			event,
-		) &&
-		typeof event.input.command === "string"
-	) {
+	if (event.toolName === "background_command" && typeof event.input.command === "string") {
 		const { cwd } = event.input;
 		return {
 			command: event.input.command,
