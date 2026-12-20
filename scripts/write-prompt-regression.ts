@@ -2200,7 +2200,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 }
 
 {
-	const { buildSystemPrompt, writerContextSection, writerSystemPrompt } =
+	const { promptBuilder, writerContextSection, writerSystemPrompt } =
 		await import("../extensions/write-prompt-writer.ts");
 	const fg = { id: "fg-model", name: "Foreground", provider: "test" };
 	const writer = { id: "writer-model", name: "Writer", provider: "test" };
@@ -2425,6 +2425,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	assert.equal(continuing(`${clean}\n\n${renewed}`, initiallyOff), expectedWriter);
 	assert.equal(continuing(starting.replace(budget, renewed)), expectedWriter);
 	assert.equal(continuing(clean), expectedWriter);
+	const buildSystemPrompt = promptBuilder();
 	if (buildSystemPrompt !== undefined) {
 		const initial = {
 			cwd,

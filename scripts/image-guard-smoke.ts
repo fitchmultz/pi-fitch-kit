@@ -115,9 +115,9 @@ const runHandlers = async (event: string, ...args: unknown[]): Promise<void> => 
 	}
 };
 
-const context: DrivenHandler | undefined = handlers.get("context")?.[0];
+const context: DrivenHandler | undefined = handlers.get("context_with_system")?.[0];
 if (context === undefined) {
-	throw new Error("expected a context handler registration");
+	throw new Error("expected a context_with_system handler registration");
 }
 assert.equal(typeof handlers.get("session_start")?.[0], "function");
 assert.equal(typeof handlers.get("session_compact")?.[0], "function");
@@ -316,11 +316,18 @@ const labeledFirst = correctlyLabeled.at(0);
 assert.ok(labeledFirst !== undefined, "the labeled fixture must carry a message");
 assert.equal(messageContent(labeledFirst).at(0)?.mimeType, "image/png");
 
-const wide = [
-	{ role: "user", content: [{ type: "image", data: WIDE_PNG, mimeType: "image/png" }] },
-];
+const system = Object.freeze({ role: "system", content: "head", timestamp: 0 });
+const widePart = Object.freeze({ type: "image", data: WIDE_PNG, mimeType: "image/png" });
+const wide = Object.freeze([
+	system,
+	...unchanged,
+	Object.freeze({ role: "user", content: Object.freeze([widePart]) }),
+]);
 const wideMessages = contextResult(await context({ messages: wide }, { model: anthropicModel }));
-const wideFirst = wideMessages.at(0);
+assert.equal(wideMessages[0], system);
+assert.equal(wideMessages[1], unchangedFirst);
+assert.notEqual(wideMessages[2], wide[2]);
+const wideFirst = wideMessages.at(2);
 assert.ok(wideFirst !== undefined, "the wide rewrite must carry a message");
 const wideContent = messageContent(wideFirst);
 assert.match(

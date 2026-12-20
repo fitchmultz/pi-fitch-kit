@@ -7,6 +7,7 @@ import {
 	type ImageGuardCache,
 	type ImageMessage,
 	type ImagePart,
+	hasImageParts,
 	isImagePart,
 	MAX_REQUEST_BYTES,
 	type NoteBlock,
@@ -311,15 +312,9 @@ class ContextImageBudget {
 	}
 }
 
-/** One part of a planned message: kept as-is, or a resize job to await. */
-type PlannedPart = { kind: "kept"; part: unknown } | { kind: "job"; job: ResizeJob };
-
-/** One message's rebuilt content plan. */
-type MessagePlan = {
-	message: ImageMessage;
-	parts: PlannedPart[];
-	changed: boolean;
-};
+type PlannedPart =
+	| { kind: "omit"; index: number; reason: string }
+	| { kind: "job"; index: number; job: ResizeJob };
 
 /** Admission state shared across one request's captures. */
 type Admission = {
@@ -333,29 +328,20 @@ type Admission = {
 const omission = (text: string): { type: "text"; text: string } => ({ type: "text", text });
 
 /** Admits one image part or explains its omission. */
-const admitImagePart = (
-	part: ImagePart,
-	admission: Admission,
-): { planned: PlannedPart; omitted: boolean } => {
+const admitImagePart = (part: ImagePart, index: number, admission: Admission): PlannedPart => {
 	const mimeType = anthropicMimeType(part.mimeType);
 	if (mimeType === undefined) {
 		return {
-			planned: {
-				kind: "kept",
-				part: omission("[Image omitted: Anthropic does not support this image type.]"),
-			},
-			omitted: true,
+			kind: "omit",
+			index,
+			reason: "[Image omitted: Anthropic does not support this image type.]",
 		};
 	}
 	if (!admission.budget.admits(part.data)) {
 		return {
-			planned: {
-				kind: "kept",
-				part: omission(
-					"[Image omitted: encoded source exceeds the Anthropic resize safety limit.]",
-				),
-			},
-			omitted: true,
+			kind: "omit",
+			index,
+			reason: "[Image omitted: encoded source exceeds the Anthropic resize safety limit.]",
 		};
 	}
 	const cached = admission.cache.entries.get(part.data) ?? admission.reusable.get(part.data);
@@ -367,20 +353,17 @@ const admitImagePart = (
 		pending = admission.pool.run(part.data, mimeType);
 		admission.cache.set(part.data, { mimeType, pending, bytes: 2 * part.data.length + 512 });
 	}
-	return { planned: { kind: "job", job: { image: part, mimeType, pending } }, omitted: false };
+	return { kind: "job", index, job: { image: part, mimeType, pending } };
 };
 
-/** Plans one message's rebuilt content, newest part first. */
-const planMessage = (message: ImageMessage, admission: Admission): MessagePlan => {
-	const plan: MessagePlan = { message, parts: [], changed: false };
-	for (const part of message.content.toReversed()) {
-		if (!isImagePart(part)) {
-			plan.parts.push({ kind: "kept", part });
-			continue;
+/** Only image positions need a plan. Newest-first also keeps indices valid when inserting notes. */
+const planMessage = (message: ImageMessage, admission: Admission): PlannedPart[] => {
+	const plan: PlannedPart[] = [];
+	for (let index = message.content.length - 1; index >= 0; index--) {
+		const part = message.content[index];
+		if (isImagePart(part)) {
+			plan.push(admitImagePart(part, index, admission));
 		}
-		const admitted = admitImagePart(part, admission);
-		plan.parts.push(admitted.planned);
-		plan.changed ||= admitted.omitted;
 	}
 	return plan;
 };
@@ -389,19 +372,16 @@ const planMessage = (message: ImageMessage, admission: Admission): MessagePlan =
 const resolveJob = async (
 	job: ResizeJob,
 	cache: ImageGuardCache,
-): Promise<{ parts: unknown[]; changed: boolean }> => {
+): Promise<unknown[] | undefined> => {
 	const { image, mimeType, pending } = job;
 	const resized = await pending;
 	if (!resized) {
 		if (cache.entries.get(image.data)?.pending === pending) {
 			cache.delete(image.data);
 		}
-		return {
-			parts: [
-				omission("[Image omitted: could not be resized below Anthropic's inline image limits.]"),
-			],
-			changed: true,
-		};
+		return [
+			omission("[Image omitted: could not be resized below Anthropic's inline image limits.]"),
+		];
 	}
 	if (cache.entries.get(image.data)?.pending === pending) {
 		// Native results own base64 strings even when unchanged. Budget both
@@ -414,44 +394,40 @@ const resolveJob = async (
 	}
 	if (!resized.wasResized) {
 		if (image.mimeType === resized.mimeType) {
-			return { parts: [image], changed: false };
+			return;
 		}
-		return { parts: [{ ...image, mimeType: resized.mimeType }], changed: true };
+		return [{ ...image, mimeType: resized.mimeType }];
 	}
 	const note = formatDimensionNote(resized);
 	const parts: unknown[] = [{ type: "image", data: resized.data, mimeType: resized.mimeType }];
 	if (note !== undefined) {
-		parts.push(omission(note));
+		parts.unshift(omission(note));
 	}
-	return { parts, changed: true };
+	return parts;
 };
 
-/** Awaits one message's resize jobs and builds its replacement content. */
+/** Keep the original array when all admitted captures already fit. */
 const resolvePlan = async (
-	plan: MessagePlan,
+	message: ImageMessage,
+	plan: PlannedPart[],
 	cache: ImageGuardCache,
-): Promise<{ content: unknown[]; changed: boolean } | undefined> => {
-	let changed = plan.changed;
-	const content: unknown[] = [];
-	for (const planned of plan.parts) {
-		if (planned.kind === "kept") {
-			content.push(planned.part);
-			continue;
+): Promise<unknown[] | undefined> => {
+	let content: unknown[] | undefined;
+	for (const part of plan) {
+		const replacement =
+			part.kind === "omit" ? [omission(part.reason)] : await resolveJob(part.job, cache);
+		if (replacement !== undefined) {
+			content ??= message.content.slice();
+			content.splice(part.index, 1, ...replacement);
 		}
-		const resolved = await resolveJob(planned.job, cache);
-		content.push(...resolved.parts);
-		changed ||= resolved.changed;
 	}
-	if (!changed) {
-		return undefined;
-	}
-	return { content: content.reverse(), changed: true };
+	return content;
 };
 
-export async function resizeContextImages(
-	messages: ImageMessage[],
+export async function resizeContextImages<T extends { role?: string; content?: unknown }>(
+	messages: T[],
 	cache: ImageGuardCache,
-): Promise<boolean> {
+): Promise<T[] | undefined> {
 	const admission: Admission = {
 		budget: new ContextImageBudget(),
 		cache,
@@ -460,14 +436,20 @@ export async function resizeContextImages(
 	};
 	// Admission favors the newest captures; only the request copy is transformed.
 	// Every miss starts before any result is awaited, so cold requests overlap workers.
-	const plans = messages.toReversed().map((message) => planMessage(message, admission));
-	let changed = false;
-	for (const plan of plans) {
-		const resolved = await resolvePlan(plan, cache);
-		if (resolved?.changed === true) {
-			plan.message.content = resolved.content;
-			changed = true;
+	const plans: Array<{ index: number; message: T & ImageMessage; plan: PlannedPart[] }> = [];
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (message !== undefined && hasImageParts(message)) {
+			plans.push({ index, message, plan: planMessage(message, admission) });
 		}
 	}
-	return changed;
+	let result: T[] | undefined;
+	for (const { index, message, plan } of plans) {
+		const content = await resolvePlan(message, plan, cache);
+		if (content !== undefined) {
+			result ??= messages.slice();
+			result[index] = { ...message, content };
+		}
+	}
+	return result;
 }

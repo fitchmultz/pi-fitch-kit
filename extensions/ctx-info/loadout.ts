@@ -1,9 +1,9 @@
-import {
-	createCodemodeExtension,
-	type ExtensionAPI,
-	type ToolDefinition,
-	type ToolInfo,
-	type ToolLoadout,
+import { codingAgent } from "../host.ts";
+import type {
+	ExtensionAPI,
+	ToolDefinition,
+	ToolInfo,
+	ToolLoadout,
 } from "@earendil-works/pi-coding-agent";
 
 type Schema = Pick<ToolInfo, "name" | "description" | "parameters">;
@@ -23,7 +23,7 @@ export async function prepareCodemodePreview(
 	pi: ExtensionAPI,
 ): Promise<ToolDefinition["prepareLoadout"]> {
 	let prepare: ToolDefinition["prepareLoadout"];
-	await createCodemodeExtension()({
+	await codingAgent().createCodemodeExtension()({
 		...pi,
 		// Capture the declaration without installing a second Codemode lifecycle hook or renderer.
 		on: () => () => undefined,

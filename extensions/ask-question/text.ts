@@ -1,9 +1,11 @@
 /** Text rendering helpers that preserve exact answer text. */
 
-import { sliceByColumn, Text, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import type { Component } from "@earendil-works/pi-tui";
+import { tui } from "../host.ts";
 
 /** Word wrapping drops spaces at line breaks; JSON answer text must keep them. */
 export function wrapByColumn(text: string, width: number): string[] {
+	const { sliceByColumn, visibleWidth } = tui();
 	const lines: string[] = [];
 	let rest = text;
 	while (visibleWidth(rest) > width) {
@@ -23,6 +25,7 @@ export function exactText(text: string): Component {
 				.split("\n")
 				.flatMap((line) => wrapByColumn(line, width))
 				.join("\n");
+			const { Text } = tui();
 			return new Text(wrapped, 0, 0).render(width);
 		},
 		invalidate() {

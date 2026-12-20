@@ -12,6 +12,7 @@ import {
 	PRIORITY_TOGGLES,
 	SESSION_MODE_ENTRY,
 	TOGGLES,
+	ULTRAFAST_PROVIDERS,
 	ULTRAFAST_UNAVAILABLE,
 	completeCommandOptions,
 	createStateWatcher,
@@ -26,6 +27,7 @@ import {
 	type Toggle,
 } from "./fast-mode-policy.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
+import { onProviderStream } from "./hook-options.ts";
 import { FastModeSession } from "./fast-mode-session.ts";
 import { GOOGLE_TIER_STATE_PATH, registerGoogleTier } from "./google-tier.ts";
 
@@ -446,7 +448,7 @@ function fastMode(pi: ExtensionAPI): void {
 	// service_tier is OpenAI/xAI priority; gate by provider so other
 	// OpenAI-compatible endpoints never receive it.
 	pi.on("before_provider_request", (event, ctx) => applyPriorityTier(event, ctx, session));
-	pi.on("provider_stream_event", (event, ctx) => session.observeReply(event, ctx));
+	onProviderStream(pi, ULTRAFAST_PROVIDERS, (event, ctx) => session.observeReply(event, ctx));
 	pi.on("message_end", (event, ctx) => session.observeMessage(event, ctx));
 
 	const refreshListeners: Array<() => void> = [() => session.refreshFooter()];

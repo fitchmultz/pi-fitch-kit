@@ -9,8 +9,6 @@ import { join } from "node:path";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/compat";
 import type { Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import {
-	handlerFor,
-	drivenHandlers,
 	loadFactory,
 	makeStoredPng,
 	requireRecord,
@@ -75,32 +73,12 @@ const messages = (data: string, count: number): ScreenshotTurn[] =>
 	}));
 const selected = process.argv[2];
 if (selected === undefined || selected === "source") {
-	const { DefaultResourceLoader, SettingsManager } =
-		await import("@earendil-works/pi-coding-agent");
-	const loader = new DefaultResourceLoader({
-		cwd: agentDir,
-		agentDir,
-		settingsManager: SettingsManager.inMemory({}),
-		additionalExtensionPaths: [join(import.meta.dirname, "../extensions/anthropic-image-guard.ts")],
-		noExtensions: true,
-		noSkills: true,
-		noPromptTemplates: true,
-		noThemes: true,
-		noContextFiles: true,
-	});
-	await loader.reload();
-	assert.deepEqual(loader.getExtensions().errors, []);
-	const guard = loader.getExtensions().extensions.at(0);
-	if (guard === undefined) {
-		throw new Error("image-guard extension missing");
-	}
-	const contextHandler = handlerFor(drivenHandlers(guard), "context");
-	const prepare = (turns: unknown) => contextHandler({ messages: turns }, { model });
+	const cache = sharedImageCache();
 	const data = png(2400, 1400);
 	const originals = messages(data, 7);
 	for (const count of [6, 7]) {
-		const outgoing = structuredClone(originals.slice(0, count));
-		await prepare(outgoing);
+		const outgoing = await prepareClaudeImages(model, originals.slice(0, count), cache);
+		assert.ok(outgoing);
 		assert.deepEqual(
 			outgoing.map((message) => message.timestamp),
 			originals.slice(0, count).map((message) => message.timestamp),
@@ -132,8 +110,7 @@ if (selected === undefined || selected === "source") {
 	);
 	// Several captures in one tool result must retain their original content ordering too.
 	const tool = [{ role: "toolResult", content: originals.flatMap((message) => message.content) }];
-	await prepare(tool);
-	const toolTurn = tool.at(0);
+	const toolTurn = (await prepareClaudeImages(model, tool, cache))?.at(0);
 	if (toolTurn === undefined) {
 		throw new Error("tool fixture missing");
 	}
@@ -168,8 +145,7 @@ if (selected === undefined || selected === "wire") {
 	const data = png(600, 600);
 	const wireImageCount = 4;
 	const originals = messages(data, wireImageCount);
-	const outgoing = structuredClone(originals);
-	await prepareClaudeImages(model, outgoing);
+	const outgoing = (await prepareClaudeImages(model, originals)) ?? originals;
 	const context = ai.normalizeContext({
 		messages: outgoing,
 		systemPrompt: `${"Unicode overhead: 🐎 漢字 ".repeat(1_000)}${"x".repeat(25_200_000)}`,

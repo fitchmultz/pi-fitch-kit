@@ -1,13 +1,13 @@
 /** The ask_question tool definition. */
 
-import {
-	defineTool,
-	type AgentToolResult,
-	type ExtensionAPI,
-	type Theme,
-	type ToolDefinition,
+import type {
+	AgentToolResult,
+	ExtensionAPI,
+	Theme,
+	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { replaceControlCharacters, Text, type Component } from "@earendil-works/pi-tui";
+import type { Component } from "@earendil-works/pi-tui";
+import { tui } from "../host.ts";
 import type { Static } from "typebox";
 import { formatAnswer, normalize, summarize } from "./normalize.ts";
 import { registerPendingQuestions } from "./pending.ts";
@@ -63,6 +63,7 @@ function createQuestionTimeout(): {
  * reads it. The header shows the questions that have text and their ids.
  */
 function renderAskCall(args: unknown, theme: Theme): Component {
+	const { Text, replaceControlCharacters } = tui();
 	let text = theme.fg("toolTitle", theme.bold("ask_question "));
 	const input = readAskQuestionArguments(args);
 	if (isRecord(input) && input.dismissId !== undefined) {
@@ -115,7 +116,7 @@ function isRenderableDetails(value: unknown): value is RenderableDetails {
 }
 
 function sanitizeLines(text: string): string {
-	return text.split("\n").map(replaceControlCharacters).join("\n");
+	return text.split("\n").map(tui().replaceControlCharacters).join("\n");
 }
 
 function renderResultText(result: AgentToolResult<unknown>): string {
@@ -129,10 +130,12 @@ function renderResultText(result: AgentToolResult<unknown>): string {
  * no question details.
  */
 function renderAskError(result: AgentToolResult<unknown>, theme: Theme): Component {
+	const { Text } = tui();
 	return new Text(theme.fg("error", renderResultText(result)), 0, 0);
 }
 
 function renderAskResult(result: AgentToolResult<unknown>, theme: Theme): Component {
+	const { Text, replaceControlCharacters } = tui();
 	const details = result.details;
 	if (!isRenderableDetails(details)) {
 		const text = renderResultText(result);
@@ -241,7 +244,7 @@ export function createAskQuestionTool(
 			pi.appendEntry("fitch-kit-nested-question", { parentToolCallId, toolCallId, details });
 		}
 	});
-	return defineTool<typeof AskQuestionParams, AskQuestionDetails>({
+	return {
 		name: "ask_question",
 		label: "Ask Question",
 		description: `Ask the user through Pi's UI. Blocking questions time out after ${QUESTION_TIMEOUT_MINUTES} minutes without interaction. Silence and cancellation never grant approval. For each question, list options from most to least recommended. The first is recommended; don't label it as such. Set multiSelect:true only when the user may need to select multiple options (default false).`,
@@ -335,5 +338,5 @@ export function createAskQuestionTool(
 		renderCall: (args, theme, _context) => renderAskCall(args, theme),
 		renderResult: (result, _options, theme, context) =>
 			context.isError ? renderAskError(result, theme) : renderAskResult(result, theme),
-	});
+	};
 }

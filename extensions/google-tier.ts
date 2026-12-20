@@ -1,11 +1,11 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import {
-	type BeforeProviderRequestEvent,
-	type ExtensionAPI,
-	type ExtensionContext,
-	getAgentDir,
+import type {
+	BeforeProviderRequestEvent,
+	ExtensionAPI,
+	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "./host.ts";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { completeCommandOptions, type FastModel, notify } from "./fast-mode-policy.ts";

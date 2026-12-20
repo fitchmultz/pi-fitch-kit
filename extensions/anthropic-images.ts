@@ -148,6 +148,7 @@ export const hasImageParts = (message: {
 	role?: string;
 	content?: unknown;
 }): message is ImageMessage =>
+	message.role !== "system" &&
 	message.role !== "assistant" &&
 	isBlockArray(message.content) &&
 	message.content.some(isImagePart);

@@ -217,19 +217,19 @@ try {
 	const loadedExtensions = extensions.extensions.map(({ resolvedPath }) => resolvedPath).sort();
 	assert.deepStrictEqual(loadedExtensions, expectedExtensions);
 	const cleanFooter = extensions.extensions.find(({ path }) =>
-		path.endsWith("/extensions/clean-footer.ts"),
+		path.endsWith("/extensions/clean-footer.js"),
 	);
 	if (!cleanFooter) {
 		throw new Error("Clean-footer extension missing");
 	}
 	const fastMode = extensions.extensions.find(({ path }) =>
-		path.endsWith("/extensions/fast-mode.ts"),
+		path.endsWith("/extensions/fast-mode.js"),
 	);
 	if (!fastMode) {
 		throw new Error("Fast-mode extension missing");
 	}
 	const sessionName = extensions.extensions.find(({ path }) =>
-		path.endsWith("/extensions/session-name.ts"),
+		path.endsWith("/extensions/session-name.js"),
 	);
 	if (!sessionName) {
 		throw new Error("Session-name extension missing");
@@ -332,7 +332,7 @@ try {
 		throw new Error("Model inspection migrated project commands");
 	}
 	const writePrompt = extensions.extensions.find(({ path }) =>
-		path.endsWith("/extensions/write-prompt.ts"),
+		path.endsWith("/extensions/write-prompt.js"),
 	);
 	if (!writePrompt) {
 		throw new Error("Write-prompt extension missing");
@@ -397,12 +397,12 @@ try {
 	}
 	await sessionNameStart({}, { hasUI: true });
 	for (const ext of extensions.extensions.filter(({ path }) =>
-		/\/extensions\/(stash|copy-message|calculator|ask-question|ctx-info)\.ts$/.test(path),
+		/\/extensions\/(stash|copy-message|calculator|ask-question|ctx-info)\.js$/.test(path),
 	)) {
 		await ext.handlers.get("session_start")?.[0]?.(
 			{},
 			{
-				hasUI: ext.path.endsWith("/ask-question.ts"),
+				hasUI: ext.path.endsWith("/ask-question.js"),
 				cwd,
 				sessionManager: SessionManager.inMemory(cwd),
 			},

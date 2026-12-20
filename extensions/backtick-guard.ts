@@ -1,8 +1,4 @@
-import {
-	type ExtensionAPI,
-	isToolCallEventType,
-	type ToolCallEvent,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import type { ArithmeticCommandExpansion, CommandExpansionPart, SyntaxNode } from "unbash";
 
 // Longest substitution text quoted in a refusal; a span between two stray backticks can be long.
@@ -13,12 +9,8 @@ const ADVICE =
 
 /** The command of a call that hands one to the shell. */
 const shellCommand = (event: ToolCallEvent): string | undefined => {
-	if (isToolCallEventType("bash", event)) {
-		return event.input.command;
-	}
-	// Fitch Pi's detached shell tool. Its status and cancel calls carry no command.
 	if (
-		isToolCallEventType<"background_command", { command?: unknown }>("background_command", event) &&
+		(event.toolName === "bash" || event.toolName === "background_command") &&
 		typeof event.input.command === "string"
 	) {
 		return event.input.command;

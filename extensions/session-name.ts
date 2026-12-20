@@ -12,6 +12,7 @@ import type {
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
+import { onReadOnlyContext } from "./hook-options.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredBranch, getDeferredSystemMessages } from "./session-entries.ts";
 
@@ -508,7 +509,7 @@ function sessionName(pi: ExtensionAPI): void {
 		return;
 	});
 
-	pi.on("context_with_system", (event, ctx) => reconcileRecovery(event, ctx, state));
+	onReadOnlyContext(pi, (event, ctx) => reconcileRecovery(event, ctx, state));
 
 	pi.on("session_compact", (event: SessionCompactEvent, ctx) => {
 		tracker.observeCompaction(event, ctx.sessionManager);

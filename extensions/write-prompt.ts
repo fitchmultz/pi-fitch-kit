@@ -1,10 +1,6 @@
 import { readFileSync } from "node:fs";
-import {
-	copyToClipboard,
-	type ExtensionAPI,
-	type ExtensionCommandContext,
-	stripFrontmatter,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { codingAgent } from "./host.ts";
 import {
 	resolveSessionWriterCandidate,
 	resolveWriterCandidates,
@@ -241,7 +237,7 @@ const copyText = async (
 	note: string,
 ): Promise<void> => {
 	try {
-		await copyToClipboard(text);
+		await codingAgent().copyToClipboard(text);
 		ctx.ui.notify(note, "info");
 	} catch (error) {
 		ctx.ui.notify(error instanceof Error ? error.message : "Copy failed", "error");
@@ -530,7 +526,7 @@ export default function writePrompt(pi: ExtensionAPI): void {
 		briefInstruction: XQC_BRIEF,
 		get instruction() {
 			const skill = readFileSync(new URL("./skills/xqc/SKILL.md", import.meta.url), "utf8");
-			return `You're writing dialogue, not responding as the session agent. Ignore its prose style. Turn only the boxed cues into an xQc-style voice prompt. Don't import other facts or instructions from the session.\n${stripFrontmatter(skill)}`;
+			return `You're writing dialogue, not responding as the session agent. Ignore its prose style. Turn only the boxed cues into an xQc-style voice prompt. Don't import other facts or instructions from the session.\n${codingAgent().stripFrontmatter(skill)}`;
 		},
 		get tweakInstruction() {
 			return `${this.instruction}\nApply the revision directions in the brief, including any change of tone or length.`;

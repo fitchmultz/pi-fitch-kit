@@ -2,7 +2,8 @@ import { hash } from "node:crypto";
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "./host.ts";
 
 type GoogleApi = "google-interactions" | "google-generative-ai";
 
@@ -354,6 +355,7 @@ function geminiCacheTelemetry(pi: ExtensionAPI): void {
 		}
 	});
 
+	// Physical routes include arbitrary gateway and custom provider names. Filter by API and model only.
 	pi.on("provider_stream_event", (event, ctx) => {
 		const { api, model, provider } = event;
 		if (!isGoogleApi(api) || !tracksModel(model)) {

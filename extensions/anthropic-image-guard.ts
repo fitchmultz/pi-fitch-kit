@@ -8,6 +8,8 @@ import {
 	payloadBytes,
 } from "./anthropic-images.ts";
 
+import { onReadOnlyContext } from "./hook-options.ts";
+
 export { ImageGuardCache };
 
 // Pi loads each extension with its own module instance; the writer finds the
@@ -101,11 +103,11 @@ export async function fitClaudeRequest(
 	return payload;
 }
 
-export async function prepareClaudeImages(
+export function prepareClaudeImages<T extends { role?: string; content?: unknown }>(
 	model: ImageModel,
-	messages: Array<{ role?: string; content?: unknown }>,
+	messages: T[],
 	cache: ImageGuardCache = new ImageGuardCache(),
-): Promise<boolean> {
+): Promise<T[] | undefined> | undefined {
 	// Anthropic's image limits follow the model, not one provider name:
 	// Claude behind cloudflare-ai-gateway or github-copilot hits the same
 	// constraints as the direct route. The wire API alone is too broad a
@@ -113,15 +115,12 @@ export async function prepareClaudeImages(
 	// speak anthropic-messages for non-Claude models whose limits differ,
 	// so require a Claude model on that API (vercel namespaces ids as
 	// "anthropic/claude-...", hence includes, not startsWith).
-	if (!isClaude(model) || hasNativeImageBudget(model)) {
-		return false;
+	if (!isClaude(model) || hasNativeImageBudget(model) || !messages.some(hasImageParts)) {
+		return;
 	}
-	const captures = messages.filter(hasImageParts);
-	if (captures.length === 0) {
-		return false;
-	}
-	const { resizeContextImages } = await import("./anthropic-image-resize.ts");
-	return resizeContextImages(captures, cache);
+	return import("./anthropic-image-resize.ts").then(({ resizeContextImages }) =>
+		resizeContextImages(messages, cache),
+	);
 }
 
 function anthropicImageGuard(pi: ExtensionAPI): void {
@@ -132,12 +131,11 @@ function anthropicImageGuard(pi: ExtensionAPI): void {
 	pi.on("session_start", clearCache);
 	pi.on("session_compact", clearCache);
 
-	pi.on("context", async (event, ctx) => {
-		if (await prepareClaudeImages(ctx.model, event.messages, cache)) {
-			return { messages: event.messages };
-		}
-		return;
-	});
+	onReadOnlyContext(pi, (event, ctx) =>
+		prepareClaudeImages(ctx.model, event.messages, cache)?.then((messages) =>
+			messages === undefined ? undefined : { messages },
+		),
+	);
 }
 
 export default Object.assign(anthropicImageGuard, { supportsLiveSteering: true as const });

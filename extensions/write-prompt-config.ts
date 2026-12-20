@@ -2,13 +2,8 @@ import { hash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Api, clampThinkingLevel, type Message, type Model } from "@earendil-works/pi-ai";
-import {
-	buildSessionContext,
-	convertToLlm,
-	type ExtensionAPI,
-	type ExtensionCommandContext,
-	getAgentDir,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { codingAgent, getAgentDir } from "./host.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 
 export const WRITE_PROMPT_FILE = "write-prompt.json";
@@ -258,14 +253,14 @@ export function sessionPrefixSnapshot(
 	const manager = ctx.sessionManager;
 	const raw = includeImages
 		? manager.buildSessionProjection().messages
-		: buildSessionContext(getDeferredBranch(manager), manager.getLeafId()).messages;
+		: codingAgent().buildSessionContext(getDeferredBranch(manager), manager.getLeafId()).messages;
 	// Pi's provider conversion handles images on text-only routes, including
 	// preserving a placeholder for a user message that contained only an image.
 	// Track Pi's typed compactionSummary entry before convertToLlm turns it into user text.
 	const messages: Message[] = [];
 	let compactionIndex: number | undefined;
 	for (const entry of raw) {
-		const converted = convertToLlm([entry]);
+		const converted = codingAgent().convertToLlm([entry]);
 		for (const item of converted) {
 			if (entry.role === "compactionSummary") {
 				compactionIndex = messages.length;

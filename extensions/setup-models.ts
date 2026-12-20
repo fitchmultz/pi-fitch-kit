@@ -1,6 +1,5 @@
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import * as piHost from "@earendil-works/pi-coding-agent";
 
 export default function setupModels(pi: ExtensionAPI): void {
 	pi.registerTool({
@@ -36,6 +35,7 @@ export default function setupModels(pi: ExtensionAPI): void {
 						ctx.modelRegistry.getProviderAuthStatus(provider).source === "runtime",
 				};
 			});
+			const piHost = await import("@earendil-works/pi-coding-agent");
 			const status = {
 				projectTrusted: ctx.isProjectTrusted(),
 				// Check host capability: a loaded standalone can replace the built-in in tool listings.
