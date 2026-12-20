@@ -110,7 +110,7 @@ Remote answers retain the [standalone protocol limits](https://github.com/fitchm
 
 [`emphasis`](../extensions/emphasis.ts) colors bold text, adds icons to known labels, and draws status pills such as `[[Passed]]` in assistant replies. The styling does not change the stored Markdown. Set `PI_EMPHASIS_GUIDANCE=0` to disable the TUI's reply-style guidance, `PI_EMPHASIS_PILL_ICONS=0` to omit icons, or `PI_EMPHASIS_ROUND_CAPS=0` for square pills. `PI_EMPHASIS_COLOR` changes the bold text theme token (default: `mdLink`). A headless fork carries forward the exact reply-style guidance it inherited. A fresh headless session omits it.
 
-Run `/fitch-setup` to remove archived standalone copies before using the bundled extensions. Disable a bundled extension separately with a package filter such as `-extensions/emphasis.ts`.
+Run `/fitch-setup` to remove archived standalone copies before using the bundled extensions. Disable a bundled extension separately with a package filter such as `-dist/extensions/emphasis.js`.
 
 ### Fast modes
 
@@ -221,7 +221,7 @@ Accepted caveats of owning that callback: do not combine it with another Anthrop
 
 ### Gemini 4 cache telemetry
 
-The kit writes one local diagnostic row per assistant turn on Google Interactions or GenerateContent for Gemini 4 and [Gemini Helium](https://aistudio.google.com/docs/changelog) (`gemini-helium` or `gemini-4-helium`). The default file is `~/.pi/agent/telemetry/gemini-cache-telemetry.jsonl` under Pi's active agent directory. Set `PI_GEMINI_CACHE_TELEMETRY_PATH` to write to another file, or exclude `extensions/gemini-cache-telemetry.ts` in the package's extension filters to stop collecting. The file is append-only; remove it when you finish the diagnostic window.
+The kit writes one local diagnostic row per assistant turn on Google Interactions or GenerateContent for Gemini 4 and [Gemini Helium](https://aistudio.google.com/docs/changelog) (`gemini-helium` or `gemini-4-helium`). The default file is `~/.pi/agent/telemetry/gemini-cache-telemetry.jsonl` under Pi's active agent directory. Set `PI_GEMINI_CACHE_TELEMETRY_PATH` to write to another file, or add `-dist/extensions/gemini-cache-telemetry.js` to the `extensions` list of the kit's package entry in your settings to stop collecting. The file is append-only; remove it when you finish the diagnostic window.
 
 Rows record whether Pi built a continuation or full replay, HTTP statuses the provider hook reported, and Google's latest raw usage alongside Pi's normalized counts. A missing cached-token field is distinct from an explicit zero. The request fields describe the last payload seen by the hook; `attemptCount` counts payload builds, which may differ from network attempts. The missed-token estimate accounts for Gemini 4's 2,050-token trailing window on small follow-ups with a cache hit. Hashes and the estimate are diagnostic clues, not proof of server eviction. Errors and aborts do not replace the comparison baseline. Compaction, tree navigation, and starting a new extension instance clear it. If disk writes back up, the collector can drop rows and will not hold up session shutdown indefinitely.
 
@@ -265,7 +265,7 @@ An unreadable command is refused because bash runs the lines before a syntax err
 
 The refusal tells the model what to do: write `$(...)` for a real substitution, or put the text in a file and pass the file, for example with `--body-file`. The guard adds no text to the system prompt or to the tool declarations. It does not check a command that you type with `!`.
 
-To turn the guard off, run `pi config`, or add `-extensions/backtick-guard.ts` to the `extensions` list of the kit's package entry in your settings.
+To turn the guard off, run `pi config`, or add `-dist/extensions/backtick-guard.js` to the `extensions` list of the kit's package entry in your settings.
 
 ### Tmux guard
 
@@ -291,7 +291,7 @@ The guard parses the shell command with [`unbash`](https://github.com/webpro-nl/
 
 The guard checks the effective socket: the last `-S` takes precedence over any `-L`; without `-S`, the last `-L` applies. The refusal tells the model to pass a literal non-default socket or kill only its named session with `tmux kill-session -t =<name>`. The guard adds no text to the system prompt or tool declarations, and does not check commands you type with `!`.
 
-To turn the guard off, run `pi config`, or add `-extensions/tmux-guard.ts` to the `extensions` list of the kit's package entry in your settings.
+To turn the guard off, run `pi config`, or add `-dist/extensions/tmux-guard.js` to the `extensions` list of the kit's package entry in your settings.
 
 ### Voice prompt skill
 

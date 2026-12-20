@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Breaking:** The kit now loads prebuilt JavaScript. To keep extensions disabled after upgrading, change each kit exclusion from `-extensions/<name>.ts` to `-dist/extensions/<name>.js` in your settings. Keep `-extensions/setup-models.ts` unchanged.
+
 - Record local cache telemetry for `gemini-helium` just as for its `gemini-4-helium` alias.
 
 - The kit no longer provides `watch_video`. Video support now comes from Fitch Pi.
