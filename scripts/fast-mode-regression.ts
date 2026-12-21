@@ -403,7 +403,7 @@ assert.equal(
 assert.deepEqual(fastReasoned.payload.tool_choice, { type: "none" });
 // Direct route and gateway route get identical fast treatment.
 for (const provider of ["anthropic", "cloudflare-ai-gateway"]) {
-	for (const id of ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"]) {
+	for (const id of ["claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"]) {
 		const { result: fast, reads } = await countToggleReads(() => fastRequest(provider, id));
 		assert.equal(reads, 1, "each eligible request must read one current toggle snapshot");
 		assert.equal(fast.payload?.speed, "fast", `${provider}/${id} must request fast mode`);
