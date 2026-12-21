@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { codingAgent } from "./host.ts";
 import {
+	omittedMediaModalities,
 	resolveSessionWriterCandidate,
 	resolveWriterCandidates,
 	savedDraft,
@@ -150,7 +151,8 @@ function prepare(
 	const snapshots = new Map<boolean, ReturnType<typeof sessionPrefixSnapshot>>();
 	return {
 		routes: candidates.map(({ model, requestedThinking, announce }) => {
-			const includeImages = !Array.isArray(model.input) || model.input.includes("image");
+			const omittedMedia = omittedMediaModalities(model.input);
+			const includeImages = !omittedMedia.has("image");
 			const snapshot = snapshots.get(includeImages) ?? sessionPrefixSnapshot(ctx, includeImages);
 			snapshots.set(includeImages, snapshot);
 			return {
@@ -158,7 +160,7 @@ function prepare(
 				requestedThinking,
 				announce,
 				prefix: snapshot.messages,
-				includeImages,
+				omittedMedia,
 				prefixCompactionIndex: snapshot.compactionIndex,
 				systemPrompt: writerSystemPrompt(ctx, model, runPrompts.get(ctx.sessionManager), kind),
 			};

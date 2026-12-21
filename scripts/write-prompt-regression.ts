@@ -5,7 +5,8 @@ import { join } from "node:path";
 import * as piAi from "@earendil-works/pi-ai";
 import {
 	buildSessionProjection,
-	type ModelRegistry,
+	ModelRegistry,
+	ModelRuntime,
 	type SessionEntry,
 	SessionManager,
 	type UsageRecord,
@@ -332,12 +333,17 @@ function journalFixture(entries: SessionEntry[], leafId: string) {
 	};
 }
 
-const registryDefaults = { find: () => undefined, hasConfiguredAuth: () => true };
+const registryDefaults = {
+	find: () => undefined,
+	hasConfiguredAuth: () => true,
+	getAvailable: () => [],
+};
 
 type StreamArgs = Parameters<ModelRegistry["streamSimple"]>;
 type WriterRegistry = {
 	find?: (provider: string, id: string) => unknown;
 	hasConfiguredAuth?: (model: StreamArgs[0]) => boolean;
+	getAvailable?: () => unknown[];
 	complete: (
 		model: StreamArgs[0],
 		context: StreamArgs[1],
@@ -463,6 +469,7 @@ for (const [config, expected] of [
 			find: (provider: string, id: string) =>
 				["google", "anthropic"].includes(provider) ? undefined : { provider, id, reasoning: true },
 			hasConfiguredAuth: () => true,
+			getAvailable: () => [{ provider: expected[0], id: expected[1], reasoning: true }],
 			complete: async (
 				model: { provider: string; id: string },
 				_context: unknown,
@@ -522,6 +529,144 @@ for (const [raw, diagnostic] of [
 	assert.match(notices[0] ?? "", diagnostic, raw);
 }
 rmSync(join(agentDir, WRITE_PROMPT_FILE));
+
+// Availability exclusions from filterModels or scoped refreshes must block both
+// explicit overrides and default candidates even when find() and hasConfiguredAuth()
+// still report the model.
+{
+	const excludedOverride = { provider: "google", id: "gemini-4-neon", reasoning: true };
+	const allowedFallback = { provider: "anthropic", id: "claude-opus-5-5", reasoning: true };
+	writeFileSync(
+		join(agentDir, WRITE_PROMPT_FILE),
+		JSON.stringify({ provider: "google", model: "gemini-4-neon" }),
+	);
+	notices.length = 0;
+	let called = false;
+	await writerCommand("draft").handler(
+		"excluded override",
+		ctx({
+			modelRegistry: {
+				find: (provider: string, id: string) =>
+					[excludedOverride, allowedFallback].find((m) => m.provider === provider && m.id === id),
+				hasConfiguredAuth: () => true,
+				getAvailable: () => [allowedFallback],
+				complete: async () => {
+					called = true;
+					throw new Error("unavailable override must not be called");
+				},
+			},
+		}),
+	);
+	assert.equal(called, false, "override excluded from getAvailable() must not run");
+	assert.match(notices[0] ?? "", /^write-prompt\.json: Model unavailable: google\/gemini-4-neon$/);
+	rmSync(join(agentDir, WRITE_PROMPT_FILE));
+
+	const defaultCalls: string[] = [];
+	notices.length = 0;
+	await writerCommand("draft").handler(
+		"excluded default",
+		ctx({
+			modelRegistry: {
+				find: (provider: string, id: string) =>
+					[excludedOverride, allowedFallback].find((m) => m.provider === provider && m.id === id),
+				hasConfiguredAuth: () => true,
+				getAvailable: () => [allowedFallback],
+				complete: async (model: { provider: string; id: string }) => {
+					defaultCalls.push(`${model.provider}/${model.id}`);
+					return {
+						...piAi.fauxAssistantMessage("from fallback", { stopReason: "stop" }),
+						provider: model.provider,
+						model: model.id,
+					};
+				},
+			},
+			ui: { ...baseUi, select: async () => "Deny" },
+		}),
+	);
+	assert.deepEqual(
+		defaultCalls,
+		["anthropic/claude-opus-5-5"],
+		"defaultCandidates must skip default writers excluded from getAvailable()",
+	);
+
+	// Real ModelRuntime + ModelRegistry with provider.filterModels excluding a known, authed model.
+	const credentials = new piAi.InMemoryCredentialStore();
+	await credentials.modify("google", async () => ({ type: "api_key", key: "synthetic-key" }));
+	const runtime = await ModelRuntime.create({
+		credentials,
+		modelsPath: null,
+		allowModelNetwork: false,
+		refreshOnCreate: false,
+	});
+	const realRegistry = new ModelRegistry(runtime);
+	const modelBase = {
+		api: "openai-completions" as const,
+		baseUrl: "https://writer.invalid/v1",
+		reasoning: true,
+		input: ["text" as const],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 100_000,
+		maxTokens: 1_000,
+	};
+	realRegistry.registerProvider(
+		piAi.createProvider({
+			id: "google",
+			name: "Google Fixture",
+			auth: {
+				apiKey: {
+					name: "Synthetic Google Key",
+					resolve: async ({ credential }) =>
+						credential?.key === undefined ? undefined : { auth: { apiKey: credential.key } },
+				},
+			},
+			api: {
+				stream: () => {
+					throw new Error("unused");
+				},
+				streamSimple: () => {
+					throw new Error("unused");
+				},
+			},
+			models: [
+				{ ...modelBase, id: "gemini-4-neon", name: "Gemini 4 Neon", provider: "google" },
+				{ ...modelBase, id: "gemini-4-other", name: "Gemini 4 Other", provider: "google" },
+			],
+			filterModels: (models) => models.filter((model) => model.id !== "gemini-4-neon"),
+		}),
+	);
+	await runtime.getAvailable("google");
+	await runtime.getAvailable();
+	const filteredOut = realRegistry.find("google", "gemini-4-neon");
+	assert.ok(filteredOut !== undefined);
+	assert.equal(realRegistry.hasConfiguredAuth(filteredOut), true);
+	assert.equal(
+		realRegistry.getAvailable().some((m) => m.provider === "google" && m.id === "gemini-4-neon"),
+		false,
+	);
+	writeFileSync(
+		join(agentDir, WRITE_PROMPT_FILE),
+		JSON.stringify({ provider: "google", model: "gemini-4-neon" }),
+	);
+	notices.length = 0;
+	let realCalled = false;
+	await writerCommand("draft").handler(
+		"real filterModels override",
+		ctx({
+			modelRegistry: {
+				find: (provider, id) => realRegistry.find(provider, id),
+				hasConfiguredAuth: (model) => realRegistry.hasConfiguredAuth(model),
+				getAvailable: () => realRegistry.getAvailable(),
+				complete: async () => {
+					realCalled = true;
+					throw new Error("filtered model must not stream");
+				},
+			},
+		}),
+	);
+	rmSync(join(agentDir, WRITE_PROMPT_FILE), { force: true });
+	assert.equal(realCalled, false, "real filterModels exclusion must block override");
+	assert.match(notices[0] ?? "", /^write-prompt\.json: Model unavailable: google\/gemini-4-neon$/);
+}
 
 const googleWriter = { provider: "google", id: "gemini-4-neon", reasoning: true };
 const claudeWriter = { provider: "anthropic", id: "claude-opus-5-5", reasoning: true };
@@ -644,6 +789,12 @@ for (const item of routeCases) {
 							),
 				hasConfiguredAuth: ({ provider }: { provider: string }) =>
 					item.unauth?.includes(provider) !== true,
+				getAvailable: () =>
+					[googleWriter, claudeWriter].filter(
+						(model) =>
+							item.missing?.includes(model.provider) !== true &&
+							item.unauth?.includes(model.provider) !== true,
+					),
 				complete: async (
 					model: { provider: string; id: string },
 					_context: unknown,
@@ -725,6 +876,7 @@ for (const scenario of ["zero-error", "accounting-error", "accounting-success"] 
 				find: (provider: string) =>
 					[googleWriter, claudeWriter].find((model) => model.provider === provider),
 				hasConfiguredAuth: () => true,
+				getAvailable: () => [googleWriter, claudeWriter],
 				complete: async (model: { provider: string }) => {
 					calls.push(model.provider);
 					return {
@@ -1448,6 +1600,7 @@ writeFileSync(
 	`${JSON.stringify({ model: "anthropic/claude-opus-5" })}\n`,
 );
 let found: { provider: string; id: string } | undefined;
+let findCalls = 0;
 sent = undefined;
 notices.length = 0;
 await writerCommand("draft").handler(
@@ -1455,15 +1608,19 @@ await writerCommand("draft").handler(
 	ctx({
 		modelRegistry: {
 			find(provider: string, id: string) {
-				found = { provider, id };
+				findCalls += 1;
 				return { provider, id, reasoning: true };
 			},
 			hasConfiguredAuth: () => true,
-			complete: async (model: { id: string }) => ({
-				role: "assistant",
-				content: [{ type: "text", text: model.id }],
-				stopReason: "stop",
-			}),
+			getAvailable: () => [{ provider: "anthropic", id: "claude-opus-5", reasoning: true }],
+			complete: async (model: { provider: string; id: string }) => {
+				found = { provider: model.provider, id: model.id };
+				return {
+					role: "assistant",
+					content: [{ type: "text", text: model.id }],
+					stopReason: "stop",
+				};
+			},
 		},
 		ui: {
 			...baseUi,
@@ -1471,6 +1628,7 @@ await writerCommand("draft").handler(
 		},
 	}),
 );
+assert.equal(findCalls, 0, "available override resolves from getAvailable() without find()");
 assert.deepEqual(found, { provider: "anthropic", id: "claude-opus-5" });
 assert.equal(notices[0], "Using anthropic/claude-opus-5 (high thinking)");
 assert.equal(sent, "claude-opus-5");
@@ -1872,6 +2030,7 @@ for (const failure of [undefined, new Error("Journal full")]) {
 				find: (provider: string) =>
 					[googleWriter, claudeWriter].find((model) => model.provider === provider),
 				hasConfiguredAuth: () => true,
+				getAvailable: () => [googleWriter, claudeWriter],
 				complete: (_model: unknown, _context: unknown, options: { signal?: AbortSignal }) => {
 					if (++cancelledAttempts > 1) {
 						throw new Error("Esc must not start another candidate");
@@ -2549,6 +2708,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 							(candidate) => candidate.provider === provider && candidate.id === id,
 						),
 					hasConfiguredAuth: () => true,
+					getAvailable: () => [googleWriter, claudeWriter],
 					complete: async (
 						model: { provider: string; id: string },
 						context: { systemPrompt?: string },
@@ -3000,6 +3160,185 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		"text-only token estimate prices deferred images as placeholders, not vision tiles",
 	);
 
+	// Fitch Pi audio, video, and document blocks are priced as short placeholders on routes
+	// whose model.input excludes those modalities (both text-only and image-only writers),
+	// preventing premature prefix compaction.
+	const nonImageMime = {
+		audio: "audio/wav",
+		video: "video/mp4",
+		document: "application/pdf",
+	} as const;
+	const nonImageBlock = (type: "audio" | "video" | "document"): piAi.ImageContent => {
+		const block: piAi.ImageContent = { type: "image", mimeType: "image/png", data: "AAAA" };
+		Reflect.set(block, "type", type);
+		Reflect.set(block, "mimeType", nonImageMime[type]);
+		if (type === "document") {
+			Reflect.set(block, "filename", "spec.pdf");
+		}
+		return block;
+	};
+	const mediaMessages: piAi.Message[] = [
+		{
+			role: "user",
+			content: [nonImageBlock("audio"), nonImageBlock("video"), nonImageBlock("document")],
+			timestamp: 1,
+		},
+	];
+	// "[audio omitted]" (15) + "[video omitted]" (15) + "[document omitted]" (18) = 48 chars -> 12 tokens.
+	assert.equal(
+		estimateContextTokens("", mediaMessages, false),
+		12,
+		"text-only estimate must price omitted audio/video/document blocks as short placeholders",
+	);
+	const nonImageSession = SessionManager.inMemory(agentDir);
+	nonImageSession.appendMessage({
+		role: "user",
+		content: "PRE_MEDIA_REQUEST_SENTINEL summarize the attached clip",
+		timestamp: 1,
+	});
+	for (let i = 0; i < 8; i += 1) {
+		nonImageSession.appendMessage({
+			role: "user",
+			content: [nonImageBlock("audio"), nonImageBlock("video"), nonImageBlock("document")],
+			timestamp: 10 + i,
+		});
+	}
+	nonImageSession.appendMessage({
+		...assistantBase,
+		stopReason: "stop",
+		content: [{ type: "text", text: "Got it, reviewing the recording." }],
+		timestamp: 100,
+	});
+	const nonImageLeaf = nonImageSession.getLeafId();
+	assert.ok(nonImageLeaf !== null);
+	for (const input of [["text"], ["text", "image"], ["text", "image", "document"]] as const) {
+		let capturedMediaPrefix: piAi.Message[] | undefined;
+		await writerCommand("xqc").handler(
+			"summarize that",
+			ctx({
+				model: { id: `writer-${input.join("-")}`, provider: "test", input, reasoning: true },
+				sessionManager: journalFixture(nonImageSession.getBranch(), nonImageLeaf),
+				modelRegistry: {
+					find: () => undefined,
+					hasConfiguredAuth: () => true,
+					getAvailable: () => [],
+					complete: async (_model: unknown, context: { messages: piAi.Message[] }) => {
+						capturedMediaPrefix ??= context.messages;
+						return {
+							...piAi.fauxAssistantMessage("ok", { stopReason: "stop" }),
+							provider: "test",
+							model: "media-writer",
+						};
+					},
+				},
+				ui: { ...baseUi, select: async () => "Deny" },
+			}),
+		);
+		assert.ok(capturedMediaPrefix !== undefined);
+		assert.ok(
+			JSON.stringify(capturedMediaPrefix).includes("PRE_MEDIA_REQUEST_SENTINEL"),
+			`writer with input ${JSON.stringify(input)} must not evict text because of omitted non-image media`,
+		);
+	}
+	// compactRewriterPrefix must also preserve text ahead of 24 omitted audio/video/document blocks
+	// under a tight token budget (on Fitch Pi those 24 blocks would be 28,800 tokens unstripped).
+	const mediaCompacted = compactRewriterPrefix(
+		[
+			{ role: "user", content: "KEEP_BEFORE_MEDIA_SENTINEL", timestamp: 1 },
+			...Array.from({ length: 8 }, (_, idx) => ({
+				role: "user" as const,
+				content: [nonImageBlock("audio"), nonImageBlock("video"), nonImageBlock("document")],
+				timestamp: 10 + idx,
+			})),
+		],
+		2_000,
+		undefined,
+		false,
+	);
+	assert.ok(
+		JSON.stringify(mediaCompacted).includes("KEEP_BEFORE_MEDIA_SENTINEL"),
+		"compactRewriterPrefix must not drop earlier text due to omitted audio/video/document blocks",
+	);
+	assert.equal(
+		estimateContextTokens("", mediaCompacted, false) < 200,
+		true,
+		"compacted text-only media prefix stays well under 200 tokens",
+	);
+	// Per-modality check via model.input on /draft preview metadata: on ["text", "image"],
+	// image stays priced at 1,200 tokens while audio/video/document become short placeholders (12 tok).
+	const imagePlusNonImage: piAi.Message[] = [
+		{
+			role: "user",
+			content: [
+				{ type: "image", mimeType: "image/png", data: "AAAA" },
+				nonImageBlock("audio"),
+				nonImageBlock("video"),
+				nonImageBlock("document"),
+			],
+			timestamp: 1,
+		},
+	];
+	let visionWithOmittedMediaTokens: number | undefined;
+	await writerCommand("draft").handler(
+		"check omitted media estimate",
+		ctx({
+			mode: "tui",
+			model: { id: "vision-only", provider: "test", input: ["text", "image"], reasoning: true },
+			getSystemPrompt: () => "",
+			sessionManager: journalFixture(
+				imagePlusNonImage.map((message, idx) => ({
+					type: "message" as const,
+					id: `m${idx}`,
+					parentId: null,
+					timestamp: "2026-01-01T00:00:00.000Z",
+					message,
+				})),
+				"m0",
+			),
+			modelRegistry: {
+				find: () => undefined,
+				hasConfiguredAuth: () => true,
+				getAvailable: () => [],
+				complete: async () => ({
+					...piAi.fauxAssistantMessage("drafted", { stopReason: "stop" }),
+					provider: "test",
+					model: "vision-only",
+				}),
+			},
+			ui: {
+				...baseUi,
+				custom: (factory: WidgetFactory) =>
+					new Promise((resolve) => {
+						const widget = factory(
+							{ requestRender: () => undefined, terminal: { rows: 20 } },
+							{ fg: (_color: string, text: string) => text },
+							bindings,
+							(value: unknown) => {
+								if (typeof widget.dispose === "function") {
+									widget.dispose();
+								}
+								resolve(value);
+							},
+						);
+						const rendered = widget.render(120).join("\n");
+						const match = /~([\d.]+)k tok/.exec(rendered);
+						if (match !== null) {
+							visionWithOmittedMediaTokens = Number(match[1]);
+							if (typeof widget.dispose === "function") {
+								widget.dispose();
+							}
+							resolve("Deny");
+						}
+					}),
+			},
+		}),
+	);
+	assert.ok(visionWithOmittedMediaTokens !== undefined);
+	assert.ok(
+		visionWithOmittedMediaTokens > 1.2 && visionWithOmittedMediaTokens < 1.5,
+		`expected ~1.3k tok (1200 image + 12 omitted media + prompt), got ${visionWithOmittedMediaTokens}k`,
+	);
+
 	// End-to-end command check: prompt rewriters bound the 60k-token session while
 	// /side-question preserves the entire session history.
 	const hugeLeaf = hugeSession.getLeafId();
@@ -3094,6 +3433,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 								(candidate) => candidate.provider === provider && candidate.id === id,
 							),
 						hasConfiguredAuth: () => true,
+						getAvailable: () => [googleWriter, claudeWriter],
 						complete: async (model, context, options) => {
 							const prompt = writerText(context.messages[0]);
 							reframeModels.push({
@@ -3178,6 +3518,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 				modelRegistry: {
 					find: () => googleWriter,
 					hasConfiguredAuth: () => true,
+					getAvailable: () => [googleWriter],
 					complete: () => assert.fail("No writer call without a selected model"),
 				},
 			}),
@@ -3297,6 +3638,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 						(candidate) => candidate.provider === provider && candidate.id === id,
 					),
 				hasConfiguredAuth: () => true,
+				getAvailable: () => [googleWriter, claudeWriter],
 				complete: async (model: { provider: string; id: string }) => {
 					if (model.provider === "google") {
 						return {
@@ -3393,6 +3735,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 						(candidate) => candidate.provider === provider && candidate.id === id,
 					),
 				hasConfiguredAuth: () => true,
+				getAvailable: () => [googleWriter, claudeWriter],
 				complete: async (model: { provider: string; id: string }) => {
 					splitCalls += 1;
 					if (splitCalls === 1) {
@@ -3505,6 +3848,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 						(candidate) => candidate.provider === provider && candidate.id === id,
 					),
 				hasConfiguredAuth: () => true,
+				getAvailable: () => [googleWriter, claudeWriter],
 				complete: async (model: { provider: string; id: string }) => {
 					tweakAttempt += 1;
 					// Round 1 succeeds on google; Round 2 fails google and falls back to anthropic;

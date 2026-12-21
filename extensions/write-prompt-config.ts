@@ -140,8 +140,33 @@ function overrideTarget(
 	return { provider, id };
 }
 
+export type MediaModality = "image" | "audio" | "video" | "document";
+
+export const MEDIA_MODALITIES: readonly MediaModality[] = ["image", "audio", "video", "document"];
+const NO_OMITTED_MEDIA: ReadonlySet<MediaModality> = new Set();
+
+/** Determines which media modalities Pi omits for a model's declared `input` list. */
+export function omittedMediaModalities(input: unknown): ReadonlySet<MediaModality> {
+	if (!Array.isArray(input)) {
+		return NO_OMITTED_MEDIA;
+	}
+	const omitted = new Set<MediaModality>();
+	for (const modality of MEDIA_MODALITIES) {
+		if (!input.includes(modality)) {
+			omitted.add(modality);
+		}
+	}
+	return omitted.size === 0 ? NO_OMITTED_MEDIA : omitted;
+}
+
 function overrideModel(config: WriterConfig, ctx: ExtensionCommandContext): Model<Api> {
 	const { provider, id } = overrideTarget(config, ctx);
+	const available = ctx.modelRegistry
+		.getAvailable()
+		.find((model) => model.provider === provider && model.id === id);
+	if (available !== undefined) {
+		return available;
+	}
 	const model = ctx.modelRegistry.find(provider, id);
 	if (model === undefined) {
 		throw new Error(`Unknown model: ${provider}/${id}`);
@@ -149,7 +174,7 @@ function overrideModel(config: WriterConfig, ctx: ExtensionCommandContext): Mode
 	if (!ctx.modelRegistry.hasConfiguredAuth(model)) {
 		throw new Error(`No auth for ${model.provider}/${model.id}; configure it with /login`);
 	}
-	return model;
+	throw new Error(`Model unavailable: ${model.provider}/${model.id}`);
 }
 
 function defaultCandidates(
@@ -157,10 +182,11 @@ function defaultCandidates(
 	requestedThinking: ThinkingLevel,
 	announceSession: boolean,
 ): WriterCandidate[] {
+	const available = ctx.modelRegistry.getAvailable();
 	const candidates: WriterCandidate[] = [];
 	for (const { provider, id } of DEFAULT_WRITERS) {
-		const model = ctx.modelRegistry.find(provider, id);
-		if (model !== undefined && ctx.modelRegistry.hasConfiguredAuth(model)) {
+		const model = available.find((entry) => entry.provider === provider && entry.id === id);
+		if (model !== undefined) {
 			candidates.push({ model, requestedThinking: "high", announce: false });
 		}
 	}
