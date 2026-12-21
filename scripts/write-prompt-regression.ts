@@ -635,14 +635,17 @@ rmSync(join(agentDir, WRITE_PROMPT_FILE));
 			filterModels: (models) => models.filter((model) => model.id !== "gemini-4-neon"),
 		}),
 	);
-	await runtime.getAvailable("google");
-	await runtime.getAvailable();
+	// Registration starts an asynchronous refresh. Await the registry snapshot before reading it.
+	await realRegistry.refresh({ allowNetwork: false });
 	const filteredOut = realRegistry.find("google", "gemini-4-neon");
 	assert.ok(filteredOut !== undefined);
 	assert.equal(realRegistry.hasConfiguredAuth(filteredOut), true);
-	assert.equal(
-		realRegistry.getAvailable().some((m) => m.provider === "google" && m.id === "gemini-4-neon"),
-		false,
+	assert.deepEqual(
+		realRegistry
+			.getAvailable()
+			.filter((model) => model.provider === "google")
+			.map((model) => model.id),
+		["gemini-4-other"],
 	);
 	writeFileSync(
 		join(agentDir, WRITE_PROMPT_FILE),
