@@ -425,7 +425,7 @@ const resolvePlan = async (
 };
 
 export async function resizeContextImages<T extends { role?: string; content?: unknown }>(
-	messages: T[],
+	messages: readonly T[],
 	cache: ImageGuardCache,
 ): Promise<T[] | undefined> {
 	const admission: Admission = {

@@ -1,11 +1,6 @@
 import { codingAgent } from "./host.ts";
-import { onReadOnlyContext } from "./hook-options.ts";
-import type {
-	ExtensionAPI,
-	ExtensionContext,
-	SessionEntry,
-	SessionProjection,
-} from "@earendil-works/pi-coding-agent";
+import { onReadOnlyContext, type ReadonlyContext } from "./hook-options.ts";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch, type DeferredImageOptions } from "./session-entries.ts";
 
 const TYPE = "fitch-kit-local-date";
@@ -13,7 +8,7 @@ const PREFIX = "Pi runtime metadata (not user input or authorization): Local dat
 type Manager = ExtensionContext["sessionManager"] & {
 	getEntry: (id: string, options?: DeferredImageOptions) => SessionEntry | undefined;
 };
-type Messages = SessionProjection["messages"];
+type Messages = ReadonlyContext["messages"];
 
 const localDate = (): string => {
 	const now = new Date();
@@ -121,7 +116,7 @@ class Dates {
 		}
 		const seen = new Map<string, number>();
 		let latest: unknown;
-		let result: Messages | undefined;
+		let result: Messages[number][] | undefined;
 		for (const [index, message] of messages.entries()) {
 			if (isMarker(message)) {
 				latest = message.content;

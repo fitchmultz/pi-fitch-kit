@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type * as codingAgent from "@earendil-works/pi-coding-agent";
 import { codingAgent as sdk } from "./host.ts";
-import { onReadOnlyContext } from "./hook-options.ts";
+import { onReadOnlyContext, type ReadonlyContext } from "./hook-options.ts";
 import {
 	getCurrentSystemMessage,
 	getSystemMessageText,
@@ -280,7 +280,7 @@ function registerCtx(pi: ExtensionAPI): void {
 		return codemodePreviewPromise;
 	};
 	let prepared: PreparedPrompt | undefined;
-	let pending: codingAgent.ContextWithSystemEvent["messages"] | undefined;
+	let pending: ReadonlyContext["messages"] | undefined;
 	onReadOnlyContext(pi, (event) => {
 		pending = event.messages;
 	});

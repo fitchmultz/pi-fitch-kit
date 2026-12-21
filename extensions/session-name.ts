@@ -1,18 +1,16 @@
 import { getCurrentTools } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type {
-	ContextWithSystemEvent,
 	ExtensionAPI,
 	ExtensionContext,
 	ExtensionToolContext,
 	SessionCompactEvent,
 	SessionEntry,
-	SessionProjection,
 	SessionStartEvent,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
-import { onReadOnlyContext } from "./hook-options.ts";
+import { onReadOnlyContext, type ReadonlyContext } from "./hook-options.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredBranch, getDeferredSystemMessages } from "./session-entries.ts";
 
@@ -27,7 +25,7 @@ const TOOL_GUIDELINES = [
 type CompactionEntry = Extract<SessionEntry, { type: "compaction" }>;
 type ContextEditEntry = Extract<SessionEntry, { type: "context_edit" }>;
 type CustomMessageEntry = Extract<SessionEntry, { type: "custom_message" }>;
-type ProjectionMessage = SessionProjection["messages"][number];
+type ProjectionMessage = ReadonlyContext["messages"][number];
 type SessionManager = ExtensionContext["sessionManager"];
 
 /** Session-name metadata message persisted at native boundaries. */
@@ -128,9 +126,7 @@ const branchDeclaredTool = (ctx: Partial<ExtensionContext> | undefined): boolean
 	);
 };
 
-const latestSavedMetadataContentFromMessages = (
-	messages: SessionProjection["messages"],
-): unknown => {
+const latestSavedMetadataContentFromMessages = (messages: ReadonlyContext["messages"]): unknown => {
 	const latest =
 		messages.findLast(
 			(message) => isMetadataMessage(message) && recoveryCompactionId(message) === undefined,
@@ -262,7 +258,7 @@ const buildMetadataFromLatest = (
 
 const buildMetadata = (
 	pi: ExtensionAPI,
-	messages: SessionProjection["messages"],
+	messages: ReadonlyContext["messages"],
 	suppressUnnamed = false,
 ): NameMetadata | undefined =>
 	buildMetadataFromLatest(
@@ -384,10 +380,10 @@ class NamingQueue {
  * covers a context-only request that lost its turn_end draft.
  */
 const reconcileRecovery = (
-	event: ContextWithSystemEvent,
+	event: ReadonlyContext,
 	ctx: ExtensionContext,
 	state: SessionNameState,
-): { messages: Array<SessionProjection["messages"][number]> } | undefined => {
+): { messages: ReadonlyContext["messages"] } | undefined => {
 	// Returned turn_end compactions commit after handlers; reconcile the leaf here.
 	const compaction = state.tracker.current(ctx.sessionManager);
 	if (compaction === undefined || compaction.firstKeptEntryId !== compaction.id) {
