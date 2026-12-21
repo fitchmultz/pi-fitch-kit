@@ -27,7 +27,8 @@ process.on("exit", () => rmSync(agentDir, { recursive: true, force: true }));
 process.env.PI_CODING_AGENT_DIR = agentDir;
 
 const { default: writePrompt, boxedTask } = await import("../extensions/write-prompt.ts");
-const { parseModelRef, WRITE_PROMPT_FILE } = await import("../extensions/write-prompt-config.ts");
+const { omittedMediaModalities, parseModelRef, WRITE_PROMPT_FILE } =
+	await import("../extensions/write-prompt-config.ts");
 const { formatPreviewMeta } = await import("../extensions/write-prompt-dialog.ts");
 const { compactRewriterPrefix, estimateContextTokens, flattenToolHistory } =
 	await import("../extensions/write-prompt-history.ts");
@@ -3156,7 +3157,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		"image-only turns stay intact for Pi's native text-only placeholder conversion",
 	);
 	assert.ok(
-		estimateContextTokens("", textOnlyMessages, false) < 2_000,
+		estimateContextTokens("", textOnlyMessages, omittedMediaModalities(["text"])) < 2_000,
 		"text-only token estimate prices deferred images as placeholders, not vision tiles",
 	);
 
@@ -3186,7 +3187,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	];
 	// "[audio omitted]" (15) + "[video omitted]" (15) + "[document omitted]" (18) = 48 chars -> 12 tokens.
 	assert.equal(
-		estimateContextTokens("", mediaMessages, false),
+		estimateContextTokens("", mediaMessages, omittedMediaModalities(["text"])),
 		12,
 		"text-only estimate must price omitted audio/video/document blocks as short placeholders",
 	);
@@ -3253,14 +3254,14 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		],
 		2_000,
 		undefined,
-		false,
+		omittedMediaModalities(["text"]),
 	);
 	assert.ok(
 		JSON.stringify(mediaCompacted).includes("KEEP_BEFORE_MEDIA_SENTINEL"),
 		"compactRewriterPrefix must not drop earlier text due to omitted audio/video/document blocks",
 	);
 	assert.equal(
-		estimateContextTokens("", mediaCompacted, false) < 200,
+		estimateContextTokens("", mediaCompacted, omittedMediaModalities(["text"])) < 200,
 		true,
 		"compacted text-only media prefix stays well under 200 tokens",
 	);

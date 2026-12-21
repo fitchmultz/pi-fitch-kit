@@ -1,6 +1,6 @@
 import * as piAi from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
-import { MEDIA_MODALITIES, type MediaModality } from "./write-prompt-config.ts";
+import { MEDIA_MODALITIES, type MediaModality, NO_OMITTED_MEDIA } from "./write-prompt-config.ts";
 
 export const REWRITER_MAX_PREFIX_TOKENS = 24_000;
 export const REWRITER_MAX_ANCHOR_TOKENS = 4_000;
@@ -201,8 +201,6 @@ function messageText(message: piAi.Message): string {
 	return parts.join("\n");
 }
 
-const ALL_OMITTED_MEDIA: ReadonlySet<MediaModality> = new Set(MEDIA_MODALITIES);
-const NO_OMITTED_MEDIA: ReadonlySet<MediaModality> = new Set();
 const MEDIA_OMISSION_PLACEHOLDERS: Readonly<Record<MediaModality, piAi.TextContent>> = {
 	image: { type: "text", text: "[image omitted]" },
 	audio: { type: "text", text: "[audio omitted]" },
@@ -210,20 +208,11 @@ const MEDIA_OMISSION_PLACEHOLDERS: Readonly<Record<MediaModality, piAi.TextConte
 	document: { type: "text", text: "[document omitted]" },
 };
 
-export type RouteMedia = boolean | ReadonlySet<MediaModality>;
-
-function resolveOmittedMedia(media: RouteMedia): ReadonlySet<MediaModality> {
-	if (typeof media === "boolean") {
-		return media ? NO_OMITTED_MEDIA : ALL_OMITTED_MEDIA;
-	}
-	return media;
-}
-
-const isMediaModality = (value: unknown): value is MediaModality =>
-	value === "image" || value === "audio" || value === "video" || value === "document";
-
 function blockMediaModality(part: unknown): MediaModality | undefined {
-	return isRecord(part) && isMediaModality(part.type) ? part.type : undefined;
+	if (!isRecord(part)) {
+		return undefined;
+	}
+	return MEDIA_MODALITIES.find((candidate) => candidate === part.type);
 }
 
 type RouteContentBlock = Extract<piAi.UserMessage["content"], readonly unknown[]>[number];
@@ -271,9 +260,8 @@ function estimateRouteMessageTokens(
 export function estimateContextTokens(
 	systemPrompt: string,
 	messages: readonly piAi.Message[],
-	media: RouteMedia = true,
+	omitted: ReadonlySet<MediaModality> = NO_OMITTED_MEDIA,
 ): number {
-	const omitted = resolveOmittedMedia(media);
 	let total = Math.ceil(systemPrompt.length / 4);
 	for (const message of messages) {
 		total += estimateRouteMessageTokens(message, omitted);
@@ -480,9 +468,8 @@ export function compactRewriterPrefix(
 	messages: readonly piAi.Message[],
 	maxTokens: number = REWRITER_MAX_PREFIX_TOKENS,
 	compactionIndex?: number,
-	media: RouteMedia = true,
+	omitted: ReadonlySet<MediaModality> = NO_OMITTED_MEDIA,
 ): piAi.Message[] {
-	const omitted = resolveOmittedMedia(media);
 	const {
 		messages: flattened,
 		anchorIndex,

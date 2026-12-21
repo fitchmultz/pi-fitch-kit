@@ -140,10 +140,9 @@ function overrideTarget(
 	return { provider, id };
 }
 
-export type MediaModality = "image" | "audio" | "video" | "document";
-
-export const MEDIA_MODALITIES: readonly MediaModality[] = ["image", "audio", "video", "document"];
-const NO_OMITTED_MEDIA: ReadonlySet<MediaModality> = new Set();
+export const MEDIA_MODALITIES = ["image", "audio", "video", "document"] as const;
+export type MediaModality = (typeof MEDIA_MODALITIES)[number];
+export const NO_OMITTED_MEDIA: ReadonlySet<MediaModality> = new Set();
 
 /** Determines which media modalities Pi omits for a model's declared `input` list. */
 export function omittedMediaModalities(input: unknown): ReadonlySet<MediaModality> {
