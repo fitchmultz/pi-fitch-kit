@@ -105,7 +105,7 @@ export async function fitClaudeRequest(
 
 export function prepareClaudeImages<T extends { role?: string; content?: unknown }>(
 	model: ImageModel,
-	messages: T[],
+	messages: readonly T[],
 	cache: ImageGuardCache = new ImageGuardCache(),
 ): Promise<T[] | undefined> | undefined {
 	// Anthropic's image limits follow the model, not one provider name:

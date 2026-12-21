@@ -6,18 +6,23 @@ import type {
 	ProviderStreamEvent,
 } from "@earendil-works/pi-coding-agent";
 
-// Official Pi ignores the extra argument. Keep the native event and handler
-// types on both hosts, without requiring the fork's registration overloads.
-export function onReadOnlyContext(
-	pi: ExtensionAPI,
-	handler: ExtensionHandler<ContextWithSystemEvent, ContextEventResult>,
-): void {
-	const on: (
-		event: "context_with_system",
-		listener: typeof handler,
-		options: { readOnly: true },
-	) => void = pi.on.bind(pi);
-	on("context_with_system", handler, { readOnly: true });
+type DeepReadonly<T> = T extends readonly (infer Item)[]
+	? readonly DeepReadonly<Item>[]
+	: T extends object
+		? { readonly [K in keyof T]: DeepReadonly<T[K]> }
+		: T;
+export type ReadonlyContext = DeepReadonly<ContextWithSystemEvent>;
+type ContextHandler = ExtensionHandler<ReadonlyContext, DeepReadonly<ContextEventResult>>;
+
+// Official Pi ignores the third argument. Fitch Pi shares the transcript and
+// accepts replacements that reuse unchanged read-only messages.
+export function onReadOnlyContext(pi: ExtensionAPI, handler: ContextHandler): void {
+	const subscription: [ReadonlyContext["type"], ContextHandler, { readOnly: true }] = [
+		"context_with_system",
+		handler,
+		{ readOnly: true },
+	];
+	Reflect.apply(pi.on.bind(pi), pi, subscription);
 }
 
 export function onProviderStream(
