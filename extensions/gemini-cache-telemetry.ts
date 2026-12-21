@@ -27,6 +27,45 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
 const numeric = (value: unknown): number | null =>
 	typeof value === "number" && Number.isFinite(value) ? value : null;
 
+function timingValue(value: unknown) {
+	const n = numeric(value);
+	return n !== null && n >= 0 ? n : undefined;
+}
+
+const TIMING_KEYS = [
+	"firstResponseMs",
+	"firstOutputMs",
+	"lastOutputMs",
+	"maxOutputGapMs",
+	"lastEventMs",
+	"retryCount",
+	"retryDelayMs",
+] as const;
+
+function inspectStreamTiming(value: unknown) {
+	const raw = record(value);
+	if (raw === undefined) {
+		return;
+	}
+	const timing: Record<string, number | string> = {};
+	for (const key of TIMING_KEYS) {
+		const n = timingValue(raw[key]);
+		if (n !== undefined) {
+			timing[key] = n;
+		}
+	}
+	const { terminal } = raw;
+	if (
+		terminal === "completed" ||
+		terminal === "error" ||
+		terminal === "eof" ||
+		terminal === "interrupted"
+	) {
+		timing.terminal = terminal;
+	}
+	return Object.keys(timing).length === 0 ? undefined : timing;
+}
+
 function fingerprint(value: unknown): { length: number; hash: string | null } {
 	try {
 		const json: unknown = JSON.stringify(value);
@@ -401,6 +440,8 @@ function geminiCacheTelemetry(pi: ExtensionAPI): void {
 			...rawUsage,
 			...comparison,
 			...hashChanges(observations, prior),
+			durationMs: timingValue(message.durationMs),
+			streamTiming: inspectStreamTiming(record(message)?.streamTiming),
 		};
 		if (comparison.promptTokens > 0 && stopReason !== "error" && stopReason !== "aborted") {
 			previous = {

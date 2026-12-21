@@ -482,8 +482,18 @@ await test("failed, aborted, and zero-usage turns preserve the baseline; compact
 	const end = (message: AssistantMessage) =>
 		runner.emitMessageEnd({ type: "message_end", message });
 	await end(assistant(5_000));
-	await end(assistant(200, 0, "error"));
-	await end(assistant(100, 0, "aborted"));
+	await end(
+		Object.assign(assistant(200, 0, "error"), {
+			durationMs: 450,
+			streamTiming: { firstResponseMs: 0, retryCount: 1, terminal: "eof", raw: secretAnswer },
+		}),
+	);
+	await end(
+		Object.assign(assistant(100, 0, "aborted"), {
+			durationMs: -1,
+			streamTiming: { retryDelayMs: -1 },
+		}),
+	);
 	await end(assistant(0));
 	await end(assistant(5_010, 500)); // 4,500 overlap miss less the 2,050 trailing window.
 	await end(assistant(7_060, 500)); // At exactly 2,050 growth, there is no deduction.
@@ -508,6 +518,12 @@ await test("failed, aborted, and zero-usage turns preserve the baseline; compact
 	await close();
 
 	const rows = await rowsAt(path);
+	assert.equal(rows[0]?.durationMs, undefined);
+	assert.equal(rows[0]?.streamTiming, undefined);
+	assert.equal(rows[1]?.durationMs, 450);
+	assert.deepEqual(rows[1].streamTiming, { firstResponseMs: 0, retryCount: 1, terminal: "eof" });
+	assert.equal(rows[2]?.durationMs, undefined);
+	assert.equal(rows[2]?.streamTiming, undefined);
 	assert.deepEqual(
 		rows.map((row) => row.stopReason),
 		["stop", "error", "aborted", "stop", "stop", "stop", "stop", "stop"],
