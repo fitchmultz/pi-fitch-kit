@@ -421,7 +421,10 @@ await test("native hooks observe namespaced physical routes behind a virtual sel
 		api: message.api,
 		model: message.model,
 		provider: message.provider,
-		data: { usageMetadata: { promptTokenCount: 150, cachedContentTokenCount: 100 } },
+		data: {
+			usageMetadata: { promptTokenCount: 150, cachedContentTokenCount: 100 },
+			streamTiming: { terminal: "error", firstResponseMs: 123 },
+		},
 	});
 	await runner.emitMessageEnd({ type: "message_end", message });
 
@@ -438,6 +441,7 @@ await test("native hooks observe namespaced physical routes behind a virtual sel
 	await close();
 
 	const rows = await rowsAt(path);
+	assert.equal(rows[1]?.streamTiming, undefined);
 	assert.deepEqual(
 		rows.map((row) => row.attemptCount),
 		[1, 0, 1],
