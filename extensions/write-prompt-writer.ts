@@ -10,7 +10,7 @@ import {
 	sharedImageCache,
 } from "./anthropic-image-guard.ts";
 import { getDeferredSystemMessages } from "./session-entries.ts";
-import type { WriterCandidate } from "./write-prompt-config.ts";
+import type { MediaModality, WriterCandidate } from "./write-prompt-config.ts";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
@@ -20,7 +20,7 @@ export type WriterKind = "write_prompt" | "side_question";
 export type WriterRoute = WriterCandidate & {
 	systemPrompt: string;
 	prefix: piAi.Message[];
-	includeImages?: boolean;
+	omittedMedia: ReadonlySet<MediaModality>;
 	prefixCompactionIndex?: number | undefined;
 };
 
@@ -416,17 +416,20 @@ async function completeCandidate(
 	if (isAborted(signal)) {
 		return undefined;
 	}
-	const includeImages = route.includeImages ?? true;
 	const prefixMessages = request.boundPrefix
 		? compactRewriterPrefix(
 				route.prefix,
 				REWRITER_MAX_PREFIX_TOKENS,
 				route.prefixCompactionIndex,
-				includeImages,
+				route.omittedMedia,
 			)
 		: flattenToolHistory(route.prefix);
 	const outgoing = [...prefixMessages, ...flattenToolHistory([...request.history, pending])];
-	const estimatedInputTokens = estimateContextTokens(route.systemPrompt, outgoing, includeImages);
+	const estimatedInputTokens = estimateContextTokens(
+		route.systemPrompt,
+		outgoing,
+		route.omittedMedia,
+	);
 	const prepared = await prepareClaudeImages(route.model, outgoing, sharedImageCache());
 	if (isAborted(signal)) {
 		return undefined;
@@ -561,7 +564,7 @@ function compositionRequest(request: WriterRequest, winner: WriterRoute): Writer
 		requestedThinking: route.requestedThinking,
 		announce: route.announce,
 		systemPrompt: route.systemPrompt,
-		includeImages: route.includeImages ?? true,
+		omittedMedia: route.omittedMedia,
 		prefix: [],
 	});
 	const routes: WriterRoute[] = [stripPrefix(winner)];

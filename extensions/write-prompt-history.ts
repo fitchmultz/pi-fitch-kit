@@ -1,5 +1,6 @@
 import * as piAi from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
+import { MEDIA_MODALITIES, type MediaModality, NO_OMITTED_MEDIA } from "./write-prompt-config.ts";
 
 export const REWRITER_MAX_PREFIX_TOKENS = 24_000;
 export const REWRITER_MAX_ANCHOR_TOKENS = 4_000;
@@ -200,36 +201,70 @@ function messageText(message: piAi.Message): string {
 	return parts.join("\n");
 }
 
-const TEXT_ONLY_IMAGE_PLACEHOLDER: piAi.TextContent = { type: "text", text: "[image omitted]" };
+const MEDIA_OMISSION_PLACEHOLDERS: Readonly<Record<MediaModality, piAi.TextContent>> = {
+	image: { type: "text", text: "[image omitted]" },
+	audio: { type: "text", text: "[audio omitted]" },
+	video: { type: "text", text: "[video omitted]" },
+	document: { type: "text", text: "[document omitted]" },
+};
 
-function estimateRouteMessageTokens(message: piAi.Message, includeImages: boolean): number {
+function blockMediaModality(part: unknown): MediaModality | undefined {
+	if (!isRecord(part)) {
+		return undefined;
+	}
+	return MEDIA_MODALITIES.find((candidate) => candidate === part.type);
+}
+
+type RouteContentBlock = Extract<piAi.UserMessage["content"], readonly unknown[]>[number];
+
+function replaceOmittedMedia(
+	content: readonly RouteContentBlock[],
+	omitted: ReadonlySet<MediaModality>,
+): RouteContentBlock[] | undefined {
+	let routeContent: RouteContentBlock[] | undefined;
+	for (const [index, part] of content.entries()) {
+		const modality = blockMediaModality(part);
+		if (modality !== undefined && omitted.has(modality)) {
+			routeContent ??= content.slice(0, index);
+			routeContent.push(MEDIA_OMISSION_PLACEHOLDERS[modality]);
+		} else {
+			routeContent?.push(part);
+		}
+	}
+	return routeContent;
+}
+
+function estimateRouteMessageTokens(
+	message: piAi.Message,
+	omitted: ReadonlySet<MediaModality>,
+): number {
 	if (
-		includeImages ||
+		omitted.size === 0 ||
 		(message.role !== "user" && message.role !== "toolResult") ||
-		!Array.isArray(message.content) ||
-		!message.content.some((part) => part.type === "image")
+		!Array.isArray(message.content)
 	) {
 		return estimateTokens(message);
 	}
-	const textOnlyContent = message.content.map((part) =>
-		part.type === "image" ? TEXT_ONLY_IMAGE_PLACEHOLDER : part,
-	);
-	return estimateTokens({ ...message, content: textOnlyContent });
+	const routeContent = replaceOmittedMedia(message.content, omitted);
+	return routeContent === undefined
+		? estimateTokens(message)
+		: estimateTokens({ ...message, content: routeContent });
 }
 
 /**
  * Estimates total tokens for a writer request using Pi's native `estimateTokens`.
  * Writer messages are already flattened without `thinking` blocks or `thinkingSignature`.
- * Text-only routes price image blocks as short placeholders since Pi downgrades them at send time.
+ * Unsupported media blocks (images, audio, video, documents) are priced as short placeholders
+ * since Pi downgrades them at send time.
  */
 export function estimateContextTokens(
 	systemPrompt: string,
 	messages: readonly piAi.Message[],
-	includeImages = true,
+	omitted: ReadonlySet<MediaModality> = NO_OMITTED_MEDIA,
 ): number {
 	let total = Math.ceil(systemPrompt.length / 4);
 	for (const message of messages) {
-		total += estimateRouteMessageTokens(message, includeImages);
+		total += estimateRouteMessageTokens(message, omitted);
 	}
 	return total;
 }
@@ -238,9 +273,9 @@ function truncateMessageToTokens(
 	message: piAi.Message,
 	maxTokens: number,
 	label: string,
-	includeImages = true,
+	omitted: ReadonlySet<MediaModality>,
 ): piAi.Message {
-	if (estimateRouteMessageTokens(message, includeImages) <= maxTokens) {
+	if (estimateRouteMessageTokens(message, omitted) <= maxTokens) {
 		return message;
 	}
 	const maxChars = Math.max(200, maxTokens * 4);
@@ -330,7 +365,7 @@ function collectRecentTail(
 	costs: readonly number[],
 	anchorIndex: number,
 	tailBudget: number,
-	includeImages: boolean,
+	omitted: ReadonlySet<MediaModality>,
 ): { tail: piAi.Message[]; tailStart: number } {
 	const reversed: piAi.Message[] = [];
 	let used = 0;
@@ -347,7 +382,7 @@ function collectRecentTail(
 		if (used + cost > tailBudget) {
 			const remaining = tailBudget - used;
 			if (remaining >= MIN_CLIPPED_BOUNDARY_TOKENS || reversed.length === 0) {
-				reversed.push(truncateMessageToTokens(message, remaining, "recent message", includeImages));
+				reversed.push(truncateMessageToTokens(message, remaining, "recent message", omitted));
 				tailStart = index;
 			}
 			break;
@@ -387,22 +422,17 @@ function selectCompactionAnchor(
 	flattened: readonly piAi.Message[],
 	anchorIndex: number,
 	maxTokens: number,
-	includeImages: boolean,
+	omitted: ReadonlySet<MediaModality>,
 ): { anchor: piAi.Message | undefined; anchorTokens: number } {
 	const rawAnchor = flattened[anchorIndex];
 	if (rawAnchor === undefined) {
 		return { anchor: undefined, anchorTokens: 0 };
 	}
 	const anchorLimit = Math.min(REWRITER_MAX_ANCHOR_TOKENS, Math.floor(maxTokens * 0.25));
-	const anchor = truncateMessageToTokens(
-		rawAnchor,
-		anchorLimit,
-		"compaction summary",
-		includeImages,
-	);
+	const anchor = truncateMessageToTokens(rawAnchor, anchorLimit, "compaction summary", omitted);
 	return {
 		anchor,
-		anchorTokens: estimateRouteMessageTokens(anchor, includeImages),
+		anchorTokens: estimateRouteMessageTokens(anchor, omitted),
 	};
 }
 
@@ -438,7 +468,7 @@ export function compactRewriterPrefix(
 	messages: readonly piAi.Message[],
 	maxTokens: number = REWRITER_MAX_PREFIX_TOKENS,
 	compactionIndex?: number,
-	includeImages = true,
+	omitted: ReadonlySet<MediaModality> = NO_OMITTED_MEDIA,
 ): piAi.Message[] {
 	const {
 		messages: flattened,
@@ -453,7 +483,7 @@ export function compactRewriterPrefix(
 		compactionIndex,
 	);
 	const noteSources = standIn === undefined ? messages : [standIn, ...messages];
-	const costs = flattened.map((message) => estimateRouteMessageTokens(message, includeImages));
+	const costs = flattened.map((message) => estimateRouteMessageTokens(message, omitted));
 	const totalTokens = costs.reduce((sum, cost) => sum + cost, 0);
 	if (totalTokens <= maxTokens) {
 		const marker = buildOmissionMarker(
@@ -468,19 +498,13 @@ export function compactRewriterPrefix(
 		flattened,
 		anchorIndex,
 		maxTokens,
-		includeImages,
+		omitted,
 	);
 	const tailBudget = Math.max(
 		MIN_CLIPPED_BOUNDARY_TOKENS,
 		maxTokens - anchorTokens - MARKER_RESERVE_TOKENS,
 	);
-	const { tail, tailStart } = collectRecentTail(
-		flattened,
-		costs,
-		anchorIndex,
-		tailBudget,
-		includeImages,
-	);
+	const { tail, tailStart } = collectRecentTail(flattened, costs, anchorIndex, tailBudget, omitted);
 	const droppedCount = flattened
 		.slice(0, tailStart)
 		.filter((_, index) => index !== anchorIndex).length;
