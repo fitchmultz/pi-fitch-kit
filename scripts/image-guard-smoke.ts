@@ -247,6 +247,7 @@ const draftContext = {
 	getSystemPrompt: () => "",
 	sessionManager: writerSession,
 	modelRegistry: {
+		getAvailable: () => [],
 		find: () => undefined,
 		streamSimple: (_model: unknown, request: unknown) => {
 			writerRequest = request;
