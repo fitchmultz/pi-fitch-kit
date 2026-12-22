@@ -11,10 +11,13 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { findPackageJSON } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { fauxAssistantMessage, fauxProvider, validateToolArguments } from "@earendil-works/pi-ai";
@@ -33,8 +36,10 @@ import {
 	jsonList,
 	jsonString,
 	jsonStrings,
+	makeStoredPng,
 	requireRecord,
 	offlineToolContext,
+	soleExtension,
 } from "./test-harness.ts";
 
 /** The subset of the installed footer factory this smoke exercises. */
@@ -118,11 +123,91 @@ try {
 	const cliAgentDir = join(temp, "cli-agent");
 	mkdirSync(join(cliAgentDir, "themes"), { recursive: true });
 	writeFileSync(join(cliAgentDir, "settings.json"), JSON.stringify({ theme: "calm" }));
-	// The official bundled CLI supplies virtual modules, unlike the SDK. Load a
-	// built entry outside the checkout so local devDependencies cannot mask a missing peer.
+	// Exercise built entries outside the checkout so devDependencies cannot mask a missing peer.
 	const consumer = join(temp, "consumer");
 	cpSync(join(root, "dist"), join(consumer, "dist"), { recursive: true });
 	cpSync(join(root, "package.json"), join(consumer, "package.json"));
+	// Keep distinct module URLs so the second install cannot reuse the first lazy import.
+	const withTypeBox = join(temp, "consumer-with-typebox");
+	cpSync(consumer, withTypeBox, { recursive: true });
+	const typeBoxManifest = findPackageJSON("typebox", import.meta.url);
+	assert.ok(typeBoxManifest !== undefined);
+	mkdirSync(join(withTypeBox, "node_modules"));
+	symlinkSync(dirname(typeBoxManifest), join(withTypeBox, "node_modules/typebox"), "junction");
+	for (const install of [consumer, withTypeBox]) {
+		// Each entry must work when the package's other extensions are filtered out.
+		const load = async (name: string) => {
+			const consumerLoader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: SettingsManager.inMemory(),
+				additionalExtensionPaths: [join(install, "dist/extensions", `${name}.js`)],
+				noContextFiles: true,
+			});
+			await consumerLoader.reload();
+			const loaded = consumerLoader.getExtensions();
+			assert.deepStrictEqual(loaded.errors, []);
+			assert.equal(loaded.extensions.length, 1);
+			return soleExtension(loaded);
+		};
+		const copy = await load("copy-message");
+		const sessionManager = SessionManager.inMemory(cwd);
+		// Empty history reaches the lazy clipboard module without touching the system clipboard.
+		for (const [name, expected] of [
+			["copy-message", "No copyable messages found in the current branch"],
+			["copy-user", "No user messages found"],
+		] as const) {
+			const notices: string[] = [];
+			await commandFor(copy.commands, name).handler("", {
+				sessionManager,
+				hasUI: true,
+				ui: {
+					notify: (message, type) => {
+						assert.equal(type, "warning");
+						notices.push(message);
+					},
+				},
+			});
+			assert.deepStrictEqual(notices, [expected], `${install}: /${name}`);
+		}
+
+		sessionManager.appendMessage({ role: "user", content: "Pick me", timestamp: 1 });
+		const picker = mock.fn(async () => null);
+		const pickerContext = {
+			sessionManager,
+			mode: "tui",
+			hasUI: true,
+			ui: { custom: picker, notify: (message: string) => assert.fail(message) },
+		};
+		await commandFor(copy.commands, "copy-message").handler("", pickerContext);
+		assert.equal(picker.mock.callCount(), 1);
+
+		const guard = (await load("anthropic-image-guard")).handlers.get("context_with_system")?.[0];
+		assert.ok(guard);
+		const image = { type: "image", data: makeStoredPng(2001, 1), mimeType: "image/png" };
+		const resized = await guard(
+			{ messages: [{ role: "user", content: [image] }] },
+			{ model: { api: "anthropic-messages", id: "claude-probe" } },
+		);
+		assert.partialDeepStrictEqual(resized, {
+			messages: [{ role: "user", content: [{ type: "text" }, { type: "image" }] }],
+		});
+
+		const ask = (await load("ask-question")).tools.get("ask_question")?.definition;
+		assert.ok(ask);
+		const ctx = await offlineToolContext(cwd, "ask");
+		const ui = { ...ctx.ui };
+		const custom = mock.method(ui, "custom", async () => ({ cancelled: true, answers: [] }));
+		const result = await ask.execute("ask", { question: "Test?" }, undefined, undefined, {
+			...ctx,
+			mode: "tui",
+			hasUI: true,
+			ui,
+		});
+		assert.equal(custom.mock.callCount(), 1);
+		assert.partialDeepStrictEqual(result.details, { cancelled: true, timedOut: false });
+	}
+	// The official bundled CLI supplies virtual modules, unlike the SDK.
 	const themeProbe = join(temp, "theme-probe.ts");
 	writeFileSync(
 		themeProbe,

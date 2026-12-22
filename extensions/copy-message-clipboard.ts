@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { copyToClipboard, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { copyToClipboard, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { getNativeClipboard } from "@earendil-works/pi-tui";
 import {
 	collectCopyableMessages,
@@ -21,7 +21,10 @@ const READER_TIMEOUT_MS = 3000;
 
 type Reader = [command: string, args: string[]];
 
-export type Notify = (message: string, type?: "info" | "warning" | "error") => void;
+export type CopyOutput = {
+	copyToClipboard: typeof copyToClipboard;
+	notify: ExtensionCommandContext["ui"]["notify"];
+};
 
 function copyNotificationText(selected: CopyableMessage): string {
 	return `Copied ${roleLabel(selected.role)} message: “${compactPreview(selected.text, 48)}”`;
@@ -89,27 +92,27 @@ async function readCopiedText(expected: string): Promise<string | null | undefin
 }
 
 export async function copySelectedMessage(
-	notify: Notify,
+	output: CopyOutput,
 	selected: CopyableMessage,
 	text = selected.text,
 ): Promise<void> {
 	try {
-		await copyToClipboard(text);
+		await output.copyToClipboard(text);
 		const actual = await readCopiedText(text);
 		if (actual === undefined && process.env.TERMUX_VERSION !== undefined) {
-			notify(
+			output.notify(
 				`Sent ${roleLabel(selected.role)} message to terminal clipboard; paste to verify.`,
 				"info",
 			);
 			return;
 		}
 		if (actual !== text) {
-			notify("Clipboard command completed, but delivery could not be verified.", "warning");
+			output.notify("Clipboard command completed, but delivery could not be verified.", "warning");
 			return;
 		}
-		notify(copyNotificationText(selected), "info");
+		output.notify(copyNotificationText(selected), "info");
 	} catch (error) {
-		notify(error instanceof Error ? error.message : "Failed to copy to clipboard", "error");
+		output.notify(error instanceof Error ? error.message : "Failed to copy to clipboard", "error");
 	}
 }
 
@@ -118,7 +121,7 @@ export function messagesForCopy(ctx: ExtensionCommandContext, latest: boolean): 
 }
 
 export async function copySelectedBySelector(
-	notify: Notify,
+	output: CopyOutput,
 	messages: CopyableMessage[],
 	selector: "latest" | { number: number },
 	format: CopyFormat,
@@ -126,34 +129,34 @@ export async function copySelectedBySelector(
 	if (selector === "latest") {
 		const latest = latestDefaultMessage(messages);
 		if (latest !== undefined) {
-			await copySelectedMessage(notify, latest, formatMessageForCopy(latest, format));
+			await copySelectedMessage(output, latest, formatMessageForCopy(latest, format));
 		}
 		return;
 	}
 	const selected = messageByDefaultNumber(messages, selector.number);
 	if (selected === undefined) {
-		notify(
+		output.notify(
 			`No default visible message #${selector.number} (found ${defaultVisibleMessages(messages).length})`,
 			"warning",
 		);
 		return;
 	}
-	await copySelectedMessage(notify, selected, formatMessageForCopy(selected, format));
+	await copySelectedMessage(output, selected, formatMessageForCopy(selected, format));
 }
 
 export async function copyMostRecentUserMessage(
 	ctx: { sessionManager: CopyBranchManager },
-	notify: Notify,
+	output: CopyOutput,
 	format: CopyFormat,
 ): Promise<void> {
 	const result = getMostRecentUserMessage(ctx);
 	if (result.kind === "no-user-message") {
-		notify("No user messages found", "warning");
+		output.notify("No user messages found", "warning");
 		return;
 	}
 	if (result.kind === "no-text") {
-		notify("No user message text found", "warning");
+		output.notify("No user message text found", "warning");
 		return;
 	}
-	await copySelectedMessage(notify, result.message, formatMessageForCopy(result.message, format));
+	await copySelectedMessage(output, result.message, formatMessageForCopy(result.message, format));
 }

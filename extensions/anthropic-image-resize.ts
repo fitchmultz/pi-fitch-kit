@@ -1,5 +1,5 @@
 import { availableParallelism } from "node:os";
-import { formatDimensionNote, resizeImage } from "@earendil-works/pi-coding-agent";
+import type * as Agent from "@earendil-works/pi-coding-agent";
 import {
 	type CachedImage,
 	type ImageBlock,
@@ -23,18 +23,21 @@ const MAX_CONTEXT_IMAGE_BASE64_CHARS = 64 * 1024 * 1024;
 const RESIZE_CONCURRENCY = Math.max(1, Math.min(4, availableParallelism() - 1));
 const ANTHROPIC_IMAGE_MIME_TYPES = new Set(["image/gif", "image/jpeg", "image/png", "image/webp"]);
 
+// Official Pi supplies its modules to the extension loader, not native lazy imports.
+type ImageHost = Pick<typeof Agent, "formatDimensionNote" | "resizeImage">;
+
 /** Bounded native-resize worker pool. */
 type ResizePool = {
 	idle: () => boolean;
 	run: (
 		data: string,
 		mimeType: string,
-		options?: Parameters<typeof resizeImage>[2],
+		options?: Parameters<ImageHost["resizeImage"]>[2],
 	) => Promise<Resized>;
 };
 
 /** Starts native resizes in arrival order, at most RESIZE_CONCURRENCY at a time. */
-function resizePool(): ResizePool {
+function resizePool({ resizeImage }: ImageHost): ResizePool {
 	let active = 0;
 	const waiting: Array<() => void> = [];
 	const release = () => {
@@ -124,13 +127,22 @@ const prefetchIdle = (
 export class RequestFit {
 	private readonly payload: object;
 	private readonly images: ImageCapture[];
-	private readonly pool: ResizePool = resizePool();
+	private readonly pool: ResizePool;
+	private readonly host: ImageHost;
 	private readonly cache: ImageGuardCache;
 	private bytes: number;
 	private readonly visited = new Set<string>();
 	private readonly captures: Set<string>;
 
-	constructor(payload: object, bytes: number, images: ImageCapture[], cache: ImageGuardCache) {
+	constructor(
+		payload: object,
+		bytes: number,
+		images: ImageCapture[],
+		cache: ImageGuardCache,
+		host: ImageHost,
+	) {
+		this.host = host;
+		this.pool = resizePool(host);
 		this.payload = payload;
 		this.bytes = bytes;
 		this.images = images;
@@ -267,7 +279,7 @@ export class RequestFit {
 		if (resized.width === entry.originalWidth && resized.height === entry.originalHeight) {
 			return undefined;
 		}
-		const note = formatDimensionNote({
+		const note = this.host.formatDimensionNote({
 			...resized,
 			...(entry.originalWidth !== undefined ? { originalWidth: entry.originalWidth } : {}),
 			...(entry.originalHeight !== undefined ? { originalHeight: entry.originalHeight } : {}),
@@ -320,6 +332,7 @@ type PlannedPart =
 type Admission = {
 	budget: ContextImageBudget;
 	cache: ImageGuardCache;
+	host: ImageHost;
 	pool: ResizePool;
 	// Snapshot of entry results so a miss evicted mid-request still reuses its resize.
 	reusable: Map<string, CachedImage>;
@@ -371,7 +384,7 @@ const planMessage = (message: ImageMessage, admission: Admission): PlannedPart[]
 /** Awaits one resize job and returns its replacement content parts. */
 const resolveJob = async (
 	job: ResizeJob,
-	cache: ImageGuardCache,
+	{ cache, host }: Admission,
 ): Promise<unknown[] | undefined> => {
 	const { image, mimeType, pending } = job;
 	const resized = await pending;
@@ -398,7 +411,7 @@ const resolveJob = async (
 		}
 		return [{ ...image, mimeType: resized.mimeType }];
 	}
-	const note = formatDimensionNote(resized);
+	const note = host.formatDimensionNote(resized);
 	const parts: unknown[] = [{ type: "image", data: resized.data, mimeType: resized.mimeType }];
 	if (note !== undefined) {
 		parts.unshift(omission(note));
@@ -410,12 +423,12 @@ const resolveJob = async (
 const resolvePlan = async (
 	message: ImageMessage,
 	plan: PlannedPart[],
-	cache: ImageGuardCache,
+	admission: Admission,
 ): Promise<unknown[] | undefined> => {
 	let content: unknown[] | undefined;
 	for (const part of plan) {
 		const replacement =
-			part.kind === "omit" ? [omission(part.reason)] : await resolveJob(part.job, cache);
+			part.kind === "omit" ? [omission(part.reason)] : await resolveJob(part.job, admission);
 		if (replacement !== undefined) {
 			content ??= message.content.slice();
 			content.splice(part.index, 1, ...replacement);
@@ -427,11 +440,13 @@ const resolvePlan = async (
 export async function resizeContextImages<T extends { role?: string; content?: unknown }>(
 	messages: readonly T[],
 	cache: ImageGuardCache,
+	host: ImageHost,
 ): Promise<T[] | undefined> {
 	const admission: Admission = {
 		budget: new ContextImageBudget(),
 		cache,
-		pool: resizePool(),
+		host,
+		pool: resizePool(host),
 		reusable: new Map(cache.entries),
 	};
 	// Admission favors the newest captures; only the request copy is transformed.
@@ -445,7 +460,7 @@ export async function resizeContextImages<T extends { role?: string; content?: u
 	}
 	let result: T[] | undefined;
 	for (const { index, message, plan } of plans) {
-		const content = await resolvePlan(message, plan, cache);
+		const content = await resolvePlan(message, plan, admission);
 		if (content !== undefined) {
 			result ??= messages.slice();
 			result[index] = { ...message, content };

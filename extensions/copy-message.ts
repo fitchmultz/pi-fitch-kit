@@ -1,8 +1,10 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import type { Notify } from "./copy-message-clipboard.ts";
+import type { CopyOutput } from "./copy-message-clipboard.ts";
 import type { CopyableMessage, CopyFormat } from "./copy-message-content.ts";
 import type { CopyMessagePickerState, PickerInputResult } from "./copy-message-state.ts";
+// Keep official Pi's loader in charge of resolving peers in the lazy clipboard and picker chunks.
+import { codingAgent } from "./host.ts";
 
 const COPY_METADATA_FLAGS = ["--with-meta", "--with-metadata", "--with-role"];
 const COPY_LATEST_SELECTORS = ["latest", "last", "newest"];
@@ -70,12 +72,15 @@ class PickerSession {
 		return current === this.generation ? clipboard : undefined;
 	}
 
-	notifications(ctx: ExtensionCommandContext): Notify {
+	output(ctx: ExtensionCommandContext): CopyOutput {
 		const current = this.generation;
-		return (message, type) => {
-			if (current === this.generation && ctx.hasUI) {
-				ctx.ui.notify(message, type);
-			}
+		return {
+			copyToClipboard: (text) => codingAgent().copyToClipboard(text),
+			notify: (message, type) => {
+				if (current === this.generation && ctx.hasUI) {
+					ctx.ui.notify(message, type);
+				}
+			},
 		};
 	}
 
@@ -186,22 +191,22 @@ async function copyMessageCommand(
 	if (clipboard === undefined) {
 		return;
 	}
-	const notify = session.notifications(ctx);
+	const output = session.output(ctx);
 	const latest = parsed.selector === "latest";
 	const messages = clipboard.messagesForCopy(ctx, latest);
 	if (messages.length === 0) {
-		notify(
+		output.notify(
 			`No copyable messages found in the ${latest ? "active context" : "current branch"}`,
 			"warning",
 		);
 		return;
 	}
 	if (parsed.selector !== undefined) {
-		await clipboard.copySelectedBySelector(notify, messages, parsed.selector, parsed.format);
+		await clipboard.copySelectedBySelector(output, messages, parsed.selector, parsed.format);
 		return;
 	}
 	if (ctx.mode !== "tui") {
-		notify(
+		output.notify(
 			"/copy-message requires interactive mode unless you pass latest/last/newest or a message number",
 			"warning",
 		);
@@ -213,7 +218,7 @@ async function copyMessageCommand(
 		if (selected === null || controller.signal.aborted) {
 			return;
 		}
-		await clipboard.copySelectedMessage(notify, selected.message, selected.text);
+		await clipboard.copySelectedMessage(output, selected.message, selected.text);
 	} finally {
 		session.endPicker(controller);
 	}
@@ -238,7 +243,7 @@ export default function copyMessageExtension(pi: ExtensionAPI): void {
 			const clipboard = await session.loadClipboard();
 			await clipboard?.copyMostRecentUserMessage(
 				ctx,
-				session.notifications(ctx),
+				session.output(ctx),
 				parseCopyArgs(args).format,
 			);
 		},
