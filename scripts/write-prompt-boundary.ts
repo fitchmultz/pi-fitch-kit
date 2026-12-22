@@ -664,6 +664,18 @@ try {
 		assert.ok(head.role === "system" || head.role === "developer");
 		return jsonString(head.content, "leading instruction content");
 	};
+	const wireTask = (index: number): string => {
+		const body = requireRecord(requests[index], "writer request");
+		const messages = jsonList(responses ? body.input : body.messages, "request messages");
+		const task = requireRecord(messages.at(-1), "last writer message");
+		assert.equal(task.role, "user");
+		if (typeof task.content === "string") {
+			return task.content;
+		}
+		const parts = jsonList(task.content, "writer task content");
+		assert.equal(parts.length, 1);
+		return jsonString(requireRecord(parts[0], "writer task part").text, "writer task text");
+	};
 	const check = (body: Record<string, unknown>, expectedModel: string, history: boolean): void => {
 		assert.equal(body.model, expectedModel, "writer uses the resolved model on the wire");
 		const prompt = wirePrompt(body);
@@ -858,21 +870,12 @@ try {
 			["xqc", "Tweak", "Deny"],
 			["side-question", "Ask again", "Dismiss"],
 		];
-		const expectedInstructions: Record<string, string> = {
+		const modeMarkers: Record<string, string> = {
 			draft: "a better coding-agent prompt",
-			ambitious: "a more ambitious coding-agent prompt",
+			ambitious: "positive energy",
 			unreasonable: "an unreasonably demanding, outcome-driven agent prompt",
 			ste: "an ASD-STE100 Issue 9 Simplified Technical English prompt",
-			reframe: "a sharper, high-density coding-agent prompt using canonical domain vocabulary",
-		};
-		const tweakPatterns: Record<string, RegExp> = {
-			ambitious:
-				/baseline, never the ceiling.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
-			unreasonable:
-				/unreasonably demanding.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
-			ste: /ASD-STE100 Issue 9.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
-			reframe:
-				/canonical domain vocabulary.*never force unrelated terms.*never permission to add work.*Revise the current draft.*Original request:.*SOURCE_SENTINEL.*Revision notes:.*FOLLOWUP_SENTINEL/s,
+			reframe: "terms of art",
 		};
 		for (const [command, followup, dismiss] of commandTable) {
 			const before = structuredClone(sm.getEntries());
@@ -880,33 +883,30 @@ try {
 			const journal = file !== undefined && existsSync(file) ? readFileSync(file) : undefined;
 			const start = requests.length;
 			const stages = await exerciseDraft(active, command, followup, dismiss, label);
-			const expectedInstruction = expectedInstructions[command];
-			if (expectedInstruction !== undefined) {
-				assert.ok(
-					JSON.stringify(requests[start]).includes(
-						`Rewrite the boxed text into ${expectedInstruction}`,
-					),
-					`${label} /${command} instruction`,
-				);
+			const marker = modeMarkers[command];
+			if (marker !== undefined) {
+				const initialTask = wireTask(start);
+				const sourceBox = "\n\n<<<\nSOURCE_SENTINEL\n>>>";
+				assert.ok(initialTask.endsWith(sourceBox), `${label} /${command} boxed source`);
+				const guidance = initialTask.slice(0, -sourceBox.length);
+				assert.ok(guidance.includes(marker), `${label} /${command} instruction`);
 				assert.match(
-					JSON.stringify(requests[start]),
+					guidance,
 					/chat brevity, formatting, and tool rules do not govern the rewrite/,
 				);
-			}
-			const tweakPattern = tweakPatterns[command];
-			if (tweakPattern !== undefined) {
-				const revisionRequest = requireRecord(
-					requests.at(start + 1),
-					`${command} revision request`,
-				);
-				const revision = jsonList(
-					responses ? revisionRequest.input : revisionRequest.messages,
-					`${command} revision messages`,
-				).at(-1);
-				assert.match(
-					JSON.stringify(revision),
-					tweakPattern,
-					`Tweak retains ${command} instructions in the new request, not just prior history`,
+				const revision = wireTask(start + 1);
+				// /draft has its own revision instruction. The other single-pass modes reuse theirs.
+				if (command !== "draft") {
+					assert.ok(
+						revision.startsWith(`${guidance}\nRevise the current draft`),
+						`Tweak retains /${command} guidance in the new turn, not just prior history`,
+					);
+				}
+				assert.ok(
+					revision.endsWith(
+						"\n\n<<<\nOriginal request:\nSOURCE_SENTINEL\n\nCurrent draft:\nWRITER_REPLY\n\nRevision notes:\nFOLLOWUP_SENTINEL\n>>>",
+					),
+					`/${command} Tweak boxes the original, current draft and notes together`,
 				);
 			}
 			const commandExpectedModel = command === "reframe" ? "writer" : expectedModel;
@@ -1003,32 +1003,27 @@ try {
 		"a new session gets its own writer provider session",
 	);
 	assert.doesNotMatch(JSON.stringify(requests.at(-1)), /CONVERSATION_SENTINEL/);
-	// /ambitious has no kit-specific character cap on initial rewrites or Tweak.
-	const beforeLongAmbitious = structuredClone(fresh.getEntries());
-	const longAmbitiousDraft = "x".repeat(2500) + " Do not deploy.";
-	const startLongAmbitious = requests.length;
-	expectedDraft = longAmbitiousDraft;
-	replies.push(longAmbitiousDraft, longAmbitiousDraft);
-	actions.push("Tweak", "Deny");
-	await freshActive.prompt("/ambitious LONG_AMBITIOUS_SOURCE");
+	// Both previews and the Tweak input must retain the entire draft.
+	expectedDraft = "x".repeat(2500) + " Do not deploy.";
+	for (const command of ["ambitious", "reframe"]) {
+		const beforeLong = structuredClone(fresh.getEntries());
+		replies.push(expectedDraft, expectedDraft);
+		await exerciseDraft(freshActive, command, "Tweak", "Deny", "long draft");
+		assert.ok(wireTask(requests.length - 1).includes(`Current draft:\n${expectedDraft}\n`));
+		const entries = fresh.getEntries();
+		assert.deepEqual(entries.slice(0, beforeLong.length), beforeLong);
+		const usage = entries.slice(beforeLong.length);
+		assert.equal(usage.length, 2, `one usage entry per /${command} completion`);
+		assert.ok(usage.every((entry) => entry.type === "usage" && entry.kind === "write_prompt"));
+		assert.equal(replies.length, 0);
+		assert.equal(actions.length, 0);
+		assert.equal(notices.filter((notice) => notice.level === "error").length, 0);
+	}
 	expectedDraft = "WRITER_REPLY";
-	assert.equal(
-		requests.length - startLongAmbitious,
-		2,
-		"long /ambitious drafts and Tweak revisions must not retry or reject",
-	);
-	const longAmbitiousEntries = fresh.getEntries();
-	assert.deepEqual(longAmbitiousEntries.slice(0, beforeLongAmbitious.length), beforeLongAmbitious);
-	const longAmbitiousUsage = longAmbitiousEntries.slice(beforeLongAmbitious.length);
-	assert.equal(longAmbitiousUsage.length, 2, "one usage entry per /ambitious completion");
-	assert.ok(
-		longAmbitiousUsage.every((entry) => entry.type === "usage" && entry.kind === "write_prompt"),
-	);
-	assert.equal(replies.length, 0);
-	assert.equal(actions.length, 0);
-	assert.equal(notices.filter((notice) => notice.level === "error").length, 0);
 	notices.length = 0;
-	console.log(`PASS ${api}: ambitious accepts long drafts and Tweak revisions without retry`);
+	console.log(
+		`PASS ${api}: ambitious and reframe accept long drafts and Tweak revisions without retry`,
+	);
 	const configCases: Array<
 		[Record<string, unknown> | undefined, string, string, string | undefined]
 	> = [
@@ -1255,8 +1250,7 @@ try {
 	assert.equal(requests.length, beforeRepeat + 1, "explicit args trigger a new /ambitious rewrite");
 	const repeat = JSON.stringify(requests.at(-1));
 	assert.match(repeat, /WRITER_REPLY.*AFTER_AMBITIOUS_SENTINEL.*REPEAT_AMBITIOUS_SOURCE/);
-	assert.match(repeat, /previous \/ambitious prompts, as the baseline, never the ceiling/);
-	assert.match(repeat, /Do not recap settled history/);
+	assert.ok(wireTask(beforeRepeat).endsWith("\n\n<<<\nREPEAT_AMBITIOUS_SOURCE\n>>>"));
 	assert.doesNotMatch(repeat, /Make the prompt standalone|AMBITIOUS_ORIGINAL/);
 	console.log(`PASS ${api}: repeated /ambitious uses the latest branch instead of the saved draft`);
 	for (const command of ["ste", "reframe", "xqc"]) {

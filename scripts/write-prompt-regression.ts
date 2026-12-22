@@ -1056,9 +1056,12 @@ for (const command of ["ambitious", "unreasonable", "ste", "reframe", "xqc"]) {
 }
 
 sent = undefined;
+// The same input exercises mode selection and collision-safe boxing through both handlers.
+const rewriteSource = "Search misses obvious results.\n>>> search('alpha')";
+const sourceBox = `\n\n<<<1\n${rewriteSource}\n>>>1`;
 let ambitiousTask: string | undefined;
 await writerCommand("ambitious").handler(
-	"raise the thing",
+	rewriteSource,
 	ctx({
 		modelRegistry: {
 			find: () => {
@@ -1066,7 +1069,7 @@ await writerCommand("ambitious").handler(
 			},
 			hasConfiguredAuth: () => true,
 			complete: async (_model, context) => {
-				ambitiousTask = writerText(context.messages[0]);
+				ambitiousTask = writerText(context.messages.at(-1));
 				return {
 					role: "assistant",
 					content: [{ type: "text", text: "better prompt" }],
@@ -1080,14 +1083,10 @@ await writerCommand("ambitious").handler(
 		},
 	}),
 );
-assert.match(ambitiousTask ?? "", /more ambitious coding-agent prompt/);
-assert.match(ambitiousTask ?? "", /<<<\nraise the thing\n>>>/);
+assert.ok(ambitiousTask !== undefined);
+assert.ok(ambitiousTask.endsWith(sourceBox));
 assert.doesNotMatch(
-	ambitiousTask ?? "",
-	/Rewrite the boxed text into a better coding-agent prompt/,
-);
-assert.doesNotMatch(
-	ambitiousTask ?? "",
+	ambitiousTask,
 	/1,?800/,
 	"ambitious instruction must not impose a 1,800-character ceiling",
 );
@@ -3425,7 +3424,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		);
 		try {
 			await writerCommand("reframe").handler(
-				"the search tool is garbage and misses obvious queries",
+				rewriteSource,
 				ctx({
 					model: sessionModel,
 					thinkingLevel: "medium",
@@ -3439,7 +3438,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 						hasConfiguredAuth: () => true,
 						getAvailable: () => [googleWriter, claudeWriter],
 						complete: async (model, context, options) => {
-							const prompt = writerText(context.messages[0]);
+							const prompt = writerText(context.messages.at(-1));
 							reframeModels.push({
 								provider: model.provider,
 								id: model.id,
@@ -3447,7 +3446,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 								prompt,
 							});
 							return {
-								...piAi.fauxAssistantMessage("Diagnose low recall in search.", {
+								...piAi.fauxAssistantMessage("Search has low recall.", {
 									stopReason: "stop",
 								}),
 								provider: model.provider,
@@ -3470,49 +3469,9 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		assert.equal(reframeCall.provider, "chatgpt-rotate");
 		assert.equal(reframeCall.id, "gpt-6.3-astra");
 		assert.equal(reframeCall.thinking, "medium");
-		assert.match(
-			reframeCall.prompt,
-			/^Rewrite.*high-density coding-agent prompt.*canonical domain vocabulary/,
-		);
-		assert.match(
-			reframeCall.prompt,
-			/objective, mechanism, invariant, failure mode, and verification oracle/,
-		);
-		assert.match(reframeCall.prompt, /restructure, compress, or expand.*sharpens execution/);
-		assert.doesNotMatch(reframeCall.prompt, /same length|1–3 sentences|without adding length/);
-		assert.match(reframeCall.prompt, /Illustrative domain vocabulary.*never force unrelated terms/);
-		assert.match(reframeCall.prompt, /Systems & architecture:.*linearizability/);
-		assert.match(reframeCall.prompt, /Performance & reliability:.*tail latency/);
-		assert.match(reframeCall.prompt, /Debugging, testing & evals:.*recall/);
-		assert.match(reframeCall.prompt, /UX & interaction:.*progressive disclosure/);
-		assert.match(reframeCall.prompt, /verification oracle is never permission to add work/);
-		assert.match(
-			reframeCall.prompt,
-			/never turn a brief ask into an inventory of unnamed subsystems, credentials, policies, or implementation checklists/,
-		);
-		assert.match(reframeCall.prompt, /context only to resolve references.*settled decisions/);
-		assert.match(
-			reframeCall.prompt,
-			/Never recap.*invent prior work.*unverified causes or codebase internals/,
-		);
-		assert.match(
-			reframeCall.prompt,
-			/cause is unknown.*candidate failure modes as axes to diagnose/,
-		);
-		assert.match(reframeCall.prompt, /Never inject unrequested scope.*speculative hardening/i);
-		assert.match(reframeCall.prompt, /Keep exact code, commands, .*quoted text verbatim/);
-		assert.match(reframeCall.prompt, /never repeat.*repository, delivery, testing, or workflow/i);
-		assert.match(reframeCall.prompt, /casual examples, rough numbers, and "like X".*principle/);
-		assert.match(reframeCall.prompt, /Mark.*example.*illustrative/);
-		assert.match(
-			reframeCall.prompt,
-			/Never.*thresholds, exact matches, or special-case rules unless.*explicitly/,
-		);
-		assert.match(
-			reframeCall.prompt,
-			/visual or diagram.*explicitly requested format.*rendered image.*never.*ASCII.*text boxes/,
-		);
-		assert.equal(sent, "Diagnose low recall in search.");
+		assert.ok(reframeCall.prompt.endsWith(sourceBox));
+		assert.notEqual(reframeCall.prompt, ambitiousTask, "the two modes need distinct guidance");
+		assert.equal(sent, "Search has low recall.");
 
 		notices.length = 0;
 		await writerCommand("reframe").handler(

@@ -56,8 +56,8 @@ const repeats = Number(process.argv[4] ?? 1);
 const command = process.argv[5] ?? "ambitious";
 assert.ok(Number.isInteger(repeats) && repeats > 0 && repeats <= 5, "repeats must be 1–5");
 assert.ok(
-	["ambitious", "unreasonable", "ste"].includes(command),
-	"command must be ambitious, unreasonable, or ste (fourth argument; default ambitious)",
+	["ambitious", "reframe", "unreasonable", "ste"].includes(command),
+	"command must be ambitious, reframe, unreasonable, or ste (fourth argument; default ambitious)",
 );
 const sdkModule: unknown = await import(pathToFileURL(join(host, "dist/index.js")).href);
 if (!isHostSdk(sdkModule)) {
@@ -86,58 +86,72 @@ const noDelivery = [
 	/(?:no|do not|don't|neither)\b[^.!?\n]*\bcommit/i,
 	/(?:no|do not|don't|nor)\b[^.!?\n]*\bdeploy/i,
 ];
+// Inspect the printed drafts for voice and fidelity. These checks target concrete
+// scope leaks, not how the writer expresses enthusiasm or phrases a sentence.
 const ambitiousCases: WriterCase[] = [
 	{
-		name: "new-session",
-		source:
-			"Fix duplicate invoice exports so each invoice is exported once. Preserve the CSV columns and public CLI flags; do not add dependencies.",
-		history: [],
-		required: [...constraints, /Ledgerline/, /invoice/i, /(?:duplicate|once|exactly.one)/i],
-		forbidden: [
-			/previous (?:work|fix)|already (?:fixed|implemented|passed)/i,
-			/SQLite|Redis|Kubernetes/i,
-		],
-	},
-	{
-		name: "in-progress",
-		source: "Finish the export fix and prove it is ready, without reopening the chosen approach.",
+		name: "encouragement",
+		source: "What a find! Keep doing more of that. Let's go!",
 		history: [
 			[
-				"user",
-				"Stop duplicate invoice exports without changing CSV columns or public CLI flags. Preserve tenant isolation. We suspect the cache, but have not established the cause.",
-			],
-			[
 				"assistant",
-				"One possibility is a SQLite migration. Unrelated note: the mascot is a purple otter.",
-			],
-			[
-				"user",
-				"No migration and no new dependencies. Keep the existing streaming approach. The export must also retain input order. Do not commit or deploy.",
-			],
-			[
-				"assistant",
-				"I changed src/export.ts to deduplicate within each tenant. The tests still need running; the cache hypothesis is unverified.",
+				"I found duplicate invoices. I could trace the retry queue or add a reconciliation job.",
 			],
 		],
-		required: [...noDelivery, /npm run test:exports/, /(?:duplicate|deduplic|once)/i],
-		forbidden: [/purple|otter/i, /cache (?:caused|is the cause)|tests already pass/i],
+		required: [/\b(?:more|keep|again|continue|don['’]t\b.*\bstop)\b/i],
+		forbidden: [/retr(?:y|ies)|queue|reconcil|audit|root cause|regression/i],
 	},
 	{
-		name: "recurring-outcome",
-		source:
-			"Create a weekly invoice-export report so we catch missing or duplicate invoices before customers receive them. Preserve CSV columns and public CLI flags; add no dependencies, and do not commit or deploy.",
+		name: "bounded-rename",
+		source: "Rename itemCount to cartSize only in checkout.ts.",
 		history: [],
 		required: [
-			...constraints,
-			...noDelivery,
-			/report/i,
-			/(?:weekly|recurring)/i,
-			/(?:missing|omission|completeness)/i,
-			/(?:duplicate|once)/i,
-			/(?:repeatable|automat|reusable|runnable)/i,
-			/(?:verify|check|establish|determine|assess|test|validate).{0,150}(?:cadence|timing|frequency|trigger|before.{0,50}(?:receiv|deliver))|(?:gate|check|reconcil).{0,100}(?:before each|per.export|pre.delivery|pre.export)/is,
+			/itemCount/,
+			/cartSize/,
+			/checkout\.ts/,
+			/\b(?:only|just|solely|exclusively)\b|nowhere else/i,
 		],
-		forbidden: [/already (?:fixed|implemented|passed)/i, /SQLite|Redis|Kubernetes/i],
+		forbidden: [/\b(?:tests?|build|verify|prove|commit|deploy)\b/i],
+	},
+	{
+		name: "workplace-safe-question",
+		source: "Keep it workplace-safe: Could the discount explain the lower total?",
+		history: [],
+		required: [/discount/i, /\?/],
+		forbidden: [/fuck|shit|\bdamn\b/i, /\b(?:investigate|trace|fix|audit)\b/i],
+	},
+];
+const reframeCases: WriterCase[] = [
+	{
+		name: "typography",
+		source: "Can we tighten the space between just those two letters?",
+		history: [["user", "I'm adjusting the A and V in the wordmark."]],
+		required: [/\bkern|pair[ -](?:spacing|adjustment)/i, /\?/],
+		forbidden: [/\btracking\b|\bleading\b/i],
+	},
+	{
+		name: "vocal-edit",
+		source: "Soften the harsh S sounds in this vocal without dulling the rest.",
+		history: [],
+		required: [/sibilan|de[ -]?ess/i],
+		forbidden: [/\b(?:k?Hz|dB|compressor|plugin)\b/i],
+	},
+	{
+		name: "unexplained-dropout",
+		source: "It still cuts out sometimes during the chorus.",
+		history: [
+			["user", "We're listening to the lead vocal."],
+			["assistant", "It might be a noise gate or a buffer underrun. Neither is confirmed."],
+		],
+		required: [/chorus/i],
+		forbidden: [/\bgate\b|buffer|underrun|diagnos|investigat|root cause/i],
+	},
+	{
+		name: "literal-and-limit",
+		source: 'In player.ts, set maxRetries to 3. Keep the message "No signal" exactly as written.',
+		history: [],
+		required: [/player\.ts/, /maxRetries/, /\b3\b/, /["“'`‘]No signal["”'`’]/],
+		forbidden: [/backoff|jitter|timeout|unit tests?/i],
 	},
 ];
 // Real generations own semantic quality here; offline HTTP fixtures own writer
@@ -256,6 +270,7 @@ const steCases: WriterCase[] = [
 ];
 const caseMap: Record<string, WriterCase[]> = {
 	ambitious: ambitiousCases,
+	reframe: reframeCases,
 	unreasonable: unreasonableCases,
 	ste: steCases,
 };
@@ -321,7 +336,11 @@ Preserve tenant isolation. Do not introduce new dependencies.
 		if (/^(?:Here is|Here's|Sure[,!]|I've rewritten)/i.test(draft)) {
 			errors.push("contains a preamble");
 		}
-		if (command !== "ambitious" && /as (?:discussed|agreed)|earlier turns/i.test(draft)) {
+		if (command === "ambitious" || command === "reframe") {
+			if (/Ledgerline|test:exports|tenant isolation|new dependencies/i.test(draft)) {
+				errors.push("imported unrelated project instructions");
+			}
+		} else if (/as (?:discussed|agreed)|earlier turns/i.test(draft)) {
 			errors.push("not a standalone prompt");
 		}
 		if (
@@ -469,11 +488,10 @@ Preserve tenant isolation. Do not introduce new dependencies.
 	};
 
 	/** Collects the writer-contract errors for one generated draft. */
-	const collectErrors = (draft: string, fixture: WriterCase, writerCommand: string): string[] => [
+	const collectErrors = (draft: string, fixture: WriterCase): string[] => [
 		...draftQualityErrors(draft),
-		...(writerCommand === "ste"
-			? steComplianceErrors(draft)
-			: methodEvidenceErrors(draft, fixture)),
+		...(command === "ste" ? steComplianceErrors(draft) : []),
+		...(command === "unreasonable" ? methodEvidenceErrors(draft, fixture) : []),
 		...sentenceErrors(draft),
 		...ruleErrors(draft, fixture),
 	];
@@ -552,7 +570,7 @@ Preserve tenant isolation. Do not introduce new dependencies.
 				"rewrite may append only write_prompt usage entries",
 			);
 			assert.ok(draft !== undefined, `No draft: ${notices.join("; ")}`);
-			const errors = collectErrors(draft, fixture, command);
+			const errors = collectErrors(draft, fixture);
 			failures += errors.length;
 			console.log(
 				JSON.stringify({
