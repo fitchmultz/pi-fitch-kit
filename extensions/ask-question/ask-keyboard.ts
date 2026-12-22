@@ -2,6 +2,8 @@
 
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+// This module is already lazy. A nested native import bypasses official Pi's host aliases.
+import { QuestionForm } from "./question-form.ts";
 import type { QuestionObserver } from "./question-observer.ts";
 import type { Presentation } from "./form-answers.ts";
 import type { NormalizedQuestion, QuestionResult, QuestionTimeout } from "./types.ts";
@@ -16,13 +18,12 @@ export async function askWithKeyboard(params: {
 	timeout: QuestionTimeout;
 	signal: AbortSignal | undefined;
 }): Promise<QuestionResult> {
-	const { QuestionForm } = await import("./question-form.ts");
 	const signal = params.signal;
 	if (signal?.aborted === true) {
 		return { answers: [], cancelled: true };
 	}
 	const promptId = randomUUID();
-	let form: InstanceType<typeof QuestionForm> | undefined;
+	let form: QuestionForm | undefined;
 	return params.ui
 		.custom<QuestionResult>(
 			(tui, theme, keys, done) => {

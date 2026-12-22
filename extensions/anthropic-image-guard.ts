@@ -9,6 +9,7 @@ import {
 } from "./anthropic-images.ts";
 
 import { onReadOnlyContext } from "./hook-options.ts";
+import { codingAgent } from "./host.ts";
 
 export { ImageGuardCache };
 
@@ -95,7 +96,7 @@ export async function fitClaudeRequest(
 		return payload;
 	}
 	const { RequestFit } = await import("./anthropic-image-resize.ts");
-	const fit = new RequestFit(payload, bytes, images, cache);
+	const fit = new RequestFit(payload, bytes, images, cache, codingAgent());
 	if (!fit.withoutImagesFits()) {
 		return payload;
 	}
@@ -119,7 +120,7 @@ export function prepareClaudeImages<T extends { role?: string; content?: unknown
 		return;
 	}
 	return import("./anthropic-image-resize.ts").then(({ resizeContextImages }) =>
-		resizeContextImages(messages, cache),
+		resizeContextImages(messages, cache, codingAgent()),
 	);
 }
 
