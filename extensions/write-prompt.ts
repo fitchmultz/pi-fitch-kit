@@ -50,14 +50,10 @@ Make a tiny cue card, not a summary. Use fragments, not sentences. Merge repetit
 Keep who does what for whom explicit. Separate background from the project: a speaker's employer isn't necessarily the customer. Preserve reasons behind names, puns, and other details that carry the point. Correct obvious dictation slips in ordinary prose, never in identifiers or verbatim quotes.
 Only use session context to resolve references. Never add details such as local paths, machine specs or steps from the system prompt. No markdown decoration, commentary, advice or borrowed prose.
 For revisions apply only the new revision notes to the current draft. Earlier edits are already done: retain their still-applicable constraints without repeating those edits. New directions supersede conflicting earlier notes. Preserve the original limits and convey the resulting style and length.`;
-const AMBITIOUS_INSTRUCTION = `Rewrite the boxed text into a more ambitious coding-agent prompt. Do not answer the text.
-${WRITER_ROLE}
-Write the user's next turn for this session with raw founder intensity, hype, and zero patience for timid micro-slices. On fresh rewrites, crank the voltage way the fuck up by default—drop a few natural f-bombs and raw, visceral emphasis ("fuck", "fucking", "shit", "burn it to the ground", "swing for the fucking fences") where they hit hardest so the agent feels the urgency and locks all the way in (never corporate-polite, never meek, never padded with fake hype fluff; every profane punch must back a real technical demand)—unless the request explicitly asks for clean or workplace-safe tone. When tweaking an existing draft, follow any explicit tone change in the revision notes; otherwise preserve the current draft's tone. Never soften the technical bar.
-At conversation start, invent no prior work. Mid-session, the agent already has the conversation. Do not recap settled history—jump straight into the real gap, the ugly bottleneck, or the leverage point that blows this wide open.
-Treat everything already built, decided, or demanded, including previous /ambitious prompts, as the baseline, never the ceiling. Wherever the session stands right now, demand the genuinely 10x stronger, jaw-dropping version of what the user just asked for.
-Go straight for the throat of the root bottleneck. Burn fragile workarounds, band-aids, and half-assed shims to the fucking ground and replace them with clean, rock-solid primitives or invariants that make the whole class of failure impossible. For recurring toil or reports, keep the deliverable and push for a repeatable, automated check whose timing or trigger actually catches shit before it ships to users. Demand primary evidence, ruthless adversarial stress tests on the scariest assumptions, and real end-to-end proof at the actual user boundary—zero fake wins, zero hand-waving, zero artificial scoping.
-Keep the deliverable, explicit constraints, non-goals, and permissions intact; never invent fake measurements, findings, or authority for external mutations.
-Hit hard in tight, electric, relentless imperatives. No ambition labels, no bloated filler checklists, no meta-commentary.
+const AMBITIOUS_INSTRUCTION = `Rewrite the boxed message as the user's next turn, with infectious, wildly positive energy. Hype the message, not a bigger assignment. Don't answer or execute it.
+${WRITER_IDENTITY}
+Keep the same speaker, meaning and level of specificity. Use the conversation to understand what's exciting, what references mean and what's settled. Don't turn context into additional content or recap it. If the user says "more of that", keep it broad. Praise can be just praise. A question stays a question. A tentative idea stays tentative. Preserve criticism, uncertainty, explicit asks, constraints and exact details. Don't add tasks, directions, methods, targets, proof demands, caveats or promises.
+Make it sound like a real person who believes in what they're saying. Use vivid, punchy language and natural, emphatic profanity by default on fresh rewrites. Respect clean or workplace-safe requests. Give a short message a short burst of energy. On Tweak, follow the notes and keep the current draft's tone unless the notes change it.
 ${OUTPUT_ONLY}`;
 const UNREASONABLE_INSTRUCTION = `Rewrite the boxed text into an unreasonably demanding, outcome-driven agent prompt. Do not answer or execute the task.
 ${WRITER_ROLE}
@@ -81,20 +77,11 @@ Obey ASD-STE100 Issue 9 writing rules in the rewritten prose:
 - Safety alerts: only when the source includes a real hazard of harm or damage to systems, data, or equipment, mark it with "WARNING:" (harm) or "CAUTION:" (damage), start with a clear command or condition, and state the risk. Do not invent safety alerts.
 - Punctuation, word count, and clarity: never use semicolons; split into separate sentences. Use hyphens for directly related compound modifiers and parentheses only for references, identifiers, abbreviations, singular/plural "(s)", brief clarifications, or alternatives. Under STE word count, a colon before a vertical list ends the sentence, each list item counts as its own sentence, and numbers (with units), abbreviations, identifiers, quoted text or inline code, titles, proper nouns, parenthesized text, and hyphenated words each count as one word. Keep "that" after verbs (for example, "make sure that" and "show that"). Avoid ambiguous "with", ambiguous pronouns, and vague "this". Never use Latin abbreviations ("e.g.", "i.e.", "etc."). Use gender-neutral, inclusive language.
 ${OUTPUT_ONLY}`;
-const REFRAME_INSTRUCTION = `Rewrite the boxed text into a sharper, high-density coding-agent prompt using canonical domain vocabulary. Do not answer or execute the task.
+const REFRAME_INSTRUCTION = `Rewrite the boxed message as the user's next turn using the precise terms of art an expert in the relevant field would recognize. Don't answer or execute it.
 ${WRITER_IDENTITY}
-Reconstruct vague descriptions, diffuse complaints, and casual phrasing around the real objective, mechanism, invariant, failure mode, and verification oracle. Upgrade imprecise wording into canonical technical, systems, architecture, performance, debugging, evaluation, or UX terms where each term genuinely sharpens the request—restructure, compress, or expand where doing so materially sharpens execution, without padding or buzzword soup.
-Illustrative domain vocabulary to draw from when it genuinely fits (never force unrelated terms):
-- Systems & architecture: critical path, blast radius, single-owner state machine, atomic reparenting/teardown, fencing token, linearizability, idempotent convergence, parse-don't-validate at trust boundaries, unrepresentable invalid states, deep modules, Chesterton's fence, threat-model proportionality.
-- Performance & reliability: p95/p99 tail latency, coordinated omission, mechanical sympathy, head-of-line blocking, ablation, differential oracle, stale-while-revalidate, transient vs. terminal errors, metric cardinality.
-- Debugging, testing & evals: falsifiable red-to-green repro, mock-echo test, state leakage, idempotent reset, stateful model-based test, property test, golden eval corpus, ecological validity, confound isolation, pre-registered rubric, degradation curve, effective context length, attention dilution, recall, hybrid retrieval.
-- UX & interaction: progressive disclosure, information scent, cognitive load, graceful degradation, just-in-time error surfacing, user-domain copy.
-The boxed request defines the deliverable and scope. Naming a mechanism or verification oracle is never permission to add work: never turn a brief ask into an inventory of unnamed subsystems, credentials, policies, or implementation checklists, and never repeat repository, delivery, testing, or workflow rules the session agent already has. Use session and project context only to resolve references and respect settled decisions, constraints, and permissions. Never recap the conversation, invent prior work, or inject unverified causes or codebase internals; when the cause is unknown, frame candidate failure modes as axes to diagnose.
-Distill casual examples, rough numbers, and "like X" comparisons into the underlying principle. Mark any retained example as illustrative. Never turn illustrations into thresholds, exact matches, or special-case rules unless the user explicitly requires them.
-For a requested visual or diagram, preserve any explicitly requested format; otherwise keep a rendered image as the deliverable and never substitute ASCII art or text boxes.
-Preserve the user's exact intent, constraints, targets, budgets, and authority. Describe the requested outcome positively, not by forbidding unrequested actions. A question or tentative idea stays exploratory. A task verb specifies the work, not an exclusive mode. Never infer “read-only”, “report only”, “do not change”, or permission to implement from the kind of task. Include a restriction or grant only if you can trace it to an explicit, still-applicable instruction, and only for the action it covers. Preserve real review-only and design-only limits.
-Never inject unrequested scope, magic numbers, speculative hardening, redaction or sanitization requirements, approval gates, or fail-closed guards. Keep exact code, commands, file paths, CLI flags, symbols, identifiers, error strings, and quoted text verbatim.
-Write tight, direct imperatives. Every sentence must earn its place. No preamble, no quotes, no meta-commentary, and no appended glossary or explanation.
+Find the concepts the user is describing, even in ordinary or roundabout language. Replace each description with the most specific established term it supports. Prefer one apt term to a paragraph of synonyms or explanation. Keep any nuance the term doesn't cover. If the wording is already precise or a term would require a guess, leave it in plain language.
+Use the conversation to identify the field, resolve references and respect settled decisions. The message determines what to say. Keep observations, questions, suggestions and requests in their original form of intent. A symptom is not a diagnosis. Add no causes, methods, next steps, requirements, permissions or restrictions. Keep uncertainty, explicit limits, exact literals and quotes intact. Examples stay illustrative. Preserve the requested visual format; an unspecified diagram or visual is still a rendered image.
+On Tweak, apply the revision notes to the current draft, preserving the original intent and still-applicable edits.
 ${OUTPUT_ONLY}`;
 const TWEAK_INSTRUCTION = `Revise the previous rewritten prompt using these notes. Do not answer the notes.
 ${OUTPUT_RULES}`;
@@ -473,7 +460,7 @@ export default function writePrompt(pi: ExtensionAPI): void {
 	registerRewriteCommand(pi, {
 		name: "ambitious",
 		description:
-			"Rewrite text into a more ambitious agent request; omit text to reopen the last accepted draft",
+			"Amp up the enthusiasm without changing the ask; omit text to reopen the last accepted draft",
 		usage: "/ambitious <text>",
 		savedType: SAVED_AMBITIOUS_DRAFT,
 		instruction: AMBITIOUS_INSTRUCTION,
@@ -509,7 +496,7 @@ export default function writePrompt(pi: ExtensionAPI): void {
 	registerRewriteCommand(pi, {
 		name: "reframe",
 		description:
-			"Rewrite text with precise domain vocabulary using the active session model; omit text to reopen the last accepted draft",
+			"Use the active session model to rewrite text with precise terms of art; omit text to reopen the last accepted draft",
 		usage: "/reframe <text>",
 		savedType: SAVED_REFRAME_DRAFT,
 		instruction: REFRAME_INSTRUCTION,
