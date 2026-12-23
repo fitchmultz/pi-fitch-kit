@@ -5,6 +5,12 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import {
+	type AudioChunk,
+	buildAtempoFilter,
+	createWavHeader,
+	type PcmAudioFormat,
+} from "./tts-core.ts";
 
 interface Command {
 	command: string;
@@ -13,45 +19,9 @@ interface Command {
 }
 type HasCommand = (command: string) => boolean;
 
-export interface AudioChunk {
-	data: Buffer;
-	rate: number;
-	channels: number;
-	format: "pcm" | "wav";
-}
-
-function wavHeader(rate: number, channels: number, size?: number): Buffer {
-	const header = Buffer.alloc(44);
-	header.write("RIFF");
-	header.writeUInt32LE(size === undefined ? 0xffffffff : 36 + size, 4);
-	header.write("WAVEfmt ", 8);
-	header.writeUInt32LE(16, 16);
-	header.writeUInt16LE(1, 20);
-	header.writeUInt16LE(channels, 22);
-	header.writeUInt32LE(rate, 24);
-	header.writeUInt32LE(rate * channels * 2, 28);
-	header.writeUInt16LE(channels * 2, 32);
-	header.writeUInt16LE(16, 34);
-	header.write("data", 36);
-	header.writeUInt32LE(size ?? 0xffffffff, 40);
-	return header;
-}
-
-export function streamingWavHeader(rate: number, channels: number): Buffer {
-	return wavHeader(rate, channels);
-}
-
-function wrapPcm(buffers: Buffer[], rate: number, channels: number): Buffer {
+function wrapPcm(buffers: Buffer[], format: PcmAudioFormat): Buffer {
 	const size = buffers.reduce((sum, data) => sum + data.length, 0);
-	return Buffer.concat([wavHeader(rate, channels, size), ...buffers]);
-}
-
-export function buildAtempoFilter(speed: number): string {
-	if (!(speed >= 0.5 && speed <= 3)) {
-		throw new RangeError("Invalid playback speed");
-	}
-	// ffmpeg can skip samples above 2x in a single stage.
-	return speed > 2 ? `atempo=2,atempo=${speed / 2}` : `atempo=${speed}`;
+	return Buffer.concat([createWavHeader(format, size), ...buffers]);
 }
 
 function simplePlayer(file: string, platform: NodeJS.Platform, has: HasCommand): Command {
@@ -260,22 +230,18 @@ async function run(
 	}
 }
 
-function pcmBytes(chunk: AudioChunk): Buffer {
-	return chunk.format === "wav" ? chunk.data.subarray(44) : chunk.data;
-}
-
 async function* pcmStream(
 	first: AudioChunk,
 	rest: AsyncIterator<AudioChunk>,
 ): AsyncGenerator<Buffer> {
-	yield pcmBytes(first);
+	yield first.data;
 	for await (const chunk of { [Symbol.asyncIterator]: () => rest }) {
-		yield pcmBytes(chunk);
+		yield chunk.data;
 	}
 }
 
 async function* wavStream(first: AudioChunk, pcm: AsyncIterable<Buffer>): AsyncGenerator<Buffer> {
-	yield streamingWavHeader(first.rate, first.channels);
+	yield createWavHeader(first.format);
 	yield* pcm;
 }
 
@@ -307,7 +273,7 @@ export async function playAudioStream(
 			buffers.push(buffer);
 		}
 		signal.throwIfAborted();
-		const wav = wrapPcm(buffers, first.value.rate, first.value.channels);
+		const wav = wrapPcm(buffers, first.value.format);
 		onFirstAudio?.();
 		await playWavBuffer(wav, speed, signal);
 	} catch (error) {

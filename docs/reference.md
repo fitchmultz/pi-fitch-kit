@@ -84,13 +84,13 @@ In the picker, search or filter (`Ctrl+U`, `Ctrl+A`, `Ctrl+T`, `Alt+C`), peek (`
 
 ### Text-to-speech
 
-Press `Ctrl+Shift+A` or run `/tts` to speak the latest assistant reply. Repeat to stop, including while audio is being generated. `/tts play` restarts the latest reply, `/tts play 2` reads the second newest on the active branch, and `/tts stop` always stops. `/tts status` shows the current settings and playback state.
+Press `Ctrl+Shift+A` or run `/tts` to speak the latest completed assistant reply. On the Pi host, repeat to stop, including while audio is being generated. `/tts play` restarts the latest reply, `/tts play 2` reads the second newest on the active branch, and `/tts stop` stops playback. Each response counts once. Pending, deferred, failed, aborted and textless replies don't count. `/tts status` shows the host's settings and playback state.
 
 `/tts auto on` (or `/tts on`) speaks new replies in the TUI or RPC. `/tts auto off` (or `/tts off`) disables it. `/tts auto` toggles it and `/tts auto status` checks it. Pi remembers this choice on the current session branch across resumes. New sessions and forks start with it off.
 
 `/tts voice` and `/tts speed` open pickers, or print the current value without a UI. Set a value directly with `/tts voice Sulafat` or `/tts speed 1.25x`. The 30 studio voices match without regard to case. Extended Voice Library names and custom `voice_…` and `voicekey_…` IDs also work. Speed ranges from 0.5x to 3x and is applied locally.
 
-Voice and speed changes are saved in `tts.json` in Pi's agent directory. The defaults are `Sulafat`, `1` and `gemini-3.8-flash-tts`, with a warm conversational American English delivery. You can also set `model`, `style` (the delivery instructions), `baseUrl` (the Google-compatible API base, without the model path), and `shortcut` (a Pi key ID or `false` to disable). Only `shortcut` changes require restarting Pi. Other edits take effect on the next command or readout, including in other running Pi sessions. For example:
+Voice and speed changes are saved in `tts.json` in Pi's agent directory. The defaults are `Sulafat`, `1.25x` and `gemini-3.8-flash-tts`, with a warm conversational American English delivery. You can also set `model`, `style` (the delivery instructions), `baseUrl` (the Google-compatible API base, without the model path), and `shortcut` (a Pi key ID or `false` to disable). Only `shortcut` changes require restarting Pi. Other edits take effect on the next command or readout, including in other running Pi sessions. For example:
 
 ```json
 {
@@ -104,9 +104,13 @@ Readout sends assistant text to [Google TTS](https://aistudio.google.com/docs/sp
 
 Without `tts.json`, readout uses the defaults. If the file is unreadable, isn't a JSON object, or specifies an invalid `baseUrl`, both manual and automatic readout pause until you fix it. `/tts status` explains why, and `/tts stop` still stops active playback.
 
-Playback runs on the Pi host, including for RPC. Install `mpv`, `ffplay`, or SoX (`play`, except on Windows) to hear audio as it arrives. On Linux and Android/Termux, `paplay`, `pw-play`, and `aplay` can also stream at 1x.
+In tmux, when the active client is PocketMux, Pi sends playback commands to that client using [tmux passthrough](https://github.com/tmux/tmux/wiki/FAQ#what-is-the-passthrough-escape-sequence-and-how-do-i-use-it) (OSC 7780). `/tts` and the shortcut request playback; use `/tts stop` to stop. Voice and speed changes are saved locally and sent to PocketMux. `/tts auto` controls PocketMux's independent per-window setting. Host auto-readout stays silent while PocketMux is active. If the tmux query or delivery fails, Pi reports the error without starting local audio.
+
+Otherwise playback runs on the Pi host, including for RPC. Install `mpv`, `ffplay`, or SoX (`play`, except on Windows) to hear audio as it arrives. On Linux and Android/Termux, `paplay`, `pw-play`, and `aplay` can also stream at 1x.
 
 Pi buffers the audio before playing it with `afplay` on macOS, `termux-media-player` on Android, or PowerShell on Windows. For speeds other than 1x, `afplay` works on its own. All other non-streaming players, including `paplay`, `pw-play`, and `aplay` at those speeds, need `ffmpeg`. Windows support is best effort.
+
+Node and Bun apps can import `@fitchmultz/pi-fitch-kit/tts` without installing Pi. `prepareSpeechText` and `splitSpeechChunks` prepare Markdown for synthesis. `streamSpeech` takes `text`, `voice`, `style`, `signal` and a `route` with a full SSE endpoint URL and request headers. It yields raw 16-bit PCM buffers as `{ data, format: { sampleRate, channels } }`. Use `createWavHeader(format, byteLength)` for a file or omit the length for streaming.
 
 ### Questions and grill mode
 

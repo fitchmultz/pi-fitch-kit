@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -15,7 +17,9 @@ import { test, type TestContext } from "node:test";
 import {
 	fauxAssistantMessage,
 	fauxProvider,
+	fauxText,
 	fauxThinking,
+	fauxToolCall,
 	InMemoryCredentialStore,
 } from "@earendil-works/pi-ai";
 import {
@@ -28,24 +32,27 @@ import {
 import { type Component, stripTerminalSequences, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import tts from "../extensions/tts.ts";
 import {
-	DEFAULT_TTS_CONFIG,
-	formatSpeed,
+	DEFAULT_PI_TTS_CONFIG,
 	normalizeVoiceName,
 	parseKeyId,
-	parseSpeedValue,
-	PREBUILT_TTS_VOICES,
 	readTtsConfig,
 	saveTtsConfig,
 	ttsConfigFile,
 } from "../extensions/tts-config.ts";
+import { planPlayback, planStreamPlayback } from "../extensions/tts-player.ts";
+import { type PocketMuxIO, pocketMuxTty } from "../extensions/tts-pocketmux.ts";
 import {
 	buildAtempoFilter,
-	planPlayback,
-	planStreamPlayback,
-	streamingWavHeader,
-} from "../extensions/tts-player.ts";
-import {
+	createWavHeader,
+	DEFAULT_TTS_CONFIG,
+	DEFAULT_TTS_RATE,
+	formatTtsRate,
+	isPrebuiltTtsVoice,
+	normalizeTtsRate,
+	parsePcmAudioFormat,
 	playSpeech,
+	PREBUILT_TTS_VOICES,
+	resolvePrebuiltTtsVoice,
 	prepareSpeechText,
 	resolveGoogleTtsRoute,
 	splitSpeechChunks,
@@ -68,7 +75,14 @@ function temp(t: TestContext): string {
 
 await test("TTS config defaults, validation and atomic patching preserve other settings", (t) => {
 	const dir = temp(t);
-	assert.deepEqual(readTtsConfig(dir), { config: DEFAULT_TTS_CONFIG });
+	assert.deepEqual(readTtsConfig(dir), { config: DEFAULT_PI_TTS_CONFIG });
+	assert.equal(readTtsConfig(dir).config.speed, 1.25);
+	assert.equal(DEFAULT_TTS_CONFIG.rate, 1.25);
+	assert.equal(DEFAULT_TTS_RATE, 1.25);
+	assert.equal(isPrebuiltTtsVoice("Sulafat"), true);
+	assert.equal(isPrebuiltTtsVoice("voicekey_ID"), false);
+	assert.equal(resolvePrebuiltTtsVoice("  sULafat "), "Sulafat");
+	assert.equal(resolvePrebuiltTtsVoice("voicekey_ID"), undefined);
 	assert.equal(new Set(PREBUILT_TTS_VOICES.map((item) => item.name)).size, 30);
 	assert.equal(normalizeVoiceName("  suLaFat "), "Sulafat");
 	assert.equal(normalizeVoiceName(" voicekey_ID "), "voicekey_ID");
@@ -89,7 +103,7 @@ await test("TTS config defaults, validation and atomic patching preserve other s
 		writeFileSync(file, raw);
 		const { config, warning } = readTtsConfig(dir);
 		assert.ok(warning !== undefined);
-		assert.deepEqual(config, DEFAULT_TTS_CONFIG);
+		assert.deepEqual(config, DEFAULT_PI_TTS_CONFIG);
 	}
 	const original = {
 		model: "custom",
@@ -187,16 +201,18 @@ await test("Pi shortcut grammar includes punctuation, aliases and distinct modif
 });
 
 await test("TTS rates round after bounds checking, without unnecessary zeros", () => {
+	assert.equal(normalizeTtsRate(1.249), 1.25);
+	assert.equal(normalizeTtsRate(Number.NaN), undefined);
 	for (const input of ["1.25", "1.25x", " 1.249X "]) {
-		assert.equal(parseSpeedValue(input), 1.25);
+		assert.equal(normalizeTtsRate(input), 1.25);
 	}
 	for (const input of ["", "3.001", "0.499", "1x2", "1e0", "NaN", "Infinity", "1.2.3"]) {
-		assert.equal(parseSpeedValue(input), undefined);
+		assert.equal(normalizeTtsRate(input), undefined);
 	}
-	assert.equal(parseSpeedValue(".5"), 0.5);
-	assert.equal(parseSpeedValue("3X"), 3);
-	assert.equal(parseSpeedValue("1.005"), 1.01);
-	assert.deepEqual([1, 1.25, 1.5].map(formatSpeed), ["1x", "1.25x", "1.5x"]);
+	assert.equal(normalizeTtsRate(".5"), 0.5);
+	assert.equal(normalizeTtsRate("3X"), 3);
+	assert.equal(normalizeTtsRate("1.005"), 1.01);
+	assert.deepEqual([1, 1.25, 1.5].map(formatTtsRate), ["1x", "1.25x", "1.5x"]);
 });
 
 await test("Speech keeps labels, short snippets and sentences, never reads URL queries or code dumps", () => {
@@ -501,6 +517,46 @@ const request = {
 	signal: new AbortController().signal,
 };
 const samples = Buffer.from([1, 2, 3, 4]);
+await test("The built ./tts export prepares and streams speech with no Pi installation", (t) => {
+	const cwd = temp(t);
+	const checkout = join(import.meta.dirname, "..");
+	const kit = join(cwd, "node_modules/@fitchmultz/pi-fitch-kit");
+	mkdirSync(kit, { recursive: true });
+	cpSync(join(checkout, "package.json"), join(kit, "package.json"));
+	cpSync(join(checkout, "dist"), join(kit, "dist"), { recursive: true });
+	for (const name of ["marked", "entities", "eventsource-parser"]) {
+		cpSync(join(checkout, "node_modules", name), join(cwd, "node_modules", name), {
+			recursive: true,
+		});
+	}
+	const probe = spawnSync(process.execPath, ["--input-type=module"], {
+		cwd,
+		encoding: "utf8",
+		timeout: 10_000,
+		input: `
+			import assert from "node:assert/strict";
+			import * as tts from "@fitchmultz/pi-fitch-kit/tts";
+			assert.throws(() => import.meta.resolve("@earendil-works/pi-coding-agent"), {code: "ERR_MODULE_NOT_FOUND"});
+			assert.equal(tts.prepareSpeechText("**Pi** &amp; PocketMux"), "Pie & Pocket Mucks");
+			assert.equal(tts.DEFAULT_TTS_CONFIG.rate, 1.25);
+			assert.equal(tts.DEFAULT_TTS_CONFIG.voice, "Sulafat");
+			assert.equal(tts.DEFAULT_TTS_BASE_URL, "https://generativelanguage.googleapis.com/v1beta");
+			assert.equal(tts.buildAtempoFilter(3), "atempo=2,atempo=1.5");
+			const audio = tts.streamSpeech({
+				...tts.DEFAULT_TTS_CONFIG,
+				text: "Hello",
+				route: {url: "https://example.test", headers: {}},
+				signal: new AbortController().signal,
+				fetchImpl: async () => new Response(${JSON.stringify(audioEvent(audioPart("audio/pcm", samples)))}),
+			});
+			assert.deepEqual(await Array.fromAsync(audio), [
+				{data: Buffer.from([1, 2, 3, 4]), format: {sampleRate: 24000, channels: 1}},
+			]);
+		`,
+	});
+	assert.equal(probe.status, 0, probe.stderr);
+});
+
 await test("Streaming synthesis sends Gemini speech metadata and reads all inline audio parts", async () => {
 	const audio = streamSpeech({
 		...request,
@@ -527,8 +583,8 @@ await test("Streaming synthesis sends Gemini speech metadata and reads all inlin
 		},
 	});
 	assert.deepEqual(await collectAudio(audio), [
-		{ format: "pcm", rate: 16000, channels: 2, data: samples },
-		{ format: "pcm", rate: 24000, channels: 1, data: samples },
+		{ format: { sampleRate: 16000, channels: 2 }, data: samples },
+		{ format: { sampleRate: 24000, channels: 1 }, data: samples },
 	]);
 });
 
@@ -560,7 +616,7 @@ await test("SSE handles byte-split UTF-8, CRLF and multiple data lines, discardi
 			},
 		}),
 	);
-	const expected = { format: "pcm", rate: 24000, channels: 1, data: samples };
+	const expected = { format: { sampleRate: 24000, channels: 1 }, data: samples };
 	assert.deepEqual(await readAudio(response), [expected, expected]);
 });
 
@@ -568,7 +624,7 @@ await test("SSE accepts bare CR, skips whitespace and stops at [DONE]", async ()
 	const event = audioEvent(audioPart("audio/pcm", samples)).replaceAll("\n", "\r");
 	const response = new Response(`data:  \t\r\r${event}data: [DONE]\r\r${event}`);
 	assert.deepEqual(await readAudio(response), [
-		{ format: "pcm", rate: 24000, channels: 1, data: samples },
+		{ format: { sampleRate: 24000, channels: 1 }, data: samples },
 	]);
 });
 
@@ -607,7 +663,12 @@ await test("Truncated speech reports the finish reason and redacted message afte
 });
 
 await test("Streaming WAV headers use open lengths and WAV events supply their own format", async () => {
-	const header = streamingWavHeader(16000, 2);
+	assert.deepEqual(parsePcmAudioFormat("audio/L16;rate=16000;channels=2"), {
+		sampleRate: 16000,
+		channels: 2,
+	});
+	assert.equal(parsePcmAudioFormat("audio/mpeg"), undefined);
+	const header = createWavHeader({ sampleRate: 16000, channels: 2 });
 	assert.equal(header.length, 44);
 	assert.equal(header.toString("ascii", 0, 4), "RIFF");
 	assert.equal(header.readUInt32LE(4), 0xffffffff);
@@ -623,9 +684,38 @@ await test("Streaming WAV headers use open lengths and WAV events supply their o
 	const wav = Buffer.concat([header, samples]);
 	for (const mime of ["audio/wav", "audio/x-wav", "application/octet-stream"]) {
 		assert.deepEqual(await readAudio(audioResponse(mime, wav)), [
-			{ format: "wav", rate: 16000, channels: 2, data: wav },
+			{ format: { sampleRate: 16000, channels: 2 }, data: samples },
 		]);
 	}
+});
+
+await test("Embedded WAVs strip padded metadata, headers and trailing data in each event", async () => {
+	const format = { sampleRate: 24000, channels: 1 };
+	const header = createWavHeader(format, samples.length);
+	const junk = Buffer.from("JUNK\x01\x00\x00\x00a\x00");
+	const wav = Buffer.concat([header.subarray(0, 36), junk, header.subarray(36), samples, junk]);
+	wav.writeUInt32LE(wav.length - 8, 4);
+	const event = audioEvent(audioPart("audio/pcm", wav));
+	assert.deepEqual(await readAudio(new Response(event.repeat(2))), [
+		{ data: samples, format },
+		{ data: samples, format },
+	]);
+});
+
+await test("Streaming honors cancellation before fetch and redacts transport failures", async () => {
+	let called = false;
+	const fetchImpl = async (): Promise<Response> => {
+		called = true;
+		throw new Error("Denied fixture-key with Bearer gateway-key");
+	};
+	const signal = AbortSignal.abort();
+	await assert.rejects(collectAudio(streamSpeech({ ...request, signal, fetchImpl })), {
+		name: "AbortError",
+	});
+	assert.equal(called, false);
+	await assert.rejects(collectAudio(streamSpeech({ ...request, fetchImpl })), {
+		message: "Denied [redacted] with Bearer [redacted]",
+	});
 });
 
 await test("Synthesis rejects missing audio and reports service errors without keys or raw non-JSON bodies", async () => {
@@ -734,13 +824,15 @@ function replaceEnv(t: TestContext, key: string, value: string): void {
 	});
 }
 
-async function fixture(t: TestContext, settings?: string) {
+async function fixture(t: TestContext, settings?: string, io?: PocketMuxIO) {
+	replaceEnv(t, "TMUX", io === undefined ? "" : "fixture,1,0");
+	replaceEnv(t, "TMUX_PANE", "%42");
 	const dir = temp(t);
 	replaceEnv(t, "PI_CODING_AGENT_DIR", dir);
 	if (settings !== undefined) {
 		writeFileSync(ttsConfigFile(dir), settings);
 	}
-	const loaded = await loadFactory(dir, tts);
+	const loaded = await loadFactory(dir, (pi) => tts(pi, io));
 	const extension = soleExtension(loaded);
 	const handlers = drivenHandlers(extension);
 	const command = commandFor(extension.commands, "tts");
@@ -776,6 +868,192 @@ async function fixture(t: TestContext, settings?: string) {
 }
 
 initTheme("dark", false);
+
+const local = "/dev/ttys001\tattached\tghostty\t99";
+const remote = "/dev/ttys002\tattached\txterm.js-256color\t100";
+
+await test("tmux prefers the live hook, then the highest activity and the last row on ties", () => {
+	const resolve = (options: string, ...rows: string[]) =>
+		pocketMuxTty([options, ...rows].join("\n"));
+	assert.equal(resolve("/dev/ttys001\t", local, remote), undefined);
+	assert.equal(resolve("/dev/ttys002\t", remote, local.replace("99", "120")), "/dev/ttys002");
+	assert.equal(resolve("/dev/gone\t", remote, local), "/dev/ttys002");
+	assert.equal(resolve("\t", local, remote), "/dev/ttys002");
+	assert.equal(resolve("\t", remote, local.replace("99", "100")), undefined);
+	assert.equal(resolve("\t", local.replace("99", "100"), remote), "/dev/ttys002");
+	assert.equal(resolve("\t/dev/a,/dev/ttys001 /dev/b", local), "/dev/ttys001");
+	assert.equal(resolve("\t/dev/ttys0010", local), undefined);
+	assert.equal(resolve("\t", remote.replace("xterm.js", "XTERM.JS")), "/dev/ttys002");
+	assert.equal(resolve("\t", remote.replace("xterm.js", "xterm.jsfake")), undefined);
+	for (const flag of ["no-output", "control-mode"]) {
+		const disabled = remote.replace("attached", `attached,${flag}`);
+		assert.equal(resolve("/dev/ttys002\t/dev/ttys002", disabled, local), undefined);
+		assert.throws(() => resolve("\t", disabled), /Could not identify the active tmux client/);
+	}
+	assert.equal(resolve("\t", remote, "\tattached\tghostty\t500"), "/dev/ttys002");
+});
+
+function tmuxIO() {
+	const frames: string[] = [];
+	const queries: string[][] = [];
+	return {
+		frames,
+		queries,
+		output: `\t\n${local}\n${remote}\n`,
+		async query(args: string[]) {
+			queries.push(args);
+			return this.output;
+		},
+		async write(frame: string) {
+			frames.push(frame);
+		},
+	};
+}
+
+await test("Detached and control-only tmux sessions refuse manual and automatic host readout", async (t) => {
+	const io = tmuxIO();
+	io.output = `\t\n${local}`;
+	const f = await fixture(t, undefined, io);
+	const catalog = t.mock.method(f.ctx.modelRegistry, "getAll", () => []);
+	f.manager.appendMessage(fauxAssistantMessage("Private reply"));
+	await f.run("auto on");
+	const error = { message: "TTS: Could not identify the active tmux client", level: "error" };
+	for (const row of ["", remote.replace("attached", "control-mode")]) {
+		io.output = `/dev/ttys002\t/dev/ttys002\n${row}`;
+		await f.run("");
+		assert.deepEqual(f.notices.at(-1), error);
+		const before = f.notices.length;
+		await f.emit("agent_end", { messages: [fauxAssistantMessage("Private reply")] });
+		assert.deepEqual(f.notices.slice(before), [error]);
+	}
+	assert.equal(catalog.mock.callCount(), 0);
+	assert.equal(f.statuses.includes("tts: synthesizing"), false);
+	assert.deepEqual(io.frames, []);
+});
+
+await test("Piped RPC stdout bypasses tmux and emits no terminal frames despite inherited tmux variables", async (t) => {
+	const io = { ...tmuxIO(), isTTY: false };
+	const f = await fixture(t, undefined, io);
+	await f.run("auto on");
+	await f.run("stop");
+	assert.deepEqual(io.frames, []);
+	assert.deepEqual(io.queries, []);
+	assert.equal(f.statuses.at(-1), "tts: auto");
+});
+
+await test("PocketMux receives addressed OSC 7780 actions, never host playback or auto settings", async (t) => {
+	const io = tmuxIO();
+	const f = await fixture(t, undefined, io);
+	const shortcut = f.extension.shortcuts.get("ctrl+shift+a");
+	assert.ok(shortcut);
+	f.manager.appendMessage(fauxAssistantMessage("Private reply"));
+	const leaf = f.manager.getLeafId();
+	const catalog = t.mock.method(f.ctx.modelRegistry, "getAll");
+	await f.run("");
+	assert.equal(f.notices.at(-1)?.message, "Sent TTS to PocketMux");
+	await shortcut.handler(f.ctx);
+	await f.run("play 2");
+	await f.run("stop");
+	assert.equal(f.notices.at(-1)?.message, "Stopped TTS in PocketMux");
+	await f.run("auto");
+	await f.run("auto off");
+	await f.run("on");
+	await f.emit("agent_end", { messages: [fauxAssistantMessage("New reply")] });
+	await f.run("voice puck");
+	await f.run("speed 1.75x");
+	assert.deepEqual(JSON.parse(readFileSync(ttsConfigFile(f.dir), "utf8")), {
+		voice: "Puck",
+		speed: 1.75,
+	});
+	const actions = [
+		{ action: "play", index: 1 },
+		{ action: "play", index: 1 },
+		{ action: "play", index: 2 },
+		{ action: "stop" },
+		{ action: "auto", enabled: "toggle" },
+		{ action: "auto", enabled: false },
+		{ action: "auto", enabled: true },
+		{ action: "config", voice: "Puck" },
+		{ action: "config", rate: 1.75 },
+	];
+	assert.deepEqual(
+		io.frames,
+		actions.map((action) => {
+			const json = JSON.stringify({ v: 1, tty: "/dev/ttys002", paneId: "%42", ...action });
+			return `\x1bPtmux;\x1b\x1b]7780;${json}\x07\x1b\\`;
+		}),
+	);
+	assert.equal(io.queries.length, actions.length);
+	assert.deepEqual(io.queries[0], [
+		"display-message",
+		"-p",
+		"-t",
+		"%42",
+		"#{@pocketmux_active_client}\t#{@pocketmux_ttys}",
+		";",
+		"list-clients",
+		"-t",
+		"%42",
+		"-O",
+		"activity",
+		"-F",
+		"#{client_tty}\t#{client_flags}\t#{client_termtype}\t#{client_activity}",
+	]);
+	assert.equal(f.manager.getLeafId(), leaf);
+	assert.equal(catalog.mock.callCount(), 0);
+	assert.equal(
+		f.statuses.every((status) => status === undefined),
+		true,
+	);
+});
+
+await test("A failed PocketMux write or tmux lookup never falls back to host audio", async (t) => {
+	const io = tmuxIO();
+	const f = await fixture(t, undefined, io);
+	f.manager.appendMessage(fauxAssistantMessage("Private reply"));
+	const catalog = t.mock.method(f.ctx.modelRegistry, "getAll");
+	io.write = async () => {
+		throw new Error("broken pipe");
+	};
+	await f.run("play");
+	assert.match(f.notices.at(-1)?.message ?? "", /could not send to PocketMux/);
+	await f.run("speed 2");
+	assert.equal(readTtsConfig(f.dir).config.speed, 2);
+	io.query = async () => {
+		throw new Error("timeout");
+	};
+	await f.run("");
+	assert.match(f.notices.at(-1)?.message ?? "", /active tmux client/);
+	assert.equal(catalog.mock.callCount(), 0);
+	assert.equal(f.statuses.includes("tts: synthesizing"), false);
+});
+
+await test("Ghostty plays locally, but a PocketMux switch suppresses host auto without forwarding", async (t) => {
+	const io = tmuxIO();
+	io.output = `/dev/ttys001\t/dev/ttys002\n${local}\n${remote}`;
+	const f = await fixture(t, undefined, io);
+	const requests: RequestInit[] = [];
+	t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+		requests.push(init);
+		return pendingResponse(init);
+	});
+	f.manager.appendMessage(fauxAssistantMessage("Local"));
+	await f.run("play");
+	await t.waitFor(() => assert.equal(requests.length, 1));
+	await f.run("stop");
+	assert.equal(requests[0]?.signal?.aborted, true);
+	await f.run("auto on");
+	io.output = `\t\n${remote}\n${local}`;
+	await f.emit("agent_end", { messages: [fauxAssistantMessage("Skip")] });
+	assert.equal(f.statuses.at(-1), "tts: auto");
+	io.output = `\t\n${local}`;
+	await f.emit("agent_end", { messages: [fauxAssistantMessage("Speak")] });
+	await t.waitFor(() => assert.equal(requests.length, 2));
+	assert.match(requestBody(requests[1]), /"text":"Speak"/);
+	assert.deepEqual(io.frames, []);
+	await f.emit("session_shutdown");
+});
+
 await test("Malformed or non-object tts.json survives voice and speed saves unchanged", async (t) => {
 	const f = await fixture(t, '{"style":');
 	const file = ttsConfigFile(f.dir);
@@ -790,7 +1068,7 @@ await test("Malformed or non-object tts.json survives voice and speed saves unch
 		}
 	}
 	await f.run("status");
-	assert.match(f.notices.at(-1)?.message ?? "", /Sulafat.*1x/);
+	assert.match(f.notices.at(-1)?.message ?? "", /Sulafat.*1\.25x/);
 });
 await test("Real factory: config warning once, shortcut, help, settings, RPC selections and headless output", async (t) => {
 	const f = await fixture(t, '{"style":false,"shortcut":"alt+f2"}');
@@ -804,7 +1082,7 @@ await test("Real factory: config warning once, shortcut, help, settings, RPC sel
 	await f.run("status");
 	assert.match(
 		f.notices.at(-1)?.message ?? "",
-		/idle.*Sulafat.*1x.*gemini-3.8-flash-tts.*off.*alt\+f2/,
+		/idle.*Sulafat.*1\.25x.*gemini-3.8-flash-tts.*off.*alt\+f2/,
 	);
 	for (const arg of [
 		"play 0",
@@ -832,7 +1110,7 @@ await test("Real factory: config warning once, shortcut, help, settings, RPC sel
 			return options.find((item) => item.startsWith("Sulafat"));
 		}
 		assert.equal(options.length, 9);
-		assert.ok(options.includes("1x (default)"));
+		assert.ok(options.includes("1.25x (current) (default)"));
 		return options.find((item) => item.startsWith("2.5x"));
 	};
 	await f.run("voice");
@@ -942,11 +1220,11 @@ await test("TUI picker preselects, scrolls from the header, accepts row taps and
 	});
 	assert.equal(readTtsConfig(f.dir).config.voice, "Zephyr");
 	await open("speed", async (component) => {
-		assert.match(stripTerminalSequences(component.render(40).join("\n")), /→ 1x/);
+		assert.match(stripTerminalSequences(component.render(40).join("\n")), /→ 1\.25x/);
 		component.handleInput?.("\x1b[B");
 		component.handleInput?.("\r");
 	});
-	assert.equal(readTtsConfig(f.dir).config.speed, 1.15);
+	assert.equal(readTtsConfig(f.dir).config.speed, 1.5);
 	await open("voice", async (component) => component.handleInput?.("\x1b"));
 	await open("speed", () => f.emit("session_shutdown"));
 	assert.equal(f.notices.length, 2);
@@ -996,7 +1274,7 @@ await test("Commands, shortcuts and automatic readout follow live settings but k
 	);
 	assert.match(requests[0].body, /"style":"slow".*"voice":"Kore"/);
 	await f.run("status");
-	assert.match(f.notices.at(-1)?.message ?? "", /Kore.*1x.*studio.*ctrl\+shift\+a/);
+	assert.match(f.notices.at(-1)?.message ?? "", /Kore.*1\.25x.*studio.*ctrl\+shift\+a/);
 	await f.run("auto on");
 	writeFileSync(file, JSON.stringify({ ...settings, voice: "Zephyr", style: "bright" }));
 	await f.emit("agent_end", { messages: [fauxAssistantMessage("Next")] });
@@ -1071,7 +1349,19 @@ await test("Manual playback uses deferred history, de-duplicates response snapsh
 	f.manager.appendMessage(
 		fauxAssistantMessage("Partial", { responseId: "same", stopReason: "pending" }),
 	);
-	f.manager.appendMessage(fauxAssistantMessage("Latest Pi", { responseId: "same" }));
+	f.manager.appendMessage(fauxAssistantMessage("Earlier snapshot", { responseId: "same" }));
+	f.manager.appendMessage(
+		fauxAssistantMessage([fauxText("Lat"), fauxThinking("hidden"), fauxText("est Pi")], {
+			responseId: "same",
+		}),
+	);
+	for (const stopReason of ["pending", "deferred", "aborted", "error"] as const) {
+		f.manager.appendMessage(fauxAssistantMessage(`Skip ${stopReason}`, { stopReason }));
+	}
+	f.manager.appendMessage(
+		fauxAssistantMessage(fauxToolCall("read", {}), { stopReason: "toolUse" }),
+	);
+	f.manager.appendMessage(fauxAssistantMessage("  "));
 	f.manager.appendMessage(fauxAssistantMessage(fauxThinking("hidden")));
 	const requests: RequestInit[] = [];
 	t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
@@ -1148,6 +1438,56 @@ function installPlayer(t: TestContext, dir: string, name: string, script: string
 	replaceEnv(t, "PATH", dir);
 }
 
+function installLongRunningPlayer(t: TestContext, dir: string) {
+	const marker = join(dir, "playing");
+	const stopped = join(dir, "stopped");
+	installPlayer(
+		t,
+		dir,
+		"mpv",
+		`const fs = require("node:fs");
+process.on("SIGTERM", () => {
+  fs.writeFileSync(${JSON.stringify(stopped)}, "stopped");
+  process.exit(0);
+});
+process.stdin.on("data", chunk => fs.appendFileSync(${JSON.stringify(marker)}, chunk));
+setInterval(() => {}, 1000);`,
+	);
+	return { marker, stopped };
+}
+
+await test(
+	"Explicit stop cancels a speaking host player before a failed tmux lookup settles",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const io = tmuxIO();
+		io.output = `\t\n${local}`;
+		const f = await fixture(t, undefined, io);
+		const { marker, stopped } = installLongRunningPlayer(t, f.dir);
+		t.mock.method(globalThis, "fetch", async () => audioResponse("audio/pcm", samples));
+		f.manager.appendMessage(fauxAssistantMessage("Local"));
+		try {
+			await f.run("play");
+			await t.waitFor(() => assert.ok(existsSync(marker)));
+			assert.equal(f.statuses.at(-1), "tts: speaking");
+			const lookup = Promise.withResolvers<string>();
+			io.query = () => lookup.promise;
+			const stop = f.run("stop");
+			try {
+				assert.equal(f.statuses.at(-1), undefined);
+				await t.waitFor(() => assert.ok(existsSync(stopped)));
+			} finally {
+				lookup.reject(new Error("timeout"));
+				await stop;
+			}
+			assert.match(f.notices.at(-1)?.message ?? "", /active tmux client/);
+			assert.deepEqual(io.frames, []);
+		} finally {
+			await f.emit("session_shutdown");
+		}
+	},
+);
+
 await test(
 	"A player receives one WAV header and all samples in order; errors clear the status",
 	{ skip: process.platform === "win32" },
@@ -1178,7 +1518,7 @@ process.stdin.on("end", () => {
 		f.manager.appendMessage(fauxAssistantMessage("One. ".repeat(2400) + "\n\nTwo."));
 		await f.run("play");
 		await t.waitFor(() => assert.equal(f.statuses.at(-1), undefined));
-		const header = streamingWavHeader(24000, 1);
+		const header = createWavHeader({ sampleRate: 24000, channels: 1 });
 		assert.deepEqual(
 			readFileSync(log),
 			Buffer.concat([header, Buffer.from([1, 0]), samples, header, Buffer.from([2, 0]), samples]),
@@ -1249,7 +1589,7 @@ await test(
 		await assert.rejects(
 			playSpeech(["First"], {
 				ctx: f.ctx,
-				config: { ...DEFAULT_TTS_CONFIG, baseUrl: server.baseUrl },
+				config: { ...DEFAULT_PI_TTS_CONFIG, baseUrl: server.baseUrl },
 				signal,
 				phase: () => undefined,
 			}),
@@ -1266,20 +1606,7 @@ await test(
 	{ skip: process.platform === "win32" },
 	async (t) => {
 		const f = await fixture(t);
-		const marker = join(f.dir, "playing");
-		const stopped = join(f.dir, "stopped");
-		installPlayer(
-			t,
-			f.dir,
-			"mpv",
-			`const fs = require("node:fs");
-process.on("SIGTERM", () => {
-  fs.writeFileSync(${JSON.stringify(stopped)}, "stopped");
-  process.exit(0);
-});
-process.stdin.on("data", chunk => fs.appendFileSync(${JSON.stringify(marker)}, chunk));
-setInterval(() => {}, 1000);`,
-		);
+		const { marker, stopped } = installLongRunningPlayer(t, f.dir);
 		const { baseUrl, requests, disconnected } = await silentAfterFirstChunk(t);
 		saveTtsConfig({ baseUrl }, f.dir);
 		await f.run("on");
@@ -1329,7 +1656,7 @@ await test(
 		f.manager.appendMessage(fauxAssistantMessage("Buffered"));
 		try {
 			await f.run("play");
-			const wav = Buffer.concat([streamingWavHeader(16000, 2), samples]);
+			const wav = Buffer.concat([createWavHeader({ sampleRate: 16000, channels: 2 }), samples]);
 			await writer.write(Buffer.from(audioEvent(audioPart("audio/wav", wav))));
 			await writer.write(
 				Buffer.from(audioEvent(audioPart("audio/pcm;rate=16000;channels=2", samples))),

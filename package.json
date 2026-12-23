@@ -26,6 +26,18 @@
     "LICENSE"
   ],
   "type": "module",
+  "exports": {
+    "./tts": {
+      "bun": "./extensions/tts-core.ts",
+      "types": "./extensions/tts-core.ts",
+      "import": "./dist/tts/index.js"
+    },
+    "./dist/extensions/*": "./dist/extensions/*",
+    "./extensions/*": "./extensions/*",
+    "./prompts/*": "./prompts/*",
+    "./themes/*": "./themes/*",
+    "./package.json": "./package.json"
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
     "prepare": "node scripts/prepare.mjs",
