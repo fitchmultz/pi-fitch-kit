@@ -1,56 +1,90 @@
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { marked, type MarkedToken, type Token, type Tokens } from "marked";
 import { isRecord } from "./stash-state.ts";
 import type { TtsConfig } from "./tts-config.ts";
+import type { AudioChunk } from "./tts-player.ts";
 
 function spokenUrl(url: string): string {
 	const address = url.replace(/[.,!?;:)]+$/, "");
 	return URL.canParse(address) ? new URL(address).hostname + url.slice(address.length) : url;
 }
 
-function spokenCode(lines: string[]): string {
-	return lines.filter((line) => line.trim() !== "").length > 2
-		? " Code block omitted. "
-		: lines.join("\n").trim();
+const entities: Record<string, string> = {
+	amp: "&",
+	lt: "<",
+	gt: ">",
+	quot: '"',
+	apos: "'",
+	nbsp: " ",
+};
+
+function decodeEntities(text: string): string {
+	return text.replaceAll(
+		/&(amp|lt|gt|quot|apos|nbsp|#\d+|#x[\da-f]+);/gi,
+		(source, name: string) => {
+			const key = name.toLowerCase();
+			if (!key.startsWith("#")) {
+				return entities[key] ?? source;
+			}
+			const point = key.startsWith("#x") ? Number.parseInt(key.slice(2), 16) : Number(key.slice(1));
+			return point <= 0x10ffff ? String.fromCodePoint(point) : source;
+		},
+	);
 }
 
-function unwrapFences(markdown: string): string {
-	const output: string[] = [];
-	const body: string[] = [];
-	let fence: string | undefined;
-	for (const line of markdown.split(/\r\n?|\n/)) {
-		if (fence === undefined) {
-			// CommonMark forbids backticks in the info string of a backtick fence.
-			fence = /^[ \t]*(`{3,}(?=[^`]*$)|~{3,})/.exec(line)?.[1];
-			if (fence === undefined) {
-				output.push(line);
-			}
-			continue;
-		}
-		const closing = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1];
-		if (closing === undefined || !closing.startsWith(fence)) {
-			body.push(line);
-			continue;
-		}
-		output.push(spokenCode(body));
-		body.length = 0;
-		fence = undefined;
+// Token also permits arbitrary extension tokens. We only use the stock GFM lexer.
+function isToken<K extends MarkedToken["type"]>(
+	token: Token,
+	...types: K[]
+): token is Extract<MarkedToken, { type: K }> {
+	return types.some((type) => token.type === type);
+}
+
+function spokenRow(row: Tokens.TableCell[]): string {
+	return row.map((cell) => cell.tokens.map(spokenToken).join("")).join(", ");
+}
+
+function spokenCode(text: string): string {
+	const lines = text.split(/\r\n?|\n/).filter((line) => line.trim() !== "");
+	return lines.length > 2 ? "Code block omitted." : text.trim();
+}
+
+function spokenInline(token: Token): string {
+	if (isToken(token, "link")) {
+		const label = token.tokens.map(spokenToken).join("");
+		return /^https?:\/\//i.test(label) ? spokenUrl(label) : label;
 	}
-	if (fence !== undefined) {
-		output.push(spokenCode(body));
+	if (isToken(token, "heading", "paragraph", "strong", "em", "del", "text")) {
+		return token.tokens?.map(spokenToken).join("") ?? decodeEntities(token.text);
 	}
-	return output.join("\n");
+	if (isToken(token, "codespan", "escape", "image")) {
+		return decodeEntities(token.text);
+	}
+	return token.type === "br" ? "\n" : "";
+}
+
+function spokenToken(token: Token): string {
+	if (isToken(token, "code")) {
+		return spokenCode(token.text);
+	}
+	if (isToken(token, "table")) {
+		return [token.header, ...token.rows].map(spokenRow).join("\n");
+	}
+	if (isToken(token, "list")) {
+		return token.items.map(spokenToken).join("\n");
+	}
+	if (isToken(token, "list_item", "blockquote")) {
+		return token.tokens.map(spokenToken).join("\n");
+	}
+	return spokenInline(token);
 }
 
 export function prepareSpeechText(markdown: string): string {
-	return unwrapFences(markdown)
+	return marked
+		.lexer(markdown, { gfm: true })
+		.map(spokenToken)
+		.join("\n")
 		.replaceAll(/\[\[([^\]\n]+)\]\]/g, "$1")
-		.replaceAll(/!?\[([^\]\n]*)\]\((?:[^()\n]|\([^()\n]*\))*\)/g, "$1")
-		.replaceAll(/`+/g, "")
-		.replaceAll(/^[ \t]*(?:>[ \t]*)+/gm, "")
-		.replaceAll(/^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/gm, "")
-		.replaceAll(/^[ \t]*(?:#{1,6}|[-*•+]|\d+[.)])[ \t]+/gm, "")
-		.replaceAll(/\*\*|__|~~/g, "")
-		.replaceAll(/(?<!\w)([*_])([^\n]+?)\1(?!\w)/g, "$2")
 		.replaceAll(/https?:\/\/[^\s<>]+/gi, spokenUrl)
 		.replaceAll(/\bPocketMux\b/g, "Pocket Mucks")
 		.replaceAll(/\bPi\b/g, "Pie")
@@ -77,7 +111,11 @@ function chunkBoundary(window: string): number {
 	return limit > 1 && /[\uD800-\uDBFF]/.test(window.charAt(limit - 1)) ? limit - 1 : limit;
 }
 
-export function splitSpeechChunks(text: string, maxChars = 1800): string[] {
+// Leave ample room for style instructions under gemini-3.8-flash-tts's 8,192
+// input tokens for typical prose. Character count is only a token estimate.
+const MAX_SPEECH_CHARS = 12_000;
+
+export function splitSpeechChunks(text: string, maxChars = MAX_SPEECH_CHARS): string[] {
 	if (!Number.isSafeInteger(maxChars) || maxChars < 1) {
 		throw new RangeError("Invalid speech chunk size");
 	}
@@ -148,7 +186,11 @@ function makeRoute(base: string | undefined, model: string, auth: Auth): RouteRe
 	if (url === GOOGLE || url.endsWith("/google-ai-studio")) {
 		url += "/v1beta";
 	}
-	return { ok: true, headers, url: `${url}/models/${encodeURIComponent(model)}:generateContent` };
+	return {
+		ok: true,
+		headers,
+		url: `${url}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`,
+	};
 }
 
 async function gatewayRoute(
@@ -225,70 +267,126 @@ export async function resolveGoogleTtsRoute(
 	return googleRoute(modelRegistry, direct, config);
 }
 
-function wrapPcm(data: Buffer, rate: number): Buffer {
-	const header = Buffer.alloc(44);
-	header.write("RIFF");
-	header.writeUInt32LE(36 + data.length, 4);
-	header.write("WAVEfmt ", 8);
-	header.writeUInt32LE(16, 16);
-	header.writeUInt16LE(1, 20);
-	header.writeUInt16LE(1, 22);
-	header.writeUInt32LE(rate, 24);
-	header.writeUInt32LE(rate * 2, 28);
-	header.writeUInt16LE(2, 32);
-	header.writeUInt16LE(16, 34);
-	header.write("data", 36);
-	header.writeUInt32LE(data.length, 40);
-	return Buffer.concat([header, data]);
+async function* sseLines(body: ReadableStream<string>): AsyncGenerator<string> {
+	let tail = "";
+	for await (const text of body) {
+		const lines = (tail + text).split(/\r?\n/);
+		tail = lines.pop() ?? "";
+		yield* lines;
+	}
+	yield tail;
+	// Dispatch an unterminated final event as well.
+	yield "";
 }
 
-function decodeAudio(part: unknown): Buffer | undefined {
+async function* sseEvents(body: ReadableStream<string>): AsyncGenerator {
+	const data: string[] = [];
+	for await (const line of sseLines(body)) {
+		if (line.startsWith("data:")) {
+			data.push(line.slice(5).trimStart());
+		}
+		if (line !== "") {
+			continue;
+		}
+		const event = data.join("\n").trim();
+		data.length = 0;
+		if (event === "[DONE]") {
+			return;
+		}
+		if (event !== "") {
+			yield JSON.parse(event);
+		}
+	}
+}
+
+function decodeAudio(part: unknown): AudioChunk | undefined {
 	if (!isRecord(part) || !isRecord(part.inlineData)) {
 		return undefined;
 	}
 	const { data, mimeType } = part.inlineData;
-	if (typeof data !== "string" || data === "") {
+	if (typeof data !== "string") {
 		return undefined;
 	}
-	return toWav(
-		Buffer.from(data, "base64"),
-		typeof mimeType === "string" ? mimeType.toLowerCase() : "",
-	);
+	const audio = Buffer.from(data, "base64");
+	return audio.toString("ascii", 0, 4) === "RIFF" ? decodeWav(audio) : decodePcm(audio, mimeType);
 }
 
-function toWav(audio: Buffer, mime: string): Buffer | undefined {
-	if (audio.toString("ascii", 0, 4) === "RIFF" || /^audio\/(?:x-)?wav\b/.test(mime)) {
-		return audio;
-	}
-	if (!/^audio\/(?:l16|pcm)\b/.test(mime)) {
+function decodePcm(audio: Buffer, mimeType: unknown): AudioChunk | undefined {
+	if (
+		audio.length === 0 ||
+		typeof mimeType !== "string" ||
+		!/^audio\/(?:l16|pcm)\b/i.test(mimeType)
+	) {
 		return undefined;
 	}
-	return wrapPcm(audio, Number(/\brate\s*=\s*(\d+)/.exec(mime)?.[1] ?? 24000));
+	return {
+		data: audio,
+		rate: Number(/\brate\s*=\s*(\d+)/i.exec(mimeType)?.[1] ?? 24000),
+		channels: Number(/\bchannels\s*=\s*(\d+)/i.exec(mimeType)?.[1] ?? 1),
+		format: "pcm",
+	};
 }
 
-function responseAudio(body: unknown): Buffer {
-	const candidate: unknown =
-		isRecord(body) && Array.isArray(body.candidates) ? body.candidates[0] : undefined;
+function decodeWav(data: Buffer): AudioChunk | undefined {
+	if (
+		data.length <= 44 ||
+		data.toString("ascii", 8, 16) !== "WAVEfmt " ||
+		data.readUInt16LE(20) !== 1 ||
+		data.readUInt16LE(34) !== 16 ||
+		data.toString("ascii", 36, 40) !== "data"
+	) {
+		return undefined;
+	}
+	return { data, rate: data.readUInt32LE(24), channels: data.readUInt16LE(22), format: "wav" };
+}
+
+function checkFinish(candidate: unknown, headers: Route["headers"]): void {
+	if (!isRecord(candidate)) {
+		return;
+	}
+	const { finishReason, finishMessage } = candidate;
+	if (
+		typeof finishReason !== "string" ||
+		finishReason === "STOP" ||
+		finishReason === "FINISH_REASON_UNSPECIFIED"
+	) {
+		return;
+	}
+	const reason =
+		typeof finishMessage === "string" ? `${finishReason}: ${finishMessage}` : finishReason;
+	throw serviceError("Google TTS stopped", reason, headers);
+}
+
+function* responseAudio(body: unknown, headers: Route["headers"]): Generator<AudioChunk> {
+	if (!isRecord(body)) {
+		return;
+	}
+	if (isRecord(body.error)) {
+		throw serviceError("Google TTS stream error", body.error.message, headers);
+	}
+	const candidates: unknown[] = Array.isArray(body.candidates) ? body.candidates : [];
+	for (const candidate of candidates) {
+		checkFinish(candidate, headers);
+	}
+	const candidate = candidates[0];
 	const parts =
 		isRecord(candidate) && isRecord(candidate.content) ? candidate.content.parts : undefined;
-	if (Array.isArray(parts)) {
-		for (const part of parts) {
-			const audio = decodeAudio(part);
-			if (audio !== undefined) {
-				return audio;
-			}
+	if (!Array.isArray(parts)) {
+		return;
+	}
+	for (const part of parts) {
+		const audio = decodeAudio(part);
+		if (audio !== undefined) {
+			yield audio;
 		}
 	}
-	throw new Error("Google TTS returned no supported audio");
 }
 
-async function responseError(response: Response, headers: Route["headers"]): Promise<Error> {
-	const status = `Google TTS HTTP ${response.status}`;
-	const body: unknown = await response.json().catch(() => undefined);
-	if (!isRecord(body) || !isRecord(body.error) || typeof body.error.message !== "string") {
+function serviceError(status: string, detail: unknown, headers: Route["headers"]): Error {
+	if (typeof detail !== "string" || detail === "") {
 		return new Error(status);
 	}
-	let message = body.error.message;
+	let message = detail;
 	for (const value of Object.values(headers)) {
 		const secret = value.replace(/^Bearer\s+/i, "");
 		if (secret !== "") {
@@ -296,6 +394,12 @@ async function responseError(response: Response, headers: Route["headers"]): Pro
 		}
 	}
 	return new Error(`${status}: ${message}`);
+}
+
+async function responseError(response: Response, headers: Route["headers"]): Promise<Error> {
+	const body: unknown = await response.json().catch(() => undefined);
+	const detail = isRecord(body) && isRecord(body.error) ? body.error.message : undefined;
+	return serviceError(`Google TTS HTTP ${response.status}`, detail, headers);
 }
 
 interface SpeechRequest {
@@ -306,14 +410,14 @@ interface SpeechRequest {
 	signal: AbortSignal;
 	fetchImpl?: typeof fetch;
 }
-export async function synthesizeSpeech({
+export async function* streamSpeech({
 	text,
 	voice,
 	style,
 	route,
 	signal,
 	fetchImpl = fetch,
-}: SpeechRequest): Promise<Buffer> {
+}: SpeechRequest): AsyncGenerator<AudioChunk> {
 	const response = await fetchImpl(route.url, {
 		method: "POST",
 		headers: route.headers,
@@ -326,7 +430,20 @@ export async function synthesizeSpeech({
 	if (!response.ok) {
 		throw await responseError(response, route.headers);
 	}
-	return responseAudio(await response.json());
+	let received = false;
+	if (response.body !== null) {
+		const body = response.body.pipeThrough(new TextDecoderStream(), { signal });
+		for await (const event of sseEvents(body)) {
+			for (const audio of responseAudio(event, route.headers)) {
+				signal.throwIfAborted();
+				received = true;
+				yield audio;
+			}
+		}
+	}
+	if (!received) {
+		throw new Error("Google TTS returned no supported audio");
+	}
 }
 
 export type Phase = "synthesizing" | "speaking";
@@ -338,7 +455,6 @@ export interface Readout {
 }
 
 export async function playSpeech(
-	first: string,
 	chunks: readonly string[],
 	{ ctx, config, signal, phase }: Readout,
 ): Promise<void> {
@@ -347,29 +463,26 @@ export async function playSpeech(
 	if (!route.ok) {
 		throw new Error(route.error);
 	}
-	const { playWavBuffer } = await import("./tts-player.ts");
-	signal.throwIfAborted();
-	const synthesize = (text: string): Promise<Buffer> =>
-		synthesizeSpeech({ text, voice: config.voice, style: config.style, route, signal });
-	let wav = await synthesize(first);
-	for (const next of chunks) {
+	const { playAudioStream } = await import("./tts-player.ts");
+	for (const [index, text] of chunks.entries()) {
 		signal.throwIfAborted();
-		phase("speaking");
-		const playing = playWavBuffer(wav, config.speed, signal);
-		// Observe the prefetch immediately, even if the player fails or is stopped first.
-		const pending = synthesize(next).catch((error: unknown) =>
-			error instanceof Error ? error : new Error("Synthesis failed"),
-		);
-		await playing;
-		signal.throwIfAborted();
-		phase("synthesizing");
-		const result = await pending;
-		if (result instanceof Error) {
-			throw result;
+		if (index > 0) {
+			phase("synthesizing");
 		}
-		wav = result;
+		const source = new AbortController();
+		const audio = streamSpeech({
+			text,
+			voice: config.voice,
+			style: config.style,
+			route,
+			signal: AbortSignal.any([signal, source.signal]),
+		});
+		await playAudioStream(
+			audio,
+			config.speed,
+			signal,
+			() => phase("speaking"),
+			() => source.abort(),
+		);
 	}
-	signal.throwIfAborted();
-	phase("speaking");
-	await playWavBuffer(wav, config.speed, signal);
 }

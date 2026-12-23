@@ -8,8 +8,9 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
 	fauxAssistantMessage,
@@ -37,12 +38,18 @@ import {
 	saveTtsConfig,
 	ttsConfigFile,
 } from "../extensions/tts-config.ts";
-import { buildAtempoFilter, planPlayback } from "../extensions/tts-player.ts";
 import {
+	buildAtempoFilter,
+	planPlayback,
+	planStreamPlayback,
+	streamingWavHeader,
+} from "../extensions/tts-player.ts";
+import {
+	playSpeech,
 	prepareSpeechText,
 	resolveGoogleTtsRoute,
 	splitSpeechChunks,
-	synthesizeSpeech,
+	streamSpeech,
 } from "../extensions/tts-speech.ts";
 import {
 	commandFor,
@@ -198,7 +205,7 @@ await test("Speech keeps labels, short snippets and sentences, never reads URL q
 		"> *Hello* [the docs](https://docs.example/a_(b))",
 		"---",
 		"- `PiKit` ~~old~~ __new__",
-		"• https://example.org/path?key=SECRET.",
+		"- https://example.org/path?key=SECRET.",
 		"```ts",
 		"a",
 		"b",
@@ -222,10 +229,51 @@ await test("Speech keeps labels, short snippets and sentences, never reads URL q
 	assert.deepEqual(splitSpeechChunks("abc defghijklmnop", 5), ["abc", "defgh", "ijklm", "nop"]);
 	assert.deepEqual(splitSpeechChunks("  "), []);
 	assert.throws(() => splitSpeechChunks("a", 0));
-	const long = "long paragraph sentence. ".repeat(300);
+	const ordinary = "long paragraph sentence. ".repeat(300);
+	assert.deepEqual(splitSpeechChunks(ordinary), [ordinary.trim()]);
+	const long = ordinary.repeat(3);
 	const chunks = splitSpeechChunks(long);
-	assert.ok(chunks.every((chunk) => chunk.length <= 1800 && chunk.endsWith(".")));
+	assert.ok(chunks.every((chunk) => chunk.length <= 12_000 && chunk.endsWith(".")));
 	assert.equal(chunks.join(" "), long.trim());
+});
+
+await test("Speech reads nested Markdown labels, reference links, lists and GFM tables", () => {
+	assert.equal(
+		prepareSpeechText("# [**PocketMux** *docs*][1]\n\n[1]: https://private.example/secret"),
+		"Pocket Mucks docs",
+	);
+	assert.equal(
+		prepareSpeechText("<https://a.example/q?a=1>,<https://b.example/path>"),
+		"a.example,b.example",
+	);
+	assert.equal(
+		prepareSpeechText(
+			"Read **[the *Pi* guide](https://a.org)** and ![diagram](img).  \n<https://example.org/x?s=2>",
+		),
+		"Read the Pie guide and diagram.\nexample.org",
+	);
+	assert.equal(
+		prepareSpeechText("A | B\n--- | ---\n**Pi** | [docs](https://x.net)\n~~old~~ | `a &amp; b`"),
+		"A, B\nPie, docs\nold, a & b",
+	);
+	assert.equal(prepareSpeechText("- parent\n  - child\n    - **bold**"), "parent\nchild\nbold");
+	assert.equal(
+		prepareSpeechText("1. List\n\n       one\n       two\n       three\n\n   end"),
+		"List\n\nCode block omitted.\n\nend",
+	);
+});
+
+await test("Speech skips HTML and comments and decodes text and inline code entities once", () => {
+	assert.equal(
+		prepareSpeechText(
+			"<!-- hi -->\n<div>private</div>\n\nA <b>B</b> &amp; C `&lt;Pi&gt;` &quot;Hi&quot; &#39; `&#x41;`",
+		),
+		'A B & C <Pie> "Hi" \' A',
+	);
+	assert.equal(
+		prepareSpeechText("fish & chips &amp;lt; `a < b && c > d`"),
+		"fish & chips &lt; a < b && c > d",
+	);
 });
 
 await test("Speech omits long fences closed by longer markers or truncated at EOF", () => {
@@ -292,7 +340,10 @@ await test("Pi's native Cloudflare catalog supplies endpoint placeholders throug
 	const modelRegistry = new ModelRegistry(runtime);
 	const route = await resolveGoogleTtsRoute({ modelRegistry }, { model: "audio" });
 	assert.ok(route.ok);
-	assert.equal(route.url, `${root}/google-ai-studio/v1beta/models/audio:generateContent`);
+	assert.equal(
+		route.url,
+		`${root}/google-ai-studio/v1beta/models/audio:streamGenerateContent?alt=sse`,
+	);
 	assert.equal(route.headers["cf-aig-authorization"], "Bearer test-only");
 });
 
@@ -310,7 +361,7 @@ await test("TTS prefers a Google gateway model and respects case-insensitive hea
 	);
 	assert.deepEqual(await resolveGoogleTtsRoute(ctx, { model: "audio/test" }), {
 		ok: true,
-		url: `${root}/google-ai-studio/v1beta/models/audio%2Ftest:generateContent`,
+		url: `${root}/google-ai-studio/v1beta/models/audio%2Ftest:streamGenerateContent?alt=sse`,
 		headers: {
 			"cf-aig-authorization": "Bearer gateway-fixture",
 			"content-type": "application/json",
@@ -346,7 +397,7 @@ await test("Automatic routing skips unusable Google gateway models before trying
 			ordered.slice(0, ordered.indexOf(available) + 1).map((model) => model.baseUrl),
 		);
 		const base = available === google ? google.baseUrl : `${root}/google-ai-studio`;
-		assert.equal(route.url, `${base}/v1beta/models/speech:generateContent`);
+		assert.equal(route.url, `${base}/v1beta/models/speech:streamGenerateContent?alt=sse`);
 	}
 });
 
@@ -361,7 +412,10 @@ await test("Explicit TTS routing tries only Google credentials and never replace
 	});
 	const route = await resolveGoogleTtsRoute(ctx, config);
 	assert.ok(route.ok);
-	assert.equal(route.url, "https://override.example/v1/models/speech:generateContent");
+	assert.equal(
+		route.url,
+		"https://override.example/v1/models/speech:streamGenerateContent?alt=sse",
+	);
 	const unavailable = registry(models, async (model) => {
 		assert.equal(model.provider, "google");
 		return { ok: false, error: "missing" };
@@ -377,21 +431,24 @@ await test("Gateway BYOK fallback requires valid auth; explicit route overrides 
 	);
 	const fallback = await resolveGoogleTtsRoute(ctx, { model: "m" });
 	assert.ok(fallback.ok);
-	assert.equal(fallback.url, `${root}/google-ai-studio/v1beta/models/m:generateContent`);
+	assert.equal(
+		fallback.url,
+		`${root}/google-ai-studio/v1beta/models/m:streamGenerateContent?alt=sse`,
+	);
 	assert.equal(fallback.headers["cf-aig-authorization"], "Bearer gateway-fixture");
 	const override = await resolveGoogleTtsRoute(ctx, {
 		model: "m",
 		baseUrl: "https://custom.example/beta///",
 	});
 	assert.ok(override.ok);
-	assert.equal(override.url, "https://custom.example/beta/models/m:generateContent");
+	assert.equal(override.url, "https://custom.example/beta/models/m:streamGenerateContent?alt=sse");
 	assert.equal(override.headers["x-goog-api-key"], "fixture");
 	const authorized = await resolveGoogleTtsRoute(
 		registry([google], ctx.modelRegistry.getApiKeyAndHeaders),
 		{ model: "m" },
 	);
 	assert.ok(authorized.ok);
-	assert.equal(authorized.url, "https://auth.example/v1/models/m:generateContent");
+	assert.equal(authorized.url, "https://auth.example/v1/models/m:streamGenerateContent?alt=sse");
 	const direct = await resolveGoogleTtsRoute(
 		registry([gateway, google], async (model) =>
 			model === google
@@ -401,7 +458,7 @@ await test("Gateway BYOK fallback requires valid auth; explicit route overrides 
 		{ model: "m" },
 	);
 	assert.ok(direct.ok);
-	assert.equal(direct.url, `${google.baseUrl}/v1beta/models/m:generateContent`);
+	assert.equal(direct.url, `${google.baseUrl}/v1beta/models/m:streamGenerateContent?alt=sse`);
 	assert.equal(direct.headers["x-goog-api-key"], "kept");
 	for (const models of [[], [google], [gateway]]) {
 		const missing = registry(models, async () => ({
@@ -416,30 +473,31 @@ await test("Gateway BYOK fallback requires valid auth; explicit route overrides 
 	}
 });
 
-function audioResponse(mimeType: string, data: Buffer): Response {
-	return Response.json({
-		candidates: [
-			{
-				content: {
-					parts: [
-						{ text: "metadata" },
-						{ inlineData: { mimeType, data: data.toString("base64") } },
-					],
-				},
-			},
-		],
-	});
+function audioPart(mimeType: string, data: Buffer) {
+	return { inlineData: { mimeType, data: data.toString("base64") } };
 }
+
+function audioEvent(...parts: unknown[]): string {
+	return `data: ${JSON.stringify({ candidates: [{ content: { parts } }] })}\n\n`;
+}
+
+function audioResponse(mimeType: string, data: Buffer): Response {
+	return new Response(audioEvent({ text: "metadata" }, audioPart(mimeType, data)));
+}
+
 const request = {
 	text: "Hello",
 	voice: "Sulafat",
 	style: "Warm",
-	route: { url: "https://example.test", headers: { "x-goog-api-key": "fixture-key" } },
+	route: {
+		url: "https://example.test",
+		headers: { "x-goog-api-key": "fixture-key", "cf-aig-authorization": "Bearer gateway-key" },
+	},
 	signal: new AbortController().signal,
 };
 const samples = Buffer.from([1, 2, 3, 4]);
-await test("Synthesis sends Gemini speech metadata and converts L16 or PCM to mono RIFF", async () => {
-	const wav = await synthesizeSpeech({
+await test("Streaming synthesis sends Gemini speech metadata and reads all inline audio parts", async () => {
+	const audio = streamSpeech({
 		...request,
 		fetchImpl: async (url, init) => {
 			assert.equal(url, request.route.url);
@@ -454,41 +512,163 @@ await test("Synthesis sends Gemini speech metadata and converts L16 or PCM to mo
 					speechConfig: { voiceConfig: { voice: "Sulafat" } },
 				},
 			});
-			return audioResponse("audio/L16;codec=pcm;rate=16000", samples);
+			return new Response(
+				audioEvent(
+					{ text: "metadata" },
+					audioPart("audio/L16;codec=pcm;rate=16000; channels=2", samples),
+					audioPart("audio/pcm", samples),
+				),
+			);
 		},
 	});
-	assert.equal(wav.length, 48);
-	assert.equal(wav.toString("ascii", 0, 4), "RIFF");
-	assert.equal(wav.readUInt32LE(4), 40);
-	assert.equal(wav.toString("ascii", 8, 16), "WAVEfmt ");
-	assert.equal(wav.readUInt16LE(22), 1);
-	assert.equal(wav.readUInt32LE(24), 16000);
-	assert.equal(wav.readUInt32LE(28), 32000);
-	assert.equal(wav.readUInt16LE(34), 16);
-	assert.equal(wav.readUInt32LE(40), 4);
-	assert.deepEqual(wav.subarray(44), samples);
-	const pcm = await synthesizeSpeech({
+	assert.deepEqual(await collectAudio(audio), [
+		{ format: "pcm", rate: 16000, channels: 2, data: samples },
+		{ format: "pcm", rate: 24000, channels: 1, data: samples },
+	]);
+});
+
+async function collectAudio(audio: ReturnType<typeof streamSpeech>) {
+	const chunks = [];
+	for await (const chunk of audio) {
+		chunks.push(chunk);
+	}
+	return chunks;
+}
+
+function readAudio(response: Response) {
+	return collectAudio(streamSpeech({ ...request, fetchImpl: async () => response }));
+}
+
+await test("SSE handles arbitrary byte boundaries, CRLF, multiple data lines and EOF", async () => {
+	const part = audioPart("audio/l16; rate=24000; channels=1", samples);
+	const event = audioEvent({ text: "🌍" }, part).replace('"parts":', '"parts":\ndata: ');
+	const bytes = Buffer.from(
+		`: keep-alive\nevent: message\n${event}${event.trimEnd()}`.replaceAll("\n", "\r\n"),
+	);
+	const response = new Response(
+		new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (const byte of bytes) {
+					controller.enqueue(Uint8Array.of(byte));
+				}
+				controller.close();
+			},
+		}),
+	);
+	const expected = { format: "pcm", rate: 24000, channels: 1, data: samples };
+	assert.deepEqual(await readAudio(response), [expected, expected]);
+});
+
+function partialAudio(event: unknown) {
+	const first = audioEvent(audioPart("audio/pcm", samples));
+	return streamSpeech({
 		...request,
-		fetchImpl: async () => audioResponse("audio/pcm", samples),
+		fetchImpl: async () => new Response(`${first}data: ${JSON.stringify(event)}\n\n`),
 	});
-	assert.equal(pcm.readUInt32LE(24), 24000);
+}
+
+await test("A service error after the first audio chunk fails the stream without exposing credentials", async () => {
+	const audio = partialAudio({ error: { message: "invalid fixture-key or gateway-key" } });
+	assert.equal((await audio.next()).done, false);
+	await assert.rejects(
+		audio.next(),
+		/Google TTS stream error: invalid \[redacted\] or \[redacted\]$/,
+	);
+});
+
+await test("Truncated speech reports the finish reason and redacted message after partial audio", async () => {
+	const audio = partialAudio({
+		candidates: [{ finishReason: "MAX_TOKENS", finishMessage: "limit for fixture-key" }],
+	});
+	assert.equal((await audio.next()).done, false);
+	await assert.rejects(audio.next(), /MAX_TOKENS.*limit for \[redacted\]$/);
+	await assert.rejects(
+		collectAudio(
+			partialAudio({ candidates: [{ finishReason: "STOP" }, { finishReason: "SAFETY" }] }),
+		),
+		/SAFETY$/,
+	);
+	for (const finishReason of ["STOP", "FINISH_REASON_UNSPECIFIED"]) {
+		assert.equal((await collectAudio(partialAudio({ candidates: [{ finishReason }] }))).length, 1);
+	}
+});
+
+await test("Streaming WAV headers use open lengths and WAV events supply their own format", async () => {
+	const header = streamingWavHeader(16000, 2);
+	assert.equal(header.length, 44);
+	assert.equal(header.toString("ascii", 0, 4), "RIFF");
+	assert.equal(header.readUInt32LE(4), 0xffffffff);
+	assert.equal(header.toString("ascii", 8, 16), "WAVEfmt ");
+	assert.equal(header.readUInt16LE(22), 2);
+	assert.equal(header.readUInt32LE(24), 16000);
+	assert.equal(header.readUInt32LE(28), 64000);
+	assert.equal(header.readUInt16LE(32), 4);
+	assert.equal(header.readUInt16LE(34), 16);
+	assert.equal(header.readUInt32LE(40), 0xffffffff);
+	header.writeUInt32LE(40, 4);
+	header.writeUInt32LE(4, 40);
+	const wav = Buffer.concat([header, samples]);
 	for (const mime of ["audio/wav", "audio/x-wav", "application/octet-stream"]) {
-		assert.deepEqual(
-			await synthesizeSpeech({ ...request, fetchImpl: async () => audioResponse(mime, wav) }),
-			wav,
-		);
+		assert.deepEqual(await readAudio(audioResponse(mime, wav)), [
+			{ format: "wav", rate: 16000, channels: 2, data: wav },
+		]);
 	}
 });
 
 await test("Synthesis rejects missing audio and reports service errors without keys or raw non-JSON bodies", async () => {
-	const run = (response: Response) =>
-		synthesizeSpeech({ ...request, fetchImpl: async () => response });
-	await assert.rejects(run(Response.json({ candidates: [] })), /no supported audio/);
+	for (const response of [
+		new Response(null),
+		new Response("data: {}\n\ndata: [DONE]\n\n"),
+		audioResponse("audio/pcm", Buffer.alloc(0)),
+		audioResponse("audio/mpeg", samples),
+	]) {
+		await assert.rejects(readAudio(response), /Google TTS returned no supported audio/);
+	}
 	await assert.rejects(
-		run(Response.json({ error: { message: "bad fixture-key" } }, { status: 400 })),
+		readAudio(Response.json({ error: { message: "bad fixture-key" } }, { status: 400 })),
 		/400: bad \[redacted\]$/,
 	);
-	await assert.rejects(run(new Response("secret", { status: 502 })), /HTTP 502$/);
+	await assert.rejects(readAudio(new Response("secret", { status: 502 })), /HTTP 502$/);
+});
+
+await test("Streaming players prefer mpv, keep ffplay headless and fall back by platform and rate", () => {
+	const plan = (platform: NodeJS.Platform, speed: number, ...tools: string[]) =>
+		planStreamPlayback(speed, platform, (name) => tools.includes(name));
+	for (const platform of ["darwin", "linux", "win32"] as const) {
+		assert.deepEqual(plan(platform, 1.5, "ffplay", "mpv"), {
+			command: "mpv",
+			args: ["--no-video", "--really-quiet", "--speed=1.5", "-"],
+		});
+		assert.deepEqual(plan(platform, 2.5, "ffplay", "play"), {
+			command: "ffplay",
+			args: [
+				"-f",
+				"wav",
+				"-nodisp",
+				"-autoexit",
+				"-loglevel",
+				"error",
+				"-af",
+				"atempo=2,atempo=1.25",
+				"-i",
+				"pipe:0",
+			],
+			env: { SDL_VIDEODRIVER: "dummy" },
+		});
+		assert.equal(plan(platform, 1, "ffplay")?.args.includes("-af"), false);
+	}
+	assert.deepEqual(plan("linux", 1.2, "play"), {
+		command: "play",
+		args: ["-q", "-t", "wav", "-", "tempo", "1.2"],
+	});
+	assert.deepEqual(plan("darwin", 1, "play")?.args, ["-q", "-t", "wav", "-"]);
+	assert.deepEqual(plan("linux", 1, "paplay", "pw-play", "aplay"), { command: "paplay", args: [] });
+	assert.deepEqual(plan("linux", 1, "pw-play", "aplay"), { command: "pw-play", args: ["-"] });
+	assert.deepEqual(plan("linux", 1, "aplay"), { command: "aplay", args: ["-q", "-"] });
+	assert.equal(plan("linux", 1.25, "paplay", "ffmpeg"), undefined);
+	assert.equal(plan("android", 1, "termux-media-player"), undefined);
+	assert.equal(plan("win32", 1, "powershell", "play", "paplay"), undefined);
+	assert.equal(plan("darwin", 1, "afplay"), undefined);
 });
 
 await test("Player planning chooses native rate control, chained atempo and platform fallbacks", () => {
@@ -797,7 +977,10 @@ await test("Commands, shortcuts and automatic readout follow live settings but k
 	f.manager.appendMessage(fauxAssistantMessage("Latest"));
 	await shortcut.handler(f.ctx);
 	await t.waitFor(() => assert.equal(requests.length, 1));
-	assert.equal(requests[0]?.url, "https://custom.example/v1/models/studio:generateContent");
+	assert.equal(
+		requests[0]?.url,
+		"https://custom.example/v1/models/studio:streamGenerateContent?alt=sse",
+	);
 	assert.match(requests[0].body, /"style":"slow".*"voice":"Kore"/);
 	await f.run("status");
 	assert.match(f.notices.at(-1)?.message ?? "", /Kore.*1x.*studio.*ctrl\+shift\+a/);
@@ -947,14 +1130,13 @@ await test("Automatic readout skips headless, failed, aborted, blank and repeate
 	);
 });
 
-function installPlayer(t: TestContext, dir: string, script: string): void {
-	const player = join(dir, process.platform === "darwin" ? "afplay" : "mpv");
-	writeFileSync(player, `#!${process.execPath}\n${script}\n`, { mode: 0o700 });
-	replaceEnv(t, "PATH", `${dir}${delimiter}${process.env.PATH ?? ""}`);
+function installPlayer(t: TestContext, dir: string, name: string, script: string): void {
+	writeFileSync(join(dir, name), `#!${process.execPath}\n${script}\n`, { mode: 0o700 });
+	replaceEnv(t, "PATH", dir);
 }
 
 await test(
-	"Pipelined audio plays each chunk in order and clears status after a player failure",
+	"A player receives one WAV header and all samples in order; errors clear the status",
 	{ skip: process.platform === "win32" },
 	async (t) => {
 		const f = await fixture(t);
@@ -962,23 +1144,36 @@ await test(
 		installPlayer(
 			t,
 			f.dir,
-			`const fs=require("node:fs");
-const wav=fs.readFileSync(process.argv.at(-1));
-fs.appendFileSync(${JSON.stringify(log)},String(wav[44]));
-if (wav[44] === 3) process.exitCode=1;`,
+			"ffplay",
+			`const fs = require("node:fs");
+const buffers = [];
+process.stdin.on("data", chunk => buffers.push(chunk));
+process.stdin.on("end", () => {
+  const wav = Buffer.concat(buffers);
+  if (process.env.SDL_VIDEODRIVER !== "dummy" || process.env.PI_CODING_AGENT_DIR !== ${JSON.stringify(f.dir)}) process.exit(1);
+  fs.appendFileSync(${JSON.stringify(log)}, wav);
+  if (wav[44] === 3) process.exitCode = 1;
+});`,
 		);
 		let order = 0;
-		t.mock.method(globalThis, "fetch", async () =>
-			audioResponse("audio/pcm", Buffer.from([++order, 0])),
-		);
-		f.manager.appendMessage(fauxAssistantMessage("One. ".repeat(360) + "\n\nTwo."));
+		t.mock.method(globalThis, "fetch", async () => {
+			const data = Buffer.from([++order, 0]);
+			return new Response(
+				audioEvent(audioPart("audio/pcm", data)) + audioEvent(audioPart("audio/pcm", samples)),
+			);
+		});
+		f.manager.appendMessage(fauxAssistantMessage("One. ".repeat(2400) + "\n\nTwo."));
 		await f.run("play");
 		await t.waitFor(() => assert.equal(f.statuses.at(-1), undefined));
-		assert.equal(readFileSync(log, "utf8"), "12");
+		const header = streamingWavHeader(24000, 1);
+		assert.deepEqual(
+			readFileSync(log),
+			Buffer.concat([header, Buffer.from([1, 0]), samples, header, Buffer.from([2, 0]), samples]),
+		);
 		f.manager.appendMessage(fauxAssistantMessage("Three."));
 		await f.run("play");
 		await t.waitFor(() => assert.equal(f.statuses.at(-1), undefined));
-		assert.equal(readFileSync(log, "utf8"), "123");
+		assert.equal(order, 3);
 		assert.equal(f.notices.length, 1);
 		assert.equal(f.notices[0]?.level, "error");
 		assert.match(f.notices[0].message, /failed to play audio/);
@@ -986,44 +1181,161 @@ if (wav[44] === 3) process.exitCode=1;`,
 );
 
 await test(
-	"Audio starts before the next synthesis finishes; shutdown cancels both and cleans private files",
+	"An early player exit during a backpressured write reports a playback error",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const f = await fixture(t);
+		installPlayer(t, f.dir, "mpv", "process.exit(1);");
+		t.mock.method(globalThis, "fetch", async () =>
+			audioResponse("audio/pcm", Buffer.alloc(1024 * 1024)),
+		);
+		f.manager.appendMessage(fauxAssistantMessage("Play"));
+		await f.run("play");
+		await t.waitFor(() => assert.equal(f.statuses.at(-1), undefined));
+		assert.deepEqual(f.notices, [{ level: "error", message: "TTS: mpv failed to play audio" }]);
+	},
+);
+
+async function silentAfterFirstChunk(t: TestContext) {
+	let disconnected = false;
+	const requests: Array<string | undefined> = [];
+	const server = createServer((req, res) => {
+		requests.push(req.url);
+		req.resume();
+		res.on("close", () => {
+			disconnected = true;
+		});
+		res.writeHead(200, { "Content-Type": "text/event-stream" });
+		res.write(audioEvent(audioPart("audio/l16; rate=24000; channels=1", samples)));
+	});
+	await new Promise<void>((resolve) => {
+		server.listen(0, "127.0.0.1", resolve);
+	});
+	t.after(() => {
+		server.close();
+		server.closeAllConnections();
+	});
+	const address = server.address();
+	assert.ok(address !== null && typeof address !== "string");
+	return {
+		baseUrl: `http://127.0.0.1:${address.port}/v1`,
+		requests,
+		disconnected: () => disconnected,
+	};
+}
+
+await test(
+	"An early player exit aborts the pending SSE read without waiting for session cancellation",
+	{ skip: process.platform === "win32", timeout: 5000 },
+	async (t) => {
+		const f = await fixture(t);
+		const server = await silentAfterFirstChunk(t);
+		installPlayer(t, f.dir, "mpv", "process.stdin.once('data', () => process.exit(0));");
+		const requests = t.mock.method(globalThis, "fetch");
+		const signal = AbortSignal.timeout(3000);
+		await assert.rejects(
+			playSpeech(["First"], {
+				ctx: f.ctx,
+				config: { ...DEFAULT_TTS_CONFIG, baseUrl: server.baseUrl },
+				signal,
+				phase: () => undefined,
+			}),
+			/mpv failed to play audio/,
+		);
+		assert.equal(signal.aborted, false);
+		assert.equal(requests.mock.calls[0]?.arguments[1]?.signal?.aborted, true);
+		await t.waitFor(() => assert.ok(server.disconnected()));
+	},
+);
+
+await test(
+	"The first SSE chunk starts playback before EOF; shutdown closes the live request and player",
 	{ skip: process.platform === "win32" },
 	async (t) => {
 		const f = await fixture(t);
 		const marker = join(f.dir, "playing");
+		const stopped = join(f.dir, "stopped");
 		installPlayer(
 			t,
 			f.dir,
-			`require('node:fs').writeFileSync(${JSON.stringify(marker)},process.argv.at(-1));setInterval(()=>{},1000);`,
+			"mpv",
+			`const fs = require("node:fs");
+process.on("SIGTERM", () => {
+  fs.writeFileSync(${JSON.stringify(stopped)}, "stopped");
+  process.exit(0);
+});
+process.stdin.on("data", chunk => fs.appendFileSync(${JSON.stringify(marker)}, chunk));
+setInterval(() => {}, 1000);`,
 		);
-		const requests: RequestInit[] = [];
-		t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
-			requests.push(init);
-			if (requests.length === 1) {
-				return audioResponse("audio/pcm", samples);
-			}
-			return pendingResponse(init);
-		});
+		const { baseUrl, requests, disconnected } = await silentAfterFirstChunk(t);
+		saveTtsConfig({ baseUrl }, f.dir);
 		await f.run("on");
 		try {
 			await f.emit("agent_end", {
 				messages: [fauxAssistantMessage("First. ".repeat(300) + "\n\nSecond paragraph.")],
 			});
-			await t.waitFor(() => assert.ok(existsSync(marker)));
-			const path = readFileSync(marker, "utf8");
-			assert.equal(requests.length, 2);
+			await t.waitFor(() => assert.deepEqual(readFileSync(marker).subarray(44), samples));
+			assert.deepEqual(requests, ["/v1/models/gemini-3.8-flash-tts:streamGenerateContent?alt=sse"]);
+			assert.equal(disconnected(), false);
 			assert.equal(f.statuses.at(-1), "tts: speaking");
-			assert.equal(statSync(dirname(path)).mode & 0o777, 0o700);
-			assert.equal(statSync(path).mode & 0o777, 0o600);
-			assert.equal(readFileSync(path).toString("ascii", 0, 4), "RIFF");
 			await f.emit("session_shutdown");
-			assert.equal(requests[1]?.signal?.aborted, true);
 			assert.equal(f.statuses.at(-1), undefined);
-			await t.waitFor(() => assert.equal(existsSync(dirname(path)), false));
+			await t.waitFor(() => assert.ok(disconnected() && existsSync(stopped)));
 			assert.equal(
 				f.notices.some((item) => item.level === "error"),
 				false,
 			);
+		} finally {
+			await f.emit("session_shutdown");
+		}
+	},
+);
+
+await test(
+	"Buffered fallback writes a private, sized WAV and cleans it up on stop",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const f = await fixture(t, '{"speed":1.5}');
+		const marker = join(f.dir, "playing");
+		if (process.platform !== "darwin") {
+			writeFileSync(
+				join(f.dir, "ffmpeg"),
+				`#!${process.execPath}\nrequire('node:fs').copyFileSync(process.argv[process.argv.indexOf('-i')+1],process.argv.at(-1));\n`,
+				{ mode: 0o700 },
+			);
+		}
+		installPlayer(
+			t,
+			f.dir,
+			process.platform === "darwin" ? "afplay" : "aplay",
+			`require('node:fs').writeFileSync(${JSON.stringify(marker)},process.argv.at(-1));setInterval(()=>{},1000);`,
+		);
+		const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+		const writer = writable.getWriter();
+		t.mock.method(globalThis, "fetch", async () => new Response(readable));
+		f.manager.appendMessage(fauxAssistantMessage("Buffered"));
+		try {
+			await f.run("play");
+			const wav = Buffer.concat([streamingWavHeader(16000, 2), samples]);
+			await writer.write(Buffer.from(audioEvent(audioPart("audio/wav", wav))));
+			await writer.write(
+				Buffer.from(audioEvent(audioPart("audio/pcm;rate=16000;channels=2", samples))),
+			);
+			assert.equal(f.statuses.at(-1), "tts: synthesizing");
+			await writer.close();
+			await t.waitFor(() => assert.ok(existsSync(marker)));
+			const path = readFileSync(marker, "utf8");
+			assert.equal(f.statuses.at(-1), "tts: speaking");
+			assert.equal(statSync(dirname(path)).mode & 0o777, 0o700);
+			assert.equal(statSync(path).mode & 0o777, 0o600);
+			const file = readFileSync(path);
+			assert.equal(file.readUInt32LE(4), 44);
+			assert.equal(file.readUInt16LE(22), 2);
+			assert.equal(file.readUInt32LE(24), 16000);
+			assert.equal(file.readUInt32LE(40), 8);
+			assert.deepEqual(file.subarray(44), Buffer.concat([samples, samples]));
+			await f.run("stop");
+			await t.waitFor(() => assert.equal(existsSync(dirname(path)), false));
 		} finally {
 			await f.emit("session_shutdown");
 		}

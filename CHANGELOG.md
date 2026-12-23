@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Added `/tts` and `Ctrl+Shift+A` to read assistant replies aloud with Google TTS, with voice and speed pickers and optional automatic readout for the current session.
+- Added `/tts` and `Ctrl+Shift+A` to read assistant replies aloud with Google TTS, with streaming playback on supported players, voice and speed pickers, and optional automatic readout for the current session.
 
 - **Breaking:** The kit now loads prebuilt JavaScript. To keep extensions disabled after upgrading, change each kit exclusion from `-extensions/<name>.ts` to `-dist/extensions/<name>.js` in your settings. Keep `-extensions/setup-models.ts` unchanged.
 

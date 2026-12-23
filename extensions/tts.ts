@@ -110,12 +110,11 @@ async function speak(source: number | string, readout: Readout): Promise<void> {
 		markdown = source;
 	}
 	const chunks = speech.splitSpeechChunks(speech.prepareSpeechText(markdown ?? ""));
-	const first = chunks.shift();
-	if (first === undefined) {
+	if (chunks.length === 0) {
 		notify(ctx, "TTS: no assistant message to speak", "warning");
 		return;
 	}
-	await speech.playSpeech(first, chunks, readout);
+	await speech.playSpeech(chunks, readout);
 }
 
 class ReadoutSession {
