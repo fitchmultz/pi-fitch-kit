@@ -1486,6 +1486,16 @@ await test("extension startup defers command UIs, media processing and calculati
 	const afterCalcSpecs = Array.isArray(parsed.loadedAfterCalc)
 		? parsed.loadedAfterCalc.map(String)
 		: [];
+	const deferredPackages = new Set([
+		"decimal.js",
+		"entities",
+		"entities/decode",
+		"eventsource-parser",
+		"eventsource-parser/stream",
+		"expr-eval-fork",
+		"marked",
+		"unbash",
+	]);
 	const deferred = [
 		"anthropic-image-resize-",
 		"ask-dialogs-",
@@ -1508,7 +1518,7 @@ await test("extension startup defers command UIs, media processing and calculati
 	assert.deepEqual(
 		startupSpecs.filter(
 			(spec) =>
-				["decimal.js", "expr-eval-fork", "marked", "unbash"].includes(spec) ||
+				deferredPackages.has(spec) ||
 				spec.endsWith(".ts") ||
 				deferred.some((chunk) => spec.includes(`/${chunk}`)),
 		),

@@ -274,6 +274,11 @@ await test("Speech skips HTML and comments and decodes text and inline code enti
 		prepareSpeechText("fish & chips &amp;lt; `a < b && c > d`"),
 		"fish & chips &lt; a < b && c > d",
 	);
+	assert.equal(
+		prepareSpeechText("It&rsquo;s&nbsp;a &mdash; test&hellip; &nbsp;\t&#169; &#x1F30D;"),
+		"It’s a — test… © 🌍",
+	);
+	assert.equal(prepareSpeechText("&copycat &copy; `&copycat`"), "&copycat © &copycat");
 });
 
 await test("Speech omits long fences closed by longer markers or truncated at EOF", () => {
@@ -539,11 +544,11 @@ function readAudio(response: Response) {
 	return collectAudio(streamSpeech({ ...request, fetchImpl: async () => response }));
 }
 
-await test("SSE handles arbitrary byte boundaries, CRLF, multiple data lines and EOF", async () => {
+await test("SSE handles byte-split UTF-8, CRLF and multiple data lines, discarding incomplete events at EOF", async () => {
 	const part = audioPart("audio/l16; rate=24000; channels=1", samples);
 	const event = audioEvent({ text: "🌍" }, part).replace('"parts":', '"parts":\ndata: ');
 	const bytes = Buffer.from(
-		`: keep-alive\nevent: message\n${event}${event.trimEnd()}`.replaceAll("\n", "\r\n"),
+		`: keep-alive\nevent: message\n${event}${event}${event.trimEnd()}`.replaceAll("\n", "\r\n"),
 	);
 	const response = new Response(
 		new ReadableStream<Uint8Array>({
@@ -557,6 +562,14 @@ await test("SSE handles arbitrary byte boundaries, CRLF, multiple data lines and
 	);
 	const expected = { format: "pcm", rate: 24000, channels: 1, data: samples };
 	assert.deepEqual(await readAudio(response), [expected, expected]);
+});
+
+await test("SSE accepts bare CR, skips whitespace and stops at [DONE]", async () => {
+	const event = audioEvent(audioPart("audio/pcm", samples)).replaceAll("\n", "\r");
+	const response = new Response(`data:  \t\r\r${event}data: [DONE]\r\r${event}`);
+	assert.deepEqual(await readAudio(response), [
+		{ format: "pcm", rate: 24000, channels: 1, data: samples },
+	]);
 });
 
 function partialAudio(event: unknown) {
