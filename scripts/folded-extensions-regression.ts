@@ -1508,7 +1508,7 @@ await test("extension startup defers command UIs, media processing and calculati
 	assert.deepEqual(
 		startupSpecs.filter(
 			(spec) =>
-				["decimal.js", "expr-eval-fork", "unbash"].includes(spec) ||
+				["decimal.js", "expr-eval-fork", "marked", "unbash"].includes(spec) ||
 				spec.endsWith(".ts") ||
 				deferred.some((chunk) => spec.includes(`/${chunk}`)),
 		),

@@ -100,11 +100,13 @@ Voice and speed changes are saved in `tts.json` in Pi's agent directory. The def
 }
 ```
 
-Readout sends assistant text to [Google TTS](https://aistudio.google.com/docs/speech-generation) and can incur usage charges. It skips thinking, omits long fenced code blocks, and shortens links. It uses Pi's model registry credentials, preferring a `google` model routed through [Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/usage/providers/google-ai-studio/), then an authenticated `cloudflare-ai-gateway` route, then Google directly. Pi chooses the first usable route before sending text. An explicit `baseUrl` is the only destination and receives the Google model's request headers. Configure credentials in Pi, not `tts.json`.
+Readout sends assistant text to [Google TTS](https://aistudio.google.com/docs/speech-generation) and can incur usage charges. It skips thinking, omits long code blocks, reads tables row by row, and shortens links. It uses Pi's model registry credentials, preferring a `google` model routed through [Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/usage/providers/google-ai-studio/), then an authenticated `cloudflare-ai-gateway` route, then Google directly. Pi chooses the first usable route before sending text. An explicit `baseUrl` is the only destination and receives the Google model's request headers. Configure credentials in Pi, not `tts.json`.
 
 Without `tts.json`, readout uses the defaults. If the file is unreadable, isn't a JSON object, or specifies an invalid `baseUrl`, both manual and automatic readout pause until you fix it. `/tts status` explains why, and `/tts stop` still stops active playback.
 
-Playback runs on the Pi host, including for RPC. macOS uses `afplay`. On Linux and Android/Termux, install `mpv`, `ffplay`, or SoX (`play`). `paplay`, `pw-play`, `aplay`, and `termux-media-player` also work with `ffmpeg` for non-default speeds. Windows support is best effort with `ffplay`, `mpv`, or PowerShell.
+Playback runs on the Pi host, including for RPC. Install `mpv`, `ffplay`, or SoX (`play`, except on Windows) to hear audio as it arrives. On Linux and Android/Termux, `paplay`, `pw-play`, and `aplay` can also stream at 1x.
+
+Pi buffers the audio before playing it with `afplay` on macOS, `termux-media-player` on Android, or PowerShell on Windows. For speeds other than 1x, `afplay` works on its own. All other non-streaming players, including `paplay`, `pw-play`, and `aplay` at those speeds, need `ffmpeg`. Windows support is best effort.
 
 ### Questions and grill mode
 
