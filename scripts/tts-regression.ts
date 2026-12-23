@@ -888,7 +888,7 @@ await test("tmux prefers the live hook, then the highest activity and the last r
 	for (const flag of ["no-output", "control-mode"]) {
 		const disabled = remote.replace("attached", `attached,${flag}`);
 		assert.equal(resolve("/dev/ttys002\t/dev/ttys002", disabled, local), undefined);
-		assert.equal(resolve("\t", disabled), undefined);
+		assert.throws(() => resolve("\t", disabled), /Could not identify the active tmux client/);
 	}
 	assert.equal(resolve("\t", remote, "\tattached\tghostty\t500"), "/dev/ttys002");
 });
@@ -909,6 +909,37 @@ function tmuxIO() {
 		},
 	};
 }
+
+await test("Detached and control-only tmux sessions refuse manual and automatic host readout", async (t) => {
+	const io = tmuxIO();
+	io.output = `\t\n${local}`;
+	const f = await fixture(t, undefined, io);
+	const catalog = t.mock.method(f.ctx.modelRegistry, "getAll", () => []);
+	f.manager.appendMessage(fauxAssistantMessage("Private reply"));
+	await f.run("auto on");
+	const error = { message: "TTS: Could not identify the active tmux client", level: "error" };
+	for (const row of ["", remote.replace("attached", "control-mode")]) {
+		io.output = `/dev/ttys002\t/dev/ttys002\n${row}`;
+		await f.run("");
+		assert.deepEqual(f.notices.at(-1), error);
+		const before = f.notices.length;
+		await f.emit("agent_end", { messages: [fauxAssistantMessage("Private reply")] });
+		assert.deepEqual(f.notices.slice(before), [error]);
+	}
+	assert.equal(catalog.mock.callCount(), 0);
+	assert.equal(f.statuses.includes("tts: synthesizing"), false);
+	assert.deepEqual(io.frames, []);
+});
+
+await test("Piped RPC stdout bypasses tmux and emits no terminal frames despite inherited tmux variables", async (t) => {
+	const io = { ...tmuxIO(), isTTY: false };
+	const f = await fixture(t, undefined, io);
+	await f.run("auto on");
+	await f.run("stop");
+	assert.deepEqual(io.frames, []);
+	assert.deepEqual(io.queries, []);
+	assert.equal(f.statuses.at(-1), "tts: auto");
+});
 
 await test("PocketMux receives addressed OSC 7780 actions, never host playback or auto settings", async (t) => {
 	const io = tmuxIO();
@@ -1407,6 +1438,56 @@ function installPlayer(t: TestContext, dir: string, name: string, script: string
 	replaceEnv(t, "PATH", dir);
 }
 
+function installLongRunningPlayer(t: TestContext, dir: string) {
+	const marker = join(dir, "playing");
+	const stopped = join(dir, "stopped");
+	installPlayer(
+		t,
+		dir,
+		"mpv",
+		`const fs = require("node:fs");
+process.on("SIGTERM", () => {
+  fs.writeFileSync(${JSON.stringify(stopped)}, "stopped");
+  process.exit(0);
+});
+process.stdin.on("data", chunk => fs.appendFileSync(${JSON.stringify(marker)}, chunk));
+setInterval(() => {}, 1000);`,
+	);
+	return { marker, stopped };
+}
+
+await test(
+	"Explicit stop cancels a speaking host player before a failed tmux lookup settles",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const io = tmuxIO();
+		io.output = `\t\n${local}`;
+		const f = await fixture(t, undefined, io);
+		const { marker, stopped } = installLongRunningPlayer(t, f.dir);
+		t.mock.method(globalThis, "fetch", async () => audioResponse("audio/pcm", samples));
+		f.manager.appendMessage(fauxAssistantMessage("Local"));
+		try {
+			await f.run("play");
+			await t.waitFor(() => assert.ok(existsSync(marker)));
+			assert.equal(f.statuses.at(-1), "tts: speaking");
+			const lookup = Promise.withResolvers<string>();
+			io.query = () => lookup.promise;
+			const stop = f.run("stop");
+			try {
+				assert.equal(f.statuses.at(-1), undefined);
+				await t.waitFor(() => assert.ok(existsSync(stopped)));
+			} finally {
+				lookup.reject(new Error("timeout"));
+				await stop;
+			}
+			assert.match(f.notices.at(-1)?.message ?? "", /active tmux client/);
+			assert.deepEqual(io.frames, []);
+		} finally {
+			await f.emit("session_shutdown");
+		}
+	},
+);
+
 await test(
 	"A player receives one WAV header and all samples in order; errors clear the status",
 	{ skip: process.platform === "win32" },
@@ -1525,20 +1606,7 @@ await test(
 	{ skip: process.platform === "win32" },
 	async (t) => {
 		const f = await fixture(t);
-		const marker = join(f.dir, "playing");
-		const stopped = join(f.dir, "stopped");
-		installPlayer(
-			t,
-			f.dir,
-			"mpv",
-			`const fs = require("node:fs");
-process.on("SIGTERM", () => {
-  fs.writeFileSync(${JSON.stringify(stopped)}, "stopped");
-  process.exit(0);
-});
-process.stdin.on("data", chunk => fs.appendFileSync(${JSON.stringify(marker)}, chunk));
-setInterval(() => {}, 1000);`,
-		);
+		const { marker, stopped } = installLongRunningPlayer(t, f.dir);
 		const { baseUrl, requests, disconnected } = await silentAfterFirstChunk(t);
 		saveTtsConfig({ baseUrl }, f.dir);
 		await f.run("on");

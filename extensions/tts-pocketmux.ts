@@ -9,10 +9,12 @@ export type PocketMuxAction =
 	| { action: "config"; rate: number };
 
 export interface PocketMuxIO {
+	isTTY?: boolean;
 	query: (args: string[]) => Promise<string>;
 	write: (frame: string) => Promise<void>;
 }
 
+const NO_ACTIVE_CLIENT = "Could not identify the active tmux client";
 const run = promisify(execFile);
 const terminal: PocketMuxIO = {
 	async query(args) {
@@ -80,7 +82,7 @@ export function pocketMuxTty(output: string): string | undefined {
 	const [hook = "", ttys = ""] = options.split("\t");
 	const active = activeClient(rows, hook);
 	if (active === undefined) {
-		return undefined;
+		throw new Error(NO_ACTIVE_CLIENT);
 	}
 	return ttys.split(/[\s,]+/).includes(active.tty) || /^xterm\.js\b/i.test(active.term)
 		? active.tty
@@ -89,12 +91,14 @@ export function pocketMuxTty(output: string): string | undefined {
 
 type Send = (action: PocketMuxAction) => Promise<void>;
 
-export async function pocketMuxTarget(io: PocketMuxIO = terminal): Promise<Send | undefined> {
+export async function pocketMuxTarget(io?: PocketMuxIO): Promise<Send | undefined> {
 	const { TMUX = "", TMUX_PANE: paneId = "" } = process.env;
-	if (TMUX === "" || paneId === "") {
+	const isTTY = io === undefined ? process.stdout.isTTY : (io.isTTY ?? true);
+	if (TMUX === "" || paneId === "" || !isTTY) {
 		return undefined;
 	}
-	const output = await io
+	const transport = io ?? terminal;
+	const output = await transport
 		.query([
 			"display-message",
 			"-p",
@@ -111,7 +115,7 @@ export async function pocketMuxTarget(io: PocketMuxIO = terminal): Promise<Send 
 			"#{client_tty}\t#{client_flags}\t#{client_termtype}\t#{client_activity}",
 		])
 		.catch(() => {
-			throw new Error("Could not identify the active tmux client");
+			throw new Error(NO_ACTIVE_CLIENT);
 		});
 	const tty = pocketMuxTty(output);
 	if (tty === undefined) {
@@ -119,6 +123,6 @@ export async function pocketMuxTarget(io: PocketMuxIO = terminal): Promise<Send 
 	}
 	return async (action) => {
 		const payload = JSON.stringify({ v: 1, tty, paneId, ...action });
-		await io.write(`\x1bPtmux;\x1b\x1b]7780;${payload}\x07\x1b\\`);
+		await transport.write(`\x1bPtmux;\x1b\x1b]7780;${payload}\x07\x1b\\`);
 	};
 }

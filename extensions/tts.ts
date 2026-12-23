@@ -182,18 +182,18 @@ class ReadoutSession {
 		this.state = "idle";
 	}
 
-	stop(ctx: ExtensionContext): void {
+	stop(ctx: ExtensionContext): string {
 		const active = this.controller !== undefined;
 		this.reset();
 		this.refresh(ctx);
-		notify(ctx, active ? "TTS: stopped" : "TTS: idle");
+		return active ? "TTS: stopped" : "TTS: idle";
 	}
 
 	toggle(ctx: ExtensionContext, settings: TtsSettings): void {
 		if (this.controller === undefined) {
 			this.start(ctx, settings, 1);
 		} else {
-			this.stop(ctx);
+			notify(ctx, this.stop(ctx));
 		}
 	}
 
@@ -293,7 +293,7 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		if (send === undefined) {
 			return false;
 		}
-		if (controlsPlayback) {
+		if (action.action === "play") {
 			session.reset();
 			session.refresh(ctx);
 		}
@@ -419,11 +419,13 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		switch (input) {
 			case "":
 				return play(ctx, settings);
-			case "stop":
+			case "stop": {
+				const status = session.stop(ctx);
 				if (!(await forward(ctx, { action: "stop" }))) {
-					session.stop(ctx);
+					notify(ctx, status);
 				}
 				return;
+			}
 			case "status":
 				session.status(ctx, settings);
 				return;
