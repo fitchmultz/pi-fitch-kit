@@ -8,14 +8,18 @@ const root = join(import.meta.dirname, "..");
 export async function buildExtensions(esbuild) {
 	const entryPoints = manifest.pi.extensions
 		.filter((entry) => entry.endsWith(".js"))
-		.map((entry) => entry.replace("./dist/", "./").replace(/\.js$/, ".ts"));
+		.map((entry) => ({
+			in: entry.replace("./dist/", "./").replace(/\.js$/, ".ts"),
+			out: entry.slice("./dist/".length, -3),
+		}));
+	entryPoints.push({ in: "extensions/tts-core.ts", out: "tts/index" });
 
 	rmSync(join(root, "dist"), { recursive: true, force: true });
 	await esbuild.build({
 		absWorkingDir: root,
 		entryPoints,
-		outdir: "dist/extensions",
-		chunkNames: "chunks/[name]-[hash]",
+		outdir: "dist",
+		chunkNames: "extensions/chunks/[name]-[hash]",
 		bundle: true,
 		splitting: true,
 		format: "esm",

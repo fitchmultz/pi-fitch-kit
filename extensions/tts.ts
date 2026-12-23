@@ -1,3 +1,4 @@
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type {
 	AgentEndEvent,
 	ExtensionAPI,
@@ -7,12 +8,11 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 import { isRecord } from "./stash-state.ts";
+import { formatTtsRate, normalizeTtsRate, PREBUILT_TTS_VOICES } from "./tts-core.ts";
+import { type PocketMuxAction, type PocketMuxIO, pocketMuxTarget } from "./tts-pocketmux.ts";
 import type { Phase, Readout } from "./tts-speech.ts";
 import {
-	formatSpeed,
 	normalizeVoiceName,
-	parseSpeedValue,
-	PREBUILT_TTS_VOICES,
 	readTtsConfig,
 	saveTtsConfig,
 	SPEED_PRESETS,
@@ -52,7 +52,7 @@ function completions(prefix: string): AutocompleteItem[] | null {
 		options = PREBUILT_TTS_VOICES.map(({ name }) => `voice ${name}`);
 	}
 	if (query.startsWith("speed ")) {
-		options = SPEED_PRESETS.map((rate) => `speed ${formatSpeed(rate)}`);
+		options = SPEED_PRESETS.map((rate) => `speed ${formatTtsRate(rate)}`);
 	}
 	const matches = options.filter((value) => value.toLowerCase().startsWith(query));
 	return matches.length === 0 ? null : matches.map((value) => ({ value, label: value }));
@@ -72,23 +72,51 @@ function restoreAuto(ctx: ExtensionContext): boolean {
 	return false;
 }
 
-function lastReply(event: AgentEndEvent): { signature: string; text: string } | undefined {
-	for (const message of event.messages.toReversed()) {
+function completedText(message: AssistantMessage, automatic: boolean): string | undefined {
+	switch (message.stopReason) {
+		case "error":
+		case "aborted":
+			// Don't auto-read an earlier response when the current turn failed.
+			return automatic ? undefined : "";
+		case "pending":
+		case "deferred":
+			return "";
+		case "stop":
+		case "toolUse":
+		case "length":
+			return message.content
+				.filter((part) => part.type === "text")
+				.map((part) => part.text)
+				.join("")
+				.trim();
+	}
+}
+
+function lastReply(
+	messages: AgentEndEvent["messages"],
+	index?: number,
+): { signature: string; text: string } | undefined {
+	const seen = new Set<string>();
+	let remaining = index ?? 1;
+	for (const message of messages.toReversed()) {
 		if (message.role !== "assistant") {
 			continue;
 		}
-		if (message.stopReason === "error" || message.stopReason === "aborted") {
+		const text = completedText(message, index === undefined);
+		if (text === undefined) {
 			return undefined;
 		}
-		if (message.stopReason === "pending" || message.stopReason === "deferred") {
+		if (text === "") {
 			continue;
 		}
-		const text = message.content
-			.filter((part) => part.type === "text")
-			.map((part) => part.text)
-			.join("")
-			.trim();
-		if (text !== "") {
+		if (message.responseId !== undefined) {
+			if (seen.has(message.responseId)) {
+				continue;
+			}
+			seen.add(message.responseId);
+		}
+		remaining--;
+		if (remaining === 0) {
 			return { signature: message.responseId ?? `${message.timestamp}:${text}`, text };
 		}
 	}
@@ -101,11 +129,10 @@ async function speak(source: number | string, readout: Readout): Promise<void> {
 	signal.throwIfAborted();
 	let markdown: string | undefined;
 	if (typeof source === "number") {
-		const { collectCopyableMessages } = await import("./copy-message-content.ts");
-		signal.throwIfAborted();
-		markdown = collectCopyableMessages(ctx)
-			.filter((item) => item.role === "assistant")
-			.at(-source)?.text;
+		const messages = getDeferredBranch(ctx.sessionManager).flatMap((entry) =>
+			entry.type === "message" ? [entry.message] : [],
+		);
+		markdown = lastReply(messages, source)?.text;
 	} else {
 		markdown = source;
 	}
@@ -127,7 +154,7 @@ class ReadoutSession {
 		const blocked = blockedReason === undefined ? "" : ` · readout blocked: ${blockedReason}`;
 		notify(
 			ctx,
-			`TTS: ${this.state} · voice: ${config.voice} · speed: ${formatSpeed(config.speed)} · model: ${config.model} · auto-readout: ${this.auto ? "on" : "off"} · shortcut: ${config.shortcut === false ? "disabled" : config.shortcut}${blocked}`,
+			`TTS: ${this.state} · voice: ${config.voice} · speed: ${formatTtsRate(config.speed)} · model: ${config.model} · auto-readout: ${this.auto ? "on" : "off"} · shortcut: ${config.shortcut === false ? "disabled" : config.shortcut}${blocked}`,
 		);
 	}
 
@@ -211,23 +238,12 @@ function playIndex(arg: string): number | undefined {
 	return /^\d*$/.test(arg) && index > 0 && Number.isSafeInteger(index) ? index : undefined;
 }
 
-function changeAuto(
-	pi: ExtensionAPI,
-	ctx: ExtensionContext,
-	session: ReadoutSession,
-	arg: string,
-): void {
-	if (!["", "on", "off", "status"].includes(arg)) {
-		notify(ctx, USAGE, "warning");
-		return;
-	}
-	if (arg !== "status") {
-		const enabled = arg === "" ? !session.auto : arg === "on";
-		pi.appendEntry(AUTO_ENTRY, { sessionId: ctx.sessionManager.getSessionId(), enabled });
-		session.setAuto(ctx, enabled);
-	}
-	notify(ctx, `TTS auto-readout: ${session.auto ? "on" : "off"}`);
-}
+const SENT = {
+	play: "Sent TTS to PocketMux",
+	stop: "Stopped TTS in PocketMux",
+	auto: "Sent TTS auto-readout setting to PocketMux",
+	config: "Saved TTS setting and sent it to PocketMux",
+};
 
 async function settingValue(
 	ctx: ExtensionContext,
@@ -247,11 +263,11 @@ function changeSetting(
 	ctx: ExtensionContext,
 	key: "voice" | "speed",
 	arg: string,
-): Partial<TtsConfig> | undefined {
+): { voice: string } | { speed: number } | undefined {
 	if (key === "voice") {
 		return { voice: normalizeVoiceName(arg) };
 	}
-	const speed = parseSpeedValue(arg);
+	const speed = normalizeTtsRate(arg);
 	if (speed !== undefined) {
 		return { speed };
 	}
@@ -259,12 +275,36 @@ function changeSetting(
 	return undefined;
 }
 
-export default function tts(pi: ExtensionAPI): void {
+export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 	const { shortcut } = readTtsConfig().config;
 	let lastWarning: string | undefined;
 	const session = new ReadoutSession();
 	const spoken = new Set<string>();
 	let picker: AbortController | undefined;
+	let playback = 0;
+
+	const forward = async (ctx: ExtensionContext, action: PocketMuxAction): Promise<boolean> => {
+		const controlsPlayback = action.action === "play" || action.action === "stop";
+		const request = controlsPlayback ? ++playback : playback;
+		const send = await pocketMuxTarget(io);
+		if (controlsPlayback && request !== playback) {
+			return true;
+		}
+		if (send === undefined) {
+			return false;
+		}
+		if (controlsPlayback) {
+			session.reset();
+			session.refresh(ctx);
+		}
+		try {
+			await send(action);
+			notify(ctx, SENT[action.action]);
+		} catch {
+			notify(ctx, "TTS: could not send to PocketMux", "error");
+		}
+		return true;
+	};
 
 	const configFor = (ctx: ExtensionContext): TtsSettings => {
 		const settings = readTtsConfig();
@@ -277,6 +317,7 @@ export default function tts(pi: ExtensionAPI): void {
 	};
 
 	const restore = (ctx: ExtensionContext): void => {
+		playback++;
 		picker?.abort();
 		session.reset();
 		session.setAuto(ctx, restoreAuto(ctx));
@@ -288,29 +329,50 @@ export default function tts(pi: ExtensionAPI): void {
 	});
 	pi.on("session_tree", (_event, ctx) => restore(ctx));
 	pi.on("session_shutdown", (_event, ctx) => {
+		playback++;
 		picker?.abort();
 		session.reset();
 		session.setAuto(ctx, false);
 	});
-	pi.on("agent_end", (event, ctx) => {
+	pi.on("agent_end", async (event, ctx) => {
 		if (!session.auto || !ctx.hasUI || isDelegatedSubagent(ctx)) {
 			return;
 		}
-		const reply = lastReply(event);
+		const reply = lastReply(event.messages);
 		if (reply === undefined || spoken.has(reply.signature)) {
 			return;
 		}
-		if (session.start(ctx, configFor(ctx), reply.text)) {
-			spoken.add(reply.signature);
+		// PocketMux owns auto-readout independently. Never forward a host auto-play.
+		const request = ++playback;
+		try {
+			if ((await pocketMuxTarget(io)) !== undefined || request !== playback) {
+				return;
+			}
+			if (session.start(ctx, configFor(ctx), reply.text)) {
+				spoken.add(reply.signature);
+			}
+		} catch (error) {
+			report(ctx, error);
 		}
 	});
 
-	if (shortcut !== false) {
-		pi.registerShortcut(shortcut, {
-			description: "Speak the latest assistant message, or stop active TTS playback",
-			handler: (ctx) => session.toggle(ctx, configFor(ctx)),
-		});
-	}
+	const changeAuto = async (ctx: ExtensionContext, arg: string): Promise<void> => {
+		if (!["", "on", "off", "status"].includes(arg)) {
+			notify(ctx, USAGE, "warning");
+			return;
+		}
+		if (arg !== "status") {
+			const value = arg === "" ? "toggle" : arg === "on";
+			if (await forward(ctx, { action: "auto", enabled: value })) {
+				return;
+			}
+			const enabled = value === "toggle" ? !session.auto : value;
+			playback++;
+			pi.appendEntry(AUTO_ENTRY, { sessionId: ctx.sessionManager.getSessionId(), enabled });
+			session.setAuto(ctx, enabled);
+		}
+		notify(ctx, `TTS auto-readout: ${session.auto ? "on" : "off"}`);
+	};
 	const setting = async (
 		ctx: ExtensionContext,
 		config: TtsConfig,
@@ -320,7 +382,7 @@ export default function tts(pi: ExtensionAPI): void {
 		picker?.abort();
 		picker = new AbortController();
 		const { signal } = picker;
-		const current = key === "voice" ? config.voice : formatSpeed(config.speed);
+		const current = key === "voice" ? config.voice : formatTtsRate(config.speed);
 		const value = arg === "" ? await settingValue(ctx, key, current, signal) : arg;
 		if (signal.aborted || value === undefined) {
 			return;
@@ -330,8 +392,25 @@ export default function tts(pi: ExtensionAPI): void {
 			return;
 		}
 		saveTtsConfig(patch);
-		const updated = { ...config, ...patch };
-		notify(ctx, `TTS ${key}: ${key === "voice" ? updated.voice : formatSpeed(updated.speed)}`);
+		const update = "voice" in patch ? patch : { rate: patch.speed };
+		if (!(await forward(ctx, { action: "config", ...update }))) {
+			notify(ctx, `TTS ${key}: ${"voice" in patch ? patch.voice : formatTtsRate(patch.speed)}`);
+		}
+	};
+
+	const play = async (
+		ctx: ExtensionContext,
+		settings: TtsSettings,
+		index?: number,
+	): Promise<void> => {
+		if (await forward(ctx, { action: "play", index: index ?? 1 })) {
+			return;
+		}
+		if (index === undefined) {
+			session.toggle(ctx, settings);
+		} else {
+			session.start(ctx, settings, index);
+		}
 	};
 
 	const run = async (args: string, ctx: ExtensionContext): Promise<void> => {
@@ -339,47 +418,53 @@ export default function tts(pi: ExtensionAPI): void {
 		const input = args.trim();
 		switch (input) {
 			case "":
-				session.toggle(ctx, settings);
-				return;
+				return play(ctx, settings);
 			case "stop":
-				session.stop(ctx);
+				if (!(await forward(ctx, { action: "stop" }))) {
+					session.stop(ctx);
+				}
 				return;
 			case "status":
 				session.status(ctx, settings);
 				return;
 			case "on":
 			case "off":
-				changeAuto(pi, ctx, session, input);
-				return;
+				return changeAuto(ctx, input);
 			default:
 				break;
 		}
 		const [name = "", ...words] = input.split(/\s+/);
 		const arg = words.join(" ");
 		if (name === "auto") {
-			changeAuto(pi, ctx, session, arg);
-			return;
+			return changeAuto(ctx, arg);
 		}
 		if (name === "voice" || name === "speed") {
 			return setting(ctx, settings.config, name, arg);
 		}
 		const index = name === "play" ? playIndex(arg) : undefined;
 		if (index !== undefined) {
-			session.start(ctx, settings, index);
+			await play(ctx, settings, index);
 		} else {
 			notify(ctx, USAGE, "warning");
 		}
 	};
+	const handler = async (args: string, ctx: ExtensionContext): Promise<void> => {
+		try {
+			await run(args, ctx);
+		} catch (error) {
+			report(ctx, error);
+		}
+	};
+	if (shortcut !== false) {
+		pi.registerShortcut(shortcut, {
+			description: "Speak the latest assistant message, or stop active TTS playback",
+			handler: (ctx) => handler("", ctx),
+		});
+	}
 	pi.registerCommand("tts", {
 		description:
 			"Speak assistant replies via Google TTS: play, stop, auto, voice, speed, or status",
 		getArgumentCompletions: completions,
-		handler: async (args, ctx) => {
-			try {
-				await run(args, ctx);
-			} catch (error) {
-				report(ctx, error);
-			}
-		},
+		handler,
 	});
 }

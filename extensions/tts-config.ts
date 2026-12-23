@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { getAgentDir } from "./host.ts";
 import { errnoCode, isRecord } from "./stash-state.ts";
+import { DEFAULT_TTS_CONFIG, normalizeTtsRate, resolvePrebuiltTtsVoice } from "./tts-core.ts";
 
 export interface TtsConfig {
 	voice: string;
@@ -14,47 +15,15 @@ export interface TtsConfig {
 	shortcut: KeyId | false;
 }
 
-export const DEFAULT_TTS_CONFIG: Readonly<TtsConfig> = {
-	voice: "Sulafat",
-	speed: 1,
-	model: "gemini-3.8-flash-tts",
-	style:
-		"Warm, grounded American English. Conversational, clear, and precise at about 155 words per minute. Connect thoughts fluidly with easy breaths. Consistent close-mic studio tone, never salesy or theatrical. Clearly articulate product names, model numbers, and individual letters.",
+// An absent baseUrl lets Pi route through its configured gateway.
+export const DEFAULT_PI_TTS_CONFIG: Readonly<TtsConfig> = {
+	voice: DEFAULT_TTS_CONFIG.voice,
+	speed: DEFAULT_TTS_CONFIG.rate,
+	model: DEFAULT_TTS_CONFIG.model,
+	style: DEFAULT_TTS_CONFIG.style,
 	shortcut: "ctrl+shift+a",
 };
 export const SPEED_PRESETS = [0.75, 0.9, 1, 1.15, 1.25, 1.5, 1.75, 2, 2.5];
-export const PREBUILT_TTS_VOICES = [
-	{ name: "Achernar", trait: "Soft", gender: "Female" },
-	{ name: "Achird", trait: "Friendly", gender: "Male" },
-	{ name: "Algenib", trait: "Gravelly", gender: "Male" },
-	{ name: "Algieba", trait: "Smooth", gender: "Male" },
-	{ name: "Alnilam", trait: "Firm", gender: "Male" },
-	{ name: "Aoede", trait: "Breezy", gender: "Female" },
-	{ name: "Autonoe", trait: "Bright", gender: "Female" },
-	{ name: "Callirrhoe", trait: "Easy-going", gender: "Female" },
-	{ name: "Charon", trait: "Informative", gender: "Male" },
-	{ name: "Despina", trait: "Smooth", gender: "Female" },
-	{ name: "Enceladus", trait: "Breathy", gender: "Male" },
-	{ name: "Erinome", trait: "Clear", gender: "Female" },
-	{ name: "Fenrir", trait: "Excitable", gender: "Male" },
-	{ name: "Gacrux", trait: "Mature", gender: "Female" },
-	{ name: "Iapetus", trait: "Clear", gender: "Male" },
-	{ name: "Kore", trait: "Firm", gender: "Female" },
-	{ name: "Laomedeia", trait: "Upbeat", gender: "Female" },
-	{ name: "Leda", trait: "Youthful", gender: "Female" },
-	{ name: "Orus", trait: "Firm", gender: "Male" },
-	{ name: "Puck", trait: "Upbeat", gender: "Male" },
-	{ name: "Pulcherrima", trait: "Forward", gender: "Female" },
-	{ name: "Rasalgethi", trait: "Informative", gender: "Male" },
-	{ name: "Sadachbia", trait: "Lively", gender: "Male" },
-	{ name: "Sadaltager", trait: "Knowledgeable", gender: "Male" },
-	{ name: "Schedar", trait: "Even", gender: "Male" },
-	{ name: "Sulafat", trait: "Warm", gender: "Female" },
-	{ name: "Umbriel", trait: "Easy-going", gender: "Male" },
-	{ name: "Vindemiatrix", trait: "Gentle", gender: "Female" },
-	{ name: "Zephyr", trait: "Bright", gender: "Female" },
-	{ name: "Zubenelgenubi", trait: "Casual", gender: "Male" },
-];
 
 // Consume modifier prefixes, not split("+"): `+` is itself a valid base key.
 function isKeyId(value: string): value is KeyId {
@@ -77,21 +46,7 @@ export function parseKeyId(raw: string): KeyId | undefined {
 }
 
 export function normalizeVoiceName(input: string): string {
-	const voice = input.trim();
-	return (
-		PREBUILT_TTS_VOICES.find(({ name }) => name.toLowerCase() === voice.toLowerCase())?.name ??
-		voice
-	);
-}
-
-export function parseSpeedValue(input: string): number | undefined {
-	const match = /^(\d*\.?\d+)x?$/i.exec(input.trim());
-	const value = Number(match?.[1]);
-	return value >= 0.5 && value <= 3 ? Math.round((value + Number.EPSILON) * 100) / 100 : undefined;
-}
-
-export function formatSpeed(speed: number): string {
-	return `${speed}x`;
+	return resolvePrebuiltTtsVoice(input) ?? input.trim();
 }
 
 export function ttsConfigFile(agentDir = getAgentDir()): string {
@@ -141,7 +96,7 @@ function parseFields(raw: Record<string, unknown>): { config: TtsConfig; invalid
 		style: nonempty(raw.style),
 		model: nonempty(raw.model),
 		baseUrl: baseUrl(raw.baseUrl),
-		speed: typeof raw.speed === "number" ? parseSpeedValue(String(raw.speed)) : undefined,
+		speed: typeof raw.speed === "number" ? normalizeTtsRate(raw.speed) : undefined,
 		shortcut: shortcut(raw.shortcut),
 	};
 	const invalid = Object.entries(fields)
@@ -149,10 +104,10 @@ function parseFields(raw: Record<string, unknown>): { config: TtsConfig; invalid
 		.map(([key]) => key);
 	const config: TtsConfig = {
 		voice: normalizeVoiceName(fields.voice ?? DEFAULT_TTS_CONFIG.voice),
-		speed: fields.speed ?? DEFAULT_TTS_CONFIG.speed,
+		speed: fields.speed ?? DEFAULT_TTS_CONFIG.rate,
 		model: fields.model ?? DEFAULT_TTS_CONFIG.model,
 		style: fields.style ?? DEFAULT_TTS_CONFIG.style,
-		shortcut: fields.shortcut ?? DEFAULT_TTS_CONFIG.shortcut,
+		shortcut: fields.shortcut ?? DEFAULT_PI_TTS_CONFIG.shortcut,
 	};
 	if (fields.baseUrl !== undefined) {
 		config.baseUrl = fields.baseUrl;
@@ -187,7 +142,7 @@ export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
 				};
 	} catch {
 		return blocked(
-			{ ...DEFAULT_TTS_CONFIG },
+			{ ...DEFAULT_PI_TTS_CONFIG },
 			"Cannot read tts.json. Check file access and JSON object syntax.",
 		);
 	}

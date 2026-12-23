@@ -1,12 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SelectItem, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { codingAgent, tui } from "./host.ts";
-import {
-	DEFAULT_TTS_CONFIG,
-	formatSpeed,
-	PREBUILT_TTS_VOICES,
-	SPEED_PRESETS,
-} from "./tts-config.ts";
+import { SPEED_PRESETS } from "./tts-config.ts";
+import { DEFAULT_TTS_CONFIG, formatTtsRate, PREBUILT_TTS_VOICES } from "./tts-core.ts";
 
 function choices(setting: "voice" | "speed", current: string): SelectItem[] {
 	const items =
@@ -15,9 +11,9 @@ function choices(setting: "voice" | "speed", current: string): SelectItem[] {
 					value: name,
 					label: `${name} · ${trait}, ${gender}`,
 				}))
-			: SPEED_PRESETS.map(formatSpeed).map((value) => ({ value, label: value }));
+			: SPEED_PRESETS.map(formatTtsRate).map((value) => ({ value, label: value }));
 	const defaultValue =
-		setting === "voice" ? DEFAULT_TTS_CONFIG.voice : formatSpeed(DEFAULT_TTS_CONFIG.speed);
+		setting === "voice" ? DEFAULT_TTS_CONFIG.voice : formatTtsRate(DEFAULT_TTS_CONFIG.rate);
 	if (!items.some((item) => item.value === current)) {
 		items.unshift({ value: current, label: current });
 	}
