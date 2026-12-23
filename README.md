@@ -28,6 +28,7 @@ Review the rewritten request before sending it. To ask about the current task wi
 - Press **F8** to answer a pending question, or use `/grill-me on` to have Pi ask one question at a time before starting.
 - Save an unfinished draft with **Ctrl+Shift+S** and restore it with **Ctrl+Shift+R**.
 - Use `/ctx` to see what’s filling the context window, `/copy-message` to find an earlier reply, and `/clean-footer` to switch footers.
+- Press `Ctrl+Shift+A` or run `/tts` to hear the latest reply or stop playback. [Text-to-speech](docs/reference.md#text-to-speech) sends the spoken text to Google through your configured route. Automatic readout is off by default.
 - Ask Pi to calculate statistics or review a project with one of the [audit prompts](docs/reference.md#command-guide).
 
 The kit also gives agents and subagents the [local date](docs/reference.md#local-date), names sessions, resizes images for Claude, and blocks backtick command substitutions and unisolated `tmux kill-server` calls.

@@ -110,6 +110,7 @@
       "./extensions/setup-models.ts",
       "./dist/extensions/stash.js",
       "./dist/extensions/tmux-guard.js",
+      "./dist/extensions/tts.js",
       "./dist/extensions/write-prompt.js"
     ],
     "prompts": [

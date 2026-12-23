@@ -14,6 +14,7 @@ const testFiles = [
 	"scripts/session-name-regression.ts",
 	"scripts/session-name-boundary.ts",
 	"scripts/stash-copy-calc-regression.ts",
+	"scripts/tts-regression.ts",
 	"scripts/folded-extensions-regression.ts",
 	"scripts/write-prompt-regression.ts",
 	"scripts/write-prompt-boundary.ts",

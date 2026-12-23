@@ -23,11 +23,13 @@ import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxProvider, validateToolArguments } from "@earendil-works/pi-ai";
 import {
 	DefaultResourceLoader,
+	initTheme,
 	type SlashCommandInfo,
 	SessionManager,
 	SettingsManager,
 	type ToolInfo,
 } from "@earendil-works/pi-coding-agent";
+import { KeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import {
 	commandFor,
 	discoveredPromptNames,
@@ -134,6 +136,7 @@ try {
 	assert.ok(typeBoxManifest !== undefined);
 	mkdirSync(join(withTypeBox, "node_modules"));
 	symlinkSync(dirname(typeBoxManifest), join(withTypeBox, "node_modules/typebox"), "junction");
+	initTheme("dark", false);
 	for (const install of [consumer, withTypeBox]) {
 		// Each entry must work when the package's other extensions are filtered out.
 		const load = async (name: string) => {
@@ -182,6 +185,30 @@ try {
 		await commandFor(copy.commands, "copy-message").handler("", pickerContext);
 		assert.equal(picker.mock.callCount(), 1);
 
+		const tts = await load("tts");
+		const ctx = await offlineToolContext(cwd, "ask");
+		type PickerFactory = (
+			tui: { requestRender: () => void },
+			theme: typeof ctx.ui.theme,
+			keys: KeybindingsManager,
+			done: (value: undefined) => void,
+		) => { render: (width: number) => readonly string[] };
+		const voicePicker = mock.fn(async (factory: PickerFactory) => {
+			const { promise, resolve: done } = Promise.withResolvers<undefined>();
+			const dialog = factory(
+				{ requestRender: () => undefined },
+				ctx.ui.theme,
+				new KeybindingsManager(TUI_KEYBINDINGS),
+				done,
+			);
+			assert.match(dialog.render(80).join("\n"), /Sulafat/);
+			done(undefined);
+			return promise;
+		});
+		const voiceContext = { ...pickerContext, ui: { ...pickerContext.ui, custom: voicePicker } };
+		await commandFor(tts.commands, "tts").handler("voice", voiceContext);
+		assert.equal(voicePicker.mock.callCount(), 1);
+
 		const guard = (await load("anthropic-image-guard")).handlers.get("context_with_system")?.[0];
 		assert.ok(guard);
 		const image = { type: "image", data: makeStoredPng(2001, 1), mimeType: "image/png" };
@@ -195,7 +222,6 @@ try {
 
 		const ask = (await load("ask-question")).tools.get("ask_question")?.definition;
 		assert.ok(ask);
-		const ctx = await offlineToolContext(cwd, "ask");
 		const ui = { ...ctx.ui };
 		const custom = mock.method(ui, "custom", async () => ({ cancelled: true, answers: [] }));
 		const result = await ask.execute("ask", { question: "Test?" }, undefined, undefined, {
@@ -501,7 +527,7 @@ try {
 	}
 	await sessionNameStart({}, { hasUI: true });
 	for (const ext of extensions.extensions.filter(({ path }) =>
-		/\/extensions\/(stash|copy-message|calculator|ask-question|ctx-info)\.js$/.test(path),
+		/\/extensions\/(stash|copy-message|calculator|ask-question|ctx-info|tts)\.js$/.test(path),
 	)) {
 		await ext.handlers.get("session_start")?.[0]?.(
 			{},
@@ -684,6 +710,7 @@ try {
 		"stash",
 		"stash-list",
 		"ste",
+		"tts",
 		"ultrafast",
 		"unreasonable",
 		"xai-fast",

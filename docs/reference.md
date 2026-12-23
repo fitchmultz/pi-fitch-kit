@@ -24,6 +24,7 @@ Use `/fitch-setup` to preview package and settings changes, or `/fitch-setup ver
 | `/side-question <text>`                                            | Ask a question with session context. The answer stays outside the main conversation.                                                                                                                                                     |
 | `/stash [text]`, `/stash-list`                                     | Stash and restore editor drafts per working directory (`Ctrl+Shift+S` to stash, `Ctrl+Shift+R` to restore or pick).                                                                                                                      |
 | `/copy-message [latest\|N] [--with-meta]`, `/copy-user`            | Search, preview, and copy session messages or the most recent user message to the clipboard.                                                                                                                                             |
+| `/tts [play [N]\|stop\|auto\|voice\|speed\|status]`                | [Read assistant replies aloud](#text-to-speech) or stop playback (`Ctrl+Shift+A`).                                                                                                                                                       |
 | `/ctx`                                                             | See how prompts, tools, and conversation use the context window.                                                                                                                                                                         |
 | `/grill-me [on\|off\|status]`                                      | Turn on one blocking question at a time before work starts.                                                                                                                                                                              |
 | `/clean-footer`                                                    | Switch between the compact footer and Pi's built-in footer.                                                                                                                                                                              |
@@ -80,6 +81,28 @@ The picker supports keyboard and mouse wheel and click selection, `Ctrl+D` to de
 [`copy-message`](../extensions/copy-message.ts) copies text on macOS and Linux and checks that it reached the clipboard. `/copy-message latest` and its aliases `last` and `newest` use Pi's active context, including context edits and compaction. The picker, `/copy-message N`, and `/copy-user` read the stored branch with `{ images: "defer" }` so Fitch Pi does not load archived images. Pass `--with-meta` to include the role and timestamp.
 
 In the picker, search or filter (`Ctrl+U`, `Ctrl+A`, `Ctrl+T`, `Alt+C`), peek (`Tab`), or toggle metadata (`Alt+M`). The visible list stays in place when you click a message.
+
+### Text-to-speech
+
+Press `Ctrl+Shift+A` or run `/tts` to speak the latest assistant reply. Repeat to stop, including while audio is being generated. `/tts play` restarts the latest reply, `/tts play 2` reads the second newest on the active branch, and `/tts stop` always stops. `/tts status` shows the current settings and playback state.
+
+`/tts auto on` (or `/tts on`) speaks new replies in the TUI or RPC. `/tts auto off` (or `/tts off`) disables it. `/tts auto` toggles it and `/tts auto status` checks it. Pi remembers this choice on the current session branch across resumes. New sessions and forks start with it off.
+
+`/tts voice` and `/tts speed` open pickers, or print the current value without a UI. Set a value directly with `/tts voice Sulafat` or `/tts speed 1.25x`. The 30 studio voices match without regard to case. Extended Voice Library names and custom `voice_…` and `voicekey_…` IDs also work. Speed ranges from 0.5x to 3x and is applied locally.
+
+Voice and speed changes are saved in `tts.json` in Pi's agent directory. The defaults are `Sulafat`, `1` and `gemini-3.8-flash-tts`, with a warm conversational American English delivery. You can also set `model`, `style` (the delivery instructions), `baseUrl` (the Google-compatible API base, without the model path), and `shortcut` (a Pi key ID or `false` to disable). Only `shortcut` changes require restarting Pi. Other edits take effect on the next command or readout, including in other running Pi sessions. For example:
+
+```json
+{
+	"voice": "Sulafat",
+	"speed": 1.25,
+	"shortcut": "ctrl+shift+a"
+}
+```
+
+Readout sends assistant text to [Google TTS](https://aistudio.google.com/docs/speech-generation) and can incur usage charges. It skips thinking, omits long fenced code blocks, and shortens links. It uses Pi's model registry credentials, preferring a `google` model routed through [Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/usage/providers/google-ai-studio/), then an authenticated `cloudflare-ai-gateway` route, then Google directly. An explicit `baseUrl` overrides routing and receives the Google model's request headers. Configure credentials in Pi, not `tts.json`.
+
+Playback runs on the Pi host, including for RPC. macOS uses `afplay`. On Linux and Android/Termux, install `mpv`, `ffplay`, or SoX (`play`). `paplay`, `pw-play`, `aplay`, and `termux-media-player` also work with `ffmpeg` for non-default speeds. Windows support is best effort with `ffplay`, `mpv`, or PowerShell.
 
 ### Questions and grill mode
 

@@ -1,0 +1,876 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import {
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxThinking,
+	InMemoryCredentialStore,
+} from "@earendil-works/pi-ai";
+import {
+	type ExtensionContext,
+	initTheme,
+	ModelRegistry,
+	ModelRuntime,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import { type Component, stripTerminalSequences, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import tts from "../extensions/tts.ts";
+import {
+	DEFAULT_TTS_CONFIG,
+	formatSpeed,
+	normalizeVoiceName,
+	parseKeyId,
+	parseSpeedValue,
+	PREBUILT_TTS_VOICES,
+	readTtsConfig,
+	saveTtsConfig,
+	ttsConfigFile,
+} from "../extensions/tts-config.ts";
+import { buildAtempoFilter, planPlayback } from "../extensions/tts-player.ts";
+import {
+	prepareSpeechText,
+	resolveGoogleTtsRoute,
+	splitSpeechChunks,
+	synthesizeSpeech,
+} from "../extensions/tts-speech.ts";
+import {
+	commandFor,
+	drivenHandlers,
+	handlerFor,
+	loadFactory,
+	offlineToolContext,
+	soleExtension,
+} from "./test-harness.ts";
+
+function temp(t: TestContext): string {
+	const dir = mkdtempSync(join(tmpdir(), "kit-tts-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+await test("TTS config defaults, validation and atomic patching preserve other settings", (t) => {
+	const dir = temp(t);
+	assert.deepEqual(readTtsConfig(dir), { config: DEFAULT_TTS_CONFIG });
+	assert.equal(new Set(PREBUILT_TTS_VOICES.map((item) => item.name)).size, 30);
+	assert.equal(normalizeVoiceName("  suLaFat "), "Sulafat");
+	assert.equal(normalizeVoiceName(" voicekey_ID "), "voicekey_ID");
+	const file = ttsConfigFile(dir);
+	for (const raw of [
+		"{",
+		"null",
+		"[]",
+		JSON.stringify({
+			speed: 10,
+			voice: "",
+			model: 1,
+			style: [],
+			shortcut: "cmd+s",
+			baseUrl: "bad",
+		}),
+	]) {
+		writeFileSync(file, raw);
+		const { config, warning } = readTtsConfig(dir);
+		assert.ok(warning !== undefined);
+		assert.deepEqual(config, DEFAULT_TTS_CONFIG);
+	}
+	const original = {
+		model: "custom",
+		style: "read slowly",
+		baseUrl: "https://example.test/v1",
+		shortcut: false,
+		extra: { nested: 17 },
+	};
+	writeFileSync(file, JSON.stringify({ ...original, speed: -1 }));
+	saveTtsConfig({ voice: "puck" }, dir);
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+		...original,
+		voice: "puck",
+		speed: -1,
+	});
+	saveTtsConfig({ speed: 1.25 }, dir);
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+		...original,
+		voice: "puck",
+		speed: 1.25,
+	});
+	assert.deepEqual(readTtsConfig(dir), {
+		config: {
+			voice: "Puck",
+			model: "custom",
+			style: "read slowly",
+			baseUrl: original.baseUrl,
+			shortcut: false,
+			speed: 1.25,
+		},
+	});
+	if (process.platform !== "win32") {
+		assert.equal(statSync(file).mode & 0o777, 0o600);
+	}
+});
+
+await test("Pi shortcut grammar includes punctuation, aliases and distinct modifiers in any order", () => {
+	for (const key of [
+		"ctrl+shift+a",
+		"super+alt+ctrl+shift+pageDown",
+		"esc",
+		"return",
+		"f12",
+		"+",
+		"ctrl++",
+		"alt+\\",
+		"shift+]",
+		"!",
+		"-",
+		"0",
+	]) {
+		assert.equal(parseKeyId(key), key);
+	}
+	for (const key of [
+		"",
+		" ",
+		"A",
+		"ctrl+",
+		"ctrl+ctrl+a",
+		"a+shift",
+		"super+f13",
+		"cmd+p",
+		"ctrl+ab",
+		"ctrl+++",
+		" ctrl+a",
+		"pageup",
+		'"',
+	]) {
+		assert.equal(parseKeyId(key), undefined);
+	}
+});
+
+await test("TTS rates round after bounds checking, without unnecessary zeros", () => {
+	for (const input of ["1.25", "1.25x", " 1.249X "]) {
+		assert.equal(parseSpeedValue(input), 1.25);
+	}
+	for (const input of ["", "3.001", "0.499", "1x2", "1e0", "NaN", "Infinity", "1.2.3"]) {
+		assert.equal(parseSpeedValue(input), undefined);
+	}
+	assert.equal(parseSpeedValue(".5"), 0.5);
+	assert.equal(parseSpeedValue("3X"), 3);
+	assert.equal(parseSpeedValue("1.005"), 1.01);
+	assert.deepEqual([1, 1.25, 1.5].map(formatSpeed), ["1x", "1.25x", "1.5x"]);
+});
+
+await test("Speech keeps labels, short snippets and sentences, never reads URL queries or code dumps", () => {
+	const text = [
+		"# [[PocketMux]] and **Pi**",
+		"> *Hello* [the docs](https://docs.example/a_(b))",
+		"---",
+		"- `PiKit` ~~old~~ __new__",
+		"• https://example.org/path?key=SECRET.",
+		"```ts",
+		"a",
+		"b",
+		"",
+		"c",
+		"```",
+		"~~~sh",
+		"one",
+		"two",
+		"~~~",
+	].join("\r\n");
+	assert.equal(
+		prepareSpeechText(text),
+		"Pocket Mucks and Pie\nHello the docs\n\nPiKit old new\nexample.org.\nCode block omitted.\none\ntwo",
+	);
+	assert.deepEqual(splitSpeechChunks("One. Two.\n\nThree. Four. Five.", 13), [
+		"One. Two.",
+		"Three. Four.",
+		"Five.",
+	]);
+	assert.deepEqual(splitSpeechChunks("abc defghijklmnop", 5), ["abc", "defgh", "ijklm", "nop"]);
+	assert.deepEqual(splitSpeechChunks("  "), []);
+	assert.throws(() => splitSpeechChunks("a", 0));
+	const long = "long paragraph sentence. ".repeat(300);
+	const chunks = splitSpeechChunks(long);
+	assert.ok(chunks.every((chunk) => chunk.length <= 1800 && chunk.endsWith(".")));
+	assert.equal(chunks.join(" "), long.trim());
+});
+
+const sample = fauxProvider({}).getModel();
+const google = {
+	...sample,
+	provider: "google",
+	api: "google-generative-ai",
+	baseUrl: "https://generativelanguage.googleapis.com",
+};
+const root = "https://gateway.ai.cloudflare.com/v1/account/gateway";
+const gateway = { ...sample, provider: "cloudflare-ai-gateway", baseUrl: `${root}/compat` };
+const viaGoogle = { ...google, api: "google-interactions", baseUrl: `${root}/google-ai-studio/` };
+const gatewayHeaders = {
+	"cf-aig-authorization": "Bearer gateway-fixture",
+	Authorization: null,
+	"x-api-key": null,
+};
+
+function registry(
+	models: ReturnType<ModelRegistry["getAll"]>,
+	getApiKeyAndHeaders: ModelRegistry["getApiKeyAndHeaders"],
+) {
+	return { modelRegistry: { getAll: () => models, getApiKeyAndHeaders } };
+}
+
+await test("Pi's native Cloudflare catalog supplies endpoint placeholders through resolved auth", async () => {
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify("cloudflare-ai-gateway", async () => ({
+		type: "api_key",
+		key: "test-only",
+		env: { CLOUDFLARE_ACCOUNT_ID: "account", CLOUDFLARE_GATEWAY_ID: "gateway" },
+	}));
+	const runtime = await ModelRuntime.create({
+		credentials,
+		modelsPath: null,
+		allowModelNetwork: false,
+		refreshOnCreate: false,
+	});
+	const modelRegistry = new ModelRegistry(runtime);
+	const route = await resolveGoogleTtsRoute({ modelRegistry }, { model: "audio" });
+	assert.ok(route.ok);
+	assert.equal(route.url, `${root}/google-ai-studio/v1beta/models/audio:generateContent`);
+	assert.equal(route.headers["cf-aig-authorization"], "Bearer test-only");
+});
+
+await test("TTS prefers a Google gateway model and respects case-insensitive header tombstones", async () => {
+	const ctx = registry(
+		[google, gateway, { ...viaGoogle, api: "other" }, viaGoogle],
+		async (model) => {
+			assert.equal(model, viaGoogle);
+			return {
+				ok: true,
+				headers: { ...gatewayHeaders, "X-Goog-Api-Key": null },
+				apiKey: "deleted",
+			};
+		},
+	);
+	assert.deepEqual(await resolveGoogleTtsRoute(ctx, { model: "audio/test" }), {
+		ok: true,
+		url: `${root}/google-ai-studio/v1beta/models/audio%2Ftest:generateContent`,
+		headers: {
+			"cf-aig-authorization": "Bearer gateway-fixture",
+			"content-type": "application/json",
+		},
+	});
+});
+
+await test("Gateway BYOK fallback requires valid auth; explicit route overrides registry auth and model URLs", async () => {
+	const ctx = registry([google, gateway], async (model) =>
+		model === gateway
+			? { ok: true, headers: gatewayHeaders }
+			: { ok: true, apiKey: "fixture", baseUrl: "https://auth.example/v1" },
+	);
+	const fallback = await resolveGoogleTtsRoute(ctx, { model: "m" });
+	assert.ok(fallback.ok);
+	assert.equal(fallback.url, `${root}/google-ai-studio/v1beta/models/m:generateContent`);
+	assert.equal(fallback.headers["cf-aig-authorization"], "Bearer gateway-fixture");
+	const override = await resolveGoogleTtsRoute(ctx, {
+		model: "m",
+		baseUrl: "https://custom.example/beta///",
+	});
+	assert.ok(override.ok);
+	assert.equal(override.url, "https://custom.example/beta/models/m:generateContent");
+	assert.equal(override.headers["x-goog-api-key"], "fixture");
+	const authorized = await resolveGoogleTtsRoute(
+		registry([google], ctx.modelRegistry.getApiKeyAndHeaders),
+		{ model: "m" },
+	);
+	assert.ok(authorized.ok);
+	assert.equal(authorized.url, "https://auth.example/v1/models/m:generateContent");
+	const direct = await resolveGoogleTtsRoute(
+		registry([gateway, google], async (model) =>
+			model === google
+				? { ok: true, apiKey: "discard", headers: { "X-Goog-Api-Key": "kept" } }
+				: { ok: false, error: "missing" },
+		),
+		{ model: "m" },
+	);
+	assert.ok(direct.ok);
+	assert.equal(direct.url, `${google.baseUrl}/v1beta/models/m:generateContent`);
+	assert.equal(direct.headers["x-goog-api-key"], "kept");
+	for (const models of [[], [google], [gateway]]) {
+		const missing = registry(models, async () => ({
+			ok: true,
+			headers: { "x-goog-api-key": null },
+			apiKey: "deleted",
+		}));
+		assert.deepEqual(await resolveGoogleTtsRoute(missing, { model: "m" }), {
+			ok: false,
+			error: "No Google or Cloudflare AI Gateway credentials configured",
+		});
+	}
+});
+
+function audioResponse(mimeType: string, data: Buffer): Response {
+	return Response.json({
+		candidates: [
+			{
+				content: {
+					parts: [
+						{ text: "metadata" },
+						{ inlineData: { mimeType, data: data.toString("base64") } },
+					],
+				},
+			},
+		],
+	});
+}
+const request = {
+	text: "Hello",
+	voice: "Sulafat",
+	style: "Warm",
+	route: { url: "https://example.test", headers: { "x-goog-api-key": "fixture-key" } },
+	signal: new AbortController().signal,
+};
+const samples = Buffer.from([1, 2, 3, 4]);
+await test("Synthesis sends Gemini speech metadata and converts L16 or PCM to mono RIFF", async () => {
+	const wav = await synthesizeSpeech({
+		...request,
+		fetchImpl: async (url, init) => {
+			assert.equal(url, request.route.url);
+			assert.equal(init?.method, "POST");
+			assert.equal(init.signal, request.signal);
+			assert.deepEqual(init.headers, request.route.headers);
+			assert.ok(typeof init.body === "string");
+			assert.deepEqual(JSON.parse(init.body), {
+				contents: [{ role: "user", parts: [{ text: "Hello", speechMetadata: { style: "Warm" } }] }],
+				generationConfig: {
+					responseModalities: ["AUDIO"],
+					speechConfig: { voiceConfig: { voice: "Sulafat" } },
+				},
+			});
+			return audioResponse("audio/L16;codec=pcm;rate=16000", samples);
+		},
+	});
+	assert.equal(wav.length, 48);
+	assert.equal(wav.toString("ascii", 0, 4), "RIFF");
+	assert.equal(wav.readUInt32LE(4), 40);
+	assert.equal(wav.toString("ascii", 8, 16), "WAVEfmt ");
+	assert.equal(wav.readUInt16LE(22), 1);
+	assert.equal(wav.readUInt32LE(24), 16000);
+	assert.equal(wav.readUInt32LE(28), 32000);
+	assert.equal(wav.readUInt16LE(34), 16);
+	assert.equal(wav.readUInt32LE(40), 4);
+	assert.deepEqual(wav.subarray(44), samples);
+	const pcm = await synthesizeSpeech({
+		...request,
+		fetchImpl: async () => audioResponse("audio/pcm", samples),
+	});
+	assert.equal(pcm.readUInt32LE(24), 24000);
+	for (const mime of ["audio/wav", "audio/x-wav", "application/octet-stream"]) {
+		assert.deepEqual(
+			await synthesizeSpeech({ ...request, fetchImpl: async () => audioResponse(mime, wav) }),
+			wav,
+		);
+	}
+});
+
+await test("Synthesis rejects missing audio and reports service errors without keys or raw non-JSON bodies", async () => {
+	const run = (response: Response) =>
+		synthesizeSpeech({ ...request, fetchImpl: async () => response });
+	await assert.rejects(run(Response.json({ candidates: [] })), /no supported audio/);
+	await assert.rejects(
+		run(Response.json({ error: { message: "bad fixture-key" } }, { status: 400 })),
+		/400: bad \[redacted\]$/,
+	);
+	await assert.rejects(run(new Response("secret", { status: 502 })), /HTTP 502$/);
+});
+
+await test("Player planning chooses native rate control, chained atempo and platform fallbacks", () => {
+	const plan = (platform: NodeJS.Platform, speed: number, ...tools: string[]) =>
+		planPlayback("my file.wav", speed, platform, (name) => tools.includes(name));
+	assert.equal(buildAtempoFilter(0.5), "atempo=0.5");
+	assert.equal(buildAtempoFilter(2.5), "atempo=2,atempo=1.25");
+	assert.deepEqual(plan("darwin", 1), [{ command: "afplay", args: ["my file.wav"] }]);
+	assert.deepEqual(plan("darwin", 1.5)[0]?.args, ["-r", "1.5", "-q", "1", "my file.wav"]);
+	assert.deepEqual(plan("linux", 2, "ffplay", "mpv")[0]?.args, [
+		"--no-video",
+		"--really-quiet",
+		"--speed=2",
+		"my file.wav",
+	]);
+	assert.deepEqual(plan("android", 2.5, "ffplay", "play")[0]?.args, [
+		"-nodisp",
+		"-autoexit",
+		"-loglevel",
+		"error",
+		"-af",
+		"atempo=2,atempo=1.25",
+		"my file.wav",
+	]);
+	assert.deepEqual(plan("linux", 1.2, "play")[0]?.args, ["-q", "my file.wav", "tempo", "1.2"]);
+	assert.deepEqual(plan("linux", 1, "pw-play", "paplay", "aplay")[0]?.command, "paplay");
+	assert.deepEqual(plan("linux", 1, "aplay")[0]?.args, ["-q", "my file.wav"]);
+	const steps = plan("android", 3, "ffmpeg", "termux-media-player");
+	assert.deepEqual(
+		steps.map((item) => item.command),
+		["ffmpeg", "termux-media-player"],
+	);
+	assert.equal(steps[0]?.args.at(-1), steps[1]?.args[1]);
+	assert.equal(steps[0]?.args.includes("atempo=2,atempo=1.5"), true);
+	assert.throws(() => plan("linux", 1.2, "aplay"), /ffmpeg/);
+	assert.throws(() => plan("linux", 1), /player/);
+	assert.equal(plan("win32", 1, "mpv", "ffplay")[0]?.command, "ffplay");
+	assert.match(plan("win32", 1, "powershell")[0]?.args.at(-1) ?? "", /SoundPlayer/);
+});
+
+function replaceEnv(t: TestContext, key: string, value: string): void {
+	const old = process.env[key];
+	process.env[key] = value;
+	t.after(() => {
+		if (old === undefined) {
+			delete process.env[key];
+		} else {
+			process.env[key] = old;
+		}
+	});
+}
+
+async function fixture(t: TestContext, settings?: string) {
+	const dir = temp(t);
+	replaceEnv(t, "PI_CODING_AGENT_DIR", dir);
+	if (settings !== undefined) {
+		writeFileSync(ttsConfigFile(dir), settings);
+	}
+	const loaded = await loadFactory(dir, tts);
+	const extension = soleExtension(loaded);
+	const handlers = drivenHandlers(extension);
+	const command = commandFor(extension.commands, "tts");
+	const manager = SessionManager.inMemory(dir);
+	loaded.runtime.appendEntry = (type, data) => {
+		manager.appendCustomEntry(type, data);
+	};
+	const base = await offlineToolContext(dir, "fixture", manager);
+	base.modelRegistry.getAll = () => [google];
+	base.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: true, apiKey: "fixture" });
+	const notices: Array<{ message: string; level: string | undefined }> = [];
+	const statuses: Array<string | undefined> = [];
+	const ctx: ExtensionContext = {
+		...base,
+		mode: "rpc",
+		hasUI: true,
+		ui: {
+			...base.ui,
+			notify: (message, level) => {
+				notices.push({ message, level });
+			},
+			setStatus: (key, value) => {
+				assert.equal(key, "tts");
+				statuses.push(value === undefined ? undefined : stripTerminalSequences(value));
+			},
+		},
+	};
+	const emit = (name: string, event: unknown = {}, context = ctx) =>
+		handlerFor(handlers, name)(event, context);
+	await emit("session_start");
+	const run = (args: string) => command.handler(args, ctx);
+	return { dir, extension, ctx, manager, notices, statuses, run, emit, command };
+}
+
+initTheme("dark", false);
+await test("Malformed or non-object tts.json survives voice and speed saves unchanged", async (t) => {
+	const f = await fixture(t, '{"style":');
+	const file = ttsConfigFile(f.dir);
+	for (const raw of ['{"style":', "[]", "null", '"keep this"']) {
+		writeFileSync(file, raw);
+		assert.throws(() => saveTtsConfig({ speed: 2 }, f.dir), /tts\.json/);
+		for (const input of ["voice Puck", "speed 2"]) {
+			await f.run(input);
+			assert.equal(f.notices.at(-1)?.level, "error");
+			assert.match(f.notices.at(-1)?.message ?? "", /tts\.json/);
+			assert.equal(readFileSync(file, "utf8"), raw);
+		}
+	}
+	await f.run("status");
+	assert.match(f.notices.at(-1)?.message ?? "", /Sulafat.*1x/);
+});
+await test("Real factory: config warning once, shortcut, help, settings, RPC selections and headless output", async (t) => {
+	const f = await fixture(t, '{"style":false,"shortcut":"alt+f2"}');
+	await f.emit("session_start");
+	assert.equal(f.notices.filter((item) => item.level === "warning").length, 1);
+	assert.deepEqual([...f.extension.shortcuts.keys()], ["alt+f2"]);
+	assert.deepEqual(
+		(await f.command.getArgumentCompletions?.("voice sul"))?.map((item) => item.value),
+		["voice Sulafat"],
+	);
+	await f.run("status");
+	assert.match(
+		f.notices.at(-1)?.message ?? "",
+		/idle.*Sulafat.*1x.*gemini-3.8-flash-tts.*off.*alt\+f2/,
+	);
+	for (const arg of [
+		"play 0",
+		"play -2",
+		"speed 3.01",
+		"auto once",
+		"off now",
+		"status 2",
+		"unknown",
+	]) {
+		await f.run(arg);
+		assert.equal(f.notices.at(-1)?.level, "warning");
+		assert.match(f.notices.at(-1)?.message ?? "", /^Usage: \/tts/);
+	}
+	await f.run("voice puck");
+	await f.run("speed 1.25x");
+	assert.deepEqual(
+		f.notices.slice(-2).map((item) => item.message),
+		["TTS voice: Puck", "TTS speed: 1.25x"],
+	);
+	f.ctx.ui.select = async (title, options) => {
+		if (title.includes("voice")) {
+			assert.equal(options.length, 30);
+			assert.ok(options.includes("Puck · Upbeat, Male (current)"));
+			return options.find((item) => item.startsWith("Sulafat"));
+		}
+		assert.equal(options.length, 9);
+		assert.ok(options.includes("1x (default)"));
+		return options.find((item) => item.startsWith("2.5x"));
+	};
+	await f.run("voice");
+	await f.run("speed");
+	assert.equal(readTtsConfig(f.dir).config.speed, 2.5);
+	assert.equal(readTtsConfig(f.dir).config.voice, "Sulafat");
+	const log: string[] = [];
+	t.mock.method(console, "log", (message: string) => {
+		log.push(message);
+	});
+	f.ctx.hasUI = false;
+	for (const arg of ["voice", "speed", "status"]) {
+		await f.run(arg);
+	}
+	assert.deepEqual(log.slice(0, 2), ["TTS voice: Sulafat", "TTS speed: 2.5x"]);
+	assert.match(log[2] ?? "", /idle.*2.5x/);
+	saveTtsConfig({ shortcut: false }, f.dir);
+	assert.equal(soleExtension(await loadFactory(f.dir, tts)).shortcuts.size, 0);
+});
+
+await test("TTS auto follows the active branch, not a fork or a new session", async (t) => {
+	const f = await fixture(t);
+	const id = f.manager.getSessionId();
+	await f.run("on");
+	const entry = f.manager.getLeafEntry();
+	assert.ok(entry?.type === "custom");
+	assert.equal(entry.customType, "fitch-kit-tts-auto");
+	assert.deepEqual(entry.data, { sessionId: id, enabled: true });
+	await f.run("auto status");
+	assert.equal(f.manager.getLeafId(), entry.id);
+	await f.run("off");
+	assert.equal(f.statuses.at(-1), undefined);
+	f.manager.branch(entry.id);
+	await f.emit("session_tree");
+	assert.equal(f.statuses.at(-1), "tts: auto");
+	await f.emit("session_shutdown");
+	assert.equal(f.statuses.at(-1), undefined);
+	await f.emit("session_start", { reason: "resume" });
+	assert.equal(f.statuses.at(-1), "tts: auto");
+	f.manager.newSession();
+	f.manager.appendCustomEntry(entry.customType, entry.data);
+	await f.emit("session_start", { reason: "fork" });
+	assert.equal(f.statuses.at(-1), undefined);
+	await f.run("auto");
+	assert.equal(f.notices.at(-1)?.message, "TTS auto-readout: on");
+	f.manager.newSession();
+	await f.emit("session_start", { reason: "new" });
+	assert.equal(f.statuses.at(-1), undefined);
+});
+
+function mouse(type: TuiMouseEvent["type"], y: number, height: number): TuiMouseEvent {
+	return {
+		type,
+		button: "left",
+		x: 2,
+		y,
+		screenX: 2,
+		screenY: y,
+		width: 85,
+		height,
+		ctrl: false,
+		shift: false,
+		alt: false,
+		wheelDelta: 1,
+	};
+}
+
+await test("TUI picker preselects, scrolls from the header, accepts row taps and keys, and dismisses on shutdown", async (t) => {
+	const f = await fixture(t);
+	const open = async (
+		setting: string,
+		interact: (component: Component) => Promise<unknown>,
+	): Promise<void> => {
+		type Factory = (
+			tui: { requestRender: () => void },
+			theme: ExtensionContext["ui"]["theme"],
+			keys: { getKeys: (action: string) => string[] },
+			done: (value: unknown) => void,
+		) => Component;
+		const custom = async (factory: Factory) => {
+			const { resolve, promise } = Promise.withResolvers<unknown>();
+			const component = factory(
+				{ requestRender: () => undefined },
+				f.ctx.ui.theme,
+				{ getKeys: (action) => (action === "tui.select.confirm" ? ["f5"] : ["f6"]) },
+				resolve,
+			);
+			assert.equal(component.capturesViewportInput, true);
+			component.invalidate();
+			await interact(component);
+			return promise;
+		};
+		const ctx = { ...f.ctx, mode: "tui", ui: { ...f.ctx.ui, custom } };
+		await f.command.handler(setting, ctx);
+	};
+	await open("voice", async (component) => {
+		const render = () => component.render(85).map((line) => stripTerminalSequences(line));
+		const lines = render();
+		assert.match(lines.join("\n"), /→ Sulafat · Warm, Female/);
+		assert.match(lines.join("\n"), /navigate · f5 select · f6 cancel/i);
+		assert.equal(component.handleMouse?.(mouse("wheel", 0, lines.length))?.handled, true);
+		assert.match(render().join("\n"), /→ Umbriel/);
+		const y = render().findIndex((line) => line.includes("Zephyr"));
+		assert.ok(y > 0);
+		component.handleMouse(mouse("press", y, lines.length));
+		component.handleMouse(mouse("click", y, lines.length));
+	});
+	assert.equal(readTtsConfig(f.dir).config.voice, "Zephyr");
+	await open("speed", async (component) => {
+		assert.match(stripTerminalSequences(component.render(40).join("\n")), /→ 1x/);
+		component.handleInput?.("\x1b[B");
+		component.handleInput?.("\r");
+	});
+	assert.equal(readTtsConfig(f.dir).config.speed, 1.15);
+	await open("voice", async (component) => component.handleInput?.("\x1b"));
+	await open("speed", () => f.emit("session_shutdown"));
+	assert.equal(f.notices.length, 2);
+});
+
+function pendingResponse(init: RequestInit): Promise<Response> {
+	return new Promise<Response>((_resolve, reject) => {
+		init.signal?.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+	});
+}
+
+function requestBody(init?: RequestInit): string {
+	assert.ok(typeof init?.body === "string");
+	return init.body;
+}
+
+await test("Commands, shortcuts and automatic readout follow live settings but keep the registered shortcut", async (t) => {
+	const f = await fixture(t);
+	const second = soleExtension(await loadFactory(f.dir, tts));
+	const other = commandFor(second.commands, "tts");
+	await other.handler("voice puck", f.ctx);
+	await other.handler("speed 1.5", f.ctx);
+	await f.run("status");
+	assert.match(f.notices.at(-1)?.message ?? "", /Puck.*1\.5x/);
+	const file = ttsConfigFile(f.dir);
+	const settings = {
+		shortcut: false,
+		voice: "Kore",
+		model: "studio",
+		style: "slow",
+		baseUrl: "https://custom.example/v1",
+	};
+	writeFileSync(file, JSON.stringify(settings));
+	const requests: Array<{ url: unknown; body: string }> = [];
+	t.mock.method(globalThis, "fetch", async (url: unknown, init: RequestInit) => {
+		requests.push({ url, body: requestBody(init) });
+		return pendingResponse(init);
+	});
+	const shortcut = f.extension.shortcuts.get("ctrl+shift+a");
+	assert.ok(shortcut);
+	f.manager.appendMessage(fauxAssistantMessage("Latest"));
+	await shortcut.handler(f.ctx);
+	await t.waitFor(() => assert.equal(requests.length, 1));
+	assert.equal(requests[0]?.url, "https://custom.example/v1/models/studio:generateContent");
+	assert.match(requests[0].body, /"style":"slow".*"voice":"Kore"/);
+	await f.run("status");
+	assert.match(f.notices.at(-1)?.message ?? "", /Kore.*1x.*studio.*ctrl\+shift\+a/);
+	await f.run("auto on");
+	writeFileSync(file, JSON.stringify({ ...settings, voice: "Zephyr", style: "bright" }));
+	await f.emit("agent_end", { messages: [fauxAssistantMessage("Next")] });
+	await t.waitFor(() => assert.equal(requests.length, 2));
+	assert.match(requests[1]?.body ?? "", /"style":"bright".*"voice":"Zephyr"/);
+	await f.emit("session_shutdown");
+});
+
+await test("An invalid setting warns again only after the warning changes or clears", async (t) => {
+	const f = await fixture(t);
+	const file = ttsConfigFile(f.dir);
+	for (const settings of [{ speed: 10 }, { speed: 10 }, { model: null }, {}, { model: null }]) {
+		writeFileSync(file, JSON.stringify(settings));
+		await f.run("status");
+	}
+	const warnings = f.notices.filter((item) => item.level === "warning");
+	assert.equal(warnings.length, 3);
+	assert.match(warnings[0]?.message ?? "", /speed/);
+	assert.match(warnings[1]?.message ?? "", /model/);
+	assert.deepEqual(warnings[1], warnings[2]);
+});
+
+await test("Manual playback uses deferred history, de-duplicates response snapshots and aborts stale synthesis", async (t) => {
+	const f = await fixture(t);
+	const reads = t.mock.method(f.manager, "getBranch");
+	f.manager.appendMessage(fauxAssistantMessage("Older"));
+	f.manager.appendMessage(
+		fauxAssistantMessage("Partial", { responseId: "same", stopReason: "pending" }),
+	);
+	f.manager.appendMessage(fauxAssistantMessage("Latest Pi", { responseId: "same" }));
+	f.manager.appendMessage(fauxAssistantMessage(fauxThinking("hidden")));
+	const requests: RequestInit[] = [];
+	t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+		requests.push(init);
+		return pendingResponse(init);
+	});
+	const shortcut = f.extension.shortcuts.get("ctrl+shift+a");
+	assert.ok(shortcut);
+	await shortcut.handler(f.ctx);
+	await t.waitFor(() => assert.equal(requests.length, 1));
+	assert.match(requestBody(requests[0]), /"text":"Latest Pie"/);
+	assert.deepEqual(reads.mock.calls[0]?.arguments, [undefined, { images: "defer" }]);
+	await f.run("play 2");
+	await t.waitFor(() => assert.equal(requests.length, 2));
+	assert.equal(requests[0]?.signal?.aborted, true);
+	assert.match(requestBody(requests[1]), /"text":"Older"/);
+	assert.equal(f.statuses.at(-1), "tts: synthesizing");
+	await f.run("");
+	assert.equal(requests[1]?.signal?.aborted, true);
+	assert.equal(f.notices.at(-1)?.message, "TTS: stopped");
+	await f.run("stop");
+	assert.equal(f.notices.at(-1)?.message, "TTS: idle");
+	await f.run("");
+	await t.waitFor(() => assert.equal(requests.length, 3));
+	await shortcut.handler(f.ctx);
+	assert.equal(requests[2]?.signal?.aborted, true);
+	assert.equal(f.statuses.at(-1), undefined);
+	assert.equal(
+		f.notices.some((item) => item.level === "error"),
+		false,
+	);
+});
+
+await test("Automatic readout skips headless, failed, aborted, blank and repeated replies and recovers from HTTP errors", async (t) => {
+	const f = await fixture(t);
+	const requests: string[] = [];
+	t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+		requests.push(requestBody(init));
+		return Response.json({ error: { message: "Unavailable" } }, { status: 503 });
+	});
+	const event = {
+		messages: [
+			fauxAssistantMessage("New", { responseId: "one" }),
+			fauxAssistantMessage(fauxThinking("hidden")),
+		],
+	};
+	await f.emit("agent_end", event);
+	await f.run("auto on");
+	await f.emit("agent_end", event, { ...f.ctx, hasUI: false });
+	for (const message of [
+		fauxAssistantMessage("Oops", { stopReason: "error" }),
+		fauxAssistantMessage("Stop", { stopReason: "aborted" }),
+		fauxAssistantMessage("   "),
+	]) {
+		await f.emit("agent_end", { messages: [message] });
+	}
+	assert.equal(f.statuses.includes("tts: synthesizing"), false);
+	await f.emit("agent_end", event);
+	await t.waitFor(() => assert.equal(f.statuses.at(-1), "tts: auto"));
+	await f.emit("agent_end", event);
+	assert.equal(f.statuses.at(-1), "tts: auto");
+	assert.equal(requests.length, 1);
+	assert.match(requests[0] ?? "", /"text":"New"/);
+	assert.deepEqual(
+		f.notices.filter((item) => item.level === "error"),
+		[{ level: "error", message: "TTS: Google TTS HTTP 503: Unavailable" }],
+	);
+});
+
+function installPlayer(t: TestContext, dir: string, script: string): void {
+	const player = join(dir, process.platform === "darwin" ? "afplay" : "mpv");
+	writeFileSync(player, `#!${process.execPath}\n${script}\n`, { mode: 0o700 });
+	replaceEnv(t, "PATH", `${dir}${delimiter}${process.env.PATH ?? ""}`);
+}
+
+await test(
+	"Pipelined audio plays each chunk in order and clears status after a player failure",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const f = await fixture(t);
+		const log = join(f.dir, "played");
+		installPlayer(
+			t,
+			f.dir,
+			`const fs=require("node:fs");
+const wav=fs.readFileSync(process.argv.at(-1));
+fs.appendFileSync(${JSON.stringify(log)},String(wav[44]));
+if (wav[44] === 3) process.exitCode=1;`,
+		);
+		let order = 0;
+		t.mock.method(globalThis, "fetch", async () =>
+			audioResponse("audio/pcm", Buffer.from([++order, 0])),
+		);
+		f.manager.appendMessage(fauxAssistantMessage("One. ".repeat(360) + "\n\nTwo."));
+		await f.run("play");
+		await t.waitFor(() => assert.equal(f.statuses.at(-1), undefined));
+		assert.equal(readFileSync(log, "utf8"), "12");
+		f.manager.appendMessage(fauxAssistantMessage("Three."));
+		await f.run("play");
+		await t.waitFor(() => assert.equal(f.statuses.at(-1), undefined));
+		assert.equal(readFileSync(log, "utf8"), "123");
+		assert.equal(f.notices.length, 1);
+		assert.equal(f.notices[0]?.level, "error");
+		assert.match(f.notices[0].message, /failed to play audio/);
+	},
+);
+
+await test(
+	"Audio starts before the next synthesis finishes; shutdown cancels both and cleans private files",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const f = await fixture(t);
+		const marker = join(f.dir, "playing");
+		installPlayer(
+			t,
+			f.dir,
+			`require('node:fs').writeFileSync(${JSON.stringify(marker)},process.argv.at(-1));setInterval(()=>{},1000);`,
+		);
+		const requests: RequestInit[] = [];
+		t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+			requests.push(init);
+			if (requests.length === 1) {
+				return audioResponse("audio/pcm", samples);
+			}
+			return pendingResponse(init);
+		});
+		await f.run("on");
+		try {
+			await f.emit("agent_end", {
+				messages: [fauxAssistantMessage("First. ".repeat(300) + "\n\nSecond paragraph.")],
+			});
+			await t.waitFor(() => assert.ok(existsSync(marker)));
+			const path = readFileSync(marker, "utf8");
+			assert.equal(requests.length, 2);
+			assert.equal(f.statuses.at(-1), "tts: speaking");
+			assert.equal(statSync(dirname(path)).mode & 0o777, 0o700);
+			assert.equal(statSync(path).mode & 0o777, 0o600);
+			assert.equal(readFileSync(path).toString("ascii", 0, 4), "RIFF");
+			await f.emit("session_shutdown");
+			assert.equal(requests[1]?.signal?.aborted, true);
+			assert.equal(f.statuses.at(-1), undefined);
+			await t.waitFor(() => assert.equal(existsSync(dirname(path)), false));
+			assert.equal(
+				f.notices.some((item) => item.level === "error"),
+				false,
+			);
+		} finally {
+			await f.emit("session_shutdown");
+		}
+	},
+);
