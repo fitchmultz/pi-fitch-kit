@@ -1,4 +1,6 @@
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { decodeHTML } from "entities/decode";
+import { EventSourceParserStream } from "eventsource-parser/stream";
 import { marked, type MarkedToken, type Token, type Tokens } from "marked";
 import { isRecord } from "./stash-state.ts";
 import type { TtsConfig } from "./tts-config.ts";
@@ -7,29 +9,6 @@ import type { AudioChunk } from "./tts-player.ts";
 function spokenUrl(url: string): string {
 	const address = url.replace(/[.,!?;:)]+$/, "");
 	return URL.canParse(address) ? new URL(address).hostname + url.slice(address.length) : url;
-}
-
-const entities: Record<string, string> = {
-	amp: "&",
-	lt: "<",
-	gt: ">",
-	quot: '"',
-	apos: "'",
-	nbsp: " ",
-};
-
-function decodeEntities(text: string): string {
-	return text.replaceAll(
-		/&(amp|lt|gt|quot|apos|nbsp|#\d+|#x[\da-f]+);/gi,
-		(source, name: string) => {
-			const key = name.toLowerCase();
-			if (!key.startsWith("#")) {
-				return entities[key] ?? source;
-			}
-			const point = key.startsWith("#x") ? Number.parseInt(key.slice(2), 16) : Number(key.slice(1));
-			return point <= 0x10ffff ? String.fromCodePoint(point) : source;
-		},
-	);
 }
 
 // Token also permits arbitrary extension tokens. We only use the stock GFM lexer.
@@ -55,10 +34,10 @@ function spokenInline(token: Token): string {
 		return /^https?:\/\//i.test(label) ? spokenUrl(label) : label;
 	}
 	if (isToken(token, "heading", "paragraph", "strong", "em", "del", "text")) {
-		return token.tokens?.map(spokenToken).join("") ?? decodeEntities(token.text);
+		return token.tokens?.map(spokenToken).join("") ?? decodeHTML(token.text);
 	}
 	if (isToken(token, "codespan", "escape", "image")) {
-		return decodeEntities(token.text);
+		return decodeHTML(token.text);
 	}
 	return token.type === "br" ? "\n" : "";
 }
@@ -88,7 +67,7 @@ export function prepareSpeechText(markdown: string): string {
 		.replaceAll(/https?:\/\/[^\s<>]+/gi, spokenUrl)
 		.replaceAll(/\bPocketMux\b/g, "Pocket Mucks")
 		.replaceAll(/\bPi\b/g, "Pie")
-		.replaceAll(/[ \t]+/g, " ")
+		.replaceAll(/[ \t\u00A0]+/g, " ")
 		.replaceAll(/ *\n */g, "\n")
 		.replaceAll(/\n{3,}/g, "\n\n")
 		.trim();
@@ -267,38 +246,6 @@ export async function resolveGoogleTtsRoute(
 	return googleRoute(modelRegistry, direct, config);
 }
 
-async function* sseLines(body: ReadableStream<string>): AsyncGenerator<string> {
-	let tail = "";
-	for await (const text of body) {
-		const lines = (tail + text).split(/\r?\n/);
-		tail = lines.pop() ?? "";
-		yield* lines;
-	}
-	yield tail;
-	// Dispatch an unterminated final event as well.
-	yield "";
-}
-
-async function* sseEvents(body: ReadableStream<string>): AsyncGenerator {
-	const data: string[] = [];
-	for await (const line of sseLines(body)) {
-		if (line.startsWith("data:")) {
-			data.push(line.slice(5).trimStart());
-		}
-		if (line !== "") {
-			continue;
-		}
-		const event = data.join("\n").trim();
-		data.length = 0;
-		if (event === "[DONE]") {
-			return;
-		}
-		if (event !== "") {
-			yield JSON.parse(event);
-		}
-	}
-}
-
 function decodeAudio(part: unknown): AudioChunk | undefined {
 	if (!isRecord(part) || !isRecord(part.inlineData)) {
 		return undefined;
@@ -432,9 +379,18 @@ export async function* streamSpeech({
 	}
 	let received = false;
 	if (response.body !== null) {
-		const body = response.body.pipeThrough(new TextDecoderStream(), { signal });
-		for await (const event of sseEvents(body)) {
-			for (const audio of responseAudio(event, route.headers)) {
+		const events = response.body
+			.pipeThrough(new TextDecoderStream(), { signal })
+			.pipeThrough(new EventSourceParserStream(), { signal });
+		for await (const event of events) {
+			const data = event.data.trim();
+			if (data === "") {
+				continue;
+			}
+			if (data === "[DONE]") {
+				break;
+			}
+			for (const audio of responseAudio(JSON.parse(event.data), route.headers)) {
 				signal.throwIfAborted();
 				received = true;
 				yield audio;
