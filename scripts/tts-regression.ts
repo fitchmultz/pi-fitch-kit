@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -111,6 +119,30 @@ await test("TTS config defaults, validation and atomic patching preserve other s
 	}
 });
 
+await test("Only unreadable configuration or an invalid explicit destination blocks TTS", (t) => {
+	const dir = temp(t);
+	const file = ttsConfigFile(dir);
+	assert.equal(readTtsConfig(dir).blockedReason, undefined);
+	for (const raw of [
+		'{"baseUrl":',
+		"null",
+		"[]",
+		'{"baseUrl":null}',
+		'{"baseUrl":" "}',
+		'{"baseUrl":"not a URL"}',
+	]) {
+		writeFileSync(file, raw);
+		assert.match(readTtsConfig(dir).blockedReason ?? "", /tts\.json/);
+	}
+	writeFileSync(file, '{"baseUrl":"https://custom.example","speed":10}');
+	const settings = readTtsConfig(dir);
+	assert.equal(settings.blockedReason, undefined);
+	assert.match(settings.warning ?? "", /speed/);
+	rmSync(file);
+	mkdirSync(file);
+	assert.match(readTtsConfig(dir).blockedReason ?? "", /tts\.json/);
+});
+
 await test("Pi shortcut grammar includes punctuation, aliases and distinct modifiers in any order", () => {
 	for (const key of [
 		"ctrl+shift+a",
@@ -196,6 +228,27 @@ await test("Speech keeps labels, short snippets and sentences, never reads URL q
 	assert.equal(chunks.join(" "), long.trim());
 });
 
+await test("Speech omits long fences closed by longer markers or truncated at EOF", () => {
+	assert.equal(
+		prepareSpeechText("Before\n  ```js\none\ntwo\nthree\n   ```` \t\nAfter"),
+		"Before\nCode block omitted.\nAfter",
+	);
+	assert.equal(
+		prepareSpeechText("Before\n~~~sh\none\n\ntwo\nthree"),
+		"Before\nCode block omitted.",
+	);
+	assert.equal(
+		prepareSpeechText("````\none\n```\ntwo\n~~~\nthree\n`````\nAfter"),
+		"Code block omitted.\nAfter",
+	);
+	assert.equal(
+		prepareSpeechText("~~~\none\n~~~ trailing text\ntwo\n~~~~\nAfter"),
+		"Code block omitted.\nAfter",
+	);
+	assert.equal(prepareSpeechText("```ts\none\ntwo"), "one\ntwo");
+	assert.equal(prepareSpeechText("~~~sh\none\n\n two\n~~~~"), "one\n\ntwo");
+});
+
 const sample = fauxProvider({}).getModel();
 const google = {
 	...sample,
@@ -259,6 +312,57 @@ await test("TTS prefers a Google gateway model and respects case-insensitive hea
 			"content-type": "application/json",
 		},
 	});
+});
+
+await test("Automatic routing skips unusable Google gateway models before trying Cloudflare and direct Google", async () => {
+	const placeholder = {
+		...viaGoogle,
+		baseUrl: "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/gw/google-ai-studio",
+	};
+	const alternative = { ...viaGoogle, api: "other" };
+	for (const available of [alternative, gateway, google]) {
+		const attempts: string[] = [];
+		const ctx = registry([google, gateway, alternative, viaGoogle, placeholder], async (model) => {
+			attempts.push(model.baseUrl);
+			if (model === placeholder) {
+				return { ok: true, apiKey: "unresolved" };
+			}
+			if (model !== available) {
+				return { ok: false, error: "unavailable" };
+			}
+			return model === gateway
+				? { ok: true, headers: gatewayHeaders }
+				: { ok: true, apiKey: "usable" };
+		});
+		const route = await resolveGoogleTtsRoute(ctx, { model: "speech" });
+		assert.ok(route.ok);
+		const ordered = [viaGoogle, placeholder, alternative, gateway, google];
+		assert.deepEqual(
+			attempts,
+			ordered.slice(0, ordered.indexOf(available) + 1).map((model) => model.baseUrl),
+		);
+		const base = available === google ? google.baseUrl : `${root}/google-ai-studio`;
+		assert.equal(route.url, `${base}/v1beta/models/speech:generateContent`);
+	}
+});
+
+await test("Explicit TTS routing tries only Google credentials and never replaces the configured destination", async () => {
+	const models = [viaGoogle, gateway, google];
+	const config = { model: "speech", baseUrl: "https://override.example/v1" };
+	const ctx = registry(models, async (model) => {
+		assert.equal(model.provider, "google");
+		return model === google
+			? { ok: true, apiKey: "direct", baseUrl: "https://auth.example" }
+			: { ok: false, error: "missing" };
+	});
+	const route = await resolveGoogleTtsRoute(ctx, config);
+	assert.ok(route.ok);
+	assert.equal(route.url, "https://override.example/v1/models/speech:generateContent");
+	const unavailable = registry(models, async (model) => {
+		assert.equal(model.provider, "google");
+		return { ok: false, error: "missing" };
+	});
+	assert.equal((await resolveGoogleTtsRoute(unavailable, config)).ok, false);
 });
 
 await test("Gateway BYOK fallback requires valid auth; explicit route overrides registry auth and model URLs", async () => {
@@ -701,6 +805,51 @@ await test("Commands, shortcuts and automatic readout follow live settings but k
 	await f.emit("session_shutdown");
 });
 
+await test("Broken tts.json blocks commands, shortcuts and auto-readout before routing; stop and recovery still work", async (t) => {
+	const valid = '{"baseUrl":"https://private.example/v1"}';
+	const f = await fixture(t, valid);
+	const file = ttsConfigFile(f.dir);
+	const shortcut = f.extension.shortcuts.get("ctrl+shift+a");
+	assert.ok(shortcut);
+	f.manager.appendMessage(fauxAssistantMessage("Private reply"));
+	const requests: RequestInit[] = [];
+	t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+		requests.push(init);
+		return pendingResponse(init);
+	});
+	const catalog = t.mock.method(f.ctx.modelRegistry, "getAll");
+	for (const raw of ['{"baseUrl":', '{"baseUrl":"invalid"}']) {
+		const count = requests.length + 1;
+		writeFileSync(file, valid);
+		await f.run("play");
+		await t.waitFor(() => assert.equal(requests.length, count));
+		writeFileSync(file, raw);
+		await f.run("stop");
+		assert.equal(requests.at(-1)?.signal?.aborted, true);
+		assert.equal(f.notices.at(-1)?.message, "TTS: stopped");
+		await f.run("auto on");
+		assert.equal(f.notices.at(-1)?.message, "TTS auto-readout: on");
+		const before = f.notices.length;
+		await f.run("play");
+		await f.run("");
+		await shortcut.handler(f.ctx);
+		await f.emit("agent_end", {
+			messages: [fauxAssistantMessage("Private reply", { responseId: `reply-${count}` })],
+		});
+		const errors = f.notices.slice(before);
+		assert.equal(errors.length, 4);
+		for (const error of errors) {
+			assert.equal(error.level, "error");
+			assert.match(error.message, /tts\.json/);
+		}
+		await f.run("status");
+		assert.match(f.notices.at(-1)?.message ?? "", /blocked.*tts\.json/i);
+		assert.equal(f.statuses.at(-1), "tts: auto");
+		assert.equal(catalog.mock.callCount(), count);
+		assert.equal(requests.length, count);
+	}
+});
+
 await test("An invalid setting warns again only after the warning changes or clears", async (t) => {
 	const f = await fixture(t);
 	const file = ttsConfigFile(f.dir);
@@ -758,6 +907,8 @@ await test("Manual playback uses deferred history, de-duplicates response snapsh
 
 await test("Automatic readout skips headless, failed, aborted, blank and repeated replies and recovers from HTTP errors", async (t) => {
 	const f = await fixture(t);
+	// A synthesis error must not send the same text to the other available destinations.
+	f.ctx.modelRegistry.getAll = () => [viaGoogle, gateway, google];
 	const requests: string[] = [];
 	t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
 		requests.push(requestBody(init));

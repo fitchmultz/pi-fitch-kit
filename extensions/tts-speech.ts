@@ -7,16 +7,42 @@ function spokenUrl(url: string): string {
 	return URL.canParse(address) ? new URL(address).hostname + url.slice(address.length) : url;
 }
 
+function spokenCode(lines: string[]): string {
+	return lines.filter((line) => line.trim() !== "").length > 2
+		? " Code block omitted. "
+		: lines.join("\n").trim();
+}
+
+function unwrapFences(markdown: string): string {
+	const output: string[] = [];
+	const body: string[] = [];
+	let fence: string | undefined;
+	for (const line of markdown.split(/\r\n?|\n/)) {
+		if (fence === undefined) {
+			// CommonMark forbids backticks in the info string of a backtick fence.
+			fence = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/.exec(line)?.[1];
+			if (fence === undefined) {
+				output.push(line);
+			}
+			continue;
+		}
+		const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1];
+		if (closing === undefined || !closing.startsWith(fence)) {
+			body.push(line);
+			continue;
+		}
+		output.push(spokenCode(body));
+		body.length = 0;
+		fence = undefined;
+	}
+	if (fence !== undefined) {
+		output.push(spokenCode(body));
+	}
+	return output.join("\n");
+}
+
 export function prepareSpeechText(markdown: string): string {
-	return markdown
-		.replaceAll(/\r\n?/g, "\n")
-		.replaceAll(
-			/^[ \t]*(`{3,}|~{3,})[^\n]*\n([\s\S]*?)^[ \t]*\1[ \t]*$/gm,
-			(_match, _fence: string, body: string) =>
-				body.split("\n").filter((line) => line.trim() !== "").length > 2
-					? " Code block omitted. "
-					: body.trim(),
-		)
+	return unwrapFences(markdown)
 		.replaceAll(/\[\[([^\]\n]+)\]\]/g, "$1")
 		.replaceAll(/!?\[([^\]\n]*)\]\((?:[^()\n]|\([^()\n]*\))*\)/g, "$1")
 		.replaceAll(/`+/g, "")
@@ -69,6 +95,8 @@ export function splitSpeechChunks(text: string, maxChars = 1800): string[] {
 }
 
 type Registry = Pick<ModelRegistry, "getAll" | "getApiKeyAndHeaders">;
+type Catalog = ReturnType<Registry["getAll"]>;
+type RouteConfig = Pick<TtsConfig, "baseUrl" | "model">;
 type Auth = Awaited<ReturnType<Registry["getApiKeyAndHeaders"]>>;
 type Route = { url: string; headers: Record<string, string> };
 type RouteResult = ({ ok: true } & Route) | { ok: false; error: string };
@@ -125,7 +153,7 @@ function makeRoute(base: string | undefined, model: string, auth: Auth): RouteRe
 
 async function gatewayRoute(
 	registry: Registry,
-	models: ReturnType<Registry["getAll"]>,
+	models: Catalog,
 	modelId: string,
 ): Promise<RouteResult> {
 	for (const model of models) {
@@ -148,34 +176,53 @@ async function gatewayRoute(
 	return NO_CREDENTIALS;
 }
 
-export async function resolveGoogleTtsRoute(
-	{ modelRegistry }: { modelRegistry: Registry },
-	config: Pick<TtsConfig, "baseUrl" | "model">,
+function apiPriority({ api }: Catalog[number]): number {
+	return api === "google-generative-ai" || api === "google-interactions" ? 0 : 1;
+}
+
+function usesGateway(model: Catalog[number]): boolean {
+	return typeof model.baseUrl === "string" && GATEWAY.test(model.baseUrl);
+}
+
+async function googleRoute(
+	registry: Registry,
+	models: Catalog,
+	config: RouteConfig,
 ): Promise<RouteResult> {
-	const models = modelRegistry.getAll();
-	const google = models.filter((model) => model.provider === "google");
-	const gateways = google.filter(
-		(model) => typeof model.baseUrl === "string" && GATEWAY.test(model.baseUrl),
-	);
-	const candidates = gateways.length > 0 ? gateways : google;
-	const selected =
-		candidates.find(
-			(model) => model.api === "google-generative-ai" || model.api === "google-interactions",
-		) ?? candidates[0];
-	if (gateways.length === 0 && config.baseUrl === undefined) {
-		const fallback = await gatewayRoute(modelRegistry, models, config.model);
-		if (fallback.ok) {
-			return fallback;
+	for (const model of models) {
+		const auth = await registry.getApiKeyAndHeaders(model);
+		if (!auth.ok) {
+			continue;
+		}
+		const route = makeRoute(config.baseUrl ?? auth.baseUrl ?? model.baseUrl, config.model, auth);
+		if (route.ok) {
+			return route;
 		}
 	}
-	if (selected === undefined) {
-		return NO_CREDENTIALS;
+	return NO_CREDENTIALS;
+}
+
+export async function resolveGoogleTtsRoute(
+	{ modelRegistry }: { modelRegistry: Registry },
+	config: RouteConfig,
+): Promise<RouteResult> {
+	const models = modelRegistry.getAll();
+	const google = models
+		.filter((model) => model.provider === "google")
+		.sort((a, b) => apiPriority(a) - apiPriority(b));
+	if (config.baseUrl !== undefined) {
+		return googleRoute(modelRegistry, google, config);
 	}
-	const auth = await modelRegistry.getApiKeyAndHeaders(selected);
-	if (!auth.ok) {
-		return NO_CREDENTIALS;
+	const routed = await googleRoute(modelRegistry, google.filter(usesGateway), config);
+	if (routed.ok) {
+		return routed;
 	}
-	return makeRoute(config.baseUrl ?? auth.baseUrl ?? selected.baseUrl, config.model, auth);
+	const fallback = await gatewayRoute(modelRegistry, models, config.model);
+	if (fallback.ok) {
+		return fallback;
+	}
+	const direct = google.filter((model) => !usesGateway(model));
+	return googleRoute(modelRegistry, direct, config);
 }
 
 function wrapPcm(data: Buffer, rate: number): Buffer {

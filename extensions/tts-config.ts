@@ -160,9 +160,25 @@ function parseFields(raw: Record<string, unknown>): { config: TtsConfig; invalid
 	return { config, invalid };
 }
 
-export function readTtsConfig(agentDir = getAgentDir()): { config: TtsConfig; warning?: string } {
+export interface TtsSettings {
+	config: TtsConfig;
+	warning?: string;
+	blockedReason?: string;
+}
+
+function blocked(config: TtsConfig, reason: string): TtsSettings {
+	return { config, warning: `TTS readout blocked: ${reason}`, blockedReason: reason };
+}
+
+export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
 	try {
 		const { config, invalid } = parseFields(readFields(agentDir));
+		if (invalid.includes("baseUrl")) {
+			return blocked(
+				config,
+				"Invalid baseUrl in tts.json. Set an HTTP or HTTPS URL or remove the field.",
+			);
+		}
 		return invalid.length === 0
 			? { config }
 			: {
@@ -170,10 +186,10 @@ export function readTtsConfig(agentDir = getAgentDir()): { config: TtsConfig; wa
 					warning: `Invalid tts.json settings: ${invalid.join(", ")}. Using defaults for these settings.`,
 				};
 	} catch {
-		return {
-			config: { ...DEFAULT_TTS_CONFIG },
-			warning: "Cannot read tts.json. Using TTS defaults.",
-		};
+		return blocked(
+			{ ...DEFAULT_TTS_CONFIG },
+			"Cannot read tts.json. Check file access and JSON object syntax.",
+		);
 	}
 }
 

@@ -17,6 +17,7 @@ import {
 	saveTtsConfig,
 	SPEED_PRESETS,
 	type TtsConfig,
+	type TtsSettings,
 } from "./tts-config.ts";
 
 const AUTO_ENTRY = "fitch-kit-tts-auto";
@@ -123,10 +124,11 @@ class ReadoutSession {
 	private controller: AbortController | undefined;
 	private state: Phase | "idle" = "idle";
 
-	status(ctx: ExtensionContext, config: TtsConfig): void {
+	status(ctx: ExtensionContext, { config, blockedReason }: TtsSettings): void {
+		const blocked = blockedReason === undefined ? "" : ` · readout blocked: ${blockedReason}`;
 		notify(
 			ctx,
-			`TTS: ${this.state} · voice: ${config.voice} · speed: ${formatSpeed(config.speed)} · model: ${config.model} · auto-readout: ${this.auto ? "on" : "off"} · shortcut: ${config.shortcut === false ? "disabled" : config.shortcut}`,
+			`TTS: ${this.state} · voice: ${config.voice} · speed: ${formatSpeed(config.speed)} · model: ${config.model} · auto-readout: ${this.auto ? "on" : "off"} · shortcut: ${config.shortcut === false ? "disabled" : config.shortcut}${blocked}`,
 		);
 	}
 
@@ -161,15 +163,23 @@ class ReadoutSession {
 		notify(ctx, active ? "TTS: stopped" : "TTS: idle");
 	}
 
-	toggle(ctx: ExtensionContext, config: TtsConfig): void {
+	toggle(ctx: ExtensionContext, settings: TtsSettings): void {
 		if (this.controller === undefined) {
-			this.start(ctx, config, 1);
+			this.start(ctx, settings, 1);
 		} else {
 			this.stop(ctx);
 		}
 	}
 
-	start(ctx: ExtensionContext, config: TtsConfig, source: number | string): void {
+	start(
+		ctx: ExtensionContext,
+		{ config, blockedReason }: TtsSettings,
+		source: number | string,
+	): boolean {
+		if (blockedReason !== undefined) {
+			notify(ctx, `TTS readout blocked: ${blockedReason}`, "error");
+			return false;
+		}
 		this.reset();
 		this.controller = new AbortController();
 		const {
@@ -193,6 +203,7 @@ class ReadoutSession {
 					this.refresh(ctx);
 				}
 			});
+		return true;
 	}
 }
 
@@ -256,13 +267,14 @@ export default function tts(pi: ExtensionAPI): void {
 	const spoken = new Set<string>();
 	let picker: AbortController | undefined;
 
-	const configFor = (ctx: ExtensionContext): TtsConfig => {
-		const { config, warning } = readTtsConfig();
+	const configFor = (ctx: ExtensionContext): TtsSettings => {
+		const settings = readTtsConfig();
+		const { config, warning } = settings;
 		if (warning !== undefined && warning !== lastWarning) {
 			notify(ctx, warning, "warning");
 		}
 		lastWarning = warning;
-		return { ...config, shortcut };
+		return { ...settings, config: { ...config, shortcut } };
 	};
 
 	const restore = (ctx: ExtensionContext): void => {
@@ -289,8 +301,9 @@ export default function tts(pi: ExtensionAPI): void {
 		if (reply === undefined || spoken.has(reply.signature)) {
 			return;
 		}
-		spoken.add(reply.signature);
-		session.start(ctx, configFor(ctx), reply.text);
+		if (session.start(ctx, configFor(ctx), reply.text)) {
+			spoken.add(reply.signature);
+		}
 	});
 
 	if (shortcut !== false) {
@@ -323,17 +336,17 @@ export default function tts(pi: ExtensionAPI): void {
 	};
 
 	const run = async (args: string, ctx: ExtensionContext): Promise<void> => {
-		const config = configFor(ctx);
+		const settings = configFor(ctx);
 		const input = args.trim();
 		switch (input) {
 			case "":
-				session.toggle(ctx, config);
+				session.toggle(ctx, settings);
 				return;
 			case "stop":
 				session.stop(ctx);
 				return;
 			case "status":
-				session.status(ctx, config);
+				session.status(ctx, settings);
 				return;
 			case "on":
 			case "off":
@@ -349,11 +362,11 @@ export default function tts(pi: ExtensionAPI): void {
 			return;
 		}
 		if (name === "voice" || name === "speed") {
-			return setting(ctx, config, name, arg);
+			return setting(ctx, settings.config, name, arg);
 		}
 		const index = name === "play" ? playIndex(arg) : undefined;
 		if (index !== undefined) {
-			session.start(ctx, config, index);
+			session.start(ctx, settings, index);
 		} else {
 			notify(ctx, USAGE, "warning");
 		}
