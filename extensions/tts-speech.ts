@@ -267,20 +267,19 @@ export async function resolveGoogleTtsRoute(
 	return googleRoute(modelRegistry, direct, config);
 }
 
-async function* sseLines(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
-	const decoder = new TextDecoder();
+async function* sseLines(body: ReadableStream<string>): AsyncGenerator<string> {
 	let tail = "";
-	for await (const bytes of body) {
-		const lines = (tail + decoder.decode(bytes, { stream: true })).split(/\r?\n/);
+	for await (const text of body) {
+		const lines = (tail + text).split(/\r?\n/);
 		tail = lines.pop() ?? "";
 		yield* lines;
 	}
-	yield tail + decoder.decode();
+	yield tail;
 	// Dispatch an unterminated final event as well.
 	yield "";
 }
 
-async function* sseEvents(body: ReadableStream<Uint8Array>): AsyncGenerator {
+async function* sseEvents(body: ReadableStream<string>): AsyncGenerator {
 	const data: string[] = [];
 	for await (const line of sseLines(body)) {
 		if (line.startsWith("data:")) {
@@ -341,9 +340,35 @@ function decodeWav(data: Buffer): AudioChunk | undefined {
 	return { data, rate: data.readUInt32LE(24), channels: data.readUInt16LE(22), format: "wav" };
 }
 
-function* responseAudio(body: unknown): Generator<AudioChunk> {
-	const candidate: unknown =
-		isRecord(body) && Array.isArray(body.candidates) ? body.candidates[0] : undefined;
+function checkFinish(candidate: unknown, headers: Route["headers"]): void {
+	if (!isRecord(candidate)) {
+		return;
+	}
+	const { finishReason, finishMessage } = candidate;
+	if (
+		typeof finishReason !== "string" ||
+		finishReason === "STOP" ||
+		finishReason === "FINISH_REASON_UNSPECIFIED"
+	) {
+		return;
+	}
+	const reason =
+		typeof finishMessage === "string" ? `${finishReason}: ${finishMessage}` : finishReason;
+	throw serviceError("Google TTS stopped", reason, headers);
+}
+
+function* responseAudio(body: unknown, headers: Route["headers"]): Generator<AudioChunk> {
+	if (!isRecord(body)) {
+		return;
+	}
+	if (isRecord(body.error)) {
+		throw serviceError("Google TTS stream error", body.error.message, headers);
+	}
+	const candidates: unknown[] = Array.isArray(body.candidates) ? body.candidates : [];
+	for (const candidate of candidates) {
+		checkFinish(candidate, headers);
+	}
+	const candidate = candidates[0];
 	const parts =
 		isRecord(candidate) && isRecord(candidate.content) ? candidate.content.parts : undefined;
 	if (!Array.isArray(parts)) {
@@ -357,13 +382,11 @@ function* responseAudio(body: unknown): Generator<AudioChunk> {
 	}
 }
 
-async function responseError(response: Response, headers: Route["headers"]): Promise<Error> {
-	const status = `Google TTS HTTP ${response.status}`;
-	const body: unknown = await response.json().catch(() => undefined);
-	if (!isRecord(body) || !isRecord(body.error) || typeof body.error.message !== "string") {
+function serviceError(status: string, detail: unknown, headers: Route["headers"]): Error {
+	if (typeof detail !== "string" || detail === "") {
 		return new Error(status);
 	}
-	let message = body.error.message;
+	let message = detail;
 	for (const value of Object.values(headers)) {
 		const secret = value.replace(/^Bearer\s+/i, "");
 		if (secret !== "") {
@@ -371,6 +394,12 @@ async function responseError(response: Response, headers: Route["headers"]): Pro
 		}
 	}
 	return new Error(`${status}: ${message}`);
+}
+
+async function responseError(response: Response, headers: Route["headers"]): Promise<Error> {
+	const body: unknown = await response.json().catch(() => undefined);
+	const detail = isRecord(body) && isRecord(body.error) ? body.error.message : undefined;
+	return serviceError(`Google TTS HTTP ${response.status}`, detail, headers);
 }
 
 interface SpeechRequest {
@@ -403,8 +432,9 @@ export async function* streamSpeech({
 	}
 	let received = false;
 	if (response.body !== null) {
-		for await (const event of sseEvents(response.body)) {
-			for (const audio of responseAudio(event)) {
+		const body = response.body.pipeThrough(new TextDecoderStream(), { signal });
+		for await (const event of sseEvents(body)) {
+			for (const audio of responseAudio(event, route.headers)) {
 				signal.throwIfAborted();
 				received = true;
 				yield audio;
@@ -439,7 +469,20 @@ export async function playSpeech(
 		if (index > 0) {
 			phase("synthesizing");
 		}
-		const audio = streamSpeech({ text, voice: config.voice, style: config.style, route, signal });
-		await playAudioStream(audio, config.speed, signal, () => phase("speaking"));
+		const source = new AbortController();
+		const audio = streamSpeech({
+			text,
+			voice: config.voice,
+			style: config.style,
+			route,
+			signal: AbortSignal.any([signal, source.signal]),
+		});
+		await playAudioStream(
+			audio,
+			config.speed,
+			signal,
+			() => phase("speaking"),
+			() => source.abort(),
+		);
 	}
 }

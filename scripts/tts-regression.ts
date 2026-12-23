@@ -45,6 +45,7 @@ import {
 	streamingWavHeader,
 } from "../extensions/tts-player.ts";
 import {
+	playSpeech,
 	prepareSpeechText,
 	resolveGoogleTtsRoute,
 	splitSpeechChunks,
@@ -488,7 +489,10 @@ const request = {
 	text: "Hello",
 	voice: "Sulafat",
 	style: "Warm",
-	route: { url: "https://example.test", headers: { "x-goog-api-key": "fixture-key" } },
+	route: {
+		url: "https://example.test",
+		headers: { "x-goog-api-key": "fixture-key", "cf-aig-authorization": "Bearer gateway-key" },
+	},
 	signal: new AbortController().signal,
 };
 const samples = Buffer.from([1, 2, 3, 4]);
@@ -553,6 +557,40 @@ await test("SSE handles arbitrary byte boundaries, CRLF, multiple data lines and
 	);
 	const expected = { format: "pcm", rate: 24000, channels: 1, data: samples };
 	assert.deepEqual(await readAudio(response), [expected, expected]);
+});
+
+function partialAudio(event: unknown) {
+	const first = audioEvent(audioPart("audio/pcm", samples));
+	return streamSpeech({
+		...request,
+		fetchImpl: async () => new Response(`${first}data: ${JSON.stringify(event)}\n\n`),
+	});
+}
+
+await test("A service error after the first audio chunk fails the stream without exposing credentials", async () => {
+	const audio = partialAudio({ error: { message: "invalid fixture-key or gateway-key" } });
+	assert.equal((await audio.next()).done, false);
+	await assert.rejects(
+		audio.next(),
+		/Google TTS stream error: invalid \[redacted\] or \[redacted\]$/,
+	);
+});
+
+await test("Truncated speech reports the finish reason and redacted message after partial audio", async () => {
+	const audio = partialAudio({
+		candidates: [{ finishReason: "MAX_TOKENS", finishMessage: "limit for fixture-key" }],
+	});
+	assert.equal((await audio.next()).done, false);
+	await assert.rejects(audio.next(), /MAX_TOKENS.*limit for \[redacted\]$/);
+	await assert.rejects(
+		collectAudio(
+			partialAudio({ candidates: [{ finishReason: "STOP" }, { finishReason: "SAFETY" }] }),
+		),
+		/SAFETY$/,
+	);
+	for (const finishReason of ["STOP", "FINISH_REASON_UNSPECIFIED"]) {
+		assert.equal((await collectAudio(partialAudio({ candidates: [{ finishReason }] }))).length, 1);
+	}
 });
 
 await test("Streaming WAV headers use open lengths and WAV events supply their own format", async () => {
@@ -1158,6 +1196,58 @@ await test(
 	},
 );
 
+async function silentAfterFirstChunk(t: TestContext) {
+	let disconnected = false;
+	const requests: Array<string | undefined> = [];
+	const server = createServer((req, res) => {
+		requests.push(req.url);
+		req.resume();
+		res.on("close", () => {
+			disconnected = true;
+		});
+		res.writeHead(200, { "Content-Type": "text/event-stream" });
+		res.write(audioEvent(audioPart("audio/l16; rate=24000; channels=1", samples)));
+	});
+	await new Promise<void>((resolve) => {
+		server.listen(0, "127.0.0.1", resolve);
+	});
+	t.after(() => {
+		server.close();
+		server.closeAllConnections();
+	});
+	const address = server.address();
+	assert.ok(address !== null && typeof address !== "string");
+	return {
+		baseUrl: `http://127.0.0.1:${address.port}/v1`,
+		requests,
+		disconnected: () => disconnected,
+	};
+}
+
+await test(
+	"An early player exit aborts the pending SSE read without waiting for session cancellation",
+	{ skip: process.platform === "win32", timeout: 5000 },
+	async (t) => {
+		const f = await fixture(t);
+		const server = await silentAfterFirstChunk(t);
+		installPlayer(t, f.dir, "mpv", "process.stdin.once('data', () => process.exit(0));");
+		const requests = t.mock.method(globalThis, "fetch");
+		const signal = AbortSignal.timeout(3000);
+		await assert.rejects(
+			playSpeech(["First"], {
+				ctx: f.ctx,
+				config: { ...DEFAULT_TTS_CONFIG, baseUrl: server.baseUrl },
+				signal,
+				phase: () => undefined,
+			}),
+			/mpv failed to play audio/,
+		);
+		assert.equal(signal.aborted, false);
+		assert.equal(requests.mock.calls[0]?.arguments[1]?.signal?.aborted, true);
+		await t.waitFor(() => assert.ok(server.disconnected()));
+	},
+);
+
 await test(
 	"The first SSE chunk starts playback before EOF; shutdown closes the live request and player",
 	{ skip: process.platform === "win32" },
@@ -1177,27 +1267,8 @@ process.on("SIGTERM", () => {
 process.stdin.on("data", chunk => fs.appendFileSync(${JSON.stringify(marker)}, chunk));
 setInterval(() => {}, 1000);`,
 		);
-		let disconnected = false;
-		const requests: Array<string | undefined> = [];
-		const server = createServer((req, res) => {
-			requests.push(req.url);
-			req.resume();
-			res.on("close", () => {
-				disconnected = true;
-			});
-			res.writeHead(200, { "Content-Type": "text/event-stream" });
-			res.write(audioEvent(audioPart("audio/l16; rate=24000; channels=1", samples)));
-		});
-		await new Promise<void>((resolve) => {
-			server.listen(0, "127.0.0.1", resolve);
-		});
-		t.after(() => {
-			server.close();
-			server.closeAllConnections();
-		});
-		const address = server.address();
-		assert.ok(address !== null && typeof address !== "string");
-		saveTtsConfig({ baseUrl: `http://127.0.0.1:${address.port}/v1` }, f.dir);
+		const { baseUrl, requests, disconnected } = await silentAfterFirstChunk(t);
+		saveTtsConfig({ baseUrl }, f.dir);
 		await f.run("on");
 		try {
 			await f.emit("agent_end", {
@@ -1205,11 +1276,11 @@ setInterval(() => {}, 1000);`,
 			});
 			await t.waitFor(() => assert.deepEqual(readFileSync(marker).subarray(44), samples));
 			assert.deepEqual(requests, ["/v1/models/gemini-3.8-flash-tts:streamGenerateContent?alt=sse"]);
-			assert.equal(disconnected, false);
+			assert.equal(disconnected(), false);
 			assert.equal(f.statuses.at(-1), "tts: speaking");
 			await f.emit("session_shutdown");
 			assert.equal(f.statuses.at(-1), undefined);
-			await t.waitFor(() => assert.ok(disconnected && existsSync(stopped)));
+			await t.waitFor(() => assert.ok(disconnected() && existsSync(stopped)));
 			assert.equal(
 				f.notices.some((item) => item.level === "error"),
 				false,

@@ -284,6 +284,7 @@ export async function playAudioStream(
 	speed: number,
 	signal: AbortSignal,
 	onFirstAudio?: () => void,
+	abortSource?: () => void,
 ): Promise<void> {
 	signal.throwIfAborted();
 	const player = planStreamPlayback(speed, process.platform, onPath);
@@ -309,6 +310,10 @@ export async function playAudioStream(
 		const wav = wrapPcm(buffers, first.value.rate, first.value.channels);
 		onFirstAudio?.();
 		await playWavBuffer(wav, speed, signal);
+	} catch (error) {
+		// An async generator queues return() behind any pending read.
+		abortSource?.();
+		throw error;
 	} finally {
 		await iterator.return?.();
 	}
