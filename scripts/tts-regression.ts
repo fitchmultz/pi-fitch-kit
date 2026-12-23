@@ -278,6 +278,7 @@ await test("Speech skips HTML and comments and decodes text and inline code enti
 		prepareSpeechText("It&rsquo;s&nbsp;a &mdash; test&hellip; &nbsp;\t&#169; &#x1F30D;"),
 		"It’s a — test… © 🌍",
 	);
+	assert.equal(prepareSpeechText("&copycat &copy; `&copycat`"), "&copycat © &copycat");
 });
 
 await test("Speech omits long fences closed by longer markers or truncated at EOF", () => {

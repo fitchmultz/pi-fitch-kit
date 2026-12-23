@@ -1,5 +1,5 @@
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { decodeHTML } from "entities/decode";
+import { decodeHTMLStrict } from "entities/decode";
 import { EventSourceParserStream } from "eventsource-parser/stream";
 import { marked, type MarkedToken, type Token, type Tokens } from "marked";
 import { isRecord } from "./stash-state.ts";
@@ -34,10 +34,10 @@ function spokenInline(token: Token): string {
 		return /^https?:\/\//i.test(label) ? spokenUrl(label) : label;
 	}
 	if (isToken(token, "heading", "paragraph", "strong", "em", "del", "text")) {
-		return token.tokens?.map(spokenToken).join("") ?? decodeHTML(token.text);
+		return token.tokens?.map(spokenToken).join("") ?? decodeHTMLStrict(token.text);
 	}
 	if (isToken(token, "codespan", "escape", "image")) {
-		return decodeHTML(token.text);
+		return decodeHTMLStrict(token.text);
 	}
 	return token.type === "br" ? "\n" : "";
 }
