@@ -20,13 +20,13 @@ function unwrapFences(markdown: string): string {
 	for (const line of markdown.split(/\r\n?|\n/)) {
 		if (fence === undefined) {
 			// CommonMark forbids backticks in the info string of a backtick fence.
-			fence = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/.exec(line)?.[1];
+			fence = /^[ \t]*(`{3,}(?=[^`]*$)|~{3,})/.exec(line)?.[1];
 			if (fence === undefined) {
 				output.push(line);
 			}
 			continue;
 		}
-		const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1];
+		const closing = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1];
 		if (closing === undefined || !closing.startsWith(fence)) {
 			body.push(line);
 			continue;

@@ -247,6 +247,10 @@ await test("Speech omits long fences closed by longer markers or truncated at EO
 	);
 	assert.equal(prepareSpeechText("```ts\none\ntwo"), "one\ntwo");
 	assert.equal(prepareSpeechText("~~~sh\none\n\n two\n~~~~"), "one\n\ntwo");
+	assert.equal(
+		prepareSpeechText("10. Example\n\n    ```ts\n    one\n    two\n    three\n    ```\nDone"),
+		"Example\n\nCode block omitted.\nDone",
+	);
 });
 
 const sample = fauxProvider({}).getModel();
