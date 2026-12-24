@@ -12,7 +12,7 @@ export type QuestionDraft = {
 	text?: string;
 };
 export type Presentation =
-	| { mode: "wait" | "handoff" }
+	| { mode: "wait" | "handoff"; promptId: string; summary: string }
 	| {
 			mode: "steer";
 			isIdle: () => boolean;

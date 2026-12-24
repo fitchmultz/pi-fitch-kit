@@ -28,6 +28,7 @@ import {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type Terminal } from "@earendil-works/pi-tui";
+import { QUESTION_TIMEOUT_MS } from "../extensions/ask-question/types.ts";
 import type { OverlayCustomFactory } from "../extensions/ctx-info/overlay.ts";
 import { renderDecorator } from "../extensions/emphasis/render.ts";
 import { pill, toneOf } from "../extensions/emphasis/style.ts";
@@ -743,6 +744,80 @@ await test("dismiss only the requested pending question, never a queued reply", 
 	}
 });
 
+function recordBlockingPrompts() {
+	const events: unknown[] = [];
+	return {
+		events,
+		observe: (pi: ExtensionAPI) => {
+			pi.events.on("pi-fitch-kit:blocking-prompt", (event) => {
+				events.push(event);
+			});
+		},
+		started(summary: string, handoff: boolean) {
+			const id = jsonString(requireRecord(events[0], "blocking prompt").id, "prompt ID");
+			assert.notEqual(id, "");
+			assert.deepEqual(events, [{ active: true, id, summary, handoff }]);
+			return id;
+		},
+		ended(id: string) {
+			assert.deepEqual(events.slice(1), [{ active: false, id }]);
+			events.length = 0;
+		},
+	};
+}
+
+await test("blocking dialogs clear their signal on cancel, abort and timeout", async (t) => {
+	const prompts = recordBlockingPrompts();
+	const { session } = await makeSession(
+		SessionManager.inMemory(cwd),
+		["ask-question"],
+		[prompts.observe],
+	);
+	try {
+		await session.bindExtensions({});
+		const runner = session.extensionRunner;
+		const tool = runner.getToolDefinition("ask_question");
+		assert.ok(tool);
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		for (const reason of ["cancel", "abort", "timeout"]) {
+			const controller = new AbortController();
+			const ctx = runner.createToolContext(reason, controller.signal);
+			let id = "";
+			const result = await tool.execute(
+				reason,
+				{ questions: [{ question: "\x1b[0m" }, { question: "Next?" }], delivery: "wait" },
+				controller.signal,
+				undefined,
+				{
+					...ctx,
+					hasUI: true,
+					mode: "rpc",
+					ui: {
+						...ctx.ui,
+						select: async (_title, _options, opts) => {
+							id = prompts.started("Waiting for input", false);
+							if (reason === "abort") {
+								controller.abort();
+							} else if (reason === "timeout") {
+								t.mock.timers.tick(QUESTION_TIMEOUT_MS);
+							}
+							assert.equal(opts?.signal?.aborted, reason !== "cancel");
+							return;
+						},
+					},
+				},
+			);
+			prompts.ended(id);
+			const details = requireRecord(result.details, reason);
+			assert.equal(details.timedOut, reason === "timeout");
+			assert.equal(details.cancelled, reason !== "timeout");
+		}
+	} finally {
+		t.mock.timers.reset();
+		await disposeSession(session);
+	}
+});
+
 await test("only an explicit manual handoff response completes the step", async () => {
 	const { session } = await makeSession(SessionManager.inMemory(cwd), ["ask-question"]);
 	try {
@@ -1126,9 +1201,11 @@ async function stopInteractive(mode: { stop: () => void | Promise<void> }): Prom
 }
 
 await test(
-	"question form handles fullscreen paging and wheel and leaves conversation reading with Ctrl+O or Esc",
+	"question form stays blocked through paging, context and editing, but not deferred answers",
 	{ timeout: 8_000 },
 	async (t) => {
+		const prompts = recordBlockingPrompts();
+		const states: unknown[] = [];
 		const keybindingsPath = join(cwd, "keybindings.json");
 		writeFileSync(keybindingsPath, JSON.stringify({ "tui.select.confirm": ["enter", "alt+x"] }));
 		t.after(() => rmSync(keybindingsPath));
@@ -1158,6 +1235,14 @@ await test(
 						noSkills: true,
 						noContextFiles: true,
 						additionalExtensionPaths: [join(process.cwd(), "extensions/ask-question.ts")],
+						extensionFactories: [
+							prompts.observe,
+							(pi) => {
+								pi.events.on("pi-ask-question:state", (event) => {
+									states.push(event);
+								});
+							},
+						],
 					},
 				});
 				return {
@@ -1181,14 +1266,27 @@ await test(
 			await mode.init();
 			const tool = runtime.session.state.tools.find(({ name }) => name === "ask_question");
 			assert.ok(tool);
+			const runner = runtime.session.extensionRunner;
+			const custom = t.mock.method(runner.createContext().ui, "custom");
 			const question = Array.from({ length: 32 }, (_, i) => `Decision line ${i + 1}`).join("\n");
-			const answer = tool.execute("tui-choice", { question, options: ["Accept", "Decline"] });
+			const answer = tool.execute("tui-choice", {
+				question,
+				options: ["Accept", "Decline"],
+				delivery: "wait",
+			});
 			await t.waitFor(
 				() => {
 					assert.match(device.output(), /Decision line 1\b/);
 				},
 				{ interval: 10, timeout: 2_000 },
 			);
+			const summary = question.replaceAll("\n", " ").slice(0, 180);
+			const id = prompts.started(summary, false);
+			assert.equal(requireRecord(states[0], "remote prompt").promptId, id);
+			assert.deepEqual(custom.mock.calls[0]?.arguments[1]?.blocked, {
+				kind: "question",
+				message: summary,
+			});
 			const modifier = process.platform === "darwin" ? "option" : "alt";
 			assert.ok(device.output().includes(`enter/${modifier}+x select`));
 			device.clear();
@@ -1206,6 +1304,7 @@ await test(
 			device.send("\x1b[5~");
 			await delay(35);
 			assert.match(device.output(), /Command output line \d+\b/);
+			assert.equal(prompts.started(summary, false), id);
 			device.clear();
 			device.send("\x0f");
 			await delay(35);
@@ -1218,10 +1317,36 @@ await test(
 			device.send("\x1b");
 			await delay(35);
 			assert.match(device.output(), /ctrl\+o read context/);
+			device.send("\x1b[B");
+			device.send("\x1b[B");
+			device.send("\r");
+			device.send("reviewing");
+			await delay(35);
+			assert.match(device.output(), /reviewing/);
+			assert.deepEqual(states.at(-1), { status: "closed", promptId: id });
+			assert.equal(prompts.started(summary, false), id);
+			device.send("\x1b");
+			device.send("\x1b[A");
+			device.send("\x1b[A");
 			device.send("\r");
 			const result = await answer;
+			prompts.ended(id);
 			assert.equal(result.isError, undefined);
 			assert.match(JSON.stringify(result.content), /Accept/);
+			const manual = tool.execute("manual", {
+				question: "  \x1b[1mSign\x1b[0m \n\t in  ",
+				handoff: true,
+			});
+			await delay(35);
+			const manualId = prompts.started("Sign in", true);
+			assert.deepEqual(custom.mock.calls[1]?.arguments[1]?.blocked, {
+				kind: "question",
+				message: "Sign in",
+			});
+			device.send("\r");
+			device.send("\r");
+			assert.equal(requireRecord((await manual).details, "handoff").handoff, "done");
+			prompts.ended(manualId);
 			device.clear();
 			const pending = await tool.execute("later", {
 				question: "Choose format",
@@ -1235,18 +1360,26 @@ await test(
 				/* inspect submission below */
 			});
 			device.clear();
-			device.send("\x1b[19~");
+			const command = runner.getCommand("answer");
+			assert.ok(command);
+			const deferred = command.handler("", runner.createCommandContext());
 			await delay(35);
 			assert.match(device.output(), /Ready · question pending · f8 later/);
+			assert.deepEqual(prompts.events, []);
+			assert.ok(
+				!("blocked" in requireRecord(custom.mock.calls[2]?.arguments[1], "deferred overlay")),
+			);
 			device.send("\x1b[B");
 			device.send("\x1b[B");
 			device.send("\r");
 			device.send("draft");
 			device.clear();
 			device.send("\x1b[19~");
+			await deferred;
 			await delay(35);
 			assert.equal(send.mock.callCount(), 0);
 			assert.match(device.output(), /Pending question · \/answer/);
+			assert.deepEqual(prompts.events, []);
 			device.clear();
 			device.send("\x1b[19~");
 			await delay(35);
