@@ -1,5 +1,6 @@
 /** The ask_question tool definition. */
 
+import { randomUUID } from "node:crypto";
 import type {
 	AgentToolResult,
 	ExtensionAPI,
@@ -30,6 +31,18 @@ import {
 	type QuestionTimeout,
 } from "./types.ts";
 import { isRecord, isStringArray, validId } from "./validate.ts";
+
+const BLOCKING_PROMPT = "pi-fitch-kit:blocking-prompt";
+
+function promptSummary(questions: NormalizedQuestion[]): string {
+	const { replaceControlCharacters, stripTerminalSequences } = tui();
+	const summary = replaceControlCharacters(stripTerminalSequences(questions[0]?.question ?? ""))
+		.replace(/\s+/g, " ")
+		.trimStart()
+		.slice(0, 180)
+		.trimEnd();
+	return summary === "" ? "Waiting for input" : summary;
+}
 
 function createQuestionTimeout(): {
 	timeout: QuestionTimeout;
@@ -306,10 +319,14 @@ export function createAskQuestionTool(
 					details: { id, questions, answers: [], pending: true, cancelled: false, timedOut: false },
 				});
 			}
+			const promptId = randomUUID();
+			const summary = promptSummary(questions);
 			pending.setBlocking(ctx, true);
 			const { timeout, signal: timeoutSignal, dispose } = createQuestionTimeout();
 			const questionSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 			try {
+				// Unlike remote answer availability, blocking spans editing and reading context.
+				pi.events.emit(BLOCKING_PROMPT, { active: true, id: promptId, summary, handoff });
 				const result =
 					ctx.mode === "tui"
 						? await (
@@ -319,7 +336,7 @@ export function createAskQuestionTool(
 								ui: ctx.ui,
 								pi,
 								observer,
-								presentation: { mode: handoff ? "handoff" : "wait" },
+								presentation: { mode: handoff ? "handoff" : "wait", promptId, summary },
 								timeout,
 								signal: questionSignal,
 							})
@@ -331,6 +348,7 @@ export function createAskQuestionTool(
 				);
 			} finally {
 				dispose();
+				pi.events.emit(BLOCKING_PROMPT, { active: false, id: promptId });
 				pending.setBlocking(ctx, false);
 			}
 		},

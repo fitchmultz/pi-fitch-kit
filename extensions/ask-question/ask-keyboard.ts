@@ -18,11 +18,11 @@ export async function askWithKeyboard(params: {
 	timeout: QuestionTimeout;
 	signal: AbortSignal | undefined;
 }): Promise<QuestionResult> {
-	const signal = params.signal;
+	const { presentation, signal } = params;
 	if (signal?.aborted === true) {
 		return { answers: [], cancelled: true };
 	}
-	const promptId = randomUUID();
+	const promptId = presentation.mode === "steer" ? randomUUID() : presentation.promptId;
 	let form: QuestionForm | undefined;
 	return params.ui
 		.custom<QuestionResult>(
@@ -34,7 +34,7 @@ export async function askWithKeyboard(params: {
 						ui: params.ui,
 						pi: params.pi,
 						observer: params.observer,
-						presentation: params.presentation,
+						presentation,
 						timeout: params.timeout,
 						signal,
 						onDone: done,
@@ -47,6 +47,9 @@ export async function askWithKeyboard(params: {
 			},
 			{
 				overlay: true,
+				...(presentation.mode === "steer"
+					? {}
+					: { blocked: { kind: "question" as const, message: presentation.summary } }),
 				overlayOptions: { width: "100%", maxHeight: "100%", anchor: "bottom-center" },
 				onHandle: (handle) => {
 					form?.attachOverlay(handle);
