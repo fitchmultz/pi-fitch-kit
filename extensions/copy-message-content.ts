@@ -1,6 +1,7 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { formatTime, roleLabel } from "./copy-message-display.ts";
 import { type DeferredBranchManager, getDeferredBranch } from "./session-entries.ts";
+import { hasVisibleText } from "./visible-text.ts";
 
 export type CopyFormat = "raw" | "metadata";
 
@@ -86,7 +87,7 @@ function copyableFrom(
 	role: string,
 	text: string,
 ): CopyableMessage | undefined {
-	if (text.trim() === "") {
+	if (role === "assistant" ? !hasVisibleText(text) : text.trim() === "") {
 		return undefined;
 	}
 	return {

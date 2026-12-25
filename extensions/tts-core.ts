@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import type * as Entities from "entities/decode";
 import type { marked, MarkedToken, Token, Tokens } from "marked";
+import { hasVisibleText, stripAnsi } from "./visible-text.ts";
 
 export const DEFAULT_TTS_VOICE = "Sulafat";
 export const DEFAULT_TTS_RATE = 1.25;
@@ -111,7 +112,7 @@ function spokenRow(row: Tokens.TableCell[]): string {
 }
 
 function spokenCode(text: string): string {
-	const lines = text.split(/\r\n?|\n/).filter((line) => line.trim() !== "");
+	const lines = text.split(/\r\n?|\n/).filter(hasVisibleText);
 	return lines.length > 2 ? "Code block omitted." : text.trim();
 }
 
@@ -147,8 +148,8 @@ function spokenToken(token: Token): string {
 
 export function prepareSpeechText(markdown: string): string {
 	const { marked } = load("marked");
-	return marked
-		.lexer(markdown, { gfm: true })
+	const text = marked
+		.lexer(stripAnsi(markdown), { gfm: true })
 		.map(spokenToken)
 		.join("\n")
 		.replaceAll(/\[\[([^\]\n]+)\]\]/g, "$1")
@@ -159,6 +160,7 @@ export function prepareSpeechText(markdown: string): string {
 		.replaceAll(/ *\n */g, "\n")
 		.replaceAll(/\n{3,}/g, "\n\n")
 		.trim();
+	return hasVisibleText(text) ? text : "";
 }
 
 function chunkBoundary(window: string): number {
@@ -187,16 +189,15 @@ export function splitSpeechChunks(text: string, maxChars = MAX_SPEECH_CHARS): st
 		throw new RangeError("Invalid speech chunk size");
 	}
 	const chunks: string[] = [];
-	let remaining = text.trim();
+	// A chunk boundary must not split a terminal sequence into speakable fragments.
+	let remaining = stripAnsi(text).trim();
 	while (remaining.length > maxChars) {
 		const end = chunkBoundary(remaining.slice(0, maxChars + 1));
 		chunks.push(remaining.slice(0, end).trimEnd());
 		remaining = remaining.slice(end).trimStart();
 	}
-	if (remaining !== "") {
-		chunks.push(remaining);
-	}
-	return chunks;
+	chunks.push(remaining);
+	return chunks.filter(hasVisibleText);
 }
 
 export interface PcmAudioFormat {

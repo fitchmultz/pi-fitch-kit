@@ -681,6 +681,7 @@ const routeCases: Array<{
 	missing?: string[];
 	unauth?: string[];
 	google?: string;
+	googleText?: string;
 	claude?: string;
 	want: FixtureProvider[];
 	used?: FixtureProvider;
@@ -711,7 +712,13 @@ const routeCases: Array<{
 	},
 	{
 		label: "Google output empty",
-		google: "empty",
+		googleText: "",
+		want: ["google", "anthropic"],
+		used: "anthropic",
+	},
+	{
+		label: "Google output invisible",
+		googleText: "\u200b \u200b",
 		want: ["google", "anthropic"],
 		used: "anthropic",
 	},
@@ -807,11 +814,9 @@ for (const item of routeCases) {
 					calls.push([model.provider, reasoning]);
 					const outcome = outcomes.get(model.provider);
 					const stopReason = writerOutcome(outcome, controller);
+					const text = model.provider === "google" ? item.googleText : undefined;
 					return {
-						...piAi.fauxAssistantMessage(
-							outcome === "empty" ? "" : `draft from ${model.provider}`,
-							{ stopReason },
-						),
+						...piAi.fauxAssistantMessage(text ?? `draft from ${model.provider}`, { stopReason }),
 						provider: model.provider,
 						model: model.id,
 						errorMessage: "Rate limited",

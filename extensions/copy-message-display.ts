@@ -1,6 +1,5 @@
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-
-const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+import { graphemeSegmenter } from "./visible-text.ts";
 
 export function splitGraphemes(text: string): string[] {
 	return Array.from(graphemeSegmenter.segment(text), (part) => part.segment);
