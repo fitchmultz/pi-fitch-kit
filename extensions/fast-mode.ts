@@ -482,8 +482,14 @@ function fastMode(pi: ExtensionAPI): void {
 
 	const registerToggleCommand = (name: string, toggle: Toggle, emptyMeansToggle = false): void => {
 		const options = toggleOptions(toggle);
+		let description = toggle.description;
+		if (name !== toggle.name) {
+			description = emptyMeansToggle
+				? `Alias for /${toggle.name} (toggles priority with no arguments; /${toggle.name} reports status)`
+				: `Alias for /${toggle.name}`;
+		}
 		pi.registerCommand(name, {
-			description: name === toggle.name ? toggle.description : `Alias for /${toggle.name}`,
+			description,
 			getArgumentCompletions: (prefix) => completeCommandOptions(options, prefix),
 			handler: (args, ctx) =>
 				runToggleCommand(args, ctx, session, { name, toggle, emptyMeansToggle }),

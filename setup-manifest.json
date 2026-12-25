@@ -48,7 +48,7 @@
     {
       "id": "posthorse",
       "source": "git:github.com/fitchmultz/pi-posthorse",
-      "provides": "Context rollover without a model-written summary, task notes, and history search"
+      "provides": "Context rollover without a model-written progress summary, task notes, and history search"
     },
     {
       "id": "agent-browser",

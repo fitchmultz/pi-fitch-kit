@@ -1,7 +1,7 @@
 {
   "defaultProvider": "google",
   "defaultModel": "gemini-4-neon",
-  "defaultThinkingLevel": "high",
+  "defaultThinkingLevel": "xhigh",
   "enabledModels": [
     "openai-codex/gpt-6.3-astra",
     "openai-codex/gpt-6.2-sol",
