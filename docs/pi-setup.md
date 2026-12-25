@@ -28,7 +28,7 @@ The [README](../README.md#optional-guided-setup) lists every package in the setu
 - **Repository work:** Pi's built-in `grep`, `find`, and `ls`, and [`pi-apply-edits`](https://github.com/fitchmultz/pi-apply-edits) for changes.
 - **Long tasks:** [`pi-posthorse`](https://github.com/fitchmultz/pi-posthorse) for context rollover, notes, and history.
 - **Skills:** [`pi-agent-skills`](https://github.com/fitchmultz/pi-agent-skills). The kit itself includes the [xqc skill](../extensions/skills/xqc/SKILL.md). Use `/xqc` to review a spoken-style rewrite before sending it.
-- **The kit's own extensions:** structured questions, `/grill-me`, `/ctx`, reply styling, a calculator, draft stash, message copy, a compact footer, the local date, session naming, fast-mode controls, local cache telemetry for Gemini 4 and Helium, the Claude image guard, the backtick and tmux guards for shell calls, and the `/draft` family of prompt-writing commands. The [reference](reference.md#bundled-extensions) describes each one.
+- **The kit's own extensions:** structured questions, `/grill-me`, `/ctx`, reply styling, a calculator, draft stash, message copy, `/tts` reply readout, a compact footer, the local date, session naming, fast-mode controls, local cache telemetry for Gemini 4 and Helium, the Claude image guard, the backtick and tmux guards for shell calls, and the `/draft` family of prompt-writing commands. The [reference](reference.md#bundled-extensions) describes each one.
 
 Every package is an independent repository. None depends on the kit, and the kit does not patch Pi.
 
@@ -76,7 +76,7 @@ Small work skips the ceremony. The structure is for changes where being wrong is
 
 ## Long tasks and context
 
-I reserve 64,000 tokens. The [setup manifest](../setup-manifest.json) offers 464,000-token windows for ChatGPT sign-in and Gemini, and 320,000 for GPT through Cloudflare AI Gateway. Posthorse rolls over after 400,000 and 256,000 tokens respectively. It keeps a recent tail of about 30,000 tokens without asking a model to write a summary. A reminder prompts the session to save task state in notes before the rollover, and the session can search the earlier conversation afterward.
+I reserve 64,000 tokens. The [setup manifest](../setup-manifest.json) offers 464,000-token windows for ChatGPT sign-in and Gemini, and 320,000 for GPT through Cloudflare AI Gateway. Posthorse rolls over after 400,000 and 256,000 tokens respectively. It keeps a recent tail of about 30,000 tokens without a model-written progress summary (eligible Fitch Pi routes can request a paid one-line provider pointer). A reminder prompts the session to save task state in notes before the rollover, and the session can search the earlier conversation afterward.
 
 Each window is optional. I use `openai` with ChatGPT sign-in. If you use a metered API key instead, the same override can cross the long-context price tier. Check your pricing before raising the native limit.
 
@@ -88,9 +88,9 @@ Skills work the same way. Pi shows the model a one-line description of each skil
 
 ## Models
 
-My default is `google/gemini-4-neon` at `high` thinking. The [settings example](../examples/settings.json) cycles through Astra, Sol, Carbon, Neon, and Helium on public routes. Setup saves the provider and model together. You choose the thinking level separately.
+My default is `google/gemini-4-neon` at `xhigh` thinking. The [settings example](../examples/settings.json) cycles through Astra, Sol, Carbon, Neon, and Helium on public routes. Setup saves the provider and model together. You choose the thinking level separately.
 
-Official Pi 1.10.0 includes Astra on `openai-codex` and `openai`. Other routes can differ between hosts. None is required. Start `pi --no-approve` without `--api-key` or extra extensions to check user-wide routes, including alternatives you name. Setup skips routes that rely on a one-run key or could come from a trusted project.
+Official Pi includes `gpt-6.3-astra` on `openai-codex` and `openai`. Other routes can differ between hosts. None is required. Start `pi --no-approve` without `--api-key` or extra extensions to check user-wide routes, including alternatives you name. Setup skips routes that rely on a one-run key or could come from a trusted project.
 
 `openai-codex` and `openai` have separate sign-ins. Cycling to `openai` can incur API charges even if you declined the context overrides. For ChatGPT-only use, select the Codex routes and add direct OpenAI routes only if you also signed into `openai` with ChatGPT.
 

@@ -41,7 +41,7 @@ The kit works without setup. To add other packages, start `pi --no-approve` in y
 | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | [`pi-subagents`](https://github.com/fitchmultz/pi-subagents)                       | Delegation to child sessions, saved child runs, and messaging across devices, Pi, Claude Code, Codex, and Antigravity |
 | [`pi-apply-edits`](https://github.com/fitchmultz/pi-apply-edits)                   | File edits: `apply_patch`, `replace_text`, and `write_files`                                                          |
-| [`pi-posthorse`](https://github.com/fitchmultz/pi-posthorse)                       | Context rollover without a model-written summary, task notes, and history search                                      |
+| [`pi-posthorse`](https://github.com/fitchmultz/pi-posthorse)                       | Context rollover without a model-written progress summary, task notes, and history search                             |
 | [`pi-agent-browser-native`](https://github.com/fitchmultz/pi-agent-browser-native) | Browser automation and web search. Needs the separate `agent-browser` command-line tool.                              |
 | [`pi-mcp-adapter`](https://github.com/fitchmultz/pi-mcp-adapter)                   | MCP servers as searchable Pi tools that load only when a task needs them                                              |
 | [`pi-agent-skills`](https://github.com/fitchmultz/pi-agent-skills)                 | Skills for review, QA, diagrams, handoffs, and Pi development                                                         |
