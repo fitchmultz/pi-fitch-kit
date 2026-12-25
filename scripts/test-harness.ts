@@ -14,6 +14,16 @@ import type {
 /** A registered event handler as the loose callable a regression drives. */
 export type DrivenHandler = (...args: unknown[]) => Promise<unknown>;
 
+export const invisibleReplies = [
+	"\u200b",
+	"\u2063",
+	"\u200c\u200c\n",
+	"\u200b \u200b",
+	" \u200d",
+	"\x1b[31m\x1b[0m",
+	"\x1b]0;my title\x07",
+];
+
 /** The common surface of command fixtures; each scenario supplies its own UI and model. */
 type CommandFixture = {
 	sessionManager: { getBranch: () => readonly unknown[] };

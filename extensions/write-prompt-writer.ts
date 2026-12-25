@@ -10,6 +10,7 @@ import {
 	sharedImageCache,
 } from "./anthropic-image-guard.ts";
 import { getDeferredSystemMessages } from "./session-entries.ts";
+import { hasVisibleText } from "./visible-text.ts";
 import type { MediaModality, WriterCandidate } from "./write-prompt-config.ts";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -497,14 +498,15 @@ function acceptResponse(
 ): string | Error | undefined {
 	const wasCancelled = isAborted(signal) || response.stopReason === "aborted";
 	const text = response.stopReason === "stop" ? piAi.contentText(response.content).trim() : "";
+	const visible = hasVisibleText(text);
 	// Never retry an accounting failure on a second paid provider.
-	if ((!wasCancelled && text !== "") || hasUsage(response)) {
+	if ((!wasCancelled && visible) || hasUsage(response)) {
 		request.recordUsage(response);
 	}
 	if (wasCancelled) {
 		return undefined;
 	}
-	if (text === "") {
+	if (!visible) {
 		return new Error(
 			response.stopReason === "stop"
 				? "Writer returned no text"

@@ -62,6 +62,7 @@ import {
 	commandFor,
 	drivenHandlers,
 	handlerFor,
+	invisibleReplies,
 	loadFactory,
 	offlineToolContext,
 	soleExtension,
@@ -251,6 +252,17 @@ await test("Speech keeps labels, short snippets and sentences, never reads URL q
 	const chunks = splitSpeechChunks(long);
 	assert.ok(chunks.every((chunk) => chunk.length <= 12_000 && chunk.endsWith(".")));
 	assert.equal(chunks.join(" "), long.trim());
+});
+
+await test("Speech skips invisible text in Markdown, code lines and individual chunks", () => {
+	for (const text of invisibleReplies) {
+		assert.equal(prepareSpeechText(text), "");
+		assert.deepEqual(splitSpeechChunks(text), []);
+		assert.deepEqual(splitSpeechChunks(text, 2), []);
+	}
+	assert.equal(prepareSpeechText("```\n\u200b\n\u2063\n\u200c\n```"), "");
+	assert.deepEqual(splitSpeechChunks("👩‍💻"), ["👩‍💻"]);
+	assert.deepEqual(splitSpeechChunks("\u200b\u200bHi\u2063\u2063", 2), ["Hi"]);
 });
 
 await test("Speech reads nested Markdown labels, reference links, lists and GFM tables", () => {
@@ -538,6 +550,9 @@ await test("The built ./tts export prepares and streams speech with no Pi instal
 			import * as tts from "@fitchmultz/pi-fitch-kit/tts";
 			assert.throws(() => import.meta.resolve("@earendil-works/pi-coding-agent"), {code: "ERR_MODULE_NOT_FOUND"});
 			assert.equal(tts.prepareSpeechText("**Pi** &amp; PocketMux"), "Pie & Pocket Mucks");
+			for (const text of ${JSON.stringify(invisibleReplies)}) {
+				assert.deepEqual(tts.splitSpeechChunks(text), []);
+			}
 			assert.equal(tts.DEFAULT_TTS_CONFIG.rate, 1.25);
 			assert.equal(tts.DEFAULT_TTS_CONFIG.voice, "Sulafat");
 			assert.equal(tts.DEFAULT_TTS_BASE_URL, "https://generativelanguage.googleapis.com/v1beta");
@@ -1362,6 +1377,7 @@ await test("Manual playback uses deferred history, de-duplicates response snapsh
 		fauxAssistantMessage(fauxToolCall("read", {}), { stopReason: "toolUse" }),
 	);
 	f.manager.appendMessage(fauxAssistantMessage("  "));
+	f.manager.appendMessage(fauxAssistantMessage("\u200b \u200b"));
 	f.manager.appendMessage(fauxAssistantMessage(fauxThinking("hidden")));
 	const requests: RequestInit[] = [];
 	t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
@@ -1417,6 +1433,7 @@ await test("Automatic readout skips headless, failed, aborted, blank and repeate
 		fauxAssistantMessage("Oops", { stopReason: "error" }),
 		fauxAssistantMessage("Stop", { stopReason: "aborted" }),
 		fauxAssistantMessage("   "),
+		...invisibleReplies.map((text) => fauxAssistantMessage(text)),
 	]) {
 		await f.emit("agent_end", { messages: [message] });
 	}

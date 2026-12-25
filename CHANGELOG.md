@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `/copy-message`, `/tts`, and writer commands skip assistant replies that contain only whitespace, invisible characters, or terminal formatting.
+
 - `/tts` and `Ctrl+Shift+A` read completed assistant replies aloud at 1.25x by default. Playback follows the active PocketMux client in tmux. Voice and speed pickers and optional auto-readout are available on the host and in PocketMux.
 
 - **Breaking:** The kit now loads prebuilt JavaScript. To keep extensions disabled after upgrading, change each kit exclusion from `-extensions/<name>.ts` to `-dist/extensions/<name>.js` in your settings. Keep `-extensions/setup-models.ts` unchanged.

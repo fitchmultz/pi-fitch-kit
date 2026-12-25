@@ -39,7 +39,13 @@ import {
 import { CopyMessagePickerState } from "../extensions/copy-message-state.ts";
 import { EXECUTION_CWD_CHANGED_EVENT } from "../extensions/execution-cwd.ts";
 import type { DeferredImageOptions } from "../extensions/session-entries.ts";
-import { commandFor, drivenHandlers, requireRecord, soleExtension } from "./test-harness.ts";
+import {
+	commandFor,
+	drivenHandlers,
+	invisibleReplies,
+	requireRecord,
+	soleExtension,
+} from "./test-harness.ts";
 
 const root = resolve(import.meta.dirname, "..");
 initTheme("dark", false);
@@ -65,6 +71,19 @@ await test("calculator evaluates 40-digit decimals, exact sparse sums, statistic
 	assert.throws(() => evaluateExpression("1; 2"), /multiple expressions/);
 	assert.throws(() => evaluateExpression("1 /* comment */ + 2"), /comments/);
 	assert.throws(() => evaluateExpression("1001!"), /factorial operand too large/);
+});
+
+await test("copy-message skips invisible assistant replies and preserves visible text verbatim", () => {
+	const visible = " \u200b\x1b[32mDone 👩‍💻\x1b[0m\n";
+	const entries = [visible, ...invisibleReplies].map((text) => ({
+		type: "message",
+		message: { role: "assistant", content: [{ type: "text", text }] },
+	}));
+	const messages = collectCopyableMessages({ sessionManager: { getBranch: () => entries } });
+	assert.deepEqual(
+		messages.map((message) => message.text),
+		[visible],
+	);
 });
 
 await test("copy-message preserves visible window on mouse press-and-click (>8 messages) and defers branch images", () => {

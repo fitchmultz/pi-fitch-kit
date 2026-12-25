@@ -11,6 +11,7 @@ import { isRecord } from "./stash-state.ts";
 import { formatTtsRate, normalizeTtsRate, PREBUILT_TTS_VOICES } from "./tts-core.ts";
 import { type PocketMuxAction, type PocketMuxIO, pocketMuxTarget } from "./tts-pocketmux.ts";
 import type { Phase, Readout } from "./tts-speech.ts";
+import { hasVisibleText } from "./visible-text.ts";
 import {
 	normalizeVoiceName,
 	readTtsConfig,
@@ -106,7 +107,7 @@ function lastReply(
 		if (text === undefined) {
 			return undefined;
 		}
-		if (text === "") {
+		if (!hasVisibleText(text)) {
 			continue;
 		}
 		if (message.responseId !== undefined) {
