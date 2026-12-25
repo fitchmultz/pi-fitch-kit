@@ -261,6 +261,7 @@ await test("Speech skips invisible text in Markdown, code lines and individual c
 		assert.deepEqual(splitSpeechChunks(text, 2), []);
 	}
 	assert.equal(prepareSpeechText("```\n\u200b\n\u2063\n\u200c\n```"), "");
+	assert.equal(prepareSpeechText("\x1b]8;;https://example.com/path\x07Docs\x1b]8;;\x07"), "Docs");
 	assert.deepEqual(splitSpeechChunks("👩‍💻"), ["👩‍💻"]);
 	assert.deepEqual(splitSpeechChunks("\u200b\u200bHi\u2063\u2063", 2), ["Hi"]);
 });
@@ -551,6 +552,7 @@ await test("The built ./tts export prepares and streams speech with no Pi instal
 			assert.throws(() => import.meta.resolve("@earendil-works/pi-coding-agent"), {code: "ERR_MODULE_NOT_FOUND"});
 			assert.equal(tts.prepareSpeechText("**Pi** &amp; PocketMux"), "Pie & Pocket Mucks");
 			for (const text of ${JSON.stringify(invisibleReplies)}) {
+				assert.equal(tts.prepareSpeechText(text), "");
 				assert.deepEqual(tts.splitSpeechChunks(text), []);
 			}
 			assert.equal(tts.DEFAULT_TTS_CONFIG.rate, 1.25);

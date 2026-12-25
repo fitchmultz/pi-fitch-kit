@@ -149,7 +149,7 @@ function spokenToken(token: Token): string {
 export function prepareSpeechText(markdown: string): string {
 	const { marked } = load("marked");
 	const text = marked
-		.lexer(markdown, { gfm: true })
+		.lexer(stripAnsi(markdown), { gfm: true })
 		.map(spokenToken)
 		.join("\n")
 		.replaceAll(/\[\[([^\]\n]+)\]\]/g, "$1")
