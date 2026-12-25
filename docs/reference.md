@@ -189,7 +189,7 @@ If OpenAI rejects a kit-requested tier with `service_tier_not_allowed`, later re
 
 The footer shows the paused tier, and the status command explains why. A successful OpenAI mode command, including reselecting the same mode, clears pauses on the active branch. Pauses survive `/reload` and resume on the same branch. `/tree` restores the pauses for the branch you select. New and forked sessions start without pauses.
 
-The example settings start on `openai-codex`; none of their Codex or gateway routes can request Ultrafast. To try it without changing the defaults, authenticate `openai` with `OPENAI_API_KEY` or `/login openai` using an eligible ChatGPT account. Start `pi --model openai/gpt-6.2-sol`, then run `/ultrafast on --session`. If you installed `chatgpt-rotate` separately, you can select `chatgpt-rotate/gpt-6.2-sol` instead.
+The example settings start on `google/gemini-4-neon`; none of their Google, Codex, or gateway routes can request Ultrafast. To try it without changing the defaults, authenticate `openai` with `OPENAI_API_KEY` or `/login openai` using an eligible ChatGPT account. Start `pi --model openai/gpt-6.2-sol`, then run `/ultrafast on --session`. If you installed `chatgpt-rotate` separately, you can select `chatgpt-rotate/gpt-6.2-sol` instead.
 
 Ultrafast uses the four exact IDs in [OpenAI's Ultrafast guide](https://developers.openai.com/api/docs/guides/ultrafast-mode): `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, and `gpt-6.1-sol`. `gpt-6.3-astra` supports Fast (`service_tier: "priority"`) and does not support Ultrafast.
 
@@ -220,7 +220,7 @@ Priority continues to use `service_tier: "priority"` on `openai`, `openai-codex`
 
 `/google-tier standard`, `/google-tier flex`, and `/google-tier priority` select the shared tier for `google/*` models using `google-generative-ai` or `google-interactions`. This includes the native GenerateContent route through Cloudflare AI Gateway. Google Vertex AI and other providers are unchanged. Google enforces each model's tier availability.
 
-Both hosts support GenerateContent. Fitch Pi also uses Interactions by default for ordinary API-key `google` Gemini 4+ chat models (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-argon`). The `google-ai-ultra` subscription uses a separate Interactions route and is not affected by `/google-tier`.
+Both hosts support GenerateContent. Fitch Pi also uses Interactions by default for ordinary API-key `google` Gemini 4+ chat models (for example, `gemini-4-neon` and `gemini-4-carbon`). The `google-ai-ultra` subscription uses a separate Interactions route and is not affected by `/google-tier`.
 
 Blank `/google-tier` and `/google-tier status` report the saved policy without changing it. A missing or invalid state file leaves native defaults unchanged; Google's default is Standard. Selecting Standard explicitly requests Standard. The choice survives restart, reload, resume, and new or forked sessions because it is shared, not session metadata. It does not change OpenAI, xAI, or Anthropic settings. Installation creates no Google tier preference.
 

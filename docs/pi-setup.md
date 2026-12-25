@@ -88,7 +88,7 @@ Skills work the same way. Pi shows the model a one-line description of each skil
 
 ## Models
 
-My default is `gpt-6.3-astra` through a ChatGPT subscription at `high` thinking. The [settings example](../examples/settings.json) cycles through Astra, Sol, Carbon, Neon, and Helium on public routes. Setup saves the provider and model together. You choose the thinking level separately.
+My default is `google/gemini-4-neon` at `high` thinking. The [settings example](../examples/settings.json) cycles through Astra, Sol, Carbon, Neon, and Helium on public routes. Setup saves the provider and model together. You choose the thinking level separately.
 
 Official Pi 1.10.0 includes Astra on `openai-codex` and `openai`. Other routes can differ between hosts. None is required. Start `pi --no-approve` without `--api-key` or extra extensions to check user-wide routes, including alternatives you name. Setup skips routes that rely on a one-run key or could come from a trusted project.
 
