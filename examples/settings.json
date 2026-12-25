@@ -1,6 +1,6 @@
 {
-  "defaultProvider": "openai-codex",
-  "defaultModel": "gpt-6.3-astra",
+  "defaultProvider": "google",
+  "defaultModel": "gemini-4-neon",
   "defaultThinkingLevel": "high",
   "enabledModels": [
     "openai-codex/gpt-6.3-astra",
