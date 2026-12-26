@@ -23,7 +23,7 @@ Use `/fitch-setup` to preview package and settings changes, or `/fitch-setup ver
 | `/xqc <text>`                                                      | Turn a request into a hyped, profane xQc-style voice prompt. Review, tweak, or copy it before sending.                                                                                                                                   |
 | `/side-question <text>`                                            | Ask a question with session context. The answer stays outside the main conversation.                                                                                                                                                     |
 | `/stash [text]`, `/stash-list`                                     | Stash and restore editor drafts per working directory (`Ctrl+Shift+S` to stash, `Ctrl+Shift+R` to restore or pick).                                                                                                                      |
-| `/copy-message [latest\|N] [--with-meta]`, `/copy-user`            | Search, preview, and copy session messages or the most recent user message to the clipboard.                                                                                                                                             |
+| `/copy-message [--all] [latest\|N] [--with-meta]`, `/copy-user`    | [Search and copy](#message-copy) user and assistant messages, include other messages with `--all`, or copy the most recent user message.                                                                                                 |
 | `/tts [play [N]\|stop\|auto\|voice\|speed\|status]`                | [Read assistant replies aloud](#text-to-speech) or stop playback (`Ctrl+Shift+A`).                                                                                                                                                       |
 | `/ctx`                                                             | See how prompts, tools, and conversation use the context window.                                                                                                                                                                         |
 | `/grill-me [on\|off\|status]`                                      | Turn on one blocking question at a time before work starts.                                                                                                                                                                              |
@@ -78,9 +78,13 @@ The picker supports keyboard and mouse wheel and click selection, `Ctrl+D` to de
 
 ### Message copy
 
-[`copy-message`](../extensions/copy-message.ts) copies text on macOS and Linux and checks that it reached the clipboard. `/copy-message latest` and its aliases `last` and `newest` use Pi's active context, including context edits and compaction. The picker, `/copy-message N`, and `/copy-user` read the stored branch with `{ images: "defer" }` so Fitch Pi does not load archived images. Pass `--with-meta` to include the role and timestamp.
+[`/copy-message`](../extensions/copy-message.ts) opens a picker with only user and assistant messages. Press `Alt+A` or click the title pill in fullscreen to show all copyable messages, including tool results, shell commands, displayed custom messages, and summaries. Repeat to return to chat only. `/copy-message --all` opens directly in that wider view.
 
-In the picker, search or filter (`Ctrl+U`, `Ctrl+A`, `Ctrl+T`, `Alt+C`), peek (`Tab`), or toggle metadata (`Alt+M`). The visible list stays in place when you click a message.
+Type to search. Toggle users (`Ctrl+U`), assistants (`Ctrl+A`), tools and shell commands (`Ctrl+T`), or other messages (`Alt+C`). Press `Tab` to preview, `Alt+M` to toggle metadata, and Enter or click a message to copy it.
+
+`/copy-message N` counts from 1, oldest first, using the same user and assistant list. `/copy-message --all N` counts all copyable messages instead. `/copy-message latest` (also `last` or `newest`) copies the last user or assistant message in Pi's active context, including context edits and compaction. Use `/copy-message --all latest` to copy the last copyable message of any kind. If there is no chat text, `latest` leaves the clipboard alone.
+
+The picker, numbered commands, and `/copy-user` read the stored branch with `{ images: "defer" }` so Fitch Pi does not load archived images. `/copy-user` copies the most recent user text. Both commands check clipboard delivery on macOS and Linux. Pass `--with-meta` to include the role and timestamp.
 
 ### Text-to-speech
 

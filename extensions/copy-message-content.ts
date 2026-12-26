@@ -231,34 +231,46 @@ export function getMostRecentUserMessage(ctx: {
 	return sawUserMessage ? { kind: "no-text" } : { kind: "no-user-message" };
 }
 
-function isToolMessage(message: CopyableMessage): boolean {
-	return message.role === "toolResult" || message.role === "bashExecution";
+export interface MessageVisibility {
+	showUser: boolean;
+	showAssistant: boolean;
+	showTools: boolean;
+	showOther: boolean;
 }
 
-export interface MessageVisibility {
-	showAssistant: boolean;
-	showUser: boolean;
-	showTools: boolean;
-	showCustom: boolean;
+export const DEFAULT_MESSAGE_VISIBILITY: Readonly<MessageVisibility> = {
+	showUser: true,
+	showAssistant: true,
+	showTools: false,
+	showOther: false,
+};
+
+export const ALL_MESSAGE_VISIBILITY: Readonly<MessageVisibility> = {
+	showUser: true,
+	showAssistant: true,
+	showTools: true,
+	showOther: true,
+};
+
+export function messageBucket(message: CopyableMessage): keyof MessageVisibility | undefined {
+	switch (message.role) {
+		case "system":
+			return undefined;
+		case "user":
+			return "showUser";
+		case "assistant":
+			return "showAssistant";
+		case "toolResult":
+		case "bashExecution":
+			return "showTools";
+		default:
+			return "showOther";
+	}
 }
 
 function isVisibleMessage(message: CopyableMessage, visibility: MessageVisibility): boolean {
-	if (message.role === "system") {
-		return false;
-	}
-	if (isToolMessage(message)) {
-		return visibility.showTools;
-	}
-	if (message.role === "assistant") {
-		return visibility.showAssistant;
-	}
-	if (message.role === "user") {
-		return visibility.showUser;
-	}
-	if (message.role === "custom") {
-		return visibility.showCustom;
-	}
-	return true;
+	const bucket = messageBucket(message);
+	return bucket !== undefined && visibility[bucket];
 }
 
 function messageSearchText(message: CopyableMessage): string {
@@ -290,34 +302,32 @@ export function filteredMessages(
 	search = "",
 ): CopyableMessage[] {
 	return messages.filter(
-		(message) => isVisibleMessage(message, visibility) && messageMatchesSearch(message, search),
+		(message) =>
+			isVisibleMessage(message, visibility) &&
+			(search === "" || messageMatchesSearch(message, search)),
 	);
 }
 
-export function defaultVisibleMessages(messages: CopyableMessage[]): CopyableMessage[] {
-	return filteredMessages(messages, {
-		showAssistant: true,
-		showUser: true,
-		showTools: false,
-		showCustom: true,
-	});
+export function latestCopyableMessage(
+	messages: CopyableMessage[],
+	includeAll: boolean,
+): CopyableMessage | undefined {
+	const visibility = includeAll ? ALL_MESSAGE_VISIBILITY : DEFAULT_MESSAGE_VISIBILITY;
+	return messages.findLast((message) => isVisibleMessage(message, visibility));
 }
 
-export function latestDefaultMessage(messages: CopyableMessage[]): CopyableMessage | undefined {
-	return (
-		defaultVisibleMessages(messages).at(-1) ??
-		messages.findLast((message) => message.role !== "system")
-	);
-}
-
-export function messageByDefaultNumber(
+export function messageByNumber(
 	messages: CopyableMessage[],
 	number: number,
+	includeAll: boolean,
 ): CopyableMessage | undefined {
 	if (!Number.isInteger(number) || number < 1) {
 		return undefined;
 	}
-	return defaultVisibleMessages(messages)[number - 1];
+	return filteredMessages(
+		messages,
+		includeAll ? ALL_MESSAGE_VISIBILITY : DEFAULT_MESSAGE_VISIBILITY,
+	)[number - 1];
 }
 
 export function formatMessageForCopy(message: CopyableMessage, format: CopyFormat): string {
