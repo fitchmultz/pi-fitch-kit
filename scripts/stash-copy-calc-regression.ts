@@ -637,6 +637,7 @@ await test("copy-message selectors and completions use the requested scope and s
 		await copy.handler("2 --with-role --all", context);
 		assert.match(readClipboard(), /^custom at .*: extra$/);
 		await warning("0", "No user or assistant message #0 (found 2)");
+		await warning("4", "No user or assistant message #4 (found 2)");
 		await warning(
 			"3",
 			"No user or assistant message #3 (found 2); pass --all to include all 3 messages",

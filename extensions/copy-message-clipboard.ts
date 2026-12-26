@@ -147,7 +147,7 @@ export async function copySelectedBySelector(
 			: filteredMessages(messages, DEFAULT_MESSAGE_VISIBILITY).length;
 		const scope = includeAll ? "copyable" : "user or assistant";
 		const hint =
-			selector.number >= 1 && messages.length > count
+			selector.number >= 1 && selector.number <= messages.length && messages.length > count
 				? `; pass --all to include all ${messages.length} messages`
 				: "";
 		output.notify(`No ${scope} message #${selector.number} (found ${count})${hint}`, "warning");
