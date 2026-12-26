@@ -20,7 +20,7 @@ Git-only package for official Pi and Fitch Pi ≥1.9.0. Pi loads the session ext
 
 ## Invariants and gotchas
 
-- The manifest, settings example, `README.md` package table, and `docs/pi-setup.md` mirror Mitch's live public setup in private `fitchmultz/dotfiles` (`.chezmoitemplates/pi/settings.json` and `.chezmoitemplates/pi/models.json`). Update all four together when that public setup changes, and list only public packages and providers.
+- For the public `/fitch-setup` starter, [setup-manifest.json](setup-manifest.json) defines the packages and model context windows, and [examples/settings.json](examples/settings.json) defines the settings. List only public packages and providers. In `README.md` and `docs/pi-setup.md`, link to those files instead of mirroring private dotfiles.
 - Keep this package a leaf composition layer: independent extensions and skill packages must not depend on it. `pi-subagents` owns delegation (do not add agent profiles, routing tables, or sync code here), and other packages own their tool names, floors, and skill lists—link to them without pinning install sources.
 - State the fast-mode and Ultrafast contract once in [`docs/reference.md#fast-modes`](docs/reference.md#fast-modes); link to it elsewhere.
 
