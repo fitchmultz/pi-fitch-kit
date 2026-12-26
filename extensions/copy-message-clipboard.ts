@@ -8,11 +8,12 @@ import {
 	type CopyableMessage,
 	type CopyBranchManager,
 	type CopyFormat,
-	defaultVisibleMessages,
+	DEFAULT_MESSAGE_VISIBILITY,
+	filteredMessages,
 	formatMessageForCopy,
 	getMostRecentUserMessage,
-	latestDefaultMessage,
-	messageByDefaultNumber,
+	latestCopyableMessage,
+	messageByNumber,
 } from "./copy-message-content.ts";
 import { compactPreview, roleLabel } from "./copy-message-display.ts";
 
@@ -125,20 +126,31 @@ export async function copySelectedBySelector(
 	messages: CopyableMessage[],
 	selector: "latest" | { number: number },
 	format: CopyFormat,
+	includeAll: boolean,
 ): Promise<void> {
 	if (selector === "latest") {
-		const latest = latestDefaultMessage(messages);
+		const latest = latestCopyableMessage(messages, includeAll);
 		if (latest !== undefined) {
 			await copySelectedMessage(output, latest, formatMessageForCopy(latest, format));
+		} else {
+			output.notify(
+				"No user or assistant messages found in the active context; pass --all to include other messages",
+				"warning",
+			);
 		}
 		return;
 	}
-	const selected = messageByDefaultNumber(messages, selector.number);
+	const selected = messageByNumber(messages, selector.number, includeAll);
 	if (selected === undefined) {
-		output.notify(
-			`No default visible message #${selector.number} (found ${defaultVisibleMessages(messages).length})`,
-			"warning",
-		);
+		const count = includeAll
+			? messages.length
+			: filteredMessages(messages, DEFAULT_MESSAGE_VISIBILITY).length;
+		const scope = includeAll ? "copyable" : "user or assistant";
+		const hint =
+			selector.number >= 1 && messages.length > count
+				? `; pass --all to include all ${messages.length} messages`
+				: "";
+		output.notify(`No ${scope} message #${selector.number} (found ${count})${hint}`, "warning");
 		return;
 	}
 	await copySelectedMessage(output, selected, formatMessageForCopy(selected, format));

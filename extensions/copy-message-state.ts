@@ -6,10 +6,13 @@ import {
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import {
+	ALL_MESSAGE_VISIBILITY,
 	type CopyableMessage,
 	type CopyFormat,
+	DEFAULT_MESSAGE_VISIBILITY,
 	filteredMessages,
 	formatMessageForCopy,
+	messageBucket,
 	type MessageVisibility,
 } from "./copy-message-content.ts";
 import { isPrintableSearchInput, splitGraphemes } from "./copy-message-display.ts";
@@ -47,32 +50,39 @@ const FILTER_KEYS: ReadonlyArray<readonly [key: MatchKey, field: FilterField]> =
 	["ctrl+t", "showTools"],
 	["ctrl+a", "showAssistant"],
 	["ctrl+u", "showUser"],
-	["alt+c", "showCustom"],
+	["alt+c", "showOther"],
 ];
 
 const SELECT_ACTIONS = ["up", "down", "pageUp", "pageDown"] as const;
 
 export class CopyMessagePickerState {
-	readonly visibility: MessageVisibility = {
-		showAssistant: true,
-		showUser: true,
-		showTools: false,
-		showCustom: true,
-	};
+	visibility: MessageVisibility;
 	search = "";
 	visibleMessages: CopyableMessage[];
 	selectedIndex: number;
 	format: CopyFormat;
 	peek = false;
-	private searchAnchorId: string | undefined;
+	private searchAnchor: CopyableMessage | undefined;
 	private readonly messages: CopyableMessage[];
+	private readonly buckets = new Set<FilterField>();
+	private matchingMessages: CopyableMessage[];
 	private firstVisibleIndex = 0;
-	private pressedIndex: number | undefined;
+	private pressedIndex: number | "outside" | undefined;
+	private pressedTitleToggle = false;
+	private titleToggle: { startX: number; endX: number } | undefined;
 
-	constructor(messages: CopyableMessage[], initialFormat: CopyFormat = "raw") {
+	constructor(messages: CopyableMessage[], initialFormat: CopyFormat = "raw", includeAll = false) {
 		this.messages = messages;
+		for (const message of messages) {
+			const bucket = messageBucket(message);
+			if (bucket !== undefined) {
+				this.buckets.add(bucket);
+			}
+		}
+		this.matchingMessages = messages;
+		this.visibility = { ...(includeAll ? ALL_MESSAGE_VISIBILITY : DEFAULT_MESSAGE_VISIBILITY) };
 		this.format = initialFormat;
-		this.visibleMessages = filteredMessages(messages, this.visibility, this.search);
+		this.visibleMessages = filteredMessages(messages, this.visibility);
 		this.selectedIndex = Math.max(0, this.visibleMessages.length - 1);
 	}
 
@@ -98,7 +108,21 @@ export class CopyMessagePickerState {
 			tuiMode,
 			total: this.visibleMessages.length,
 		};
-		const lines = [renderTitleLine(theme), "", ...this.listLines(view)];
+		const allPresentVisible = this.allPresentVisible();
+		const hiddenMatches = this.matchingMessages.length - view.total;
+		const title = renderTitleLine(
+			view,
+			this.hasNonDefaultMessages() || !allPresentVisible
+				? { allPresentVisible, hiddenMatches, searching: this.search !== "" }
+				: undefined,
+		);
+		this.titleToggle = title.toggle;
+		const lines = [title.line, "", ...this.listLines(view, hiddenMatches)];
+		// Pi bottom-aligns custom components. Keep a second click on the title, not a new list row.
+		const listHeight = Math.min(this.matchingMessages.length, MAX_VISIBLE_MESSAGES);
+		while (lines.length < 2 + listHeight) {
+			lines.push("");
+		}
 		const selected = this.selectedMessage();
 		if (this.peek && selected !== undefined) {
 			lines.push("", ...renderPeekLines(selected, width, theme, this.format));
@@ -113,7 +137,9 @@ export class CopyMessagePickerState {
 		);
 		lines.push(
 			"",
-			...helpLines(view, this.hasCustomMessages()).map((line) => hotkeyHint(theme, line)),
+			...helpLines(view, this.hasNonDefaultMessages(), this.hasOtherMessages()).map((line) =>
+				hotkeyHint(theme, line),
+			),
 			"",
 		);
 		return lines.map((line) => truncateToWidth(line, width, ""));
@@ -145,24 +171,53 @@ export class CopyMessagePickerState {
 	}
 
 	private handlePressMouse(event: TuiMouseEvent): PickerInputResult {
-		const index = this.clickedIndex(event);
-		if (index === undefined) {
-			this.pressedIndex = undefined;
+		this.pressedTitleToggle = this.onTitleToggle(event);
+		this.pressedIndex = this.clickedIndex(event);
+		if (this.pressedTitleToggle) {
+			return "render";
+		}
+		if (this.pressedIndex === undefined) {
+			// A press outside the list is distinct from a click delivered without a press.
+			this.pressedIndex = "outside";
 			return "none";
 		}
-		this.pressedIndex = index;
-		this.selectedIndex = index;
+		this.selectedIndex = this.pressedIndex;
 		return "render";
 	}
 
 	private handleClickMouse(event: TuiMouseEvent): PickerInputResult {
-		const target = this.pressedIndex ?? this.clickedIndex(event);
-		this.pressedIndex = undefined;
-		if (target === undefined || target >= this.visibleMessages.length) {
+		const pressedTitleToggle = this.pressedTitleToggle;
+		const target = this.pressedIndex;
+		this.clearPress();
+		if (pressedTitleToggle && this.onTitleToggle(event)) {
+			this.toggleAll();
+			return "render";
+		}
+		if (pressedTitleToggle || target === "outside" || event.button !== "left") {
 			return "none";
 		}
-		this.selectedIndex = target;
+		// Pi clicks stay on the same terminal cell, but a resized peek can shift even the title under it.
+		const index = target ?? this.clickedIndex(event);
+		if (index === undefined) {
+			return "none";
+		}
+		this.selectedIndex = index;
 		return "copy";
+	}
+
+	private onTitleToggle(event: TuiMouseEvent): boolean {
+		return (
+			event.button === "left" &&
+			event.y === 0 &&
+			this.titleToggle !== undefined &&
+			event.x >= this.titleToggle.startX &&
+			event.x < this.titleToggle.endX
+		);
+	}
+
+	private clearPress(): void {
+		this.pressedIndex = undefined;
+		this.pressedTitleToggle = false;
 	}
 
 	/** Rows below the title and spacer address the visible window; rows outside it select nothing. */
@@ -207,6 +262,10 @@ export class CopyMessagePickerState {
 	}
 
 	private filterShortcut(data: string): RuleResult {
+		if (matchesKey(data, "alt+a")) {
+			this.toggleAll();
+			return "render";
+		}
 		for (const [key, field] of FILTER_KEYS) {
 			if (matchesKey(data, key)) {
 				this.visibility[field] = !this.visibility[field];
@@ -258,12 +317,12 @@ export class CopyMessagePickerState {
 		return undefined;
 	}
 
-	private listLines(view: ViewContext): string[] {
+	private listLines(view: ViewContext, hiddenMatches: number): string[] {
 		const maxVisible = Math.min(this.visibleMessages.length, MAX_VISIBLE_MESSAGES);
 		const start = this.windowStart(maxVisible);
 		this.firstVisibleIndex = start;
 		if (maxVisible === 0) {
-			return [renderEmptyListLine(view.theme, this.search !== "")];
+			return [renderEmptyListLine(view, this.search !== "", hiddenMatches, this.visibility)];
 		}
 		const lines: string[] = [];
 		for (let i = start; i < start + maxVisible; i++) {
@@ -292,25 +351,25 @@ export class CopyMessagePickerState {
 
 	private filterLabels(view: ViewContext): string[] {
 		const labels = [
-			filterLabel(view.theme, "user", this.visibility.showUser, "warning"),
-			filterLabel(view.theme, "assistant", this.visibility.showAssistant, "accent"),
-			filterLabel(view.theme, "tools", this.visibility.showTools, "dim"),
+			filterLabel(view, "user", this.visibility.showUser, "warning"),
+			filterLabel(view, "assistant", this.visibility.showAssistant, "accent"),
+			filterLabel(view, "tools", this.visibility.showTools, "dim"),
 		];
-		if (this.hasCustomMessages()) {
-			labels.push(filterLabel(view.theme, "custom", this.visibility.showCustom, "dim"));
+		if (this.hasOtherMessages()) {
+			labels.push(filterLabel(view, "other", this.visibility.showOther, "dim"));
 		}
 		return labels;
 	}
 
 	private searchState(view: ViewContext): string {
 		return this.search === ""
-			? view.theme.fg("dim", "type to filter")
-			: view.theme.fg("accent", `search “${this.search}”`);
+			? view.theme.fg("dim", "filter")
+			: view.theme.fg("accent", `“${this.search}”`);
 	}
 
 	private formatState(theme: CopyMessageTheme): string {
 		const metadata = this.format === "metadata";
-		return theme.fg(metadata ? "accent" : "dim", metadata ? "copy metadata" : "copy raw");
+		return theme.fg(metadata ? "accent" : "dim", metadata ? "meta" : "raw");
 	}
 
 	positionLabel(): string {
@@ -319,37 +378,65 @@ export class CopyMessagePickerState {
 			: `${this.selectedIndex + 1}/${this.visibleMessages.length}`;
 	}
 
-	hasCustomMessages(): boolean {
-		return this.messages.some((message) => message.role === "custom");
+	hasOtherMessages(): boolean {
+		return this.buckets.has("showOther");
 	}
 
-	private refreshMessages(preferredId?: string): void {
-		this.pressedIndex = undefined;
-		const selectedId = preferredId ?? this.visibleMessages[this.selectedIndex]?.id;
-		this.visibleMessages = filteredMessages(this.messages, this.visibility, this.search);
-		const nextIndex =
-			selectedId === undefined
-				? -1
-				: this.visibleMessages.findIndex((message) => message.id === selectedId);
-		this.selectedIndex = nextIndex >= 0 ? nextIndex : Math.max(0, this.visibleMessages.length - 1);
+	hasNonDefaultMessages(): boolean {
+		return this.buckets.has("showTools") || this.hasOtherMessages();
+	}
+
+	private allPresentVisible(): boolean {
+		return [...this.buckets].every((field) => this.visibility[field]);
+	}
+
+	toggleAll(): void {
+		this.visibility = {
+			...(this.allPresentVisible() ? DEFAULT_MESSAGE_VISIBILITY : ALL_MESSAGE_VISIBILITY),
+		};
+		this.refreshMessages();
+	}
+
+	private refreshMessages(preferred = this.selectedMessage()): void {
+		this.clearPress();
+		const row = this.selectedIndex - this.windowStart(MAX_VISIBLE_MESSAGES);
+		this.visibleMessages = filteredMessages(this.matchingMessages, this.visibility);
+		this.selectedIndex = this.nearestIndex(preferred);
+		const maxStart = Math.max(0, this.visibleMessages.length - MAX_VISIBLE_MESSAGES);
+		this.firstVisibleIndex = Math.max(0, Math.min(this.selectedIndex - row, maxStart));
+	}
+
+	private nearestIndex(preferred: CopyableMessage | undefined): number {
+		// Walk the chronological subsequence up to the selection, even if it just disappeared.
+		let index = -1;
+		for (const message of this.matchingMessages) {
+			if (this.visibleMessages[index + 1] === message) {
+				index++;
+			}
+			if (message === preferred) {
+				break;
+			}
+		}
+		return Math.max(0, index);
 	}
 
 	private setSearch(nextSearch: string): void {
 		if (this.search === "" && nextSearch !== "") {
-			this.searchAnchorId = this.visibleMessages[this.selectedIndex]?.id;
+			this.searchAnchor = this.selectedMessage();
 		}
 		this.search = nextSearch;
 		if (this.search === "") {
-			const anchorId = this.searchAnchorId;
-			this.searchAnchorId = undefined;
-			this.refreshMessages(anchorId);
+			this.matchingMessages = this.messages;
+			this.refreshMessages(this.searchAnchor);
+			this.searchAnchor = undefined;
 			return;
 		}
+		this.matchingMessages = filteredMessages(this.messages, ALL_MESSAGE_VISIBILITY, this.search);
 		this.refreshMessages();
 	}
 
 	private move(rows: number, direction: 1 | -1): void {
-		this.pressedIndex = undefined;
+		this.clearPress();
 		if (this.visibleMessages.length === 0) {
 			return;
 		}
@@ -360,7 +447,7 @@ export class CopyMessagePickerState {
 	}
 
 	private jumpToTop(): void {
-		this.pressedIndex = undefined;
+		this.clearPress();
 		if (this.visibleMessages.length === 0) {
 			return;
 		}
@@ -368,7 +455,7 @@ export class CopyMessagePickerState {
 	}
 
 	private jumpToBottom(): void {
-		this.pressedIndex = undefined;
+		this.clearPress();
 		if (this.visibleMessages.length === 0) {
 			return;
 		}

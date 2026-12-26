@@ -11,12 +11,17 @@ const COPY_LATEST_SELECTORS = ["latest", "last", "newest"];
 
 type ParsedCopyMessageArgs = {
 	format: CopyFormat;
+	includeAll: boolean;
 	selector?: "latest" | { number: number };
 };
 
 function parseCopyArgs(args: string | undefined): ParsedCopyMessageArgs {
-	const result: ParsedCopyMessageArgs = { format: "raw" };
+	const result: ParsedCopyMessageArgs = { format: "raw", includeAll: false };
 	for (const token of (args ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean)) {
+		if (token === "--all") {
+			result.includeAll = true;
+			continue;
+		}
 		if (COPY_METADATA_FLAGS.includes(token)) {
 			result.format = "metadata";
 			continue;
@@ -36,16 +41,24 @@ function copyArgumentCompletions(
 	prefix: string,
 	includeSelectors: boolean,
 ): AutocompleteItem[] | null {
-	if (/^\d+$/.test(prefix)) {
-		return null;
+	// Pi replaces the whole argument prefix, not just the token at the cursor.
+	const token = includeSelectors ? (/\S*$/.exec(prefix)?.[0] ?? "") : prefix;
+	const prior = prefix.slice(0, prefix.length - token.length);
+	const parsed = parseCopyArgs(prior);
+	const candidates: string[] = [];
+	if (includeSelectors && parsed.selector === undefined) {
+		candidates.push(...COPY_LATEST_SELECTORS);
 	}
-	const candidates = includeSelectors
-		? [...COPY_LATEST_SELECTORS, ...COPY_METADATA_FLAGS]
-		: COPY_METADATA_FLAGS;
-	const normalized = prefix.toLowerCase();
+	if (includeSelectors && !parsed.includeAll) {
+		candidates.push("--all");
+	}
+	if (parsed.format === "raw") {
+		candidates.push(...COPY_METADATA_FLAGS);
+	}
+	const normalized = token.toLowerCase();
 	const items = candidates
 		.filter((candidate) => candidate.startsWith(normalized))
-		.map((candidate) => ({ value: candidate, label: candidate }));
+		.map((candidate) => ({ value: prior + candidate, label: candidate }));
 	return items.length > 0 ? items : null;
 }
 
@@ -166,7 +179,7 @@ function pickerComponent(
 async function pickMessage(
 	ctx: ExtensionCommandContext,
 	messages: CopyableMessage[],
-	initialFormat: CopyFormat,
+	parsed: ParsedCopyMessageArgs,
 	signal: AbortSignal,
 ): Promise<PickResult> {
 	const { CopyMessagePickerState } = await import("./copy-message-state.ts");
@@ -174,11 +187,16 @@ async function pickMessage(
 		return null;
 	}
 	return ctx.ui.custom<PickResult>((tui, theme, keybindings, done) =>
-		pickerComponent(new CopyMessagePickerState(messages, initialFormat), done, signal, {
-			tui,
-			theme,
-			keybindings,
-		}),
+		pickerComponent(
+			new CopyMessagePickerState(messages, parsed.format, parsed.includeAll),
+			done,
+			signal,
+			{
+				tui,
+				theme,
+				keybindings,
+			},
+		),
 	);
 }
 
@@ -202,7 +220,13 @@ async function copyMessageCommand(
 		return;
 	}
 	if (parsed.selector !== undefined) {
-		await clipboard.copySelectedBySelector(output, messages, parsed.selector, parsed.format);
+		await clipboard.copySelectedBySelector(
+			output,
+			messages,
+			parsed.selector,
+			parsed.format,
+			parsed.includeAll,
+		);
 		return;
 	}
 	if (ctx.mode !== "tui") {
@@ -214,7 +238,7 @@ async function copyMessageCommand(
 	}
 	const controller = session.beginPicker();
 	try {
-		const selected = await pickMessage(ctx, messages, parsed.format, controller.signal);
+		const selected = await pickMessage(ctx, messages, parsed, controller.signal);
 		if (selected === null || controller.signal.aborted) {
 			return;
 		}
