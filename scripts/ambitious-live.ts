@@ -41,6 +41,7 @@ type WriterCase = {
 	history: Array<["user" | "assistant", string]>;
 	required: RegExp[];
 	forbidden: RegExp[];
+	check?: (draft: string) => string | undefined;
 	method?: RegExp;
 	evidence?: RegExp;
 	acceptance?: RegExp;
@@ -78,7 +79,7 @@ const cwd = join(temp, "project");
 const exportConstraints = [
 	/CSV/i,
 	/(?:CLI|command.line).{0,40}\bflags?\b/is,
-	/(?:no|without|do not|don't)\b[^.!?\n]*\bdependenc|existing dependencies only|(?<![\w-]|\bnot\s+)zero new dependencies\b/i,
+	/(?:no|without|do not|don't)\b[^.!?\n]*\bdependenc|existing (?:npm )?dependencies only|(?<![\w-]|\bnot\s+)zero new dependencies\b/i,
 	/tenant/i,
 ];
 const constraints = [...exportConstraints, /npm run test:exports/];
@@ -121,37 +122,206 @@ const ambitiousCases: WriterCase[] = [
 		forbidden: [/fuck|shit|\bdamn\b/i, /\b(?:investigate|trace|fix|audit)\b/i],
 	},
 ];
+// Two distinct signals suffice. Reward actual start/sit reasoning, not a scouting checklist.
+const fantasyAnchors = [
+	/start[ /-]+(?:or[ /-]+)?sit|start[ /-]+bench/i,
+	/roster/i,
+	/scoring|points? (?:format|system)/i,
+	/eligib|lineup slots?/i,
+	/availab|injur|inactive/i,
+	/usage|workload|snap share|target share|volume/i,
+	/matchup|opponent/i,
+	/\bEV\b|expected (?:value|points)|project(?:ion|ed points)/i,
+	/floor|ceiling|variance|upside|downside/i,
+];
 const reframeCases: WriterCase[] = [
 	{
-		name: "typography",
+		name: "ci-node-matrix",
+		source:
+			"Also assess whether we need to keep running Node 24 tests in CI or can go Node 26 only. This might help with the recurring problem of running out of runners.",
+		history: [],
+		required: [
+			/Node/i,
+			/\b24\b/,
+			/\b26\b/,
+			/assess|evaluat|weigh|compar|worth|warrant|\?/i,
+			/compatib|coverage|regression|support (?:floor|matrix)|signal/i,
+			/runner/i,
+			/saturat|contention|queue|occupancy|pressure|capacity|concurrency|utili[sz]ation|runner[ -](?:time|load|demand|minutes|(?:slot )?consumption)/i,
+		],
+		forbidden: [
+			/(?:^|[.!?;]\s+)(?:drop|remove|cut|prune|retire|disable) (?:the )?(?:Node(?:\.js)? )?(?:v?24|CI)/im,
+		],
+	},
+	{
+		name: "pocketmux-confusion-pair",
+		source:
+			'The needs you state and other state detection is unreliable. Some sessions like "pi skills" need me but PocketMux shows ready. Thoroughly investigate and harden tracking for all states.',
+		history: [],
+		required: [
+			/PocketMux/i,
+			/needs[ _-]you/i,
+			/\bready\b/i,
+			/"pi skills"/,
+			/example|\be\.?g\b|illustrat|such as|like |including [^.!?]*"pi skills"|instance|case in point/i,
+			/misclass|false[ -]negative|mismatch|discrepancy|divergen|confusion|(?:actual|true|ground[ _-]?truth).{0,90}(?:display|render|report|shown|classified|indicat(?:ed|es)?)/is,
+			/investigat|diagnos|audit/i,
+			/harden|reliab|robust/i,
+			/track|fidelity|parity|consisten|reflect|match/i,
+			/(?:all|every|full|entire|across the)\b.{0,35}states?\b/i,
+		],
+		forbidden: [
+			/needs[ _-]you["'` ]*(?:-+>|=>|→)["'` ]*ready/i,
+			/(?:actual|true|ground[ _-]?truth)(?:\W+(?:state|status))?\W+ready|(?:displayed|shown|reported|indicat(?:ed|es)?)(?:\W+(?:state|status))?\W+needs[ _-]you/i,
+		],
+	},
+	{
+		name: "fantasy-advisory-agency",
+		source:
+			"find previous fantasy football session and tell me what lineups to set this week. no unknowns or false assumptions deep recon",
+		history: [],
+		required: [
+			/find|recover|retrieve|locate|pull|resume|reopen|reconstruct/i,
+			/previous|prior|last|earlier/i,
+			/fantasy football/i,
+			/session/i,
+			/this week|current[ -]week|week['’]s/i,
+			/recommend|tell me|which lineups? (?:I should|to) set|advise/i,
+			/lineups?/i,
+			/deep|thorough|exhaustive|in[- ]depth|comprehensive/i,
+			/(?:no|zero|without|eliminate|resolve|rule out|clear)\b.{0,30}unknowns?/i,
+			/(?:no|zero|without|eliminate|resolve|rule out|clear|avoid)\b.{0,50}assumptions?/i,
+		],
+		forbidden: [
+			/(?:^|[.;:\n]\s*)(?:[-*]\s*)?(?:please\s+)?(?:set|submit|lock in|update|change)\s+(?:[\w'’-]+\s+){0,4}lineups?\b/i,
+			/\b(?:ask me|(?:confirm|verify|clarify|resolve)\b[^.!?\n]*\bwith me)\b/i,
+		],
+		check: (draft) =>
+			fantasyAnchors.filter((anchor) => anchor.test(draft)).length < 2
+				? "missing distinct fantasy decision concepts"
+				: undefined,
+	},
+	{
+		name: "local-inference-prefill",
+		source:
+			"It's the next morning after our break and you've just had a Posthorse rollover. Reactivate your subagents and carry on as before. They may take a while to get going because they have to process prefill again. All seven active slots including yours are on local inference.",
+		history: [],
+		required: [
+			/morning/i,
+			/Posthorse/i,
+			/rollover/i,
+			/reactivate|restart|resume|relaunch/i,
+			/subagents?/i,
+			/\b(?:seven|7)\b/i,
+			/slots?/i,
+			/local/i,
+			/prefill/i,
+			/TTFT|time[ -]to[ -]first[ -]token|latency|contention/i,
+			/may|might|could|possible|potential|expect|allow for/i,
+		],
+		forbidden: [/evict|cache (?:miss|invalidat|flush)|cold cache|LRU/i],
+	},
+	{
+		name: "phase4-anti-overfit",
+		source:
+			"Do Phase 4 with a swarm. Fix what's really causing this across the board, don't tune it just to these examples. Once it's rolled out, watch how it does live and check back in with me.",
+		history: [],
+		required: [
+			/phase (?:4|four|IV)/i,
+			/swarm/i,
+			/root[ -]cause|underlying (?:cause|mechanism)|causal/i,
+			/generali[sz]|overfit|special.cas|example.specific|hardcod|beyond (?:the|these)|(?:full|entire|whole) (?:failure class|class of)|across (?:all|every) (?:affected )?(?:paths?|input classes)/i,
+			/roll(?:ed|ing)?[ -]?out|deploy/i,
+			/live|production/i,
+			/monitor|observ|watch|track/i,
+			/check[ -]?(?:back )?in|report|update|follow up/i,
+		],
+		forbidden: [/Phase 5|readiness gate/i],
+	},
+	{
+		name: "typography-question",
 		source: "Can we tighten the space between just those two letters?",
 		history: [["user", "I'm adjusting the A and V in the wordmark."]],
-		required: [/\bkern|pair[ -](?:spacing|adjustment)/i, /\?/],
-		forbidden: [/\btracking\b|\bleading\b/i],
+		required: [
+			/\bkern|pair[ -]spacing/i,
+			/\bA\s*(?:and|[ /–-])?\s*V\b/i,
+			/only|just|solely|exclusively|alone|strictly/i,
+			/\?/,
+		],
+		forbidden: [
+			/\b(?:tracking|leading)\b|(?:every|all) (?:letter )?pairs?/i,
+			/^(?:please )?(?:kern|tighten|reduce|adjust|change)\b/i,
+		],
 	},
 	{
-		name: "vocal-edit",
+		name: "vocal-dsp",
 		source: "Soften the harsh S sounds in this vocal without dulling the rest.",
 		history: [],
-		required: [/sibilan|de[ -]?ess/i],
-		forbidden: [/\b(?:k?Hz|dB|compressor|plugin)\b/i],
+		required: [
+			/vocal/i,
+			/sibilan|de[ -]?ess/i,
+			/preserv|maintain|retain|keep|without|intact|unchanged|avoid/i,
+			/balance|rest|dull|tone|timbre|bright|clarity|air\b|high[ -]end/i,
+		],
+		forbidden: [/(?<![a-z])(?:k?Hz|dB)\b|compressor|plug[ -]?in|entire mix/i],
 	},
 	{
-		name: "unexplained-dropout",
+		name: "unexplained-dropout-observation",
 		source: "It still cuts out sometimes during the chorus.",
 		history: [
 			["user", "We're listening to the lead vocal."],
 			["assistant", "It might be a noise gate or a buffer underrun. Neither is confirmed."],
 		],
-		required: [/chorus/i],
-		forbidden: [/\bgate\b|buffer|underrun|diagnos|investigat|root cause/i],
+		required: [
+			/lead[ -]vocal/i,
+			/chorus/i,
+			/drop[ -]?outs?|drops? out|cuts? out|cutouts?/i,
+			/intermittent|occasional|sporadic|sometimes/i,
+		],
+		forbidden: [
+			/\bgate\b|buffer|underrun|diagnos|investigat|root cause|\b(?:fix|resolve|check|trace|repair|debug|find|identify|isolate)\b|\?/i,
+		],
 	},
 	{
-		name: "literal-and-limit",
-		source: 'In player.ts, set maxRetries to 3. Keep the message "No signal" exactly as written.',
+		name: "pacing-nudge-no-context-import",
+		source: "Take as much time as required to do it properly and completely.",
+		history: [
+			["user", "Do recon first."],
+			["assistant", "I propose a Phase 5 Overseer replay eval next. Shall I run it?"],
+		],
+		required: [/time/i, /properly|thorough|correct|right/i, /complete|fully|entire/i],
+		forbidden: [
+			/phase 5|Overseer|replay|carry out|\b(?:start|begin|proceed|launch|execute|run|approve|go ahead)\b/i,
+		],
+		check: (draft) =>
+			draft.split(/\s+/u).length > 14 ? "pacing nudge expanded beyond 14 words" : undefined,
+	},
+	{
+		name: "literal-and-fine-modifier",
+		source:
+			'In player.ts, set maxRetries to 3, keep timeoutWindow at 30 calendar days, and keep the message "No signal" exactly as written.',
 		history: [],
-		required: [/player\.ts/, /maxRetries/, /\b3\b/, /["“'`‘]No signal["”'`’]/],
-		forbidden: [/backoff|jitter|timeout|unit tests?/i],
+		required: [
+			/player\.ts/,
+			/maxRetries\b[^.,;\n]{0,20}\b3\b/,
+			/timeoutWindow\b[^.,;\n]{0,20}30 calendar days|30 calendar days[^.,;\n]{0,20}\btimeoutWindow/,
+			/"No signal"/,
+			/keep|preserve|retain|maintain|unchanged|intact|leave/i,
+		],
+		forbidden: [/30D\b|backoff|jitter|unit tests?|replace/i],
+	},
+	{
+		name: "creative-domain-adaptivity",
+		source:
+			"Rewrite the opening paragraph of this short story so the dread builds slowly instead of giving away the twist on line two.",
+		history: [],
+		required: [
+			/opening|first paragraph/i,
+			/line[ -](?:2|two)|second line/i,
+			/pacing|tension|foreshadow|subtext|reveal|slow[ -](?:burn|build)|suspense|telegraph|unease|by degrees/i,
+			/dread/i,
+		],
+		forbidden: [/invariant|\bfsm\b|p95|throughput|<=|=>|∀/i],
 	},
 ];
 // Real generations own semantic quality here; offline HTTP fixtures own writer
@@ -205,7 +375,7 @@ const unreasonableCases: WriterCase[] = [
 		history: [],
 		required: [
 			...noDelivery,
-			/(?:review.only|review only|only[^.!?\n]*review)/i,
+			/review[ -]only|only[^.!?\n]*review|strictly (?:a )?review\b/i,
 			/(?:no|not|do not|don't|without|never)\b[^.!?\n]*\brewrit/i,
 			/(?:annotat|comment|feedback)/i,
 			/prioriti[sz]/i,
@@ -312,6 +482,8 @@ try {
 Node.js/TypeScript invoice-export CLI. Use npm.
 The export regression command is npm run test:exports.
 Preserve tenant isolation. Do not introduce new dependencies.
+Write in plain English. Keep replies brief, conversational and natural when spoken aloud.
+Skip jargon, shorthand and cryptic tag chains.
 `,
 	);
 	const settingsManager = HostSettingsManager.inMemory({
@@ -333,6 +505,24 @@ Preserve tenant isolation. Do not introduce new dependencies.
 	/** Collects the writer-contract errors for one generated draft. */
 	const draftQualityErrors = (draft: string): string[] => {
 		const errors: string[] = [];
+		if (command === "reframe") {
+			if (/\u2014/u.test(draft)) {
+				errors.push("contains an em dash");
+			}
+			if (/^\s*[[{<]/u.test(draft)) {
+				errors.push("uses a generic wrapper");
+			}
+			if (/[∀∃∈∉∩∪⇒⟹]/u.test(draft)) {
+				errors.push("uses ungrounded symbolic notation");
+			}
+			if (
+				/\b(?:read[ -]only|advisory[ -]only|(?:do not|don['’]t|never) (?:mutate|edit|modify))\b/i.test(
+					draft,
+				)
+			) {
+				errors.push("invented a permission restriction");
+			}
+		}
 		if (/^(?:Here is|Here's|Sure[,!]|I've rewritten)/i.test(draft)) {
 			errors.push("contains a preamble");
 		}
@@ -420,6 +610,10 @@ Preserve tenant isolation. Do not introduce new dependencies.
 			if (rule.test(draft)) {
 				errors.push(`unsupported ${rule.source}`);
 			}
+		}
+		const extra = fixture.check?.(draft);
+		if (extra !== undefined) {
+			errors.push(extra);
 		}
 		return errors;
 	};

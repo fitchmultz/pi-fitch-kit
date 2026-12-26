@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `/reframe` now brings out the tradeoffs, constraints, and relationships a specialist would recognize while preserving who acts, what you asked for, and what’s still uncertain.
+
 - `/copy-message`, `/tts`, and writer commands skip assistant replies that contain only whitespace, invisible characters, or terminal formatting.
 
 - `/tts` and `Ctrl+Shift+A` read completed assistant replies aloud at 1.25x by default. Playback follows the active PocketMux client in tmux. Voice and speed pickers and optional auto-readout are available on the host and in PocketMux.
@@ -10,7 +12,7 @@
 
 - Fixed first-use failures in `/copy-message`, `/copy-user`, the keyboard question form, and Claude image resizing when official Pi supplies the kit’s dependencies.
 
-- `/reframe` uses precise terms of art and `/ambitious` turns up the enthusiasm. Both use session context to understand your message without adding work.
+- `/ambitious` turns up the enthusiasm without adding work.
 
 - Record local cache telemetry for `gemini-helium` just as for its `gemini-4-helium` alias.
 

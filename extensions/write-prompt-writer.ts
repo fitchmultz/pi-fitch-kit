@@ -76,7 +76,11 @@ export function writerContextSection(
 		sessionModel === undefined
 			? "No active session model is selected."
 			: `The active session agent being addressed is ${formatModelIdentity(sessionModel)}.`;
-	return `<writer_context>\n${role} ${sessionLine}\n</writer_context>`;
+	const style =
+		kind === "write_prompt"
+			? "\nFollow the user turn's writer instructions for register, syntax and compression; session rules for chat brevity, plain English, conversational tone, spoken delivery, jargon, shorthand, formatting and tools do not govern the rewrite."
+			: "";
+	return `<writer_context>\n${role} ${sessionLine}${style}\n</writer_context>`;
 }
 
 type WriterPromptContext = {

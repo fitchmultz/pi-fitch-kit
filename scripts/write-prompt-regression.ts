@@ -1642,6 +1642,8 @@ assert.equal(notices[0], "Using anthropic/claude-opus-5 (high thinking)");
 assert.equal(sent, "claude-opus-5");
 rmSync(join(agentDir, WRITE_PROMPT_FILE));
 
+const rewriteStyle =
+	"\nFollow the user turn's writer instructions for register, syntax and compression; session rules for chat brevity, plain English, conversational tone, spoken delivery, jargon, shorthand, formatting and tools do not govern the rewrite.";
 for (const command of ["draft", "side-question"]) {
 	const model = {
 		provider: "openai",
@@ -1709,7 +1711,7 @@ for (const command of ["draft", "side-question"]) {
 		request.context.systemPrompt,
 		`Session\n\n<style>\nTerse\n</style>\n\n<writer_context>\nYou are an off-transcript ${
 			command === "side-question" ? "side-question" : "prompt"
-		} writer (openai/gpt-6.3-astra), NOT the session agent. The active session agent being addressed is openai/gpt-6.3-astra.\n</writer_context>`,
+		} writer (openai/gpt-6.3-astra), NOT the session agent. The active session agent being addressed is openai/gpt-6.3-astra.${command === "side-question" ? "" : rewriteStyle}\n</writer_context>`,
 	);
 	assert.equal(request.context.tools, undefined);
 	assert.equal(request.options.reasoning, "high");
@@ -1782,7 +1784,7 @@ if (firstCapture === undefined) {
 }
 assert.equal(
 	firstCapture.systemPrompt,
-	"session system\n\n<writer_context>\nYou are an off-transcript prompt writer (xai/grok-4.6), NOT the session agent. The active session agent being addressed is xai/grok-4.6.\n</writer_context>",
+	`session system\n\n<writer_context>\nYou are an off-transcript prompt writer (xai/grok-4.6), NOT the session agent. The active session agent being addressed is xai/grok-4.6.${rewriteStyle}\n</writer_context>`,
 );
 assert.equal(firstCapture.cacheRetention, "short");
 assert.equal(firstCapture.reasoningSummary, null);
@@ -2381,7 +2383,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 
 	assert.equal(
 		expectedContext,
-		"<writer_context>\nYou are an off-transcript prompt writer (test/writer-model), NOT the session agent. The active session agent being addressed is Foreground (test/fg-model).\n</writer_context>",
+		`<writer_context>\nYou are an off-transcript prompt writer (test/writer-model), NOT the session agent. The active session agent being addressed is Foreground (test/fg-model).${rewriteStyle}\n</writer_context>`,
 	);
 	assert.equal(
 		expectedSideContext,
@@ -2389,7 +2391,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	);
 	assert.equal(
 		writerContextSection(writer, undefined),
-		"<writer_context>\nYou are an off-transcript prompt writer (test/writer-model), NOT the session agent. No active session model is selected.\n</writer_context>",
+		`<writer_context>\nYou are an off-transcript prompt writer (test/writer-model), NOT the session agent. No active session model is selected.${rewriteStyle}\n</writer_context>`,
 	);
 
 	// 1. Persisted transcript sections preserve the session's <model> while stripping
@@ -2759,9 +2761,11 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 				!entry.systemPrompt.includes("<model>\nYou are powered by the model claude-opus-5-5"),
 				`${command} must never overwrite <model> with claude-opus-5-5`,
 			);
-			assert.match(
-				entry.systemPrompt,
-				/<writer_context>\nYou are an off-transcript (?:prompt|side-question) writer \(anthropic\/claude-opus-5-5\), NOT the session agent\. The active session agent being addressed is GPT-6\.3 Astra \(chatgpt-rotate\/gpt-6\.3-astra\)\.\n<\/writer_context>/,
+			const side = command === "side-question";
+			assert.ok(
+				entry.systemPrompt.endsWith(
+					`<writer_context>\nYou are an off-transcript ${side ? "side-question" : "prompt"} writer (anthropic/claude-opus-5-5), NOT the session agent. The active session agent being addressed is GPT-6.3 Astra (chatgpt-rotate/gpt-6.3-astra).${side ? "" : rewriteStyle}\n</writer_context>`,
+				),
 				`${command} must declare writer vs session agent in <writer_context>`,
 			);
 		}
@@ -3287,6 +3291,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		},
 	];
 	let visionWithOmittedMediaTokens: number | undefined;
+	let promptTokens: number | undefined;
 	await writerCommand("draft").handler(
 		"check omitted media estimate",
 		ctx({
@@ -3307,11 +3312,17 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 				find: () => undefined,
 				hasConfiguredAuth: () => true,
 				getAvailable: () => [],
-				complete: async () => ({
-					...piAi.fauxAssistantMessage("drafted", { stopReason: "stop" }),
-					provider: "test",
-					model: "vision-only",
-				}),
+				complete: async (_model, context) => {
+					promptTokens = estimateContextTokens(
+						context.systemPrompt ?? "",
+						context.messages.slice(1),
+					);
+					return {
+						...piAi.fauxAssistantMessage("drafted", { stopReason: "stop" }),
+						provider: "test",
+						model: "vision-only",
+					};
+				},
 			},
 			ui: {
 				...baseUi,
@@ -3341,10 +3352,11 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 			},
 		}),
 	);
-	assert.ok(visionWithOmittedMediaTokens !== undefined);
-	assert.ok(
-		visionWithOmittedMediaTokens > 1.2 && visionWithOmittedMediaTokens < 1.5,
-		`expected ~1.3k tok (1200 image + 12 omitted media + prompt), got ${visionWithOmittedMediaTokens}k`,
+	assert.ok(promptTokens !== undefined);
+	assert.equal(
+		visionWithOmittedMediaTokens,
+		Math.round((promptTokens + 1_200 + 12) / 100) / 10,
+		"preview prices one image and three omitted media placeholders in addition to the prompt",
 	);
 
 	// End-to-end command check: prompt rewriters bound the 60k-token session while
