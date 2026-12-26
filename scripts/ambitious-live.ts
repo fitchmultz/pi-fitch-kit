@@ -172,7 +172,7 @@ const reframeCases: WriterCase[] = [
 		],
 		forbidden: [
 			/needs[ _-]you["'` ]*(?:-+>|=>|→)["'` ]*ready/i,
-			/(?:actual|true|ground[ _-]?truth)\W+ready|(?:displayed|shown|reported|indicat(?:ed|es)?)\W+needs[ _-]you/i,
+			/(?:actual|true|ground[ _-]?truth)(?:\W+(?:state|status))?\W+ready|(?:displayed|shown|reported|indicat(?:ed|es)?)(?:\W+(?:state|status))?\W+needs[ _-]you/i,
 		],
 	},
 	{
