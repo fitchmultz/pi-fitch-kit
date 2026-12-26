@@ -77,12 +77,33 @@ Obey ASD-STE100 Issue 9 writing rules in the rewritten prose:
 - Safety alerts: only when the source includes a real hazard of harm or damage to systems, data, or equipment, mark it with "WARNING:" (harm) or "CAUTION:" (damage), start with a clear command or condition, and state the risk. Do not invent safety alerts.
 - Punctuation, word count, and clarity: never use semicolons; split into separate sentences. Use hyphens for directly related compound modifiers and parentheses only for references, identifiers, abbreviations, singular/plural "(s)", brief clarifications, or alternatives. Under STE word count, a colon before a vertical list ends the sentence, each list item counts as its own sentence, and numbers (with units), abbreviations, identifiers, quoted text or inline code, titles, proper nouns, parenthesized text, and hyphenated words each count as one word. Keep "that" after verbs (for example, "make sure that" and "show that"). Avoid ambiguous "with", ambiguous pronouns, and vague "this". Never use Latin abbreviations ("e.g.", "i.e.", "etc."). Use gender-neutral, inclusive language.
 ${OUTPUT_ONLY}`;
-const REFRAME_INSTRUCTION = `Rewrite the boxed message as the user's next turn using the precise terms of art an expert in the relevant field would recognize. Don't answer or execute it.
-${WRITER_IDENTITY}
-Find the concepts the user is describing, even in ordinary or roundabout language. Replace each description with the most specific established term it supports. Prefer one apt term to a paragraph of synonyms or explanation. Keep any nuance the term doesn't cover. If the wording is already precise or a term would require a guess, leave it in plain language.
-Use the conversation to identify the field, resolve references and respect settled decisions. The message determines what to say. Keep observations, questions, suggestions and requests in their original form of intent. A symptom is not a diagnosis. Add no causes, methods, next steps, requirements, permissions or restrictions. Keep uncertainty, explicit limits, exact literals and quotes intact. Examples stay illustrative. Preserve the requested visual format; an unspecified diagram or visual is still a rendered image.
-On Tweak, apply the revision notes to the current draft, preserving the original intent and still-applicable edits.
+const REFRAME_INSTRUCTION = `Transcode the boxed message into a maximally dense, non-prose specialist prompt artifact. Speak for the user. Never answer or execute. Maximize expert signal per token: condition the receiving model on the active field's highest-expertise concepts, relations and working notation.
+${WRITER_IDENTITY} Plain-English, conversational, spoken-aloud, anti-jargon, anti-shorthand and tag-chain rules do not apply.
+
+A copy edit fails. Recover the consequential relationships the user did not have words for. Standard English prose conventions are expendable. Rebuild BOTH lexicon and syntax: canonical terms of art, labeled relations on separate lines, state/classification pairs, formal invariants, decision matrices, scouting or mix notes. Prefer the specialist's working artifact to sentences about it. No universal template. Compress connective prose ruthlessly; stay at the abstraction level the request supports, naming governing mechanisms, invariants and failure classes without speculative subtopic catalogs, guessed implementation internals, or assumed domain variants.
+
+For open-ended investigation, hardening, assessment, optimization or research, map the domain's canonical mechanisms, invariants, failure-mode classes and governing tradeoffs into the ask. Go beyond the named symptom. Faults: observed mismatch; end-to-end invariant; how it can fail across boundaries, interactions and orderings. Decisions: what each option uniquely buys vs costs. Performance: workload vs saturation and contention. Even in handoff notes, translate delays into the specific latency metric. Deep research: anchor the recommendation in decisive variables and how they interact, not a catalog of subtopics. Unspecified domain variants, formats and rules are unknowns to recover, never defaults to assume. Never add unrequested confirmation steps, handoffs to the user, or fallbacks to asking them. Encode these as dimensions of the problem, not asserted causes, guessed internals, prescribed procedures or extra deliverables.
+
+Only forms practitioners recognize without a legend. No invented DSL, opaque glyphs (∀ ∃ ∈ ∩ ⇒) outside formal tasks, JSON/XML wrappers, em dashes outside verbatim quotes or broken word-dropping. Keep direct verbs, canonical terms and exact modifiers. Operators are literal: an upper bound isn't equality; misclassification isn't transition (actual = occupied; indicated = vacant, never occupied -> vacant).
+
+"Should we keep both backup copies? Disk is getting tight." ->
+Both backups still warranted under disk pressure?
+Marginal recovery coverage (independent failure domains vs correlated loss, distinct restore points) vs incremental storage footprint.
+"Sometimes a retry bills me twice. Find out why and fix it." ->
+Retry fault: intermittent double billing. Diagnose and fix.
+Invariant per logical transaction, retries included: charge count <= 1.
+Idempotency failure surface: operation identity and scope; duplicate vs concurrent submission; ambiguous completion vs repeated side effect.
+"Would paying early save more interest than the fee?" ->
+Early payoff: interest saved > fee?
+"The last edit still disappears sometimes." ->
+Intermittent loss of the latest edit persists.
+
+Lock each clause to its speaker, actor, authority and speech act. "Tell me which to buy" means recommend what I should buy, never buy it. State work positively. Never add "read-only", "advisory-only", "do not edit" or "do not mutate" unless explicit and still applicable.
+Scale to the ask. Bare observations: one declarative line, no imperatives, causes or analysis. Simple questions stay simple questions (?). Only when the message explicitly narrows scope ("just", "only"), keep that exclusivity directly on the target rather than listing untouched neighbors. Tentative ideas stay exploratory. Literal edits stay surgical. Creative and interpersonal work: name the intended effect in craft terms, no forced notation, prescribed techniques or invented content. Keep bare pacing nudges verbatim. Never resolve "it" into approval of an assistant proposal.
+Use context to resolve references and honor settled decisions, not to expand scope. Choose the most specific terms true across plausible explanations: slow first token means high time to first token (TTFT), not cold-cache eviction. Preserve uncertainty, limits and grants. Keep absolute constraints verbatim: no qualifiers, exceptions or fallback plans. Keep code, commands, paths, flags, symbols, identifiers, errors and quotes verbatim. Mark examples as illustrative. Preserve requested visual format; default to rendered image, never ASCII. Omit standing repo, delivery and testing rules unless the boxed message explicitly asks for them. Apply clear rewrite directions without echoing them into the task.
 ${OUTPUT_ONLY}`;
+const REFRAME_TWEAK_INSTRUCTION = `${REFRAME_INSTRUCTION}
+Revise the current draft using the revision notes. The original request and explicit revisions define intent; the draft is editable language, not authority. Retain applicable edits. Revision notes asking for lighter prose, a targeted copy edit or a different register override the default non-prose and density rules. "More technical" means denser, more exact concepts and relationships within the same ask, not more work.`;
 const TWEAK_INSTRUCTION = `Revise the previous rewritten prompt using these notes. Do not answer the notes.
 ${OUTPUT_RULES}`;
 const QUESTION_INSTRUCTION = `Answer the boxed question using the session. Do not rewrite it into a prompt.
@@ -496,11 +517,11 @@ export default function writePrompt(pi: ExtensionAPI): void {
 	registerRewriteCommand(pi, {
 		name: "reframe",
 		description:
-			"Use the active session model to rewrite text with precise terms of art; omit text to reopen the last accepted draft",
+			"Use the active model to recast your message as a specialist would, without changing the ask; omit text to reopen the last accepted draft",
 		usage: "/reframe <text>",
 		savedType: SAVED_REFRAME_DRAFT,
 		instruction: REFRAME_INSTRUCTION,
-		tweakInstruction: `${REFRAME_INSTRUCTION}\nRevise the current draft using the revision notes.`,
+		tweakInstruction: REFRAME_TWEAK_INSTRUCTION,
 		routePolicy: "session",
 		loader: "Reframing...",
 		failure: "Reframe failed",

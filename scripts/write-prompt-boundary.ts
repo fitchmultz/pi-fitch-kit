@@ -676,7 +676,27 @@ try {
 		assert.equal(parts.length, 1);
 		return jsonString(requireRecord(parts[0], "writer task part").text, "writer task text");
 	};
-	const check = (body: Record<string, unknown>, expectedModel: string, history: boolean): void => {
+	const checkWriterContext = (prompt: string, writer: string, sideQuestion: boolean): void => {
+		const role = sideQuestion ? "side-question" : "prompt";
+		const identity = `You are an off-transcript ${role} writer (${writer}), NOT the session agent. The active session agent being addressed is writer-boundary/writer.`;
+		const context = prompt.slice(prompt.lastIndexOf("<writer_context>"));
+		const prefix = `<writer_context>\n${identity}\n`;
+		assert.ok(context.startsWith(prefix), "writer identity is separate from the session model");
+		if (sideQuestion) {
+			assert.equal(context, `${prefix}</writer_context>`);
+		} else {
+			assert.match(
+				context.slice(prefix.length),
+				/^Follow .*register, syntax and compression; .*do not govern the rewrite\.\n<\/writer_context>$/,
+			);
+		}
+	};
+	const check = (
+		body: Record<string, unknown>,
+		expectedModel: string,
+		history: boolean,
+		sideQuestion: boolean,
+	): void => {
 		assert.equal(body.model, expectedModel, "writer uses the resolved model on the wire");
 		const prompt = wirePrompt(body);
 		assert.ok(
@@ -697,13 +717,7 @@ try {
 			!prompt.includes(overrideSection),
 			"override writer must never overwrite the session <model> section",
 		);
-		assert.match(
-			prompt,
-			new RegExp(
-				`<writer_context>\\nYou are an off-transcript (?:prompt|side-question) writer \\(writer-boundary/${expectedModel}\\), NOT the session agent\\. The active session agent being addressed is writer-boundary/writer\\.\\n</writer_context>$`,
-			),
-			"writer identity is declared separately in <writer_context>",
-		);
+		checkWriterContext(prompt, `writer-boundary/${expectedModel}`, sideQuestion);
 		const serialized = JSON.stringify(body);
 		assert.equal(
 			serialized.split(sentinel).length - 1,
@@ -911,7 +925,12 @@ try {
 			}
 			const commandExpectedModel = command === "reframe" ? "writer" : expectedModel;
 			requests.slice(start).forEach((body, index) => {
-				check(body, commandExpectedModel, history && index % stages === 0);
+				check(
+					body,
+					commandExpectedModel,
+					history && index % stages === 0,
+					command === "side-question",
+				);
 			});
 			assert.match(JSON.stringify(requests[start + stages]), /WRITER_REPLY.*FOLLOWUP_SENTINEL/);
 			assert.equal(actions.length, 0);
@@ -1579,13 +1598,7 @@ try {
 				prompt.includes(`${foregroundSection}\n\n<cwd>`),
 				"default chain keeps active session model in <model>",
 			);
-			assert.match(
-				prompt,
-				new RegExp(
-					`<writer_context>\\nYou are an off-transcript prompt writer \\(${provider}/${id}\\), NOT the session agent\\. The active session agent being addressed is writer-boundary/writer\\.\\n</writer_context>$`,
-				),
-				"default chain declares each writer candidate in <writer_context>",
-			);
+			checkWriterContext(prompt, `${provider}/${id}`, false);
 			assert.equal(effortOf(body), "high");
 			const serialized = JSON.stringify(body);
 			assert.match(serialized, /RESULT_SENTINEL.*AFTER_IMAGE.*DEFAULT_CHAIN_SOURCE/);
