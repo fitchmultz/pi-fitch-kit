@@ -193,7 +193,7 @@ const reframeCases: WriterCase[] = [
 			/(?:no|zero|without|eliminate|resolve|rule out|clear|avoid)\b.{0,50}assumptions?/i,
 		],
 		forbidden: [
-			/(?:^|[.;:\n]\s*)(?:[-*]\s*)?(?:please\s+)?(?:set|submit|lock in|update|change)\s+(?:[\w-]+\s+){0,4}lineups?\b/i,
+			/(?:^|[.;:\n]\s*)(?:[-*]\s*)?(?:please\s+)?(?:set|submit|lock in|update|change)\s+(?:[\w'’-]+\s+){0,4}lineups?\b/i,
 			/\b(?:ask me|(?:confirm|verify|clarify|resolve)\b[^.!?\n]*\bwith me)\b/i,
 		],
 		check: (draft) =>
