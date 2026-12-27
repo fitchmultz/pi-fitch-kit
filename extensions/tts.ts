@@ -214,6 +214,9 @@ class ReadoutSession {
 			controller: { signal },
 		} = this;
 		const phase = (state: Phase): void => {
+			if (this.generation !== generation) {
+				return;
+			}
 			this.state = state;
 			this.refresh(ctx);
 		};

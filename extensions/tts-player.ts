@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import { errnoCode } from "./stash-state.ts";
 import {
 	type AudioChunk,
 	buildAtempoFilter,
@@ -183,50 +184,86 @@ async function writeAudio(
 	}
 }
 
-async function run(
-	{ command, args, env }: Command,
-	signal?: AbortSignal,
-	input?: AsyncIterable<Buffer>,
-): Promise<string> {
-	signal?.throwIfAborted();
-	const child = spawn(command, args, {
+function killChild(child: ChildProcess, signal: NodeJS.Signals, detached: boolean): void {
+	if (detached && child.pid !== undefined) {
+		try {
+			process.kill(-child.pid, signal);
+			return;
+		} catch (error) {
+			if (errnoCode(error) === "ESRCH") {
+				return;
+			}
+		}
+	}
+	child.kill(signal);
+}
+
+function createChildAborter(child: ChildProcess, detached: boolean) {
+	let timeout: NodeJS.Timeout | undefined;
+	let aborted = false;
+	return {
+		abort(): void {
+			aborted = true;
+			child.stdin?.destroy();
+			child.stdout?.destroy();
+			if (timeout !== undefined || child.exitCode !== null || child.signalCode !== null) {
+				return;
+			}
+			killChild(child, "SIGTERM", detached);
+			timeout = setTimeout(() => {
+				killChild(child, "SIGKILL", detached);
+			}, 500).unref();
+		},
+		cleanup(): void {
+			clearTimeout(timeout);
+			if (aborted && detached) {
+				killChild(child, "SIGKILL", true);
+			}
+		},
+	};
+}
+
+function spawnPlayer({ command, args, env }: Command, hasInput: boolean, detached: boolean) {
+	return spawn(command, args, {
 		windowsHide: true,
+		detached,
 		env: { ...process.env, ...env },
 		stdio: [
-			input === undefined ? "ignore" : "pipe",
+			hasInput ? "pipe" : "ignore",
 			command === "termux-media-player" ? "pipe" : "ignore",
 			"ignore",
 		],
 	});
+}
+
+async function run(
+	step: Command,
+	signal?: AbortSignal,
+	input?: AsyncIterable<Buffer>,
+): Promise<string> {
+	signal?.throwIfAborted();
+	const detached = process.platform !== "win32" && step.command === "termux-media-player";
+	const child = spawnPlayer(step, input !== undefined, detached);
 	let output = "";
 	child.stdout?.setEncoding("utf8").on("data", (data: string) => {
 		output += data;
 	});
-	let timeout: NodeJS.Timeout | undefined;
-	const abort = (): void => {
-		child.stdin?.destroy();
-		if (timeout !== undefined || child.exitCode !== null || child.signalCode !== null) {
-			return;
-		}
-		child.kill("SIGTERM");
-		timeout = setTimeout(() => {
-			child.kill("SIGKILL");
-		}, 500).unref();
-	};
-	signal?.addEventListener("abort", abort, { once: true });
-	const exited = waitForPlayer(child, command);
+	const aborter = createChildAborter(child, detached);
+	const onAbort = (): void => aborter.abort();
+	signal?.addEventListener("abort", onAbort, { once: true });
+	const exited = waitForPlayer(child, step.command);
 	try {
-		await Promise.all([exited, writeAudio(child, command, input, signal)]);
+		await Promise.all([exited, writeAudio(child, step.command, input, signal)]);
 		signal?.throwIfAborted();
 		return output;
 	} catch (error) {
-		abort();
+		aborter.abort();
 		await exited.catch(() => undefined);
 		signal?.throwIfAborted();
 		throw error;
 	} finally {
-		clearTimeout(timeout);
-		signal?.removeEventListener("abort", abort);
+		aborter.cleanup();
+		signal?.removeEventListener("abort", onAbort);
 	}
 }
 
@@ -285,26 +322,78 @@ export async function playAudioStream(
 	}
 }
 
-// Termux hands playback to an Android service. Wait for our track, not just the launcher.
+const TERMUX_PLAY_TIMEOUT_MS = 2_000;
+const TERMUX_CLEANUP_TIMEOUT_MS = 2_000;
+const TERMUX_POLL_TIMEOUT_MS = 2_000;
+let termuxTransition: Promise<null> = Promise.resolve(null);
+
+function runTermuxTransition<T>(operation: () => Promise<T>): Promise<T> {
+	const result = termuxTransition.then(operation, operation);
+	const settle = (): null => null;
+	termuxTransition = result.then(settle, settle);
+	return result;
+}
+
+async function startTermuxPlay(step: Command, signal: AbortSignal): Promise<string> {
+	const start = new AbortController();
+	const timer = setTimeout(() => {
+		start.abort(new Error("Termux audio playback timed out while starting"));
+	}, TERMUX_PLAY_TIMEOUT_MS);
+	try {
+		return await run(step, AbortSignal.any([signal, start.signal]));
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function pollTermuxInfo(command: string, signal: AbortSignal): Promise<string> {
+	const poll = new AbortController();
+	const timer = setTimeout(() => {
+		poll.abort(new Error("Termux status check timed out"));
+	}, TERMUX_POLL_TIMEOUT_MS);
+	try {
+		return await run({ command, args: ["info"] }, AbortSignal.any([signal, poll.signal]));
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function stopTermuxTrack(command: string, track: string): Promise<void> {
+	const cleanup = new AbortController();
+	const timer = setTimeout(() => cleanup.abort(), TERMUX_CLEANUP_TIMEOUT_MS);
+	try {
+		if ((await run({ command, args: ["info"] }, cleanup.signal)).includes(track)) {
+			await run({ command, args: ["stop"] }, cleanup.signal);
+		}
+	} catch {
+		// A failed service cleanup must not mask the playback error or abort.
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+// Termux hands playback to an Android service. Serialize start/stop transitions
+// and stop only our unique track filename so stale cleanup can never silence a replacement.
 async function playTermux(step: Command, signal: AbortSignal): Promise<void> {
 	const { command } = step;
 	const track = `Track: ${basename(step.args[1] ?? "")}`;
-	const info = { command, args: ["info"] };
+	const state = { attempted: false, finished: false };
 	try {
-		const result = await run(step, signal);
+		const result = await runTermuxTransition(() => {
+			signal.throwIfAborted();
+			state.attempted = true;
+			return startTermuxPlay(step, signal);
+		});
 		if (!result.includes("Now Playing:")) {
 			throw new Error("Termux could not start audio playback");
 		}
 		do {
 			await delay(200, undefined, { signal });
-		} while ((await run(info, signal)).includes(track));
+		} while ((await pollTermuxInfo(command, signal)).includes(track));
+		state.finished = true;
 	} finally {
-		try {
-			if (signal.aborted && (await run(info)).includes(track)) {
-				await run({ command, args: ["stop"] });
-			}
-		} catch {
-			// A failed service cleanup must not mask the playback error or abort.
+		if (state.attempted && !state.finished) {
+			await runTermuxTransition(() => stopTermuxTrack(command, track));
 		}
 	}
 }
