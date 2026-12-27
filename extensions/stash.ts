@@ -535,7 +535,14 @@ export default function stashExtension(pi: ExtensionAPI): void {
 		refreshStatus(ctx);
 	});
 
-	const shortcuts = resolveShortcuts();
+	let shortcuts: { stash: KeyId | false; restore: KeyId | false };
+	let configWarning: string | undefined;
+	try {
+		shortcuts = resolveShortcuts();
+	} catch (error) {
+		shortcuts = { ...DEFAULT_SHORTCUTS };
+		configWarning = error instanceof Error ? error.message : String(error);
+	}
 
 	if (shortcuts.stash !== false) {
 		pi.registerShortcut(shortcuts.stash, {
@@ -583,5 +590,9 @@ export default function stashExtension(pi: ExtensionAPI): void {
 		lastContext = ctx;
 		ensureCwdSubscription();
 		refreshStatus(ctx, true);
+		if (configWarning !== undefined) {
+			notify(ctx, `${configWarning}; using default stash shortcuts`, "warning");
+			configWarning = undefined;
+		}
 	});
 }

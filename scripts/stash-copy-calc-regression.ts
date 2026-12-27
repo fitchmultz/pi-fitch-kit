@@ -1103,3 +1103,82 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 		rmSync(temp, { recursive: true, force: true });
 	}
 });
+
+await test("stash falls back to default shortcuts and warns once on corrupt pi-stash.json at factory load", async () => {
+	const temp = mkdtempSync(join(tmpdir(), "pi-kit-stash-corrupt-"));
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const agentDir = join(temp, "agent");
+	const cwd = join(temp, "project");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	try {
+		writeFileSync(join(agentDir, "pi-stash.json"), "{broken");
+		const { resolveShortcuts } = await import("../extensions/stash.ts");
+		assert.throws(() => resolveShortcuts(agentDir), /Failed to parse/);
+
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory({}),
+			additionalExtensionPaths: [join(root, "extensions/stash.ts")],
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await loader.reload();
+		const loaded = loader.getExtensions();
+		assert.deepEqual(loaded.errors, []);
+		const stashExt = soleExtension(loaded);
+		assert.deepEqual([...stashExt.shortcuts.keys()].sort(), ["ctrl+shift+r", "ctrl+shift+s"]);
+
+		const notifications: Array<{ message: string; level: string | undefined }> = [];
+		const manager = SessionManager.inMemory(cwd);
+		const ctx = {
+			cwd,
+			hasUI: true,
+			mode: "tui",
+			sessionManager: manager,
+			ui: {
+				theme: { fg: (_c: string, text: string) => text, bold: (text: string) => text },
+				getEditorText: () => "",
+				setEditorText: () => undefined,
+				pasteToEditor: () => undefined,
+				setStatus: () => undefined,
+				notify: (message: string, level?: string) => {
+					notifications.push({ message, level });
+				},
+				confirm: async () => true,
+			},
+		};
+		for (const handler of drivenHandlers(stashExt).session_start ?? []) {
+			await handler({}, ctx);
+		}
+		assert.equal(notifications.length, 1);
+		const warning = notifications[0];
+		assert.ok(warning !== undefined);
+		assert.equal(warning.level, "warning");
+		assert.match(warning.message, /pi-stash\.json.*default stash shortcuts/);
+
+		for (const handler of drivenHandlers(stashExt).session_start ?? []) {
+			await handler({}, ctx);
+		}
+		assert.equal(notifications.length, 1, "corrupt config warning should fire once");
+
+		await commandFor(stashExt.commands, "stash").handler("saved despite bad config", ctx);
+		assert.equal(notifications.at(-1)?.level, "info");
+		assert.match(notifications.at(-1)?.message ?? "", /Stashed 1 draft/);
+		for (const handler of drivenHandlers(stashExt).session_shutdown ?? []) {
+			await handler({}, ctx);
+		}
+	} finally {
+		if (previousAgentDir === undefined) {
+			delete process.env.PI_CODING_AGENT_DIR;
+		} else {
+			process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		}
+		rmSync(temp, { recursive: true, force: true });
+	}
+});
