@@ -24,7 +24,6 @@ const TOOL_GUIDELINES = [
 
 type CompactionEntry = Extract<SessionEntry, { type: "compaction" }>;
 type ContextEditEntry = Extract<SessionEntry, { type: "context_edit" }>;
-type CustomMessageEntry = Extract<SessionEntry, { type: "custom_message" }>;
 type ProjectionMessage = ReadonlyContext["messages"][number];
 type SessionManager = ExtensionContext["sessionManager"];
 
@@ -107,31 +106,56 @@ const latestSavedName = (messages: ReadonlyContext["messages"]): SavedName | und
 };
 
 const projectedMetadataContent = (
-	entry: CustomMessageEntry,
+	id: string,
+	content: unknown,
 	edits: ReadonlyMap<string, ContextEditEntry> | undefined,
 ): { deleted: true } | { deleted: false; content: unknown } => {
-	const edit = edits?.get(entry.id);
+	const edit = edits?.get(id);
 	if (edit === undefined) {
-		return { deleted: false, content: entry.content };
+		return { deleted: false, content };
 	}
 	return edit.replacement === null
 		? { deleted: true }
 		: { deleted: false, content: edit.replacement.content };
 };
 
+const isMetadataEntry = (entry: SessionEntry | undefined): boolean => {
+	if (entry === undefined) {
+		return false;
+	}
+	if (entry.type === "custom_message") {
+		return entry.customType === METADATA_TYPE;
+	}
+	return (
+		entry.type === "message" &&
+		entry.message.role === "custom" &&
+		entry.message.customType === METADATA_TYPE
+	);
+};
+
 const inspectMetadataEntry = (
 	entry: SessionEntry,
 	edits: ReadonlyMap<string, ContextEditEntry> | undefined,
 ): SavedName | undefined => {
-	if (entry.type !== "custom_message" || entry.customType !== METADATA_TYPE) {
+	if (!isMetadataEntry(entry)) {
 		return undefined;
 	}
-	const projected = projectedMetadataContent(entry, edits);
+	let content: unknown;
+	let details: unknown;
+	if (entry.type === "custom_message") {
+		content = entry.content;
+		details = entry.details;
+	} else if (entry.type === "message" && entry.message.role === "custom") {
+		content = entry.message.content;
+		details = entry.message.details;
+	} else {
+		return undefined;
+	}
+	const projected = projectedMetadataContent(entry.id, content, edits);
 	if (projected.deleted) {
 		return undefined;
 	}
-	const kind =
-		recoveryCompactionIdFromDetails(entry.details) === undefined ? "ordinary" : "recovery";
+	const kind = recoveryCompactionIdFromDetails(details) === undefined ? "ordinary" : "recovery";
 	return { kind, content: projected.content };
 };
 
@@ -143,7 +167,7 @@ class NameScan {
 	visit(manager: SessionManager, entry: SessionEntry): boolean {
 		if (entry.type === "context_edit") {
 			const target = getDeferredEntry(manager, entry.targetId);
-			if (target?.type === "custom_message" && target.customType === METADATA_TYPE) {
+			if (isMetadataEntry(target)) {
 				this.edits ??= new Map();
 				if (!this.edits.has(entry.targetId)) {
 					this.edits.set(entry.targetId, entry);

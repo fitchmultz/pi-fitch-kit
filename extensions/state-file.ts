@@ -14,16 +14,25 @@ export function stateFileStamp(path: string): string | null {
 	}
 }
 
-/** Cache derived file state by path and stat stamp, reloading after external edits or replacement. */
+/**
+ * Cache derived file state by path and stat stamp, reloading after external edits or replacement.
+ * Loaders must return explicit defaults for stable states such as ENOENT and throw read
+ * failures (EMFILE, EACCES, ...) so transient errors are never cached.
+ */
 export function readStateFileCached<T>(cache: StateFileCache<T>, path: string, load: () => T): T {
 	const signature = stateFileStamp(path);
 	const cached = cache.get(path);
 	if (cached !== undefined && cached.signature === signature) {
 		return cached.value;
 	}
-	const value = load();
-	cache.set(path, { signature, value });
-	return value;
+	try {
+		const value = load();
+		cache.set(path, { signature, value });
+		return value;
+	} catch (error) {
+		cache.delete(path);
+		throw error;
+	}
 }
 
 export function invalidateStateFileCache<T>(cache: StateFileCache<T>, path?: string): void {

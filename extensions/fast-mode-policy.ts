@@ -15,6 +15,7 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { fitClaudeRequest, sharedImageCache } from "./anthropic-image-guard.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredBranch, getDeferredEntries } from "./session-entries.ts";
+import { errnoCode } from "./stash-state.ts";
 import {
 	invalidateStateFileCache,
 	readStateFileCached,
@@ -177,14 +178,27 @@ const stateJsonCache: StateFileCache<unknown> = new Map();
 
 /** Parsed JSON from a shared toggle file, reused until its stat stamp changes. */
 export function readToggleState(statePath: string): unknown {
-	return readStateFileCached(stateJsonCache, statePath, () => {
-		try {
-			const parsed: unknown = JSON.parse(readFileSync(statePath, "utf8"));
-			return parsed;
-		} catch {
-			return null;
-		}
-	});
+	try {
+		return readStateFileCached(stateJsonCache, statePath, () => {
+			let text: string;
+			try {
+				text = readFileSync(statePath, "utf8");
+			} catch (error) {
+				if (errnoCode(error) === "ENOENT") {
+					return null;
+				}
+				throw error;
+			}
+			try {
+				const parsed: unknown = JSON.parse(text);
+				return parsed;
+			} catch {
+				return null;
+			}
+		});
+	} catch {
+		return null;
+	}
 }
 
 /** Drop cached toggle state after a local write or watched file event. */

@@ -79,14 +79,49 @@ function isCacheableObjectShape(value: object): boolean {
 	);
 }
 
+function isFrozenDataProperty(value: object, key: PropertyKey, ancestors: Set<object>): boolean {
+	const descriptor = Object.getOwnPropertyDescriptor(value, key);
+	if (
+		descriptor === undefined ||
+		descriptor.get !== undefined ||
+		descriptor.set !== undefined ||
+		!("value" in descriptor)
+	) {
+		return false;
+	}
+	const child: unknown = descriptor.value;
+	if (typeof child === "function") {
+		return false;
+	}
+	return typeof child !== "object" || child === null || isDeeplyFrozen(child, ancestors);
+}
+
+function isArrayIndexKey(key: PropertyKey, length: number): boolean {
+	if (typeof key !== "string" || key === "" || !/^(?:0|[1-9]\d*)$/.test(key)) {
+		return false;
+	}
+	return Number(key) < length;
+}
+
 function hasOnlyFrozenDataChildren(value: object, ancestors: Set<object>): boolean {
-	for (const key of Object.keys(value)) {
-		const descriptor = Object.getOwnPropertyDescriptor(value, key);
-		if (descriptor === undefined || !("value" in descriptor)) {
-			return false;
+	if (Array.isArray(value)) {
+		for (let index = 0; index < value.length; index += 1) {
+			if (!isFrozenDataProperty(value, String(index), ancestors)) {
+				return false;
+			}
 		}
-		const child: unknown = descriptor.value;
-		if (typeof child === "object" && child !== null && !isDeeplyFrozen(child, ancestors)) {
+		for (const key of Reflect.ownKeys(value)) {
+			if (key === "length" || isArrayIndexKey(key, value.length)) {
+				continue;
+			}
+			if (!isFrozenDataProperty(value, key, ancestors)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	for (const key of Reflect.ownKeys(value)) {
+		if (!isFrozenDataProperty(value, key, ancestors)) {
 			return false;
 		}
 	}

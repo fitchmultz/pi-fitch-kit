@@ -53,6 +53,7 @@ const stateDirWatches = mock.method(
 		return watcher;
 	},
 );
+const realReadFileSync = fs.readFileSync;
 const toggleFileReads = mock.method(fs, "readFileSync");
 const toggleFileStats = mock.method(fs, "statSync");
 syncBuiltinESMExports();
@@ -281,6 +282,37 @@ const { reads: cachedOffReads } = await countToggleReads(() =>
 	fastRequest("anthropic", "claude-opus-5"),
 );
 assert.equal(cachedOffReads, 0, "unchanged missing toggle state stays cached");
+{
+	const { openAIMode } = await import("../extensions/fast-mode-policy.ts");
+	const openaiStatePath = join(agentDir, "openai-codex-fast.json");
+	const originalDescriptor = Object.getOwnPropertyDescriptor(fs, "readFileSync");
+	assert.ok(originalDescriptor);
+	writeFileSync(openaiStatePath, JSON.stringify({ enabled: true, tier: "priority" }));
+	Object.defineProperty(fs, "readFileSync", {
+		configurable: true,
+		enumerable: originalDescriptor.enumerable ?? true,
+		writable: true,
+		value: (path: unknown, ...args: unknown[]): unknown => {
+			if (path === openaiStatePath) {
+				throw Object.assign(new Error("Too many open files"), { code: "EMFILE" });
+			}
+			const result: unknown = Reflect.apply(realReadFileSync, fs, [path, ...args]);
+			return result;
+		},
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.equal(openAIMode(), "off", "a transient read failure falls back off without caching");
+		Object.defineProperty(fs, "readFileSync", originalDescriptor);
+		syncBuiltinESMExports();
+		assert.equal(openAIMode(), "priority", "EMFILE recovery observes the toggle immediately");
+	} finally {
+		Object.defineProperty(fs, "readFileSync", originalDescriptor);
+		syncBuiltinESMExports();
+		rmSync(openaiStatePath, { force: true });
+		assert.equal(openAIMode(), "off", "removing the toggle falls back off");
+	}
+}
 
 const { anthropicProvider } = await import("@earendil-works/pi-ai/providers/anthropic");
 const nativeOpus = anthropicProvider()

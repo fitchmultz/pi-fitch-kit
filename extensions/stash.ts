@@ -1,6 +1,6 @@
 import { hash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { mkdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir, rmdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -130,13 +130,13 @@ function loadDrafts(cwd: string, file: string = stashFile(cwd)): string[] {
 	return drafts;
 }
 
-async function saveDrafts(file: string, cwd: string, drafts: readonly string[]): Promise<void> {
+function saveDrafts(file: string, cwd: string, drafts: readonly string[]): void {
 	const temporary = `${file}.${randomUUID()}.tmp`;
 	try {
-		await writeFile(temporary, `${JSON.stringify({ cwd, drafts })}\n`, { mode: 0o600 });
-		await rename(temporary, file);
+		writeFileSync(temporary, `${JSON.stringify({ cwd, drafts })}\n`, { mode: 0o600 });
+		renameSync(temporary, file);
 	} finally {
-		await rm(temporary, { force: true });
+		rmSync(temporary, { force: true });
 	}
 }
 
@@ -187,7 +187,7 @@ async function updateDrafts(
 	try {
 		signal.throwIfAborted();
 		drafts = update(loadDrafts(cwd, file));
-		await saveDrafts(file, cwd, drafts);
+		saveDrafts(file, cwd, drafts);
 	} finally {
 		await rmdir(lock);
 	}

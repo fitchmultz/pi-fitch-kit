@@ -134,8 +134,8 @@ const ttsConfigCache: StateFileCache<TtsSettings> = new Map();
 
 export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
 	const path = ttsConfigFile(agentDir);
-	return readStateFileCached(ttsConfigCache, path, () => {
-		try {
+	try {
+		return readStateFileCached(ttsConfigCache, path, () => {
 			const { config, invalid } = parseFields(readFields(agentDir));
 			if (invalid.includes("baseUrl")) {
 				return blocked(
@@ -149,13 +149,13 @@ export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
 						config,
 						warning: `Invalid tts.json settings: ${invalid.join(", ")}. Using defaults for these settings.`,
 					};
-		} catch {
-			return blocked(
-				{ ...DEFAULT_PI_TTS_CONFIG },
-				"Cannot read tts.json. Check file access and JSON object syntax.",
-			);
-		}
-	});
+		});
+	} catch {
+		return blocked(
+			{ ...DEFAULT_PI_TTS_CONFIG },
+			"Cannot read tts.json. Check file access and JSON object syntax.",
+		);
+	}
 }
 
 export function saveTtsConfig(patch: Partial<TtsConfig>, agentDir = getAgentDir()): void {

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { hash } from "node:crypto";
 import { on, once } from "node:events";
-import fs, {
+import {
 	closeSync,
 	existsSync,
 	mkdirSync,
@@ -15,9 +15,8 @@ import fs, {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -730,20 +729,6 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 			join(agentDir, "pi-stash.json"),
 			JSON.stringify({ shortcuts: { stash: "ctrl+s", restore: false } }),
 		);
-		const syncWrites = t.mock.method(fs, "writeFileSync");
-		const syncRenames = t.mock.method(fs, "renameSync");
-		const syncRemoves = t.mock.method(fs, "rmSync");
-		syncBuiltinESMExports();
-		t.after(() => {
-			syncWrites.mock.restore();
-			syncRenames.mock.restore();
-			syncRemoves.mock.restore();
-			syncBuiltinESMExports();
-		});
-		const touchesStash = (call: { arguments: unknown[] }): boolean => {
-			const prefix = `${join(agentDir, "pi-stash")}${sep}`;
-			return call.arguments.some((arg) => typeof arg === "string" && arg.startsWith(prefix));
-		};
 		const cwdState: { virtualCwd?: string; error?: string } = {};
 		let emitCwdChanged: (() => void) | undefined;
 		const loader = new DefaultResourceLoader({
@@ -943,21 +928,6 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 		});
 		await Promise.all([save, releaseLiveLock]);
 		assert.equal(editorText, "");
-		assert.equal(
-			syncWrites.mock.calls.filter(touchesStash).length,
-			0,
-			"draft saves must use async file writes",
-		);
-		assert.equal(
-			syncRenames.mock.calls.filter(touchesStash).length,
-			0,
-			"draft saves must use async renames",
-		);
-		assert.equal(
-			syncRemoves.mock.calls.filter(touchesStash).length,
-			0,
-			"draft saves must use async temp cleanup",
-		);
 		assert.match(statuses.get("pi-stash") ?? "", /1 draft/);
 		assert.equal(existsSync(`${stashFile(cwdA)}.lock`), false);
 		assert.deepEqual(JSON.parse(readFileSync(stashFile(cwdA), "utf8")), {

@@ -10,7 +10,7 @@ export const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "g
 const terminalSpacingMark =
 	/^(?:[\p{Spacing_Mark}--[\u1734\u302E\u302F]]|[\u065F\u0F7F\u102B\u102C\u1031\u1033-\u1035\u1038\u103A-\u103E])+$/v;
 const zeroWidthGrapheme =
-	/^(?:\p{Default_Ignorable_Code_Point}|\p{Cc}|\p{Cf}|\p{Cs}|\p{Mn}|\p{Mc}|\p{Me})+$/u;
+	/^(?:\p{Default_Ignorable_Code_Point}|\p{Control}|\p{Format}|\p{Mark}|\p{Surrogate})+$/v;
 const hasPositiveWidth = (ink: string): boolean =>
 	terminalSpacingMark.test(ink) || !zeroWidthGrapheme.test(ink);
 

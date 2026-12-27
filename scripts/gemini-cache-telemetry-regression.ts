@@ -478,6 +478,31 @@ await test("shallow-frozen reused provider objects with mutable nested values up
 	assert.equal(next.genConfigHashChanged, true);
 });
 
+await test("frozen arrays with non-enumerable mutable indices update fingerprints", async (t) => {
+	const { cwd, session, close } = await openSession(t, "google-generative-ai", "gemini-4-carbon");
+	const path = join(cwd, "rows.jsonl");
+	setEnv(t, override, path);
+	const declaration = { name: "first" };
+	const tools: unknown[] = [];
+	Object.defineProperty(tools, 0, {
+		value: { functionDeclarations: [declaration] },
+		enumerable: false,
+		writable: true,
+		configurable: true,
+	});
+	Object.freeze(tools);
+	const payload = { model: "gemini-live-4-neon", contents: [secretPrompt], tools };
+	const runner = session.extensionRunner;
+	for (const value of [0, 1]) {
+		declaration.name = `tool-${value}`;
+		await runner.emitBeforeProviderRequest(payload);
+		await runner.emitMessageEnd({ type: "message_end", message: assistant(100) });
+	}
+	await close();
+	const [, next] = await rowsAt(path);
+	assert.equal(next?.toolsHashChanged, true);
+});
+
 await test("native hooks observe namespaced physical routes behind a virtual selection, even without a matching request", async (t) => {
 	const { cwd, session, close } = await openSession(t, "openai-completions", "virtual-router");
 	const path = join(cwd, "telemetry.jsonl");

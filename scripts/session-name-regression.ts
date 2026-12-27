@@ -503,6 +503,37 @@ assert.equal(pendingVisits, 0, "Pending messages are searched in place");
 	};
 	await runTrackerSkipCase();
 }
+{
+	const previousName = currentName;
+	const retainedManager = SessionManager.inMemory(process.cwd());
+	const retainedName = "compaction-retained-custom-message";
+	currentName = retainedName;
+	const metadataId = retainedManager.appendMessage({
+		role: "custom",
+		customType: "pi-session-name",
+		content: metadataContent(retainedName),
+		display: false,
+		timestamp: 1,
+	});
+	retainedManager.appendCompaction("summary", metadataId, 10);
+	const retainedContext = { sessionManager: retainedManager };
+	const unrelatedDraft = {
+		entries: [{ type: "custom", customType: "boundary-receipt", data: { retained: true } }],
+		context: {
+			contextMessages: retainedManager.buildSessionProjection().messages,
+			pendingMessages: [],
+		},
+	};
+	try {
+		assert.equal(
+			await turnEnd(unrelatedDraft, retainedContext),
+			undefined,
+			"an unrelated draft must not re-emit metadata retained as a custom message after compaction",
+		);
+	} finally {
+		currentName = previousName;
+	}
+}
 // Request-time boundary lookup must stop at a nearby compaction and remember absence.
 // This exercises the registered handler with real native entries, not exported cache internals.
 const contextHook = extension.handlers.get("context_with_system")?.[0];

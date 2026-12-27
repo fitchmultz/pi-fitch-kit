@@ -15,6 +15,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
 	fauxAssistantMessage,
 	fauxProvider,
@@ -273,7 +274,7 @@ await test("Speech skips invisible text in Markdown, code lines and individual c
 	assert.deepEqual(splitSpeechChunks("\u200b\u200bHi\u2063\u2063", 2), ["Hi"]);
 });
 
-await test("hasVisibleText matches pi-tui width across ASCII, invisible, combining and emoji ink", () => {
+await test("hasVisibleText matches pi-tui width across every BMP and sampled astral code point", () => {
 	const reference = (text: string): boolean => {
 		for (const { segment } of graphemeSegmenter.segment(stripAnsi(text))) {
 			const ink = segment.trim();
@@ -311,14 +312,31 @@ await test("hasVisibleText matches pi-tui width across ASCII, invisible, combini
 		"\x1b]8;;https://example.com\x07Docs\x1b]8;;\x07",
 		" \u200b\x1b[32mDone 👩‍💻\x1b[0m\n",
 	];
-	for (let codePoint = 0; codePoint <= 0x10ffff; codePoint += 251) {
-		if (codePoint < 0xd800 || codePoint > 0xdfff) {
-			corpus.push(String.fromCodePoint(codePoint));
-		}
-	}
 	for (const text of corpus) {
 		assert.equal(hasVisibleText(text), reference(text), JSON.stringify(text));
 	}
+	const codePointLabel = (codePoint: number) =>
+		`U+${codePoint.toString(16).toUpperCase().padStart(4, "0")}`;
+	assert.equal(hasVisibleText("\u065f"), true, "U+065F is a terminal spacing mark");
+	assert.equal(hasVisibleText("\u1734"), false, "U+1734 is zero width");
+	for (let codePoint = 0; codePoint <= 0xffff; codePoint += 1) {
+		const char = String.fromCodePoint(codePoint);
+		assert.equal(
+			hasVisibleText(char),
+			reference(char),
+			`${codePointLabel(codePoint)} must match pi-tui visibleWidth`,
+		);
+	}
+	for (let codePoint = 0x10000; codePoint <= 0x10ffff; codePoint += 257) {
+		const char = String.fromCodePoint(codePoint);
+		assert.equal(
+			hasVisibleText(char),
+			reference(char),
+			`${codePointLabel(codePoint)} must match pi-tui visibleWidth`,
+		);
+	}
+	assert.equal(prepareSpeechText("\u065f"), "\u065f");
+	assert.equal(prepareSpeechText("\u1734"), "");
 });
 
 await test("visible-text and TTS startup never load pi-tui", () => {
@@ -623,28 +641,46 @@ await test("The built ./tts export prepares and streams speech with no Pi instal
 			recursive: true,
 		});
 	}
-	const probe = spawnSync(process.execPath, ["--input-type=module"], {
-		cwd,
-		encoding: "utf8",
-		timeout: 10_000,
-		input: `
+	const hookPath = join(cwd, "tui-probe-hook.mjs");
+	writeFileSync(
+		hookPath,
+		[
+			'import { registerHooks } from "node:module";',
+			"globalThis.__tuiRequests = 0;",
+			"registerHooks({",
+			"  resolve(specifier, context, nextResolve) {",
+			'    if (specifier === "@earendil-works/pi-tui") globalThis.__tuiRequests += 1;',
+			"    return nextResolve(specifier, context);",
+			"  },",
+			"});",
+			"",
+		].join("\n"),
+	);
+	const resolveProbePath = join(cwd, "resolve-probe.mjs");
+	writeFileSync(resolveProbePath, 'import "@earendil-works/pi-tui";\n');
+	const probe = spawnSync(
+		process.execPath,
+		["--import", pathToFileURL(hookPath).href, "--input-type=module"],
+		{
+			cwd,
+			encoding: "utf8",
+			timeout: 10_000,
+			input: `
 			import assert from "node:assert/strict";
-			import { registerHooks } from "node:module";
-			let tuiRequests = 0;
-			registerHooks({
-				resolve(specifier, context, nextResolve) {
-					if (specifier === "@earendil-works/pi-tui") tuiRequests++;
-					return nextResolve(specifier, context);
-				},
-			});
-			import * as tts from "@fitchmultz/pi-fitch-kit/tts";
+			const tuiRequests = () => globalThis.__tuiRequests;
+			const tts = await import("@fitchmultz/pi-fitch-kit/tts");
+			assert.equal(tuiRequests(), 0, "standalone TTS must not resolve pi-tui");
 			assert.throws(() => import.meta.resolve("@earendil-works/pi-coding-agent"), {code: "ERR_MODULE_NOT_FOUND"});
-			assert.equal(tuiRequests, 0);
 			assert.equal(tts.prepareSpeechText("**Pi** &amp; PocketMux"), "Pie & Pocket Mucks");
+			assert.equal(tts.prepareSpeechText("\\u065F"), "\\u065F");
+			assert.equal(tts.prepareSpeechText("\\u1734"), "");
 			for (const text of ${JSON.stringify(invisibleReplies)}) {
 				assert.equal(tts.prepareSpeechText(text), "");
 				assert.deepEqual(tts.splitSpeechChunks(text), []);
 			}
+			const beforeControl = tuiRequests();
+			await assert.rejects(import(${JSON.stringify(pathToFileURL(resolveProbePath).href)}), {code: "ERR_MODULE_NOT_FOUND"});
+			assert.equal(tuiRequests(), beforeControl + 1, "resolution probe observes missing pi-tui imports");
 			assert.equal(tts.DEFAULT_TTS_CONFIG.rate, 1.25);
 			assert.equal(tts.DEFAULT_TTS_CONFIG.voice, "Sulafat");
 			assert.equal(tts.DEFAULT_TTS_BASE_URL, "https://generativelanguage.googleapis.com/v1beta");
@@ -660,7 +696,8 @@ await test("The built ./tts export prepares and streams speech with no Pi instal
 				{data: Buffer.from([1, 2, 3, 4]), format: {sampleRate: 24000, channels: 1}},
 			]);
 		`,
-	});
+		},
+	);
 	assert.equal(probe.status, 0, probe.stderr);
 });
 
@@ -1458,6 +1495,51 @@ await test("TTS shares one tts.json read across factory and session_start and re
 	await f.run("status");
 	assert.equal(configReads(), afterSave + 1, "saved tts.json reloads once");
 	assert.match(f.notices.at(-1)?.message ?? "", /1\.75x/);
+});
+
+await test("TTS config retries transient reads and observes EACCES to ENOENT recovery", (t) => {
+	const originalReadFileSync = fs.readFileSync;
+	const originalDescriptor = Object.getOwnPropertyDescriptor(fs, "readFileSync");
+	assert.ok(originalDescriptor);
+	const watched = new Set<string>();
+	let mode: "EMFILE" | "EACCES" | "ENOENT" | "ok" = "ok";
+	Object.defineProperty(fs, "readFileSync", {
+		configurable: true,
+		enumerable: originalDescriptor.enumerable ?? true,
+		writable: true,
+		value: (path: unknown, ...args: unknown[]): unknown => {
+			if (typeof path === "string" && watched.has(path) && mode !== "ok") {
+				throw Object.assign(new Error(mode), { code: mode });
+			}
+			const result: unknown = Reflect.apply(originalReadFileSync, fs, [path, ...args]);
+			return result;
+		},
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		Object.defineProperty(fs, "readFileSync", originalDescriptor);
+		syncBuiltinESMExports();
+	});
+	const emfileDir = temp(t);
+	const emfilePath = ttsConfigFile(emfileDir);
+	writeFileSync(emfilePath, JSON.stringify({ speed: 1.5 }));
+	watched.add(emfilePath);
+	mode = "EMFILE";
+	assert.match(readTtsConfig(emfileDir).blockedReason ?? "", /tts\.json/);
+	mode = "ok";
+	const recovered = readTtsConfig(emfileDir);
+	assert.equal(recovered.blockedReason, undefined);
+	assert.equal(recovered.config.speed, 1.5);
+	const eaccesDir = temp(t);
+	const eaccesPath = ttsConfigFile(eaccesDir);
+	writeFileSync(eaccesPath, JSON.stringify({ speed: 2 }));
+	watched.add(eaccesPath);
+	mode = "EACCES";
+	assert.match(readTtsConfig(eaccesDir).blockedReason ?? "", /tts\.json/);
+	mode = "ENOENT";
+	const missing = readTtsConfig(eaccesDir);
+	assert.equal(missing.blockedReason, undefined);
+	assert.equal(missing.config.speed, DEFAULT_PI_TTS_CONFIG.speed);
 });
 
 await test("An invalid setting warns again only after the warning changes or clears", async (t) => {
