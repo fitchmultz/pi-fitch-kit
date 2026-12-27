@@ -1,5 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type {
 	BeforeProviderRequestEvent,
 	ExtensionAPI,
@@ -15,9 +14,10 @@ import {
 	notify,
 	readToggleState,
 } from "./fast-mode-policy.ts";
+import { writeStateFileAtomic } from "./state-file.ts";
 
 type GoogleTier = "standard" | "flex" | "priority";
-export const GOOGLE_TIER_STATE_PATH = join(getAgentDir(), "google-tier.json");
+export const googleTierStatePath = (): string => join(getAgentDir(), "google-tier.json");
 const STATUS_KEY = "google-tier";
 const USAGE = "Usage: /google-tier [standard|flex|priority|status]";
 const GOOGLE_TIER_OPTIONS: readonly AutocompleteItem[] = [
@@ -46,7 +46,7 @@ const eligible = (model: FastModel): boolean =>
 	(model.api === "google-generative-ai" || model.api === "google-interactions");
 
 const selectedTier = (): GoogleTier | undefined => {
-	const state = readToggleState(join(getAgentDir(), "google-tier.json"));
+	const state = readToggleState(googleTierStatePath());
 	return isRecord(state) && isGoogleTier(state.tier) ? state.tier : undefined;
 };
 
@@ -99,7 +99,7 @@ const reportTier = (ctx: ExtensionContext, tier: GoogleTier): void => {
 };
 
 /** Shared Google request policy, using Pi's stock payload hook and lifecycle. */
-export function registerGoogleTier(pi: ExtensionAPI): () => void {
+export function registerGoogleTier(pi: ExtensionAPI, onStateAccess?: () => void): () => void {
 	let context: ExtensionContext | undefined;
 	const refresh = (): void => {
 		if (context !== undefined) {
@@ -111,11 +111,12 @@ export function registerGoogleTier(pi: ExtensionAPI): () => void {
 		getArgumentCompletions: (prefix) => completeCommandOptions(GOOGLE_TIER_OPTIONS, prefix),
 		handler: async (args, ctx) => {
 			context = ctx;
+			onStateAccess?.();
 			const command = args.trim().toLowerCase();
 			if (isGoogleTier(command)) {
-				mkdirSync(dirname(GOOGLE_TIER_STATE_PATH), { recursive: true });
-				writeFileSync(GOOGLE_TIER_STATE_PATH, `${JSON.stringify({ tier: command })}\n`);
-				invalidateToggleState(GOOGLE_TIER_STATE_PATH);
+				const statePath = googleTierStatePath();
+				writeStateFileAtomic(statePath, `${JSON.stringify({ tier: command })}\n`);
+				invalidateToggleState(statePath);
 			} else if (command !== "" && command !== "status") {
 				notify(ctx, USAGE, "warning");
 				return;

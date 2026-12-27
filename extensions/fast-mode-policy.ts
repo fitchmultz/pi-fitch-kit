@@ -1,14 +1,14 @@
-import { type FSWatcher, mkdirSync, readFileSync, watch, writeFileSync } from "node:fs";
+import { type FSWatcher, mkdirSync, readFileSync, watch } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type {
 	AnthropicOptions,
 	Api,
 	AssistantMessage,
+	AssistantMessageEventStream,
 	Model,
 	SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
-// ponytail: Pi's Jiti root alias maps @earendil-works/pi-ai to its extension view and breaks api/* subpaths. Use the supported compat factory.
-import { anthropicMessagesApi } from "@earendil-works/pi-ai/compat";
+import type { anthropicMessagesApi } from "@earendil-works/pi-ai/compat";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, tui } from "./host.ts";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
@@ -19,6 +19,7 @@ import { errnoCode } from "./stash-state.ts";
 import {
 	invalidateStateFileCache,
 	readStateFileCached,
+	writeStateFileAtomic,
 	type StateFileCache,
 } from "./state-file.ts";
 
@@ -66,7 +67,221 @@ const FULL_STREAM_KEYS = Object.keys({
 	claudeCodeToolNames: true,
 } satisfies Record<FullStreamKey, true>);
 
-const messagesApi = anthropicMessagesApi();
+// ponytail: Pi's Jiti root alias maps @earendil-works/pi-ai to its extension view
+// (which re-exports compat) and breaks api/* subpaths. Load compat dynamically on
+// the first Anthropic request so startup never touches @earendil-works/pi-ai.
+type MessagesApi = ReturnType<typeof anthropicMessagesApi>;
+let cachedMessagesApi: Promise<MessagesApi> | undefined;
+function loadMessagesApi(): Promise<MessagesApi> {
+	if (cachedMessagesApi === undefined) {
+		const pending = import("@earendil-works/pi-ai/compat").then(({ anthropicMessagesApi }) =>
+			anthropicMessagesApi(),
+		);
+		cachedMessagesApi = pending;
+		pending.catch(() => {
+			if (cachedMessagesApi === pending) {
+				cachedMessagesApi = undefined;
+			}
+		});
+	}
+	return cachedMessagesApi;
+}
+
+function setupErrorMessage(
+	model: Model<Api>,
+	error: unknown,
+	timestamp: number,
+	aborted: boolean,
+): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: aborted ? "aborted" : "error",
+		errorMessage: error instanceof Error ? error.message : String(error),
+		timestamp,
+	};
+}
+
+type PublicAssistantMessageEventStream = Pick<
+	AssistantMessageEventStream,
+	"push" | "end" | "result" | typeof Symbol.asyncIterator
+>;
+
+class FifoQueue<T> {
+	private readonly incoming: T[] = [];
+	private readonly outgoing: T[] = [];
+
+	get length(): number {
+		return this.incoming.length + this.outgoing.length;
+	}
+
+	enqueue(value: T): void {
+		this.incoming.push(value);
+	}
+
+	dequeue(): T | undefined {
+		if (this.outgoing.length === 0) {
+			while (this.incoming.length > 0) {
+				const item = this.incoming.pop();
+				if (item !== undefined) {
+					this.outgoing.push(item);
+				}
+			}
+		}
+		return this.outgoing.pop();
+	}
+}
+
+type EventIteratorResult = IteratorResult<
+	AssistantMessageEventStream extends AsyncIterable<infer T> ? T : never
+>;
+type EventPayload = Parameters<AssistantMessageEventStream["push"]>[0];
+
+// Mirrors @earendil-works/pi-ai's AssistantMessageEventStream without statically
+// importing @earendil-works/pi-ai (which Jiti aliases to compat) or its subpath
+// utils/event-stream (which Jiti's root alias breaks).
+class DeferredAssistantMessageEventStream implements PublicAssistantMessageEventStream {
+	private readonly queue = new FifoQueue<EventPayload>();
+	private readonly waiting = new FifoQueue<(value: EventIteratorResult) => void>();
+	private readonly startedAt = Date.now();
+	private readonly startedAtMonotonic = performance.now();
+	private readonly finalResult = Promise.withResolvers<AssistantMessage>();
+	private done = false;
+
+	push(event: EventPayload): void {
+		if (this.done) {
+			return;
+		}
+		let outgoing = event;
+		if (event.type === "done") {
+			const message = this.time(event.message);
+			outgoing = message === event.message ? event : { ...event, message };
+			this.done = true;
+			this.finalResult.resolve(message);
+		} else if (event.type === "error") {
+			const error = this.time(event.error);
+			outgoing = error === event.error ? event : { ...event, error };
+			this.done = true;
+			this.finalResult.resolve(error);
+		}
+		const waiter = this.waiting.dequeue();
+		if (waiter !== undefined) {
+			waiter({ value: outgoing, done: false });
+		} else {
+			this.queue.enqueue(outgoing);
+		}
+	}
+
+	end(result?: AssistantMessage): void {
+		if (result !== undefined) {
+			this.finalResult.resolve(this.time(result));
+		}
+		this.done = true;
+		while (this.waiting.length > 0) {
+			const waiter = this.waiting.dequeue();
+			waiter?.({ value: undefined, done: true });
+		}
+	}
+
+	async *[Symbol.asyncIterator](): AsyncIterator<EventPayload> {
+		for (;;) {
+			if (this.queue.length > 0) {
+				const next = this.queue.dequeue();
+				if (next !== undefined) {
+					yield next;
+				}
+			} else if (this.done) {
+				return;
+			} else {
+				const next = await new Promise<EventIteratorResult>((resolve) => {
+					this.waiting.enqueue(resolve);
+				});
+				if (next.done === true) {
+					return;
+				}
+				yield next.value;
+			}
+		}
+	}
+
+	result(): Promise<AssistantMessage> {
+		return this.finalResult.promise;
+	}
+
+	private time(message: AssistantMessage): AssistantMessage {
+		if (this.done || message.durationMs !== undefined || message.timestamp < this.startedAt) {
+			return message;
+		}
+		return {
+			...message,
+			durationMs: Math.max(0, Math.round(performance.now() - this.startedAtMonotonic)),
+		};
+	}
+}
+
+function deferredAssistantStream(
+	model: Model<Api>,
+	setup: () => Promise<AssistantMessageEventStream>,
+	signal: AbortSignal | undefined,
+): AssistantMessageEventStream {
+	const startedAt = Date.now();
+	const outer = new DeferredAssistantMessageEventStream();
+	void setup()
+		.then(async (inner) => {
+			for await (const event of inner) {
+				outer.push(event);
+			}
+			outer.end(await inner.result());
+		})
+		.catch((error: unknown) => {
+			const aborted = signal?.aborted === true;
+			const message = setupErrorMessage(model, error, startedAt, aborted);
+			outer.push({ type: "error", reason: aborted ? "aborted" : "error", error: message });
+			outer.end(message);
+		});
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-008: AssistantMessageEventStream carries #private and private fields; DeferredAssistantMessageEventStream implements its full public API (push, end, result, async iteration) without importing pi-ai/compat at startup.
+	return outer as unknown as AssistantMessageEventStream;
+}
+
+function clonePlainRecord<T extends Record<string, unknown>>(value: T): T {
+	return Array.isArray(value) ? value : { ...value };
+}
+
+function snapshotStreamOptions(
+	options: SimpleStreamOptions | undefined,
+): SimpleStreamOptions | undefined {
+	if (options === undefined) {
+		return undefined;
+	}
+	const snapshot: SimpleStreamOptions = { ...options };
+	if (options.headers !== undefined) {
+		snapshot.headers = clonePlainRecord(options.headers);
+	}
+	if (options.env !== undefined) {
+		snapshot.env = clonePlainRecord(options.env);
+	}
+	if (options.metadata !== undefined) {
+		snapshot.metadata = clonePlainRecord(options.metadata);
+	}
+	if (options.thinkingBudgets !== undefined) {
+		snapshot.thinkingBudgets = { ...options.thinkingBudgets };
+	}
+	if (options.toolChoice !== undefined) {
+		snapshot.toolChoice = structuredClone(options.toolChoice);
+	}
+	return snapshot;
+}
 
 // Faithful port of pi-ai's cloudflare-stream resolveCloudflareModel. The
 // override replaces the gateway provider's cloudflareStreams() wrapper, which
@@ -127,7 +342,9 @@ export const ANTHROPIC_TOGGLE: Toggle = {
 	name: "anthropic-fast",
 	label: "Anthropic",
 	description: "Toggle Anthropic Opus fast mode (2x token price)",
-	statePath: join(getAgentDir(), "anthropic-fast.json"),
+	get statePath(): string {
+		return join(getAgentDir(), "anthropic-fast.json");
+	},
 	eligible: anthropicEligible,
 };
 
@@ -135,7 +352,9 @@ export const OPENAI_TOGGLE: Toggle = {
 	name: "codex-fast",
 	label: "OpenAI",
 	description: "Select OpenAI priority/fast or Ultrafast mode (up to 6x API/credit price)",
-	statePath: join(getAgentDir(), "openai-codex-fast.json"),
+	get statePath(): string {
+		return join(getAgentDir(), "openai-codex-fast.json");
+	},
 	eligible: (model) =>
 		model?.provider !== undefined &&
 		(OPENAI_PROVIDERS.has(model.provider) ||
@@ -147,7 +366,9 @@ export const XAI_TOGGLE: Toggle = {
 	name: "xai-fast",
 	label: "xAI",
 	description: "Toggle xAI priority/fast mode",
-	statePath: join(getAgentDir(), "xai-fast.json"),
+	get statePath(): string {
+		return join(getAgentDir(), "xai-fast.json");
+	},
 	eligible: (model) =>
 		model?.provider === "xai" ||
 		(model?.provider === "cloudflare-ai-gateway" && model.id?.startsWith("grok-") === true),
@@ -171,6 +392,7 @@ export function completeCommandOptions(
 
 export type StateWatcher = {
 	start: (active: boolean) => void;
+	sync: () => void;
 	stop: () => void;
 };
 
@@ -208,39 +430,64 @@ export function invalidateToggleState(statePath?: string): void {
 
 /** Watches shared state files in the agent directory with one non-persistent OS FSWatcher instead of stat() polling. */
 export function createStateWatcher(
-	statePaths: readonly string[],
+	getStatePaths: () => readonly string[],
 	onChange: () => void,
 ): StateWatcher {
-	const names = new Set(statePaths.map((statePath) => basename(statePath)));
-	const dir = dirname(statePaths[0] ?? getAgentDir());
 	let watcher: FSWatcher | undefined;
-	const stop = (): void => {
+	let watchedKey: string | undefined;
+	let isActive = false;
+	const closeWatcher = (): void => {
 		watcher?.close();
 		watcher = undefined;
+		watchedKey = undefined;
+	};
+	const sync = (): void => {
+		if (!isActive) {
+			return;
+		}
+		const statePaths = getStatePaths();
+		const names = new Set(statePaths.map((statePath) => basename(statePath)));
+		const dir = dirname(statePaths[0] ?? getAgentDir());
+		const key = `${dir}\0${[...names].sort().join("\0")}`;
+		if (watcher !== undefined && watchedKey === key) {
+			return;
+		}
+		const changed = watchedKey !== undefined && watchedKey !== key;
+		closeWatcher();
+		try {
+			mkdirSync(dir, { recursive: true });
+			watchedKey = key;
+			watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
+				if (filename === null) {
+					invalidateToggleState();
+					onChange();
+				} else if (names.has(filename)) {
+					invalidateToggleState(join(dir, filename));
+					onChange();
+				}
+			});
+			watcher.on("error", closeWatcher);
+		} catch {
+			closeWatcher();
+		}
+		if (changed) {
+			onChange();
+		}
 	};
 	return {
 		start(active: boolean): void {
-			stop();
+			isActive = active;
 			if (!active) {
+				closeWatcher();
 				return;
 			}
-			try {
-				mkdirSync(dir, { recursive: true });
-				watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
-					if (filename === null) {
-						invalidateToggleState();
-						onChange();
-					} else if (names.has(filename)) {
-						invalidateToggleState(join(dir, filename));
-						onChange();
-					}
-				});
-				watcher.on("error", stop);
-			} catch {
-				stop();
-			}
+			sync();
 		},
-		stop,
+		sync,
+		stop(): void {
+			isActive = false;
+			closeWatcher();
+		},
 	};
 }
 
@@ -363,9 +610,8 @@ export function enabled(statePath: string): boolean {
 }
 
 export function writeEnabled(statePath: string, value: boolean, tier?: "ultrafast"): void {
-	mkdirSync(dirname(statePath), { recursive: true });
 	const state = { enabled: value, ...(tier !== undefined ? { tier } : {}) };
-	writeFileSync(statePath, `${JSON.stringify(state)}\n`);
+	writeStateFileAtomic(statePath, `${JSON.stringify(state)}\n`);
 	invalidateToggleState(statePath);
 }
 
@@ -388,6 +634,7 @@ function fastModel(model: Model<Api>): Model<Api> {
 
 function fastOptions(options: SimpleStreamOptions | undefined): SimpleStreamOptions {
 	const baseFetch = options?.fetch ?? globalThis.fetch;
+	const callerOnPayload = options?.onPayload;
 	return {
 		...options,
 		// ponytail: append at fetch time because pi-ai builds anthropic-beta (including OAuth markers) after option headers, so setting it earlier would drop them.
@@ -405,7 +652,7 @@ function fastOptions(options: SimpleStreamOptions | undefined): SimpleStreamOpti
 			return baseFetch(input, { ...init, headers });
 		},
 		onPayload: async (payload, requestModel) => {
-			const replaced = await options?.onPayload?.(payload, requestModel);
+			const replaced = await callerOnPayload?.(payload, requestModel);
 			const body: unknown = replaced === undefined ? payload : replaced;
 			if (typeof body !== "object" || body === null) {
 				return { speed: "fast" };
@@ -483,21 +730,27 @@ const anthropicFastEnabled = (
 
 export function fastStream(
 	model: Model<Api>,
-	context: Parameters<typeof messagesApi.streamSimple>[1],
+	context: Parameters<ReturnType<typeof anthropicMessagesApi>["streamSimple"]>[1],
 	options?: SimpleStreamOptions,
 	ctx?: ExtensionContext,
-): ReturnType<typeof messagesApi.stream> {
-	const resolved = resolveCloudflareModel(model, options?.env);
+): AssistantMessageEventStream {
+	// Snapshot mutable caller options synchronously before awaiting lazy module imports.
+	const snapshot = snapshotStreamOptions(options);
+	const fullStream = isFullStream(snapshot);
+	const signal = snapshot?.signal;
+	const cacheRetention = snapshot?.cacheRetention;
+	const resolved = resolveCloudflareModel(model, snapshot?.env);
 	// One snapshot per request: a mid-request toggle must not split body and header.
 	// A caller-supplied client bypasses options.fetch in pi-ai, so the mandatory beta header
 	// cannot be attached; never send speed without it.
-	const fast = anthropicFastEnabled(resolved, options, ctx);
+	const fast = anthropicFastEnabled(resolved, snapshot, ctx);
 	const target = fast ? fastModel(resolved) : resolved;
-	const baseOptions = fast ? fastOptions(options) : options;
+	const baseOptions = fast ? fastOptions(snapshot) : snapshot;
+	const callerOnPayload = baseOptions?.onPayload;
 	const streamOptions: SimpleStreamOptions = {
 		...baseOptions,
 		onPayload: async (payload, requestModel) => {
-			const replaced = await baseOptions?.onPayload?.(payload, requestModel);
+			const replaced = await callerOnPayload?.(payload, requestModel);
 			return fitClaudeRequest(
 				requestModel,
 				replaced === undefined ? payload : replaced,
@@ -505,10 +758,18 @@ export function fastStream(
 			);
 		},
 	};
-	const stream = isFullStream(options)
-		? messagesApi.stream(target, context, streamOptions)
-		: messagesApi.streamSimple(target, context, streamOptions);
-	if (fast && options?.cacheRetention !== "none") {
+	const stream = deferredAssistantStream(
+		target,
+		async () => {
+			const messagesApi = await loadMessagesApi();
+			signal?.throwIfAborted();
+			return fullStream
+				? messagesApi.stream(target, context, streamOptions)
+				: messagesApi.streamSimple(target, context, streamOptions);
+		},
+		signal,
+	);
+	if (fast && cacheRetention !== "none") {
 		// Pi journals the terminal message returned by result(). Register before
 		// handing the stream to Pi so the request snapshot travels with that reply.
 		stream
