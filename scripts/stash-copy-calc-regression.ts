@@ -34,6 +34,7 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { evaluateExpression } from "../extensions/calculator-eval.ts";
+import calculator from "../extensions/calculator.ts";
 import {
 	collectCopyableMessages,
 	getMostRecentUserMessage,
@@ -45,12 +46,18 @@ import {
 	commandFor,
 	drivenHandlers,
 	invisibleReplies,
+	loadFactory,
 	requireRecord,
 	soleExtension,
 } from "./test-harness.ts";
 
 const root = resolve(import.meta.dirname, "..");
 initTheme("dark", false);
+
+await test("calculator is registered for on-demand discovery", async () => {
+	const extension = soleExtension(await loadFactory(root, calculator));
+	assert.equal(extension.tools.get("calculator")?.definition.exposure, "deferred");
+});
 
 await test("calculator evaluates 40-digit decimals, exact sparse sums, statistics, arrays, and safety bounds", () => {
 	assert.equal(evaluateExpression("0.1 + 0.2").value, "0.3");

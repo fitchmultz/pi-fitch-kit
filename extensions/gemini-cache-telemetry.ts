@@ -299,10 +299,13 @@ function streamUsage(sample: StreamSample | undefined, message: AssistantMessage
 
 async function appendTelemetry(path: string, line: string): Promise<void> {
 	try {
+		await appendFile(path, line, { mode: 0o600 });
+	} catch (error) {
+		if (record(error)?.code !== "ENOENT") {
+			throw error;
+		}
 		await mkdir(dirname(path), { recursive: true, mode: 0o700 });
 		await appendFile(path, line, { mode: 0o600 });
-	} catch {
-		// Observations never interfere with the session, including on a bad path.
 	}
 }
 
@@ -326,6 +329,9 @@ class TelemetryWrites {
 		this.pending++;
 		this.tail = this.tail
 			.then(() => appendTelemetry(path, line))
+			.catch(() => {
+				// Observations never interfere with the session, including on a bad path.
+			})
 			.finally(() => {
 				this.pending--;
 			});

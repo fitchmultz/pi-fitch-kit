@@ -7,6 +7,14 @@ type DeferredEntriesManager = {
 	getEntries: (options?: DeferredImageOptions) => SessionEntry[];
 };
 
+/** Read a single branch link without materializing journal images on Fitch Pi. */
+export function getDeferredEntry(
+	manager: { getEntry: (id: string, options?: DeferredImageOptions) => SessionEntry | undefined },
+	id: string,
+): SessionEntry | undefined {
+	return manager.getEntry(id, { images: "defer" });
+}
+
 export type DeferredBranchManager<Entry = SessionEntry> = {
 	getBranch: (fromId?: string, options?: DeferredImageOptions) => Entry[];
 };

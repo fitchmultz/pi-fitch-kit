@@ -7,6 +7,7 @@ import { DECIMAL_PRECISION, MAX_EXPRESSION_LENGTH } from "./calculator-constants
 export default function calculatorExtension(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "calculator",
+		exposure: "deferred",
 		label: "Calculator",
 		description: `Calculate arithmetic, scientific functions and statistics with ${DECIMAL_PRECISION}-significant-digit decimal precision. Returns one number or a flat array of numbers.`,
 		promptSnippet: "Calculate numeric answers and verify arithmetic",

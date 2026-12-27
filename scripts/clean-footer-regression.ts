@@ -293,6 +293,7 @@ try {
 	const ui = session.extensionRunner.createContext().ui;
 	const tui = new tuiModule.TuiMainScreen(new tuiModule.ProcessTerminal());
 	const statuses = new Map<string, string>();
+	let branch: string | null = "feat/orientation";
 	let providerCount = 1;
 	let themeFgCalls = 0;
 	const countingTheme = new Proxy(ui.theme, {
@@ -315,7 +316,7 @@ try {
 			setFooter: (factory) => {
 				footer?.dispose?.();
 				footer = factory?.(tui, countingTheme, {
-					getGitBranch: () => null,
+					getGitBranch: () => branch,
 					onBranchChange: () => () => undefined,
 					getAvailableProviderCount: () => providerCount,
 					getExtensionStatuses: () => statuses,
@@ -354,7 +355,9 @@ try {
 	reads.mock.restore();
 	syncBuiltinESMExports();
 	assert.match(initial, /Original/);
+	assert.match(initial, /project@feat\/orientation/);
 	assert.match(initial, /CH80\.0%/);
+	assert.doesNotMatch(initial, /\n/);
 	assert.equal(
 		initialBodyBytes,
 		0,
@@ -386,13 +389,17 @@ try {
 		);
 	}
 	assert.equal(themeFgCalls, fgBeforeMemo, "memoized footer hits must not re-run theme styling");
+	branch = "main";
+	assert.match(render(), /project@main/);
+	branch = null;
+	assert.match(render(), /\bproject\b(?!@)/);
+	assert.doesNotMatch(render(), /project@/);
+	assert.equal(entries.mock.callCount(), 0, "branch changes never rescan history");
+	const beforeResize = currentFooter().render(120);
+	const fgBeforeResize = themeFgCalls;
 	const resizedLines = currentFooter().render(80);
-	assert.notEqual(
-		resizedLines,
-		firstMemoLines,
-		"width change must invalidate memoized footer lines",
-	);
-	assert.ok(themeFgCalls > fgBeforeMemo, "cache miss must render fresh lines");
+	assert.notEqual(resizedLines, beforeResize, "width change must invalidate memoized footer lines");
+	assert.ok(themeFgCalls > fgBeforeResize, "cache miss must render fresh lines");
 
 	const usageCases: Array<[number | null, string]> = [
 		[45.2, "45.2%/200k"],
@@ -415,9 +422,10 @@ try {
 				percent,
 			}),
 		);
-		const [header, cache] = render().split("\n");
-		assert.equal(header?.endsWith(expected), true);
-		assert.equal(cache, "CH80.0%");
+		const header = render();
+		assert.equal(header.endsWith(expected), true);
+		assert.match(header, /CH80\.0%/);
+		assert.doesNotMatch(header, /\n/);
 		assert.equal(contextUsage.mock.callCount(), 1, "A dirty snapshot acquires native usage once");
 		for (const line of currentFooter().render(12)) {
 			assert.ok(visibleWidth(line) <= 12);
@@ -505,7 +513,8 @@ try {
 	assert.match(phone[0] ?? "", /^claude-fable-5-2 • max +[\d.]+%\/200k$/);
 	assert.equal(phone[1], "long-se…  CH80.0% • BG: 2 • MCP 0/15");
 	assert.match(render(), /long-session-already-in-the-tab/);
-	assert.doesNotMatch(render(), /cwd:|worktrees|project/);
+	assert.doesNotMatch(render(), /cwd:|worktrees/);
+	assert.match(render().split("\n")[0] ?? "", /project/);
 	assert.equal(render(36), phone.join("\n"), "Resizing restores the compact layout");
 	statuses.delete("background-command");
 	assert.equal(render(36).split("\n")[1], "long-session-al…  CH80.0% • MCP 0/15");

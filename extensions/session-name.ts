@@ -12,7 +12,7 @@ import type {
 
 import { onReadOnlyContext, type ReadonlyContext } from "./hook-options.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
-import { getDeferredBranch, getDeferredSystemMessages } from "./session-entries.ts";
+import { getDeferredEntry, getDeferredSystemMessages } from "./session-entries.ts";
 
 const TOOL_NAME = "name_session";
 const METADATA_TYPE = "pi-session-name";
@@ -42,58 +42,32 @@ type NamingOutcome = {
 	text: string;
 };
 
-/**
- * Walks a branch toward its trunk looking for the governing compaction.
- * Stops at the previous leaf, a missing entry, or the trunk boundary.
- */
-const walkBranch = (
-	manager: SessionManager,
-	id: string | null,
-	stopAt: string | null | undefined,
-): { id: string | null; compaction: CompactionEntry | undefined } => {
-	let current = id;
-	let compaction: CompactionEntry | undefined;
-	while (current !== null && current !== "" && current !== stopAt) {
-		const entry = manager.getEntry(current);
-		if (entry === undefined) {
-			break;
-		}
-		if (entry.type === "compaction") {
-			compaction = entry;
-			break;
-		}
-		current = entry.parentId;
-	}
-	return { id: current, compaction };
+type SavedName = { kind: "ordinary" | "recovery"; content: unknown };
+
+type BranchFacts = {
+	compaction: CompactionEntry | undefined;
+	name: SavedName | undefined;
+	declared: boolean | undefined;
 };
 
-/** Tracks the compaction fact governing the session's current branch. */
-class BranchTracker {
-	private leaf: string | null | undefined;
-	private compaction: CompactionEntry | undefined;
+const emptyBranch: BranchFacts = { compaction: undefined, name: undefined, declared: false };
 
-	reset(): void {
-		this.leaf = undefined;
-		this.compaction = undefined;
-	}
+// An ordinary name always wins: recovery may be saved after the response that renamed the session.
+const preferName = (newer: SavedName | undefined, older: SavedName | undefined) =>
+	older?.kind === "ordinary" && newer?.kind !== "ordinary" ? older : (newer ?? older);
 
-	observeCompaction(event: SessionCompactEvent, manager: SessionManager): void {
-		this.leaf = manager.getLeafId();
-		this.compaction = event.compactionEntry;
+const toolDeclaration = (entry: SessionEntry): boolean | undefined => {
+	if (entry.type !== "message" || entry.message.role !== "system") {
+		return undefined;
 	}
-
-	current(manager: SessionManager): CompactionEntry | undefined {
-		const leaf = manager.getLeafId();
-		if (leaf === this.leaf) {
-			return this.compaction;
-		}
-		const walked = walkBranch(manager, leaf, this.leaf);
-		this.compaction =
-			walked.id === null || walked.id === "" ? undefined : (walked.compaction ?? this.compaction);
-		this.leaf = leaf;
-		return this.compaction;
+	// Pi applies removals before additions within a system message.
+	if (entry.message.toolsAdded?.some((tool) => tool.name === TOOL_NAME) === true) {
+		return true;
 	}
-}
+	return entry.message.toolsRemoved?.some((tool) => tool.name === TOOL_NAME) === true
+		? false
+		: undefined;
+};
 
 const recoveryCompactionIdFromDetails = (details: unknown): string | undefined => {
 	if (typeof details === "object" && details !== null && "recoveryCompactionId" in details) {
@@ -116,39 +90,15 @@ const recoveryCompactionId = (message: ProjectionMessage): string | undefined =>
 const isMetadataMessage = (message: ProjectionMessage): boolean =>
 	message.role === "custom" && message.customType === METADATA_TYPE;
 
-const branchDeclaredTool = (ctx: Partial<ExtensionContext> | undefined): boolean => {
-	const manager = ctx?.sessionManager;
-	if (manager === undefined || typeof manager.getBranch !== "function") {
-		return false;
-	}
-	return getCurrentTools(getDeferredSystemMessages(manager)).some(
-		(tool) => tool.name === TOOL_NAME,
+const latestSavedName = (messages: ReadonlyContext["messages"]): SavedName | undefined => {
+	const ordinary = messages.findLast(
+		(message) => isMetadataMessage(message) && recoveryCompactionId(message) === undefined,
 	);
-};
-
-const latestSavedMetadataContentFromMessages = (messages: ReadonlyContext["messages"]): unknown => {
-	const latest =
-		messages.findLast(
-			(message) => isMetadataMessage(message) && recoveryCompactionId(message) === undefined,
-		) ?? messages.findLast((message) => isMetadataMessage(message));
-	return latest?.role === "custom" ? latest.content : undefined;
-};
-
-const findKeptFloor = (
-	branch: readonly SessionEntry[],
-	compactionIndex: number,
-	compaction: CompactionEntry,
-): number | undefined => {
-	const firstKeptId = compaction.firstKeptEntryId;
-	if (firstKeptId === "" || firstKeptId === compaction.id) {
-		return undefined;
+	if (ordinary?.role === "custom") {
+		return { kind: "ordinary", content: ordinary.content };
 	}
-	for (let index = compactionIndex - 1; index >= 0; index -= 1) {
-		if (branch[index]?.id === firstKeptId) {
-			return index;
-		}
-	}
-	return undefined;
+	const recovery = messages.findLast(isMetadataMessage);
+	return recovery?.role === "custom" ? { kind: "recovery", content: recovery.content } : undefined;
 };
 
 const projectedMetadataContent = (
@@ -167,69 +117,123 @@ const projectedMetadataContent = (
 const inspectMetadataEntry = (
 	entry: SessionEntry,
 	edits: ReadonlyMap<string, ContextEditEntry> | undefined,
-): { kind: "none" } | { kind: "ordinary" | "recovery"; content: unknown } => {
+): SavedName | undefined => {
 	if (entry.type !== "custom_message" || entry.customType !== METADATA_TYPE) {
-		return { kind: "none" };
+		return undefined;
 	}
 	const projected = projectedMetadataContent(entry, edits);
 	if (projected.deleted) {
-		return { kind: "none" };
+		return undefined;
 	}
 	const kind =
 		recoveryCompactionIdFromDetails(entry.details) === undefined ? "ordinary" : "recovery";
 	return { kind, content: projected.content };
 };
 
-const recordLatestContextEdit = (
-	edits: Map<string, ContextEditEntry> | undefined,
-	entry: ContextEditEntry,
-): Map<string, ContextEditEntry> => {
-	const map = edits ?? new Map<string, ContextEditEntry>();
-	if (!map.has(entry.targetId)) {
-		map.set(entry.targetId, entry);
-	}
-	return map;
-};
+class NameScan {
+	name: SavedName | undefined;
+	private edits: Map<string, ContextEditEntry> | undefined;
 
-/**
- * Walks the active branch backwards from the leaf to find the latest visible
- * session-name metadata content without allocating a full session projection.
- */
-const latestSavedMetadataContentFromBranch = (manager: SessionManager): unknown => {
-	const branch = getDeferredBranch(manager);
-	let edits: Map<string, ContextEditEntry> | undefined;
-	let sawCompaction = false;
-	let floor = 0;
-	let latestRecovery: unknown;
-
-	for (let index = branch.length - 1; index >= floor; index -= 1) {
-		const entry = branch[index];
-		if (entry === undefined) {
-			continue;
-		}
+	// A later edit can change a name behind the previous tip, so continue beyond it.
+	visit(manager: SessionManager, entry: SessionEntry): boolean {
 		if (entry.type === "context_edit") {
-			edits = recordLatestContextEdit(edits, entry);
-			continue;
+			const target = getDeferredEntry(manager, entry.targetId);
+			if (target?.type === "custom_message" && target.customType === METADATA_TYPE) {
+				this.edits ??= new Map();
+				if (!this.edits.has(entry.targetId)) {
+					this.edits.set(entry.targetId, entry);
+				}
+				return true;
+			}
 		}
-		if (entry.type === "compaction" && !sawCompaction) {
-			sawCompaction = true;
-			const keptFloor = findKeptFloor(branch, index, entry);
-			if (keptFloor === undefined) {
+		this.name = preferName(this.name, inspectMetadataEntry(entry, this.edits));
+		return false;
+	}
+
+	// A missing floor keeps nothing, just like Pi's native context projection.
+	keep(manager: SessionManager, compaction: CompactionEntry): SavedName | undefined {
+		const after = this.name;
+		const floor = compaction.firstKeptEntryId;
+		if (floor === compaction.id || floor === "") {
+			return after;
+		}
+		let id = compaction.parentId;
+		while (id !== null) {
+			const entry = getDeferredEntry(manager, id);
+			if (entry === undefined) {
 				break;
 			}
-			floor = keptFloor;
-			continue;
+			this.visit(manager, entry);
+			if (id === floor) {
+				return this.name;
+			}
+			id = entry.parentId;
 		}
-		const metadata = inspectMetadataEntry(entry, edits);
-		if (metadata.kind === "ordinary") {
-			return metadata.content;
-		}
-		if (metadata.kind === "recovery") {
-			latestRecovery ??= metadata.content;
-		}
+		return after;
 	}
-	return latestRecovery;
-};
+}
+
+/** Read just the links appended since the last run, context hook or turn boundary. */
+class BranchTracker {
+	private sessionId: string | undefined;
+	private leaf: string | null = null;
+	private facts = emptyBranch;
+
+	reset(): void {
+		this.leaf = null;
+		this.facts = emptyBranch;
+	}
+
+	declared(manager: SessionManager): boolean {
+		const facts = this.current(manager);
+		// Tool declarations survive compaction, even when no name message was retained.
+		facts.declared ??= getCurrentTools(getDeferredSystemMessages(manager)).some(
+			(tool) => tool.name === TOOL_NAME,
+		);
+		return facts.declared;
+	}
+
+	current(manager: SessionManager): BranchFacts {
+		const sessionId = manager.getSessionId();
+		if (sessionId !== this.sessionId) {
+			this.reset();
+			this.sessionId = sessionId;
+		}
+		const leaf = manager.getLeafId();
+		if (leaf !== this.leaf) {
+			this.facts = this.advance(manager, leaf);
+			this.leaf = leaf;
+		}
+		return this.facts;
+	}
+
+	private advance(manager: SessionManager, leaf: string | null): BranchFacts {
+		let id = leaf;
+		let stop = this.leaf;
+		const scan = new NameScan();
+		let declared: boolean | undefined;
+		while (id !== null && id !== stop) {
+			const entry = getDeferredEntry(manager, id);
+			if (entry === undefined) {
+				break;
+			}
+			if (entry.type === "compaction") {
+				return { compaction: entry, name: scan.keep(manager, entry), declared };
+			}
+			declared ??= toolDeclaration(entry);
+			if (scan.visit(manager, entry)) {
+				stop = null;
+			}
+			id = entry.parentId;
+		}
+		const previous = id !== null && id === stop ? this.facts : emptyBranch;
+		return {
+			compaction: previous.compaction,
+			name: preferName(scan.name, previous.name),
+			declared: declared ?? previous.declared,
+		};
+	}
+}
 
 /**
  * Builds the metadata message for the current name, or undefined when the
@@ -261,18 +265,21 @@ const buildMetadata = (
 	messages: ReadonlyContext["messages"],
 	suppressUnnamed = false,
 ): NameMetadata | undefined =>
-	buildMetadataFromLatest(
-		pi,
-		() => latestSavedMetadataContentFromMessages(messages),
-		suppressUnnamed,
-	);
+	buildMetadataFromLatest(pi, () => latestSavedName(messages)?.content, suppressUnnamed);
 
-const buildMetadataForBranch = (
-	pi: ExtensionAPI,
-	manager: SessionManager,
-	suppressUnnamed = false,
-): NameMetadata | undefined =>
-	buildMetadataFromLatest(pi, () => latestSavedMetadataContentFromBranch(manager), suppressUnnamed);
+const turnName = (event: TurnEndEvent, ctx: ExtensionContext, tracker: BranchTracker) => {
+	const pending = latestSavedName(event.context.pendingMessages);
+	if (pending?.kind === "ordinary") {
+		return pending.content;
+	}
+	// A preview with drafts includes earlier handlers' uncommitted edits and compactions.
+	// Without drafts the live branch is authoritative; leave Pi's lazy projection untouched.
+	const saved =
+		event.entries.length === 0
+			? tracker.current(ctx.sessionManager).name
+			: latestSavedName(event.context.contextMessages);
+	return preferName(pending, saved)?.content;
+};
 
 /** True when the requested name drops a protected role or subagent identifier. */
 const protectedIdentityRemoved = (
@@ -385,7 +392,7 @@ const reconcileRecovery = (
 	state: SessionNameState,
 ): { messages: ReadonlyContext["messages"] } | undefined => {
 	// Returned turn_end compactions commit after handlers; reconcile the leaf here.
-	const compaction = state.tracker.current(ctx.sessionManager);
+	const { compaction } = state.tracker.current(ctx.sessionManager);
 	if (compaction === undefined || compaction.firstKeptEntryId !== compaction.id) {
 		return;
 	}
@@ -478,14 +485,18 @@ function sessionName(pi: ExtensionAPI): void {
 	// Persist only at native boundaries: never rewrite an already submitted prefix.
 	pi.on("before_agent_start", (_event, ctx) => {
 		const delegated = isDelegatedSubagent(ctx);
-		if (delegated && pi.getSessionName() === undefined && !branchDeclaredTool(ctx)) {
+		if (delegated && pi.getSessionName() === undefined && !tracker.declared(ctx.sessionManager)) {
 			const activeTools = pi.getActiveTools();
 			if (activeTools.includes(TOOL_NAME)) {
 				pi.setActiveTools(activeTools.filter((name) => name !== TOOL_NAME));
 			}
 			return;
 		}
-		const message = buildMetadataForBranch(pi, ctx.sessionManager, delegated);
+		const message = buildMetadataFromLatest(
+			pi,
+			() => tracker.current(ctx.sessionManager).name?.content,
+			delegated,
+		);
 		if (message !== undefined) {
 			return { message };
 		}
@@ -493,10 +504,9 @@ function sessionName(pi: ExtensionAPI): void {
 	});
 
 	pi.on("turn_end", (event: TurnEndEvent, ctx) => {
-		const { contextMessages, pendingMessages } = event.context;
-		const message = buildMetadata(
+		const message = buildMetadataFromLatest(
 			pi,
-			pendingMessages.length === 0 ? contextMessages : [...contextMessages, ...pendingMessages],
+			() => turnName(event, ctx, tracker),
 			isDelegatedSubagent(ctx),
 		);
 		if (message !== undefined) {
@@ -508,13 +518,16 @@ function sessionName(pi: ExtensionAPI): void {
 	onReadOnlyContext(pi, (event, ctx) => reconcileRecovery(event, ctx, state));
 
 	pi.on("session_compact", (event: SessionCompactEvent, ctx) => {
-		tracker.observeCompaction(event, ctx.sessionManager);
 		// During pre-prompt compaction, let before_agent_start restore the name.
 		// A message sent here stays queued and invisible to that hook.
 		if (!inRun && event.reason !== "manual") {
 			return;
 		}
-		const message = buildMetadataForBranch(pi, ctx.sessionManager, isDelegatedSubagent(ctx));
+		const message = buildMetadataFromLatest(
+			pi,
+			() => tracker.current(ctx.sessionManager).name?.content,
+			isDelegatedSubagent(ctx),
+		);
 		// Overflow already schedules a retry. Queue metadata with that request;
 		// context-only sends during streaming would wait until after its response.
 		if (message !== undefined) {

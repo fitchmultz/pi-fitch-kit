@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mock } from "node:test";
 
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import { type ExtensionUIContext, SessionManager, VERSION } from "@earendil-works/pi-coding-agent";
@@ -420,6 +421,8 @@ console.log(
 	"PASS turn_end empty/queued output parity, ordinary/recovery precedence, rename, inert content and preserved drafts",
 );
 assert.equal(emptyQueueVisits, 0, "Empty pending queue must not iterate/copy context references");
+assert.equal(contextVisits, 0, "Queued messages must not force a transcript copy");
+assert.equal(pendingVisits, 0, "Pending messages are searched in place");
 
 // Request-time boundary lookup must stop at a nearby compaction and remember absence.
 // This exercises the registered handler with real native entries, not exported cache internals.
@@ -494,6 +497,43 @@ for (const count of [781, 43_000]) {
 	const beforeAgentStart = extension.handlers.get("before_agent_start")?.[0];
 	const sessionCompact = extension.handlers.get("session_compact")?.[0];
 	assert.ok(beforeAgentStart && sessionCompact);
+	const ctx = { sessionManager: manager };
+	assert.equal(await beforeAgentStart({}, ctx), undefined);
+	const branch = mock.method(manager, "getBranch");
+	const entry = mock.method(manager, "getEntry");
+	let projections = 0;
+	const preview = {
+		pendingMessages: [{ role: "user", content: "queued", timestamp: 1 }],
+		get contextMessages() {
+			projections++;
+			return manager.buildSessionProjection().messages;
+		},
+	};
+	for (let i = 0; i < 100; i++) {
+		manager.appendMessage({ role: "user", content: "followup", timestamp: i });
+		assert.equal(await beforeAgentStart({}, ctx), undefined);
+		assert.equal(await turnEnd({ entries: [], context: preview }, ctx), undefined);
+	}
+	assert.equal(branch.mock.callCount(), 0, "Appending messages must not copy a branch");
+	assert.equal(entry.mock.callCount(), 100, "Read each new branch link exactly once");
+	assert.equal(projections, 0, "Do not force lazy turn projections");
+	branch.mock.restore();
+	entry.mock.restore();
+	const previous = manager.getLeafId();
+	assert.ok(previous !== null);
+	const renamed = manager.appendCustomMessageEntry(
+		"pi-session-name",
+		metadataContent("other"),
+		false,
+	);
+	assert.notEqual(await beforeAgentStart({}, ctx), undefined);
+	manager.appendContextEdit(renamed, null);
+	assert.equal(await beforeAgentStart({}, ctx), undefined);
+	manager.branch(renamed);
+	await extension.handlers.get("session_tree")?.[0]?.({}, ctx);
+	assert.notEqual(await beforeAgentStart({}, ctx), undefined);
+	manager.branch(previous);
+	assert.equal(await beforeAgentStart({}, ctx), undefined);
 	let sentMessages: unknown[] = [];
 	runtime.sendMessage = (message: unknown) => {
 		sentMessages.push(message);
