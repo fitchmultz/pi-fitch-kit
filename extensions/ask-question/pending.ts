@@ -185,24 +185,16 @@ export function registerPendingQuestions(
 			return false;
 		}
 		let id = leaf;
-		let needsRescan = false;
 		while (id !== null && id !== syncedLeafId) {
 			const entry = getDeferredEntry(manager, id);
-			if (entry === undefined) {
-				needsRescan = true;
-				break;
-			}
-			if (entry.type === "context_edit") {
-				needsRescan = true;
+			if (!entry || entry.type === "context_edit") {
 				break;
 			}
 			id = entry.parentId;
 		}
-		if (id !== syncedLeafId) {
-			needsRescan = true;
-		}
+		const caughtUp = id === syncedLeafId;
 		syncedLeafId = leaf;
-		if (!needsRescan) {
+		if (caughtUp) {
 			return false;
 		}
 		pending = pendingOnBranch(ctx, getDeferredBranch(manager));
