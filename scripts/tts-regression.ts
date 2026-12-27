@@ -1542,6 +1542,40 @@ await test("TTS config retries transient reads and observes EACCES to ENOENT rec
 	assert.equal(missing.config.speed, DEFAULT_PI_TTS_CONFIG.speed);
 });
 
+await test("TTS config reports stat access failures instead of cached missing defaults", (t) => {
+	const dir = temp(t);
+	const file = ttsConfigFile(dir);
+	assert.equal(readTtsConfig(dir).blockedReason, undefined, "missing tts.json caches defaults");
+	const originalStatSync = fs.statSync;
+	const originalDescriptor = Object.getOwnPropertyDescriptor(fs, "statSync");
+	assert.ok(originalDescriptor);
+	let failStat = true;
+	Object.defineProperty(fs, "statSync", {
+		configurable: true,
+		enumerable: originalDescriptor.enumerable ?? true,
+		writable: true,
+		value: (path: unknown, ...args: unknown[]): unknown => {
+			if (failStat && path === file) {
+				throw Object.assign(new Error("Permission denied"), { code: "EACCES" });
+			}
+			const result: unknown = Reflect.apply(originalStatSync, fs, [path, ...args]);
+			return result;
+		},
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		Object.defineProperty(fs, "statSync", originalDescriptor);
+		syncBuiltinESMExports();
+	});
+	assert.match(
+		readTtsConfig(dir).blockedReason ?? "",
+		/tts\.json/,
+		"stat EACCES must not hit the cached missing defaults",
+	);
+	failStat = false;
+	assert.equal(readTtsConfig(dir).blockedReason, undefined, "stat recovery returns defaults");
+});
+
 await test("An invalid setting warns again only after the warning changes or clears", async (t) => {
 	const f = await fixture(t);
 	const file = ttsConfigFile(f.dir);

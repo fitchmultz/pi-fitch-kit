@@ -1,16 +1,20 @@
 import { statSync } from "node:fs";
+import { errnoCode } from "./stash-state.ts";
 
 type CacheEntry<T> = { signature: string | null; value: T };
 
 export type StateFileCache<T> = Map<string, CacheEntry<T>>;
 
-/** Stat identity and nanosecond timestamps; missing or unreadable paths share a null stamp. */
+/** Stat identity and nanosecond timestamps; only missing paths share a null stamp. */
 export function stateFileStamp(path: string): string | null {
 	try {
 		const stat = statSync(path, { bigint: true });
 		return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-	} catch {
-		return null;
+	} catch (error) {
+		if (errnoCode(error) === "ENOENT") {
+			return null;
+		}
+		throw error;
 	}
 }
 
