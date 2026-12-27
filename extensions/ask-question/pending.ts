@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { tui } from "../host.ts";
-import { getDeferredBranch } from "../session-entries.ts";
+import { getDeferredBranch, getDeferredEntry } from "../session-entries.ts";
 import { deferredBranchForEvent } from "./branch-cache.ts";
 import type { QuestionDraft } from "./form-answers.ts";
 import { formatAnswer } from "./normalize.ts";
@@ -51,25 +51,51 @@ function isReply(entry: { customType: string; details?: unknown }): entry is {
 	return entry.customType === REPLY && isRecord(entry.details) && validId(entry.details.id);
 }
 
+type ContextEditEntry = Extract<SessionEntry, { type: "context_edit" }>;
+
+function latestContextEdits(
+	entries: readonly SessionEntry[],
+): Map<string, ContextEditEntry> | undefined {
+	let edits: Map<string, ContextEditEntry> | undefined;
+	for (const entry of entries) {
+		if (entry.type === "context_edit") {
+			edits ??= new Map();
+			edits.set(entry.targetId, entry);
+		}
+	}
+	return edits;
+}
+
+function applyPendingEntry(
+	pending: Map<string, Pending>,
+	entry: SessionEntry,
+	sessionId: string,
+): void {
+	if (entry.type === "custom") {
+		if (
+			entry.customType === PENDING &&
+			isPending(entry.data) &&
+			entry.data.sessionId === sessionId
+		) {
+			pending.set(entry.data.id, entry.data);
+		} else if (entry.customType === DISMISSAL && validId(entry.data)) {
+			pending.delete(entry.data);
+		}
+	} else if (entry.type === "custom_message" && isReply(entry)) {
+		pending.delete(entry.details.id);
+	}
+}
+
 function pendingOnBranch(
 	ctx: ExtensionContext,
 	entries: readonly SessionEntry[],
 ): Map<string, Pending> {
+	const edits = latestContextEdits(entries);
 	const pending = new Map<string, Pending>();
 	const sessionId = ctx.sessionManager.getSessionId();
 	for (const entry of entries) {
-		if (entry.type === "custom") {
-			if (
-				entry.customType === PENDING &&
-				isPending(entry.data) &&
-				entry.data.sessionId === sessionId
-			) {
-				pending.set(entry.data.id, entry.data);
-			} else if (entry.customType === DISMISSAL && validId(entry.data)) {
-				pending.delete(entry.data);
-			}
-		} else if (entry.type === "custom_message" && isReply(entry)) {
-			pending.delete(entry.details.id);
+		if (edits?.get(entry.id)?.replacement !== null) {
+			applyPendingEntry(pending, entry, sessionId);
 		}
 	}
 	return pending;
@@ -94,6 +120,7 @@ export function registerPendingQuestions(
 	observer: QuestionObserver,
 ): PendingQuestions {
 	let pending = new Map<string, Pending>();
+	let syncedLeafId: string | null = null;
 	const drafts = new Map<string, QuestionDraft>();
 	let active: { id: string; controller: AbortController } | undefined;
 	let blocking = false;
@@ -148,7 +175,51 @@ export function registerPendingQuestions(
 		});
 	}
 
+	function syncPendingEdits(ctx: ExtensionContext): boolean {
+		if (!ctx.hasUI) {
+			return false;
+		}
+		const manager = ctx.sessionManager;
+		const leaf = manager.getLeafId();
+		if (leaf === syncedLeafId) {
+			return false;
+		}
+		let id = leaf;
+		let needsRescan = false;
+		while (id !== null && id !== syncedLeafId) {
+			const entry = getDeferredEntry(manager, id);
+			if (entry === undefined) {
+				needsRescan = true;
+				break;
+			}
+			if (entry.type === "context_edit") {
+				needsRescan = true;
+				break;
+			}
+			id = entry.parentId;
+		}
+		if (id !== syncedLeafId) {
+			needsRescan = true;
+		}
+		syncedLeafId = leaf;
+		if (!needsRescan) {
+			return false;
+		}
+		pending = pendingOnBranch(ctx, getDeferredBranch(manager));
+		return true;
+	}
+
+	function reconcile(ctx: ExtensionContext): void {
+		if (sending === undefined && syncPendingEdits(ctx)) {
+			if (active !== undefined && !pending.has(active.id)) {
+				active.controller.abort();
+			}
+			refresh(ctx);
+		}
+	}
+
 	async function answer(ctx: ExtensionContext): Promise<void> {
+		reconcile(ctx);
 		const request = pending.values().next().value;
 		if (!request || !ctx.hasUI || !available()) {
 			return;
@@ -232,8 +303,10 @@ export function registerPendingQuestions(
 					? getDeferredBranch(ctx.sessionManager)
 					: deferredBranchForEvent(event, ctx);
 			pending = pendingOnBranch(ctx, entries);
+			syncedLeafId = ctx.sessionManager.getLeafId();
 		} else {
 			pending = new Map<string, Pending>();
+			syncedLeafId = null;
 		}
 		refresh(ctx);
 	}
@@ -262,12 +335,16 @@ export function registerPendingQuestions(
 		if (sending !== undefined && (aborted || !ctx.hasPendingMessages())) {
 			sending = undefined;
 			pending = pendingOnBranch(ctx, getDeferredBranch(ctx.sessionManager));
+			syncedLeafId = ctx.sessionManager.getLeafId();
 			refresh(ctx);
+		} else {
+			reconcile(ctx);
 		}
 	});
 	pi.registerCommand("answer", {
 		description: "Answer the oldest pending question",
 		handler: async (args, ctx) => {
+			reconcile(ctx);
 			if (args.trim() !== "") {
 				ctx.ui.notify("Usage: /answer", "warning");
 			} else if (pending.size === 0) {
@@ -295,6 +372,7 @@ export function registerPendingQuestions(
 			if (sending === id) {
 				return "sending";
 			}
+			reconcile(ctx);
 			if (!pending.has(id)) {
 				return "missing";
 			}
