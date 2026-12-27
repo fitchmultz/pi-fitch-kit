@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import type {
 	ContextUsage,
 	ExtensionAPI,
@@ -362,12 +363,17 @@ function buildModelKey(ctx: ExtensionContext, footerData: ReadonlyFooterDataProv
 	return `${modelPart}\0${ctx.thinkingLevel ?? ""}\0${String(persistent === true)}\0${String(footerData.getAvailableProviderCount() > 1)}`;
 }
 
-function buildScalarKey(frame: FooterFrame, usage: ContextUsage | undefined): string {
+function buildScalarKey(
+	frame: FooterFrame,
+	usage: ContextUsage | undefined,
+	location: string,
+): string {
 	const { ctx, footerData, snapshot } = frame;
 	const manager = ctx.sessionManager;
 	return [
 		manager.getSessionId(),
 		manager.getSessionFile() ?? "",
+		location,
 		buildModelKey(ctx, footerData),
 		String(usage?.percent ?? ""),
 		String(usage?.contextWindow ?? ""),
@@ -414,21 +420,32 @@ function renderFooter(
 	frame: FooterFrame,
 	width: number,
 	usage: ContextUsage | undefined,
+	location: string,
 ): string[] {
 	const { theme, footerData, snapshot } = frame;
 	const context = contextSegment(frame, usage);
 	const { short, full } = modelLabels(frame);
 	const name = snapshot.sessionName ?? "";
 	const items = statusItems(footerData);
-	if (snapshot.hasCacheActivity && snapshot.latestCacheHitRate !== undefined) {
-		items.unshift(theme.fg("dim", `CH${snapshot.latestCacheHitRate.toFixed(1)}%`));
-	}
-
 	const reserved = tui().visibleWidth(context) + 2;
 	const header = tui().visibleWidth(short) + reserved <= width;
 	const nameWidth = name !== "" ? tui().visibleWidth(name) + 2 : 0;
-	const label = tui().visibleWidth(full) + nameWidth + reserved <= width ? full : short;
-	const model = theme.fg("dim", label);
+	const available = width - reserved - nameWidth;
+	const prefix =
+		tui().visibleWidth(location) + 2 + tui().visibleWidth(short) <= available
+			? `${location}  `
+			: "";
+	let suffix = "";
+	if (snapshot.hasCacheActivity && snapshot.latestCacheHitRate !== undefined) {
+		const cache = `CH${snapshot.latestCacheHitRate.toFixed(1)}%`;
+		if (tui().visibleWidth(prefix + short + "  " + cache) <= available) {
+			suffix = `  ${cache}`;
+		} else {
+			items.unshift(theme.fg("dim", cache));
+		}
+	}
+	const label = tui().visibleWidth(prefix + full + suffix) <= available ? full : short;
+	const model = theme.fg("dim", prefix + label + suffix);
 	const lines = header
 		? [model, ...packItems(items, width, theme)]
 		: packItems([model, context, ...items], width, theme);
@@ -447,14 +464,21 @@ function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
 				const width = Math.max(1, rawWidth);
 				const usage = snapshot.read(ctx);
 				const statuses = footerData.getExtensionStatuses();
-				const scalarKey = buildScalarKey(frame, usage);
+				const cwd = ctx.sessionManager.getCwd();
+				const base = basename(cwd);
+				const directory = base === "" ? cwd : base;
+				const branch = footerData.getGitBranch();
+				const location = tui().replaceControlCharacters(
+					branch === null ? directory : `${directory}@${branch}`,
+				);
+				const scalarKey = buildScalarKey(frame, usage, location);
 				if (
 					cached !== undefined &&
 					matchesRenderKey(cached.key, frame, width, scalarKey, statuses)
 				) {
 					return cached.lines;
 				}
-				const lines = renderFooter(frame, width, usage);
+				const lines = renderFooter(frame, width, usage, location);
 				cached = {
 					key: {
 						width,

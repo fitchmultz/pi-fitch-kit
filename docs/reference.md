@@ -42,7 +42,7 @@ Use `/fitch-setup` to preview package and settings changes, or `/fitch-setup ver
 
 ### Footer
 
-[`clean-footer`](../extensions/clean-footer.ts) highlights the session name alongside the model, thinking level, context usage, and latest prompt cache hit rate. The provider drops out first. In narrow panes the name can move to a status row or shorten with an ellipsis. It gets its own line only when no row has room for a readable name. The footer omits the working directory, repository, branch, and cumulative counters. Use `/cwd` to check the current directory with Fitch Pi or the working-directory extension.
+[`clean-footer`](../extensions/clean-footer.ts) highlights the session name alongside the model, thinking level, and context usage. When space permits, the first line also shows the session directory and Git branch (`directory@branch`) and the latest prompt cache hit rate (`CH`). Outside a repository, only the directory name appears. The provider drops out first as space narrows. The cache rate can move to a status row, and the session name can move or shorten with an ellipsis. It gets its own line only when no row has room for a readable name. The footer omits cumulative counters.
 
 Extension statuses wrap as whole items unless an item exceeds the pane width. Resizing, theme switches, and status changes don't rescan session history. `/clean-footer` switches between this layout and Pi's built-in footer.
 
@@ -64,7 +64,7 @@ The first request includes the date. After local midnight, the next request appe
 
 ### Calculator
 
-[`calculator`](../extensions/calculator.ts) provides the `calculator` tool for deterministic 40-significant-digit decimal arithmetic, scientific functions (`sin`, `cos`, `tan`, `atan2`, `expm1`, `log1p`, `hypot`), factorials (`0–1000`), and sparse exact statistics (`sum`, `mean`, `median`, `stdev`, `stdevs`, `roundTo`, `percent`), returning a single decimal string or a flat array of decimal strings with bounded expression depth, work budgets, and 50 KiB output size.
+[`calculator`](../extensions/calculator.ts) is deferred by default. Load it with `tool_search` or call it from `codemode`. It provides deterministic 40-significant-digit decimal arithmetic, scientific functions (`sin`, `cos`, `tan`, `atan2`, `expm1`, `log1p`, `hypot`), factorials (`0–1000`), and sparse exact statistics (`sum`, `mean`, `median`, `stdev`, `stdevs`, `roundTo`, `percent`), returning a single decimal string or a flat array of decimal strings with bounded expression depth, work budgets, and 50 KiB output size.
 
 ### Draft stash
 

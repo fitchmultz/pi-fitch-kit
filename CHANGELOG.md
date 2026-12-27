@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The compact footer shows `directory@branch` and the latest cache hit rate on its first line when they fit. `calculator` now loads on demand through `tool_search` and remains available in `codemode`.
+
 - `/copy-message` now shows, numbers, and copies only user and assistant messages by default. Use `--all`, press `Alt+A`, or click the picker title pill to include tools, summaries, and other messages.
 
 - `/reframe` now brings out the tradeoffs, constraints, and relationships a specialist would recognize while preserving who acts, what you asked for, and what’s still uncertain.
