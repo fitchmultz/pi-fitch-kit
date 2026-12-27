@@ -2379,13 +2379,15 @@ if (cmd === "stop") {
 		const p10 = playWavBuffer(wav, 1, c10.signal);
 		await t.waitFor(() => assert.ok(readEvents().some((line) => line.startsWith("info:1:1"))));
 		c10.abort();
+		const p10Check = assert.rejects(p10, { name: "AbortError" });
+		void p10Check.catch(() => undefined);
 		const c11 = new AbortController();
 		const p11 = playWavBuffer(wav, 1, c11.signal);
 		const p11Check = assert.rejects(p11, /Termux audio playback timed out while starting/);
 		void p11Check.catch(() => undefined);
 		try {
 			await t.waitFor(() => assert.ok(readEvents().includes("play:2:hung")));
-			await assert.rejects(p10, { name: "AbortError" });
+			await p10Check;
 			const eventsF = readEvents();
 			const play1Line = eventsF.find((line) => line.startsWith("play:1:"));
 			assert.ok(play1Line !== undefined, eventsF.join(","));
