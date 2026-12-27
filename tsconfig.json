@@ -22,7 +22,6 @@
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true,
-    "skipLibCheck": true,
     "types": ["node"]
   },
   "include": ["extensions/**/*.ts", "scripts/**/*.ts", "scripts/*.mjs"]
