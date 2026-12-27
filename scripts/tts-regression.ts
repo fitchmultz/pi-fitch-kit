@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import {
+import fs, {
 	cpSync,
 	existsSync,
 	mkdirSync,
@@ -11,6 +11,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -29,7 +30,12 @@ import {
 	ModelRuntime,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import { type Component, stripTerminalSequences, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import {
+	type Component,
+	stripTerminalSequences,
+	type TuiMouseEvent,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
 import tts from "../extensions/tts.ts";
 import {
 	DEFAULT_PI_TTS_CONFIG,
@@ -58,6 +64,7 @@ import {
 	splitSpeechChunks,
 	streamSpeech,
 } from "../extensions/tts-speech.ts";
+import { graphemeSegmenter, hasVisibleText, stripAnsi } from "../extensions/visible-text.ts";
 import {
 	commandFor,
 	drivenHandlers,
@@ -264,6 +271,80 @@ await test("Speech skips invisible text in Markdown, code lines and individual c
 	assert.equal(prepareSpeechText("\x1b]8;;https://example.com/path\x07Docs\x1b]8;;\x07"), "Docs");
 	assert.deepEqual(splitSpeechChunks("👩‍💻"), ["👩‍💻"]);
 	assert.deepEqual(splitSpeechChunks("\u200b\u200bHi\u2063\u2063", 2), ["Hi"]);
+});
+
+await test("hasVisibleText matches pi-tui width across ASCII, invisible, combining and emoji ink", () => {
+	const reference = (text: string): boolean => {
+		for (const { segment } of graphemeSegmenter.segment(stripAnsi(text))) {
+			const ink = segment.trim();
+			if (ink.length > 0 && visibleWidth(ink) > 0) {
+				return true;
+			}
+		}
+		return false;
+	};
+	const corpus = [
+		"",
+		" ",
+		"\t",
+		"\n",
+		...invisibleReplies,
+		"a",
+		"Hello, Pi!",
+		"e\u0301",
+		"\u0301",
+		"\u065f",
+		"\u0903",
+		"\u1734",
+		"\u302e",
+		"\u302f",
+		"👩‍💻",
+		"❤️",
+		"👍🏽",
+		"🇺🇸",
+		"1️⃣",
+		"🏳️‍🌈",
+		"\u200d",
+		"\ufe0f",
+		"\u200b \u200b",
+		"\x1b[31m\u200b\x1b[0m",
+		"\x1b]8;;https://example.com\x07Docs\x1b]8;;\x07",
+		" \u200b\x1b[32mDone 👩‍💻\x1b[0m\n",
+	];
+	for (let codePoint = 0; codePoint <= 0x10ffff; codePoint += 251) {
+		if (codePoint < 0xd800 || codePoint > 0xdfff) {
+			corpus.push(String.fromCodePoint(codePoint));
+		}
+	}
+	for (const text of corpus) {
+		assert.equal(hasVisibleText(text), reference(text), JSON.stringify(text));
+	}
+});
+
+await test("visible-text and TTS startup never load pi-tui", () => {
+	const checkout = join(import.meta.dirname, "..");
+	const probeScript = [
+		"import { registerHooks } from 'node:module';",
+		"const loaded = [];",
+		"registerHooks({",
+		"  load(url, context, nextLoad) {",
+		"    if (url.includes('@earendil-works/pi-tui')) loaded.push(url);",
+		"    return nextLoad(url, context);",
+		"  },",
+		"});",
+		"const { hasVisibleText } = await import('./extensions/visible-text.ts');",
+		"if (!hasVisibleText('Done')) throw new Error('visible text broken');",
+		"await import('./extensions/tts-core.ts');",
+		"for (const target of ['./dist/tts/index.js', './dist/extensions/tts.js', './dist/extensions/write-prompt.js']) await import(target);",
+		"console.log(JSON.stringify(loaded));",
+	].join("\n");
+	const probe = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+		cwd: checkout,
+		encoding: "utf8",
+		timeout: 15_000,
+	});
+	assert.equal(probe.status, 0, probe.stderr);
+	assert.equal(probe.stdout.trim(), "[]");
 });
 
 await test("Speech reads nested Markdown labels, reference links, lists and GFM tables", () => {
@@ -548,8 +629,17 @@ await test("The built ./tts export prepares and streams speech with no Pi instal
 		timeout: 10_000,
 		input: `
 			import assert from "node:assert/strict";
+			import { registerHooks } from "node:module";
+			let tuiRequests = 0;
+			registerHooks({
+				resolve(specifier, context, nextResolve) {
+					if (specifier === "@earendil-works/pi-tui") tuiRequests++;
+					return nextResolve(specifier, context);
+				},
+			});
 			import * as tts from "@fitchmultz/pi-fitch-kit/tts";
 			assert.throws(() => import.meta.resolve("@earendil-works/pi-coding-agent"), {code: "ERR_MODULE_NOT_FOUND"});
+			assert.equal(tuiRequests, 0);
 			assert.equal(tts.prepareSpeechText("**Pi** &amp; PocketMux"), "Pie & Pocket Mucks");
 			for (const text of ${JSON.stringify(invisibleReplies)}) {
 				assert.equal(tts.prepareSpeechText(text), "");
@@ -1343,6 +1433,31 @@ await test("Broken tts.json blocks commands, shortcuts and auto-readout before r
 		assert.equal(catalog.mock.callCount(), count);
 		assert.equal(requests.length, count);
 	}
+});
+
+await test("TTS shares one tts.json read across factory and session_start and reloads external edits", async (t) => {
+	const reads = t.mock.method(fs, "readFileSync");
+	syncBuiltinESMExports();
+	t.after(() => {
+		reads.mock.restore();
+		syncBuiltinESMExports();
+	});
+	const f = await fixture(t, JSON.stringify({ speed: 1.5 }));
+	const file = ttsConfigFile(f.dir);
+	const configReads = () =>
+		reads.mock.calls.filter(({ arguments: [path] }) => path === file).length;
+	assert.equal(configReads(), 1, "factory and session_start share one tts.json read");
+	writeFileSync(file, JSON.stringify({ speed: 2 }));
+	await f.run("status");
+	assert.equal(configReads(), 2, "external tts.json edit reloads once");
+	assert.match(f.notices.at(-1)?.message ?? "", /2x/);
+	await f.run("status");
+	assert.equal(configReads(), 2, "unchanged tts.json stays cached");
+	await f.run("speed 1.75");
+	const afterSave = configReads();
+	await f.run("status");
+	assert.equal(configReads(), afterSave + 1, "saved tts.json reloads once");
+	assert.match(f.notices.at(-1)?.message ?? "", /1\.75x/);
 });
 
 await test("An invalid setting warns again only after the warning changes or clears", async (t) => {

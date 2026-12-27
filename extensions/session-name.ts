@@ -87,18 +87,23 @@ const recoveryCompactionId = (message: ProjectionMessage): string | undefined =>
 	return recoveryCompactionIdFromDetails(message.details);
 };
 
-const isMetadataMessage = (message: ProjectionMessage): boolean =>
+type MetadataMessage = Extract<ProjectionMessage, { role: "custom" }>;
+const isMetadataMessage = (message: ProjectionMessage): message is MetadataMessage =>
 	message.role === "custom" && message.customType === METADATA_TYPE;
 
 const latestSavedName = (messages: ReadonlyContext["messages"]): SavedName | undefined => {
-	const ordinary = messages.findLast(
-		(message) => isMetadataMessage(message) && recoveryCompactionId(message) === undefined,
-	);
-	if (ordinary?.role === "custom") {
-		return { kind: "ordinary", content: ordinary.content };
+	let recovery: SavedName | undefined;
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		const message = messages[index];
+		if (message === undefined || !isMetadataMessage(message)) {
+			continue;
+		}
+		if (recoveryCompactionId(message) === undefined) {
+			return { kind: "ordinary", content: message.content };
+		}
+		recovery ??= { kind: "recovery", content: message.content };
 	}
-	const recovery = messages.findLast(isMetadataMessage);
-	return recovery?.role === "custom" ? { kind: "recovery", content: recovery.content } : undefined;
+	return recovery;
 };
 
 const projectedMetadataContent = (
@@ -267,16 +272,25 @@ const buildMetadata = (
 ): NameMetadata | undefined =>
 	buildMetadataFromLatest(pi, () => latestSavedName(messages)?.content, suppressUnnamed);
 
-const turnName = (event: TurnEndEvent, ctx: ExtensionContext, tracker: BranchTracker) => {
+type TurnContext = { sessionManager?: SessionManager };
+
+const nameAffectingDraft = (entry: TurnEndEvent["entries"][number]): boolean =>
+	entry.type === "compaction" ||
+	entry.type === "context_edit" ||
+	(entry.type === "custom_message" && entry.customType === METADATA_TYPE);
+
+const turnName = (event: TurnEndEvent, ctx: TurnContext, tracker: BranchTracker) => {
 	const pending = latestSavedName(event.context.pendingMessages);
 	if (pending?.kind === "ordinary") {
 		return pending.content;
 	}
 	// A preview with drafts includes earlier handlers' uncommitted edits and compactions.
-	// Without drafts the live branch is authoritative; leave Pi's lazy projection untouched.
+	// Without name-affecting drafts the live branch tracker is authoritative; leave Pi's
+	// lazy projection untouched.
+	const manager = ctx.sessionManager;
 	const saved =
-		event.entries.length === 0
-			? tracker.current(ctx.sessionManager).name
+		manager !== undefined && (event.entries.length === 0 || !event.entries.some(nameAffectingDraft))
+			? tracker.current(manager).name
 			: latestSavedName(event.context.contextMessages);
 	return preferName(pending, saved)?.content;
 };

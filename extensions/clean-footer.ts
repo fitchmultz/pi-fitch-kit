@@ -456,6 +456,9 @@ function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
 	ctx.ui.setFooter((_tui, theme, footerData) => {
 		const frame: FooterFrame = { ctx, theme, footerData, snapshot };
 		let cached: { key: RenderKey; lines: string[] } | undefined;
+		let locationCache:
+			| { cwd: string; branch: string | null; directory: string; location: string }
+			| undefined;
 		return {
 			invalidate() {
 				cached = undefined;
@@ -465,12 +468,28 @@ function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
 				const usage = snapshot.read(ctx);
 				const statuses = footerData.getExtensionStatuses();
 				const cwd = ctx.sessionManager.getCwd();
-				const base = basename(cwd);
-				const directory = base === "" ? cwd : base;
 				const branch = footerData.getGitBranch();
-				const location = tui().replaceControlCharacters(
-					branch === null ? directory : `${directory}@${branch}`,
-				);
+				const cachedLocation = locationCache;
+				let location: string;
+				if (
+					cachedLocation !== undefined &&
+					cachedLocation.cwd === cwd &&
+					cachedLocation.branch === branch
+				) {
+					location = cachedLocation.location;
+				} else {
+					let directory: string;
+					if (cachedLocation !== undefined && cachedLocation.cwd === cwd) {
+						directory = cachedLocation.directory;
+					} else {
+						const base = basename(cwd);
+						directory = base === "" ? cwd : base;
+					}
+					location = tui().replaceControlCharacters(
+						branch === null ? directory : `${directory}@${branch}`,
+					);
+					locationCache = { cwd, branch, directory, location };
+				}
 				const scalarKey = buildScalarKey(frame, usage, location);
 				if (
 					cached !== undefined &&

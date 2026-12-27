@@ -448,6 +448,36 @@ await test("in-place changes to reused provider objects update prefix fingerprin
 	assert.equal(next.genConfigHashChanged, true);
 });
 
+await test("shallow-frozen reused provider objects with mutable nested values update fingerprints", async (t) => {
+	const { cwd, session, close } = await openSession(t, "google-generative-ai", "gemini-4-carbon");
+	const path = join(cwd, "rows.jsonl");
+	setEnv(t, override, path);
+	const systemText = { value: secretSystem };
+	const declaration = { name: "first" };
+	const tool = { functionDeclarations: [declaration] };
+	const thinkingConfig = { thinkingLevel: "low" };
+	const payload = {
+		model: "gemini-live-4-neon",
+		contents: [secretPrompt],
+		system_instruction: Object.freeze({ text: systemText }),
+		tools: Object.freeze([tool]),
+		generationConfig: Object.freeze({ thinkingConfig }),
+	};
+	const runner = session.extensionRunner;
+	for (const value of [0, 1]) {
+		systemText.value = secretSystem + String(value);
+		declaration.name = String(value);
+		thinkingConfig.thinkingLevel = value === 0 ? "low" : "high";
+		await runner.emitBeforeProviderRequest(payload);
+		await runner.emitMessageEnd({ type: "message_end", message: assistant(100) });
+	}
+	await close();
+	const [, next] = await rowsAt(path);
+	assert.equal(next?.systemHashChanged, true);
+	assert.equal(next.toolsHashChanged, true);
+	assert.equal(next.genConfigHashChanged, true);
+});
+
 await test("native hooks observe namespaced physical routes behind a virtual selection, even without a matching request", async (t) => {
 	const { cwd, session, close } = await openSession(t, "openai-completions", "virtual-router");
 	const path = join(cwd, "telemetry.jsonl");

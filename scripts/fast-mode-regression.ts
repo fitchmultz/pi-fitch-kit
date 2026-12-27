@@ -277,6 +277,10 @@ assert.equal(
 );
 assert.equal(offOpus.payload?.speed, undefined);
 assert.deepEqual(offOpus.beta, ["pi-existing-beta"], "no fast beta while disabled");
+const { reads: cachedOffReads } = await countToggleReads(() =>
+	fastRequest("anthropic", "claude-opus-5"),
+);
+assert.equal(cachedOffReads, 0, "unchanged missing toggle state stays cached");
 
 const { anthropicProvider } = await import("@earendil-works/pi-ai/providers/anthropic");
 const nativeOpus = anthropicProvider()
@@ -402,10 +406,11 @@ assert.equal(
 );
 assert.deepEqual(fastReasoned.payload.tool_choice, { type: "none" });
 // Direct route and gateway route get identical fast treatment.
+// Unchanged shared toggle files reuse their cached snapshot.
 for (const provider of ["anthropic", "cloudflare-ai-gateway"]) {
 	for (const id of ["claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"]) {
 		const { result: fast, reads } = await countToggleReads(() => fastRequest(provider, id));
-		assert.equal(reads, 1, "each eligible request must read one current toggle snapshot");
+		assert.equal(reads, 0, "unchanged toggle state must stay cached across requests");
 		assert.equal(fast.payload?.speed, "fast", `${provider}/${id} must request fast mode`);
 		assert.deepEqual(
 			fast.beta,
@@ -414,6 +419,16 @@ for (const provider of ["anthropic", "cloudflare-ai-gateway"]) {
 		);
 	}
 }
+writeFileSync(join(agentDir, "anthropic-fast.json"), JSON.stringify({ enabled: true }));
+const { result: reloadedFast, reads: reloadedReads } = await countToggleReads(() =>
+	fastRequest("anthropic", "claude-opus-5"),
+);
+assert.equal(reloadedReads, 1, "external toggle edit reloads one current snapshot");
+assert.equal(reloadedFast.payload?.speed, "fast");
+const { reads: recachedReads } = await countToggleReads(() =>
+	fastRequest("anthropic", "claude-opus-5"),
+);
+assert.equal(recachedReads, 0, "unchanged toggle snapshot stays cached after reload");
 const preBeta = await fastRequest(
 	"anthropic",
 	"claude-opus-5",
@@ -1355,7 +1370,7 @@ for (const event of subsequentStarts) {
 }
 flags.set("fast", false);
 
-await test("only requests that inherit OpenAI policy read it, once per evaluation", async () => {
+await test("only requests that inherit OpenAI policy read it, caching unchanged snapshots", async () => {
 	const manager = SessionManager.inMemory(agentDir);
 	const body = { model: astra.id };
 	const reads = async (run: () => Promise<unknown>) => {
@@ -1366,17 +1381,22 @@ await test("only requests that inherit OpenAI policy read it, once per evaluatio
 			.filter(({ arguments: [path] }) => path === statePath).length;
 	};
 	const send = () => requestPayload(astra, body, manager);
-	assert.equal(await reads(send), 1);
+	writeFileSync(statePath, JSON.stringify({ enabled: true, tier: "priority" }));
+	assert.equal(await reads(send), 1, "a changed shared snapshot is read once");
+	assert.equal(await reads(send), 0, "an unchanged shared snapshot stays cached");
 	assert.equal(await reads(() => requestPayload(MODELS.copilotOpus, body, manager)), 0);
 	for (const mode of ["on", "off"]) {
 		await localCommand(mode + " --session", manager);
 		assert.equal(await reads(send), 0, mode);
 	}
-	assert.equal(await reads(() => localCommand("reset --session", manager)), 1);
+	assert.equal(await reads(() => localCommand("reset --session", manager)), 0);
 	assert.equal(
 		await reads(() => commandFor(commands, "codex-fast").handler("status", uiCtx(astra, manager))),
-		1,
+		0,
 	);
+	writeFileSync(statePath, JSON.stringify({ enabled: true, tier: "ultrafast" }));
+	assert.equal(await reads(send), 1, "an external edit reloads the shared snapshot");
+	assert.equal(await reads(send), 0);
 });
 
 await test("delegated children ignore both shared OpenAI tiers but honor a session override", async (t) => {

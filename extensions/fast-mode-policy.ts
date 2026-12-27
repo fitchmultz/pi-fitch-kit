@@ -15,6 +15,11 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { fitClaudeRequest, sharedImageCache } from "./anthropic-image-guard.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredBranch, getDeferredEntries } from "./session-entries.ts";
+import {
+	invalidateStateFileCache,
+	readStateFileCached,
+	type StateFileCache,
+} from "./state-file.ts";
 
 // Anthropic's fast-mode research preview bills double and rejects the `speed`
 // field without its beta header, so payload and header must travel together.
@@ -168,6 +173,25 @@ export type StateWatcher = {
 	stop: () => void;
 };
 
+const stateJsonCache: StateFileCache<unknown> = new Map();
+
+/** Parsed JSON from a shared toggle file, reused until its stat stamp changes. */
+export function readToggleState(statePath: string): unknown {
+	return readStateFileCached(stateJsonCache, statePath, () => {
+		try {
+			const parsed: unknown = JSON.parse(readFileSync(statePath, "utf8"));
+			return parsed;
+		} catch {
+			return null;
+		}
+	});
+}
+
+/** Drop cached toggle state after a local write or watched file event. */
+export function invalidateToggleState(statePath?: string): void {
+	invalidateStateFileCache(stateJsonCache, statePath);
+}
+
 /** Watches shared state files in the agent directory with one non-persistent OS FSWatcher instead of stat() polling. */
 export function createStateWatcher(
 	statePaths: readonly string[],
@@ -189,7 +213,11 @@ export function createStateWatcher(
 			try {
 				mkdirSync(dir, { recursive: true });
 				watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
-					if (filename === null || names.has(filename)) {
+					if (filename === null) {
+						invalidateToggleState();
+						onChange();
+					} else if (names.has(filename)) {
+						invalidateToggleState(join(dir, filename));
 						onChange();
 					}
 				});
@@ -232,12 +260,7 @@ export function ultrafastRequest(model: FastModel, payloadModel: unknown): boole
 }
 
 export function openAIMode(): OpenAIMode {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(readFileSync(OPENAI_TOGGLE.statePath, "utf8"));
-	} catch {
-		return "off";
-	}
+	const parsed = readToggleState(OPENAI_TOGGLE.statePath);
 	if (typeof parsed !== "object" || parsed === null) {
 		return "off";
 	}
@@ -318,12 +341,7 @@ export function openAIStatus(
 }
 
 export function enabled(statePath: string): boolean {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(readFileSync(statePath, "utf8"));
-	} catch {
-		return false;
-	}
+	const parsed = readToggleState(statePath);
 	if (typeof parsed !== "object" || parsed === null) {
 		return false;
 	}
@@ -334,6 +352,7 @@ export function writeEnabled(statePath: string, value: boolean, tier?: "ultrafas
 	mkdirSync(dirname(statePath), { recursive: true });
 	const state = { enabled: value, ...(tier !== undefined ? { tier } : {}) };
 	writeFileSync(statePath, `${JSON.stringify(state)}\n`);
+	invalidateToggleState(statePath);
 }
 
 /** Anthropic fast mode bills double, so reported usage has to double with it. */
