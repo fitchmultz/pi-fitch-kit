@@ -254,20 +254,6 @@ function deferredAssistantStream(
 	return outer as unknown as AssistantMessageEventStream;
 }
 
-function clonePlainValue(value: unknown): unknown {
-	if (Array.isArray(value)) {
-		return value.map(clonePlainValue);
-	}
-	if (typeof value === "object" && value !== null) {
-		const copy: Record<string, unknown> = {};
-		for (const [key, entry] of Object.entries(value)) {
-			copy[key] = clonePlainValue(entry);
-		}
-		return copy;
-	}
-	return value;
-}
-
 function clonePlainRecord<T extends Record<string, unknown>>(value: T): T {
 	return Array.isArray(value) ? value : { ...value };
 }
@@ -291,13 +277,8 @@ function snapshotStreamOptions(
 	if (options.thinkingBudgets !== undefined) {
 		snapshot.thinkingBudgets = { ...options.thinkingBudgets };
 	}
-	const rawToolChoice: unknown = options.toolChoice;
-	if (
-		typeof rawToolChoice === "object" &&
-		rawToolChoice !== null &&
-		!Array.isArray(rawToolChoice)
-	) {
-		Object.assign(snapshot, { toolChoice: clonePlainValue(rawToolChoice) });
+	if (options.toolChoice !== undefined) {
+		snapshot.toolChoice = structuredClone(options.toolChoice);
 	}
 	return snapshot;
 }
