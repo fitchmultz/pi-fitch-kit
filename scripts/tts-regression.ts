@@ -46,7 +46,7 @@ import {
 	saveTtsConfig,
 	ttsConfigFile,
 } from "../extensions/tts-config.ts";
-import { planPlayback, planStreamPlayback } from "../extensions/tts-player.ts";
+import { planPlayback, planStreamPlayback, playWavBuffer } from "../extensions/tts-player.ts";
 import { type PocketMuxIO, pocketMuxTty } from "../extensions/tts-pocketmux.ts";
 import {
 	buildAtempoFilter,
@@ -1931,3 +1931,566 @@ await test(
 		}
 	},
 );
+
+await test(
+	"Termux playback cleans up on abort and bounds hung info/stop service calls",
+	{ skip: process.platform === "win32", timeout: 15_000 },
+	async (t) => {
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		assert.ok(originalPlatform);
+		Object.defineProperty(process, "platform", {
+			configurable: true,
+			enumerable: originalPlatform.enumerable ?? true,
+			writable: false,
+			value: "linux",
+		});
+		t.after(() => {
+			Object.defineProperty(process, "platform", originalPlatform);
+		});
+
+		const wav = Buffer.concat([createWavHeader({ sampleRate: 24000, channels: 1 }, 4), samples]);
+		const runSubcase = async (
+			st: TestContext,
+			mode: "normal" | "stop-ok" | "stop-hang" | "info-hang" | "poll-hang" | "group-kill",
+			abortAfterMs?: number,
+		) => {
+			const dir = temp(st);
+			const stateFile = join(dir, "state.json");
+			const stoppedFile = join(dir, "stopped");
+			const startedFile = join(dir, "started");
+			const cleanupStartedFile = join(dir, "cleanup-started");
+			const helperPidFile = join(dir, "helper.pid");
+			installPlayer(
+				st,
+				dir,
+				"termux-media-player",
+				`const fs = require("node:fs");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const mode = ${JSON.stringify(mode)};
+const stateFile = ${JSON.stringify(stateFile)};
+const stoppedFile = ${JSON.stringify(stoppedFile)};
+const startedFile = ${JSON.stringify(startedFile)};
+const cleanupStartedFile = ${JSON.stringify(cleanupStartedFile)};
+const helperPidFile = ${JSON.stringify(helperPidFile)};
+const cmd = process.argv[2];
+if (cmd === "play") {
+  const track = path.basename(process.argv[3] || "");
+  fs.writeFileSync(stateFile, JSON.stringify({ track, polls: 0 }));
+  fs.writeFileSync(startedFile, track);
+  process.stdout.write("Now Playing: " + process.argv[3] + "\\n");
+  process.exit(0);
+}
+if (cmd === "info") {
+  const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  state.polls += 1;
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+  if (mode === "normal" && state.polls >= 2) {
+    process.stdout.write("No track playing\\n");
+    process.exit(0);
+  }
+  if (mode === "poll-hang" && state.polls === 1) {
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+    return;
+  }
+  if (mode === "info-hang" && state.polls >= 2) {
+    fs.writeFileSync(cleanupStartedFile, "info");
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+    return;
+  }
+  process.stdout.write("Track: " + state.track + "\\n");
+  fs.writeFileSync(startedFile, "polled:" + state.polls);
+  process.exit(0);
+}
+if (cmd === "stop") {
+  if (mode === "group-kill") {
+    const helperFiredFile = ${JSON.stringify(join(dir, "helper-fired"))};
+    const helper = spawn(process.execPath, ["-e", "const fs = require('node:fs'); process.on('SIGTERM', () => {}); setTimeout(() => fs.writeFileSync(" + JSON.stringify(helperFiredFile) + ", 'fired'), 3000);"], { stdio: "ignore" });
+    fs.writeFileSync(helperPidFile, String(helper.pid));
+    fs.writeFileSync(cleanupStartedFile, "stop");
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+    return;
+  }
+  if (mode === "stop-hang") {
+    fs.writeFileSync(cleanupStartedFile, "stop");
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+    return;
+  }
+  fs.writeFileSync(stoppedFile, "stopped");
+  process.exit(0);
+}`,
+			);
+			const controller = new AbortController();
+			const playback = playWavBuffer(wav, 1, controller.signal);
+			if (abortAfterMs !== undefined) {
+				const ready = () =>
+					mode === "info-hang"
+						? existsSync(startedFile) && readFileSync(startedFile, "utf8").startsWith("polled:")
+						: existsSync(startedFile);
+				await st.waitFor(() => assert.ok(ready()));
+				const timer = setTimeout(() => controller.abort(), mode === "info-hang" ? 0 : abortAfterMs);
+				st.after(() => clearTimeout(timer));
+			}
+			return { playback, stoppedFile, cleanupStartedFile, helperPidFile };
+		};
+
+		await t.test("normal completion", async (st) => {
+			const normal = await runSubcase(st, "normal");
+			await normal.playback;
+			assert.equal(existsSync(normal.stoppedFile), false);
+		});
+		await t.test("stop succeeds on abort", async (st) => {
+			const stopOk = await runSubcase(st, "stop-ok", 300);
+			await assert.rejects(stopOk.playback, { name: "AbortError" });
+			assert.equal(existsSync(stopOk.stoppedFile), true);
+		});
+		await t.test("hung stop is bounded", async (st) => {
+			const stopHang = await runSubcase(st, "stop-hang", 300);
+			const stopHangStart = performance.now();
+			await assert.rejects(stopHang.playback, { name: "AbortError" });
+			const stopHangElapsed = performance.now() - stopHangStart;
+			assert.equal(existsSync(stopHang.cleanupStartedFile), true);
+			assert.ok(stopHangElapsed < 6_000, `hung stop took ${stopHangElapsed.toFixed(0)}ms`);
+		});
+		await t.test("hung info cleanup is bounded", async (st) => {
+			const infoHang = await runSubcase(st, "info-hang", 300);
+			const infoHangStart = performance.now();
+			await assert.rejects(infoHang.playback, { name: "AbortError" });
+			const infoHangElapsed = performance.now() - infoHangStart;
+			assert.equal(existsSync(infoHang.cleanupStartedFile), true);
+			assert.ok(infoHangElapsed < 6_000, `hung info took ${infoHangElapsed.toFixed(0)}ms`);
+		});
+		await t.test("hung normal info poll times out and triggers cleanup", async (st) => {
+			const pollHang = await runSubcase(st, "poll-hang");
+			const pollHangStart = performance.now();
+			await assert.rejects(pollHang.playback, /timed out|failed to play audio/i);
+			const pollHangElapsed = performance.now() - pollHangStart;
+			assert.equal(existsSync(pollHang.stoppedFile), true);
+			assert.ok(pollHangElapsed < 6_000, `hung poll took ${pollHangElapsed.toFixed(0)}ms`);
+		});
+		await t.test("cleanup timeout kills the entire Termux process group", async (st) => {
+			const groupKill = await runSubcase(st, "group-kill", 300);
+			const helperFiredFile = join(dirname(groupKill.helperPidFile), "helper-fired");
+			st.after(() => {
+				if (existsSync(groupKill.helperPidFile)) {
+					const pid = Number(readFileSync(groupKill.helperPidFile, "utf8"));
+					if (Number.isInteger(pid) && pid > 0) {
+						try {
+							process.kill(pid, "SIGKILL");
+						} catch {
+							// Already exited.
+						}
+					}
+				}
+			});
+			await assert.rejects(groupKill.playback, { name: "AbortError" });
+			const helperPid = Number(readFileSync(groupKill.helperPidFile, "utf8"));
+			assert.ok(Number.isInteger(helperPid) && helperPid > 0);
+			await new Promise((resolve) => {
+				setTimeout(resolve, 900);
+			});
+			assert.equal(
+				existsSync(helperFiredFile),
+				false,
+				"killed process-group helper must never run its delayed effect",
+			);
+		});
+	},
+);
+
+await test(
+	"Replacing TTS playback ignores stale abort failures and preserves the newer utterance status",
+	{ skip: process.platform === "win32", timeout: 10_000 },
+	async (t) => {
+		const f = await fixture(t);
+		const { marker, stopped } = installLongRunningPlayer(t, f.dir);
+		let requestNumber = 0;
+		const firstAborted = Promise.withResolvers<null>();
+		t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+			requestNumber += 1;
+			if (requestNumber === 1) {
+				init.signal?.addEventListener("abort", () => firstAborted.resolve(null), { once: true });
+				return new Response(audioEvent(audioPart("audio/pcm", samples)));
+			}
+			return pendingResponse(init);
+		});
+		f.manager.appendMessage(fauxAssistantMessage("Older"));
+		f.manager.appendMessage(fauxAssistantMessage("Newer"));
+		try {
+			await f.run("play 2");
+			await t.waitFor(() => assert.ok(existsSync(marker)));
+			assert.equal(f.statuses.at(-1), "tts: speaking");
+			const beforeReplace = f.statuses.length;
+			await f.run("play 1");
+			await firstAborted.promise;
+			await t.waitFor(() => assert.ok(existsSync(stopped)));
+			assert.equal(f.statuses.at(-1), "tts: synthesizing");
+			assert.equal(f.statuses.slice(beforeReplace).includes("tts: speaking"), false);
+			assert.equal(f.statuses.slice(beforeReplace).includes(undefined), false);
+			assert.deepEqual(
+				f.notices.filter((item) => item.level === "error"),
+				[],
+			);
+		} finally {
+			await f.emit("session_shutdown");
+		}
+	},
+);
+
+await test(
+	"Termux replacement serializes stop before the next play and skips superseded cleanup",
+	{ skip: process.platform === "win32", timeout: 15_000 },
+	async (t) => {
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		assert.ok(originalPlatform);
+		Object.defineProperty(process, "platform", {
+			configurable: true,
+			enumerable: originalPlatform.enumerable ?? true,
+			writable: false,
+			value: "linux",
+		});
+		t.after(() => {
+			Object.defineProperty(process, "platform", originalPlatform);
+		});
+
+		const dir = temp(t);
+		const eventsFile = join(dir, "events.log");
+		const stateFile = join(dir, "state.json");
+		const releaseFile = join(dir, "release-second");
+		const holdFirstPlayFile = join(dir, "hold-first-play");
+		const holdSecondPlayFile = join(dir, "hold-second-play");
+		const hangSecondPlayFile = join(dir, "hang-second-play");
+		const failSecondPlayFile = join(dir, "fail-second-play");
+		const wav = Buffer.concat([createWavHeader({ sampleRate: 24000, channels: 1 }, 4), samples]);
+		installPlayer(
+			t,
+			dir,
+			"termux-media-player",
+			`const fs = require("node:fs");
+const path = require("node:path");
+const eventsFile = ${JSON.stringify(eventsFile)};
+const stateFile = ${JSON.stringify(stateFile)};
+const releaseFile = ${JSON.stringify(releaseFile)};
+const holdFirstPlayFile = ${JSON.stringify(holdFirstPlayFile)};
+const holdSecondPlayFile = ${JSON.stringify(holdSecondPlayFile)};
+const hangSecondPlayFile = ${JSON.stringify(hangSecondPlayFile)};
+const failSecondPlayFile = ${JSON.stringify(failSecondPlayFile)};
+const log = (line) => fs.appendFileSync(eventsFile, line + "\\n");
+const cmd = process.argv[2];
+if (cmd === "play") {
+  const track = path.basename(process.argv[3] || "");
+  const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, "utf8")) : { count: 0 };
+  state.count += 1;
+  if (state.count === 2 && fs.existsSync(failSecondPlayFile)) {
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+    log("play:2:failed");
+    process.stdout.write("Error\\n");
+    process.exit(0);
+  }
+  if (state.count === 2 && fs.existsSync(hangSecondPlayFile)) {
+    log("play:2:hung");
+    setInterval(() => {}, 1000);
+    return;
+  }
+  state.track = track;
+  state.polls = 0;
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+  log("play:" + state.count + ":" + track);
+  const finish = () => {
+    process.stdout.write("Now Playing: " + process.argv[3] + "\\n");
+    process.exit(0);
+  };
+  const holdFile = state.count === 1 ? holdFirstPlayFile : holdSecondPlayFile;
+  if (fs.existsSync(holdFile)) {
+    const timer = setInterval(() => {
+      if (!fs.existsSync(holdFile)) {
+        clearInterval(timer);
+        finish();
+      }
+    }, 10);
+    return;
+  }
+  finish();
+}
+if (cmd === "info") {
+  const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  state.polls += 1;
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+  log("info:" + state.count + ":" + state.polls);
+  if (fs.existsSync(releaseFile) && state.count >= 2 && state.polls >= 2) {
+    process.stdout.write("No track playing\\n");
+    process.exit(0);
+  }
+  process.stdout.write("Track: " + state.track + "\\n");
+  process.exit(0);
+}
+if (cmd === "stop") {
+  const activeTrack = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, "utf8")).track : "";
+  log("stop:start");
+  setTimeout(() => {
+    log("stop:done");
+    if (activeTrack) log("stopped:" + activeTrack);
+    process.exit(0);
+  }, 400);
+}`,
+		);
+		const readEvents = () =>
+			existsSync(eventsFile) ? readFileSync(eventsFile, "utf8").trim().split("\n") : [];
+
+		// Scenario A: a replacement started while the previous utterance's stop is in flight
+		// must wait for stop to finish so the stale stop never silences the replacement track.
+		const c1 = new AbortController();
+		const p1 = playWavBuffer(wav, 1, c1.signal);
+		await t.waitFor(() => assert.ok(readEvents().some((line) => line.startsWith("info:1:1"))));
+		c1.abort();
+		await t.waitFor(() => assert.ok(readEvents().includes("stop:start")));
+		const c2 = new AbortController();
+		const p2 = playWavBuffer(wav, 1, c2.signal);
+		await assert.rejects(p1, { name: "AbortError" });
+		writeFileSync(releaseFile, "go");
+		await p2;
+		const eventsA = readEvents();
+		const stopDoneIdx = eventsA.indexOf("stop:done");
+		const play2Idx = eventsA.findIndex((line) => line.startsWith("play:2:"));
+		assert.ok(stopDoneIdx >= 0 && play2Idx >= 0, eventsA.join(","));
+		assert.ok(
+			stopDoneIdx < play2Idx,
+			`stale stop must complete before replacement play starts: ${eventsA.join(", ")}`,
+		);
+
+		// Scenario B: directly superseding an active utterance skips the old utterance's stop.
+		rmSync(eventsFile);
+		rmSync(stateFile);
+		rmSync(releaseFile);
+		const c3 = new AbortController();
+		const p3 = playWavBuffer(wav, 1, c3.signal);
+		await t.waitFor(() => assert.ok(readEvents().some((line) => line.startsWith("info:1:1"))));
+		c3.abort();
+		const c4 = new AbortController();
+		const p4 = playWavBuffer(wav, 1, c4.signal);
+		await assert.rejects(p3, { name: "AbortError" });
+		await t.waitFor(() => assert.ok(readEvents().some((line) => line.startsWith("play:2:"))));
+		await new Promise((resolve) => {
+			setTimeout(resolve, 300);
+		});
+		writeFileSync(releaseFile, "go");
+		await p4;
+		const eventsB = readEvents();
+		const play2BIdx = eventsB.findIndex((line) => line.startsWith("play:2:"));
+		assert.ok(play2BIdx >= 0, eventsB.join(","));
+		assert.equal(
+			eventsB.slice(play2BIdx).includes("stop:start"),
+			false,
+			`superseded utterance must not stop replacement track: ${eventsB.join(", ")}`,
+		);
+
+		// Scenario C: a replacement queued behind track 1 and canceled before it starts playing
+		// must not strip cleanup ownership from track 1.
+		rmSync(eventsFile);
+		rmSync(stateFile);
+		rmSync(releaseFile);
+		writeFileSync(holdFirstPlayFile, "hold");
+		const c5 = new AbortController();
+		const p5 = playWavBuffer(wav, 1, c5.signal);
+		await t.waitFor(() => assert.ok(readEvents().some((line) => line.startsWith("play:1:"))));
+		const c6 = new AbortController();
+		const p6 = playWavBuffer(wav, 1, c6.signal);
+		await new Promise((resolve) => {
+			setTimeout(resolve, 30);
+		});
+		c6.abort();
+		c5.abort();
+		rmSync(holdFirstPlayFile);
+		await Promise.all([
+			assert.rejects(p6, { name: "AbortError" }),
+			assert.rejects(p5, { name: "AbortError" }),
+		]);
+		const eventsC = readEvents();
+		assert.equal(
+			eventsC.some((line) => line.startsWith("play:2:")),
+			false,
+			`canceled queued replacement must not start: ${eventsC.join(", ")}`,
+		);
+		assert.ok(
+			eventsC.includes("stop:done"),
+			`track 1 must still be stopped after a queued replacement is canceled: ${eventsC.join(", ")}`,
+		);
+
+		// Scenario D: a replacement launch that fails without reporting "Now Playing:"
+		// must leave cleanup ownership on track 1 so aborting track 1 still stops it.
+		rmSync(eventsFile);
+		rmSync(stateFile);
+		writeFileSync(failSecondPlayFile, "fail");
+		const c7 = new AbortController();
+		const p7 = playWavBuffer(wav, 1, c7.signal);
+		await t.waitFor(() => assert.ok(readEvents().some((line) => line.startsWith("info:1:1"))));
+		await assert.rejects(
+			playWavBuffer(wav, 1, new AbortController().signal),
+			/Termux could not start audio playback/,
+		);
+		c7.abort();
+		await assert.rejects(p7, { name: "AbortError" });
+		const eventsD = readEvents();
+		assert.ok(eventsD.includes("play:2:failed"), eventsD.join(","));
+		assert.ok(
+			eventsD.includes("stop:done"),
+			`track 1 must still be stopped after a failed replacement launch: ${eventsD.join(", ")}`,
+		);
+
+		// Scenario E: aborting play for track 2 after Android started track 2 (before "Now Playing:"
+		// returned) must still stop track 2 via serialized info.includes(track).
+		rmSync(eventsFile);
+		rmSync(stateFile);
+		rmSync(failSecondPlayFile);
+		writeFileSync(holdSecondPlayFile, "hold");
+		const c8 = new AbortController();
+		const p8 = playWavBuffer(wav, 1, c8.signal);
+		await t.waitFor(() => assert.ok(readEvents().some((line) => line.startsWith("info:1:1"))));
+		const c9 = new AbortController();
+		const p9 = playWavBuffer(wav, 1, c9.signal);
+		await t.waitFor(() => assert.ok(readEvents().some((line) => line.startsWith("play:2:"))));
+		c9.abort();
+		c8.abort();
+		rmSync(holdSecondPlayFile);
+		await Promise.all([
+			assert.rejects(p9, { name: "AbortError" }),
+			assert.rejects(p8, { name: "AbortError" }),
+		]);
+		const eventsE = readEvents();
+		const play2Line = eventsE.find((line) => line.startsWith("play:2:"));
+		assert.ok(play2Line !== undefined, eventsE.join(","));
+		const track2 = play2Line.slice("play:2:".length);
+		assert.equal(
+			eventsE.filter((line) => line.startsWith("stopped:")).join(","),
+			`stopped:${track2}`,
+			`only track 2 should be stopped after Android started it before abort: ${eventsE.join(", ")}`,
+		);
+
+		// Scenario F: a hung replacement play must time out and free the transition queue
+		// so the aborted utterance's serialized stop still completes without racing a slow play.
+		rmSync(eventsFile);
+		rmSync(stateFile);
+		writeFileSync(hangSecondPlayFile, "hang");
+		const c10 = new AbortController();
+		const p10 = playWavBuffer(wav, 1, c10.signal);
+		await t.waitFor(() => assert.ok(readEvents().some((line) => line.startsWith("info:1:1"))));
+		c10.abort();
+		const c11 = new AbortController();
+		const p11 = playWavBuffer(wav, 1, c11.signal);
+		const p11Check = assert.rejects(p11, /Termux audio playback timed out while starting/);
+		void p11Check.catch(() => undefined);
+		try {
+			await t.waitFor(() => assert.ok(readEvents().includes("play:2:hung")));
+			await assert.rejects(p10, { name: "AbortError" });
+			const eventsF = readEvents();
+			const play1Line = eventsF.find((line) => line.startsWith("play:1:"));
+			assert.ok(play1Line !== undefined, eventsF.join(","));
+			const track1 = play1Line.slice("play:1:".length);
+			assert.ok(
+				eventsF.includes(`stopped:${track1}`),
+				`aborted utterance must still stop track 1 after hung replacement play times out: ${eventsF.join(", ")}`,
+			);
+			await p11Check;
+		} finally {
+			c11.abort();
+			await p11Check.catch(() => undefined);
+		}
+	},
+);
+
+await test("Stale phase and completion callbacks from an aborted utterance never clobber the replacement", (t) => {
+	const checkout = join(import.meta.dirname, "..");
+	const agentDir = temp(t);
+	const probeScript = [
+		"import assert from 'node:assert/strict';",
+		"import { registerHooks } from 'node:module';",
+		"const stubUrl = 'data:text/javascript,' + encodeURIComponent(`",
+		"  export function prepareSpeechText(text) { return text; }",
+		"  export function splitSpeechChunks(text) { return text ? [text] : []; }",
+		"  export function playSpeech(chunks, readout) {",
+		"    const d = Promise.withResolvers();",
+		"    globalThis.__ttsCalls.push({ chunks, readout, resolve: d.resolve, reject: d.reject });",
+		"    return d.promise;",
+		"  }",
+		"`);",
+		"globalThis.__ttsCalls = [];",
+		"registerHooks({",
+		"  resolve(specifier, context, nextResolve) {",
+		"    if (specifier === './tts-speech.ts' && context.parentURL?.endsWith('/extensions/tts.ts')) {",
+		"      return { url: stubUrl, shortCircuit: true };",
+		"    }",
+		"    return nextResolve(specifier, context);",
+		"  },",
+		"});",
+		"const { default: tts } = await import('./extensions/tts.ts');",
+		"let command;",
+		"tts({",
+		"  on() {},",
+		"  registerShortcut() {},",
+		"  registerCommand(_name, def) { command = def; },",
+		"});",
+		"const statuses = [];",
+		"const notices = [];",
+		"const entries = [",
+		"  { type: 'message', message: { role: 'assistant', stopReason: 'stop', timestamp: 1, content: [{ type: 'text', text: 'First' }] } },",
+		"  { type: 'message', message: { role: 'assistant', stopReason: 'stop', timestamp: 2, content: [{ type: 'text', text: 'Second' }] } },",
+		"];",
+		"const ctx = {",
+		"  hasUI: true,",
+		"  sessionManager: { getSessionId: () => 's1', getBranch: () => entries },",
+		"  ui: {",
+		"    theme: { fg: (_c, text) => text },",
+		"    notify: (message, level) => notices.push({ message, level }),",
+		"    setStatus: (_key, value) => statuses.push(value),",
+		"  },",
+		"};",
+		"const waitCalls = async (n) => {",
+		"  for (let i = 0; i < 100 && globalThis.__ttsCalls.length < n; i++) {",
+		"    await new Promise((r) => setTimeout(r, 5));",
+		"  }",
+		"  assert.equal(globalThis.__ttsCalls.length, n);",
+		"};",
+		"await command.handler('play 2', ctx);",
+		"await waitCalls(1);",
+		"assert.equal(statuses.at(-1), 'tts: synthesizing');",
+		"await command.handler('play 1', ctx);",
+		"await waitCalls(2);",
+		"const [first, second] = globalThis.__ttsCalls;",
+		"const beforeFirstStale = statuses.length;",
+		"first.readout.phase('speaking');",
+		"first.reject(new Error('stale failure'));",
+		"await new Promise((r) => setTimeout(r, 20));",
+		"assert.deepEqual(statuses.slice(beforeFirstStale), [], 'stale phase must not overwrite replacement status');",
+		"assert.deepEqual(notices, [], 'aborted utterance rejection must not emit an error notice');",
+		"second.readout.phase('speaking');",
+		"assert.equal(statuses.at(-1), 'tts: speaking');",
+		"await command.handler('play 2', ctx);",
+		"await waitCalls(3);",
+		"const third = globalThis.__ttsCalls[2];",
+		"third.readout.phase('speaking');",
+		"assert.equal(statuses.at(-1), 'tts: speaking');",
+		"const beforeSecondStale = statuses.length;",
+		"second.readout.phase('synthesizing');",
+		"second.resolve();",
+		"await new Promise((r) => setTimeout(r, 20));",
+		"assert.deepEqual(statuses.slice(beforeSecondStale), [], 'stale phase/completion must not revert replacement status');",
+		"await command.handler('stop', ctx);",
+		"const afterStop = statuses.length;",
+		"third.readout.phase('speaking');",
+		"third.resolve();",
+		"await new Promise((r) => setTimeout(r, 20));",
+		"assert.deepEqual(statuses.slice(afterStop), [], 'stale callbacks after stop must stay idle');",
+		"assert.equal(statuses.at(-1), undefined);",
+	].join("\n");
+	const probe = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+		cwd: checkout,
+		env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+		encoding: "utf8",
+		timeout: 15_000,
+	});
+	assert.equal(probe.status, 0, probe.stderr);
+});
