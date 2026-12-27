@@ -8,7 +8,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { isPreviewSectionsRequest, PREVIEW_SECTIONS_EVENT } from "../system-prompt-preview.ts";
-import { getDeferredBranch } from "../session-entries.ts";
+import { deferredBranchForEvent } from "./branch-cache.ts";
 
 type GrillMeState = {
 	enabled: boolean;
@@ -94,10 +94,6 @@ export function registerGrillMe(pi: ExtensionAPI): void {
 		);
 	}
 
-	function restoreGrillMeMode(ctx: ExtensionContext): void {
-		grillMeMode = restoreGrillMeState(getDeferredBranch(ctx.sessionManager));
-	}
-
 	pi.registerCommand("grill-me", {
 		description: "Toggle a mode that makes the agent pressure-test requests with ask_question",
 		getArgumentCompletions: completeGrillMeArgs,
@@ -138,9 +134,9 @@ export function registerGrillMe(pi: ExtensionAPI): void {
 	};
 	ensurePreviewSubscription();
 
-	pi.on("session_start", async (_event, ctx): Promise<void> => {
+	pi.on("session_start", async (event, ctx): Promise<void> => {
 		ensurePreviewSubscription();
-		restoreGrillMeMode(ctx);
+		grillMeMode = restoreGrillMeState(deferredBranchForEvent(event, ctx));
 		updateGrillMeStatus(ctx);
 	});
 
@@ -149,8 +145,8 @@ export function registerGrillMe(pi: ExtensionAPI): void {
 		unsubscribePreview = undefined;
 	});
 
-	pi.on("session_tree", async (_event, ctx): Promise<void> => {
-		restoreGrillMeMode(ctx);
+	pi.on("session_tree", async (event, ctx): Promise<void> => {
+		grillMeMode = restoreGrillMeState(deferredBranchForEvent(event, ctx));
 		updateGrillMeStatus(ctx);
 	});
 

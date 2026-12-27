@@ -66,16 +66,129 @@ function inspectStreamTiming(value: unknown) {
 	return Object.keys(timing).length === 0 ? undefined : timing;
 }
 
-function fingerprint(value: unknown): { length: number; hash: string | null } {
+type Fingerprint = { length: number; hash: string | null };
+const frozenFingerprints = new WeakMap<object, Fingerprint>();
+const stringFingerprints = new Map<string, Fingerprint>();
+const MAX_STRING_FINGERPRINTS = 8;
+
+function isCacheableObjectShape(value: object): boolean {
+	const proto: unknown = Object.getPrototypeOf(value);
+	return (
+		(Array.isArray(value) || proto === Object.prototype || proto === null) &&
+		typeof Reflect.get(value, "toJSON") !== "function"
+	);
+}
+
+function isFrozenDataProperty(value: object, key: PropertyKey, ancestors: Set<object>): boolean {
+	const descriptor = Object.getOwnPropertyDescriptor(value, key);
+	if (
+		descriptor === undefined ||
+		descriptor.get !== undefined ||
+		descriptor.set !== undefined ||
+		!("value" in descriptor)
+	) {
+		return false;
+	}
+	const child: unknown = descriptor.value;
+	if (typeof child === "function") {
+		return false;
+	}
+	return typeof child !== "object" || child === null || isDeeplyFrozen(child, ancestors);
+}
+
+function isArrayIndexKey(key: PropertyKey, length: number): boolean {
+	if (typeof key !== "string" || key === "" || !/^(?:0|[1-9]\d*)$/.test(key)) {
+		return false;
+	}
+	return Number(key) < length;
+}
+
+function hasOnlyFrozenDataChildren(value: object, ancestors: Set<object>): boolean {
+	if (Array.isArray(value)) {
+		for (let index = 0; index < value.length; index += 1) {
+			if (!isFrozenDataProperty(value, String(index), ancestors)) {
+				return false;
+			}
+		}
+		for (const key of Reflect.ownKeys(value)) {
+			if (key === "length" || isArrayIndexKey(key, value.length)) {
+				continue;
+			}
+			if (!isFrozenDataProperty(value, key, ancestors)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	for (const key of Reflect.ownKeys(value)) {
+		if (!isFrozenDataProperty(value, key, ancestors)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function isDeeplyFrozen(value: object, ancestors: Set<object>): boolean {
+	if (ancestors.has(value) || !Object.isFrozen(value) || !isCacheableObjectShape(value)) {
+		return false;
+	}
+	ancestors.add(value);
+	const frozen = hasOnlyFrozenDataChildren(value, ancestors);
+	ancestors.delete(value);
+	return frozen;
+}
+
+function canCacheFrozen(value: object): boolean {
+	try {
+		return isDeeplyFrozen(value, new Set());
+	} catch {
+		return false;
+	}
+}
+
+function cachedFingerprint(value: unknown): Fingerprint | undefined {
+	if (typeof value === "string") {
+		return stringFingerprints.get(value);
+	}
+	if (typeof value === "object" && value !== null) {
+		return frozenFingerprints.get(value);
+	}
+	return undefined;
+}
+
+function storeFingerprint(value: unknown, result: Fingerprint): void {
+	if (typeof value === "string") {
+		if (stringFingerprints.size >= MAX_STRING_FINGERPRINTS) {
+			const oldest = stringFingerprints.keys().next().value;
+			if (oldest !== undefined) {
+				stringFingerprints.delete(oldest);
+			}
+		}
+		stringFingerprints.set(value, result);
+	} else if (typeof value === "object" && value !== null && canCacheFrozen(value)) {
+		frozenFingerprints.set(value, result);
+	}
+}
+
+function fingerprint(value: unknown): Fingerprint {
+	if (value === undefined) {
+		return { length: 0, hash: null };
+	}
+	const cached = cachedFingerprint(value);
+	if (cached !== undefined) {
+		return cached;
+	}
+	let result: Fingerprint = { length: 0, hash: null };
 	try {
 		const json: unknown = JSON.stringify(value);
 		if (typeof json === "string") {
-			return { length: json.length, hash: hash("sha256", json).slice(0, 12) };
+			result = { length: json.length, hash: hash("sha256", json).slice(0, 12) };
 		}
 	} catch {
 		// Earlier hooks can supply a value that isn't JSON-serializable.
 	}
-	return { length: 0, hash: null };
+	storeFingerprint(value, result);
+	return result;
 }
 
 function inspectInput(api: GoogleApi, payload: Record<string, unknown>) {

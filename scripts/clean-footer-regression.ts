@@ -10,7 +10,7 @@ import fs, {
 } from "node:fs";
 import { findPackageJSON, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import nodePath, { join, resolve } from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -273,6 +273,8 @@ try {
 		noContextFiles: true,
 	};
 	const loader = new HostLoader(resourceOptions);
+	const basenameCalls = mock.method(nodePath, "basename");
+	syncBuiltinESMExports();
 	await loader.reload();
 	assert.deepEqual(loader.getExtensions().errors, []);
 	const modelRuntime = await HostModelRuntime.create({
@@ -395,6 +397,33 @@ try {
 	assert.match(render(), /\bproject\b(?!@)/);
 	assert.doesNotMatch(render(), /project@/);
 	assert.equal(entries.mock.callCount(), 0, "branch changes never rescan history");
+	basenameCalls.mock.resetCalls();
+	try {
+		render();
+		assert.equal(basenameCalls.mock.callCount(), 0, "unchanged frames reuse the cached basename");
+		branch = "feature/cached";
+		assert.match(render(), /project@feature\/cached/);
+		assert.equal(
+			basenameCalls.mock.callCount(),
+			0,
+			"branch changes reuse the cached directory basename",
+		);
+		const renamedCwd = join(temp, "renamed-project");
+		mkdirSync(renamedCwd);
+		const getCwd = mock.method(manager, "getCwd", () => renamedCwd);
+		try {
+			assert.match(render(), /renamed-project@feature\/cached/);
+			assert.equal(basenameCalls.mock.callCount(), 1, "cwd changes recompute basename once");
+			render();
+			assert.equal(basenameCalls.mock.callCount(), 1, "unchanged cwd stays cached");
+		} finally {
+			getCwd.mock.restore();
+			branch = null;
+		}
+	} finally {
+		basenameCalls.mock.restore();
+		syncBuiltinESMExports();
+	}
 	const beforeResize = currentFooter().render(120);
 	const fgBeforeResize = themeFgCalls;
 	const resizedLines = currentFooter().render(80);

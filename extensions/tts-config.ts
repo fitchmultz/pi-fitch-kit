@@ -4,6 +4,11 @@ import { join } from "node:path";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { getAgentDir } from "./host.ts";
 import { errnoCode, isRecord } from "./stash-state.ts";
+import {
+	invalidateStateFileCache,
+	readStateFileCached,
+	type StateFileCache,
+} from "./state-file.ts";
 import { DEFAULT_TTS_CONFIG, normalizeTtsRate, resolvePrebuiltTtsVoice } from "./tts-core.ts";
 
 export interface TtsConfig {
@@ -125,21 +130,26 @@ function blocked(config: TtsConfig, reason: string): TtsSettings {
 	return { config, warning: `TTS readout blocked: ${reason}`, blockedReason: reason };
 }
 
+const ttsConfigCache: StateFileCache<TtsSettings> = new Map();
+
 export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
+	const path = ttsConfigFile(agentDir);
 	try {
-		const { config, invalid } = parseFields(readFields(agentDir));
-		if (invalid.includes("baseUrl")) {
-			return blocked(
-				config,
-				"Invalid baseUrl in tts.json. Set an HTTP or HTTPS URL or remove the field.",
-			);
-		}
-		return invalid.length === 0
-			? { config }
-			: {
+		return readStateFileCached(ttsConfigCache, path, () => {
+			const { config, invalid } = parseFields(readFields(agentDir));
+			if (invalid.includes("baseUrl")) {
+				return blocked(
 					config,
-					warning: `Invalid tts.json settings: ${invalid.join(", ")}. Using defaults for these settings.`,
-				};
+					"Invalid baseUrl in tts.json. Set an HTTP or HTTPS URL or remove the field.",
+				);
+			}
+			return invalid.length === 0
+				? { config }
+				: {
+						config,
+						warning: `Invalid tts.json settings: ${invalid.join(", ")}. Using defaults for these settings.`,
+					};
+		});
 	} catch {
 		return blocked(
 			{ ...DEFAULT_PI_TTS_CONFIG },
@@ -159,6 +169,7 @@ export function saveTtsConfig(patch: Partial<TtsConfig>, agentDir = getAgentDir(
 			mode: 0o600,
 		});
 		renameSync(temp, path);
+		invalidateStateFileCache(ttsConfigCache, path);
 	} finally {
 		rmSync(temp, { force: true });
 	}

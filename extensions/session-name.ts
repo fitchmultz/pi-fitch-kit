@@ -24,7 +24,6 @@ const TOOL_GUIDELINES = [
 
 type CompactionEntry = Extract<SessionEntry, { type: "compaction" }>;
 type ContextEditEntry = Extract<SessionEntry, { type: "context_edit" }>;
-type CustomMessageEntry = Extract<SessionEntry, { type: "custom_message" }>;
 type ProjectionMessage = ReadonlyContext["messages"][number];
 type SessionManager = ExtensionContext["sessionManager"];
 
@@ -87,46 +86,76 @@ const recoveryCompactionId = (message: ProjectionMessage): string | undefined =>
 	return recoveryCompactionIdFromDetails(message.details);
 };
 
-const isMetadataMessage = (message: ProjectionMessage): boolean =>
+type MetadataMessage = Extract<ProjectionMessage, { role: "custom" }>;
+const isMetadataMessage = (message: ProjectionMessage): message is MetadataMessage =>
 	message.role === "custom" && message.customType === METADATA_TYPE;
 
 const latestSavedName = (messages: ReadonlyContext["messages"]): SavedName | undefined => {
-	const ordinary = messages.findLast(
-		(message) => isMetadataMessage(message) && recoveryCompactionId(message) === undefined,
-	);
-	if (ordinary?.role === "custom") {
-		return { kind: "ordinary", content: ordinary.content };
+	let recovery: SavedName | undefined;
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		const message = messages[index];
+		if (message === undefined || !isMetadataMessage(message)) {
+			continue;
+		}
+		if (recoveryCompactionId(message) === undefined) {
+			return { kind: "ordinary", content: message.content };
+		}
+		recovery ??= { kind: "recovery", content: message.content };
 	}
-	const recovery = messages.findLast(isMetadataMessage);
-	return recovery?.role === "custom" ? { kind: "recovery", content: recovery.content } : undefined;
+	return recovery;
 };
 
 const projectedMetadataContent = (
-	entry: CustomMessageEntry,
+	id: string,
+	content: unknown,
 	edits: ReadonlyMap<string, ContextEditEntry> | undefined,
 ): { deleted: true } | { deleted: false; content: unknown } => {
-	const edit = edits?.get(entry.id);
+	const edit = edits?.get(id);
 	if (edit === undefined) {
-		return { deleted: false, content: entry.content };
+		return { deleted: false, content };
 	}
 	return edit.replacement === null
 		? { deleted: true }
 		: { deleted: false, content: edit.replacement.content };
 };
 
+const isMetadataEntry = (entry: SessionEntry | undefined): boolean => {
+	if (entry === undefined) {
+		return false;
+	}
+	if (entry.type === "custom_message") {
+		return entry.customType === METADATA_TYPE;
+	}
+	return (
+		entry.type === "message" &&
+		entry.message.role === "custom" &&
+		entry.message.customType === METADATA_TYPE
+	);
+};
+
 const inspectMetadataEntry = (
 	entry: SessionEntry,
 	edits: ReadonlyMap<string, ContextEditEntry> | undefined,
 ): SavedName | undefined => {
-	if (entry.type !== "custom_message" || entry.customType !== METADATA_TYPE) {
+	if (!isMetadataEntry(entry)) {
 		return undefined;
 	}
-	const projected = projectedMetadataContent(entry, edits);
+	let content: unknown;
+	let details: unknown;
+	if (entry.type === "custom_message") {
+		content = entry.content;
+		details = entry.details;
+	} else if (entry.type === "message" && entry.message.role === "custom") {
+		content = entry.message.content;
+		details = entry.message.details;
+	} else {
+		return undefined;
+	}
+	const projected = projectedMetadataContent(entry.id, content, edits);
 	if (projected.deleted) {
 		return undefined;
 	}
-	const kind =
-		recoveryCompactionIdFromDetails(entry.details) === undefined ? "ordinary" : "recovery";
+	const kind = recoveryCompactionIdFromDetails(details) === undefined ? "ordinary" : "recovery";
 	return { kind, content: projected.content };
 };
 
@@ -138,7 +167,7 @@ class NameScan {
 	visit(manager: SessionManager, entry: SessionEntry): boolean {
 		if (entry.type === "context_edit") {
 			const target = getDeferredEntry(manager, entry.targetId);
-			if (target?.type === "custom_message" && target.customType === METADATA_TYPE) {
+			if (isMetadataEntry(target)) {
 				this.edits ??= new Map();
 				if (!this.edits.has(entry.targetId)) {
 					this.edits.set(entry.targetId, entry);
@@ -267,16 +296,25 @@ const buildMetadata = (
 ): NameMetadata | undefined =>
 	buildMetadataFromLatest(pi, () => latestSavedName(messages)?.content, suppressUnnamed);
 
-const turnName = (event: TurnEndEvent, ctx: ExtensionContext, tracker: BranchTracker) => {
+type TurnContext = { sessionManager?: SessionManager };
+
+const nameAffectingDraft = (entry: TurnEndEvent["entries"][number]): boolean =>
+	entry.type === "compaction" ||
+	entry.type === "context_edit" ||
+	(entry.type === "custom_message" && entry.customType === METADATA_TYPE);
+
+const turnName = (event: TurnEndEvent, ctx: TurnContext, tracker: BranchTracker) => {
 	const pending = latestSavedName(event.context.pendingMessages);
 	if (pending?.kind === "ordinary") {
 		return pending.content;
 	}
 	// A preview with drafts includes earlier handlers' uncommitted edits and compactions.
-	// Without drafts the live branch is authoritative; leave Pi's lazy projection untouched.
+	// Without name-affecting drafts the live branch tracker is authoritative; leave Pi's
+	// lazy projection untouched.
+	const manager = ctx.sessionManager;
 	const saved =
-		event.entries.length === 0
-			? tracker.current(ctx.sessionManager).name
+		manager !== undefined && (event.entries.length === 0 || !event.entries.some(nameAffectingDraft))
+			? tracker.current(manager).name
 			: latestSavedName(event.context.contextMessages);
 	return preferName(pending, saved)?.content;
 };

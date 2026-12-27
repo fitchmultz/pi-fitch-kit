@@ -424,6 +424,116 @@ assert.equal(emptyQueueVisits, 0, "Empty pending queue must not iterate/copy con
 assert.equal(contextVisits, 0, "Queued messages must not force a transcript copy");
 assert.equal(pendingVisits, 0, "Pending messages are searched in place");
 
+{
+	const runTrackerSkipCase = async (): Promise<void> => {
+		const previousName = currentName;
+		const trackerManager = SessionManager.inMemory(process.cwd());
+		const trackerName = "tracker-cached-name";
+		currentName = trackerName;
+		trackerManager.appendCustomMessageEntry("pi-session-name", metadataContent(trackerName), false);
+		trackerManager.appendMessage({ role: "user", content: "followup", timestamp: 1 });
+		const trackerContext = { sessionManager: trackerManager };
+		const beforeAgentStart = extension.handlers.get("before_agent_start")?.[0];
+		assert.ok(beforeAgentStart);
+		assert.equal(await beforeAgentStart({}, trackerContext), undefined);
+		const counts = { indexed: 0, drafted: 0 };
+		const trackedContext = Array.from({ length: 8 }, (_, index) => ({
+			role: "user",
+			content: `context-${index}`,
+			timestamp: index,
+		}));
+		for (let index = 0; index < trackedContext.length; index += 1) {
+			const value = trackedContext[index];
+			Object.defineProperty(trackedContext, index, {
+				enumerable: true,
+				get() {
+					counts.indexed += 1;
+					return value;
+				},
+			});
+		}
+		const ignoredDraft = {
+			type: "custom",
+			customType: "boundary-receipt",
+			data: { retained: true },
+		};
+		const ignoredEvent = {
+			entries: [ignoredDraft],
+			context: { contextMessages: trackedContext, pendingMessages: [] },
+		};
+		assert.equal(await turnEnd(ignoredEvent, trackerContext), undefined);
+		assert.equal(
+			counts.indexed,
+			0,
+			"non-name drafts must reuse the incremental tracker without scanning contextMessages",
+		);
+		const draftContent = metadataContent("draft-context-name");
+		const draftedMessage = {
+			role: "custom",
+			customType: "pi-session-name",
+			content: draftContent,
+			display: false,
+		};
+		const draftedContext = [draftedMessage];
+		Object.defineProperty(draftedContext, 0, {
+			enumerable: true,
+			get() {
+				counts.drafted += 1;
+				return draftedMessage;
+			},
+		});
+		currentName = "different-current-name";
+		const draftedResult = await turnEnd(
+			{
+				entries: [
+					{
+						type: "custom_message",
+						customType: "pi-session-name",
+						content: draftContent,
+						display: false,
+					},
+				],
+				context: { contextMessages: draftedContext, pendingMessages: [] },
+			},
+			trackerContext,
+		);
+		assert.ok(counts.drafted > 0, "name-affecting drafts must scan contextMessages");
+		assert.notEqual(draftedResult, undefined);
+		currentName = previousName;
+	};
+	await runTrackerSkipCase();
+}
+{
+	const previousName = currentName;
+	const retainedManager = SessionManager.inMemory(process.cwd());
+	const retainedName = "compaction-retained-custom-message";
+	currentName = retainedName;
+	const metadataId = retainedManager.appendMessage({
+		role: "custom",
+		customType: "pi-session-name",
+		content: metadataContent(retainedName),
+		display: false,
+		timestamp: 1,
+	});
+	retainedManager.appendCompaction("summary", metadataId, 10);
+	const retainedContext = { sessionManager: retainedManager };
+	const unrelatedDraft = {
+		entries: [{ type: "custom", customType: "boundary-receipt", data: { retained: true } }],
+		context: {
+			contextMessages: retainedManager.buildSessionProjection().messages,
+			pendingMessages: [],
+		},
+	};
+	try {
+		assert.equal(
+			await turnEnd(unrelatedDraft, retainedContext),
+			undefined,
+			"an unrelated draft must not re-emit metadata retained as a custom message after compaction",
+		);
+	} finally {
+		currentName = previousName;
+	}
+}
 // Request-time boundary lookup must stop at a nearby compaction and remember absence.
 // This exercises the registered handler with real native entries, not exported cache internals.
 const contextHook = extension.handlers.get("context_with_system")?.[0];

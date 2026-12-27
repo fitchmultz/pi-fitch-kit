@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { tui } from "../host.ts";
 import { getDeferredBranch } from "../session-entries.ts";
+import { deferredBranchForEvent } from "./branch-cache.ts";
 import type { QuestionDraft } from "./form-answers.ts";
 import { formatAnswer } from "./normalize.ts";
 import type { QuestionObserver } from "./question-observer.ts";
@@ -50,10 +51,13 @@ function isReply(entry: { customType: string; details?: unknown }): entry is {
 	return entry.customType === REPLY && isRecord(entry.details) && validId(entry.details.id);
 }
 
-function pendingOnBranch(ctx: ExtensionContext): Map<string, Pending> {
+function pendingOnBranch(
+	ctx: ExtensionContext,
+	entries: readonly SessionEntry[],
+): Map<string, Pending> {
 	const pending = new Map<string, Pending>();
 	const sessionId = ctx.sessionManager.getSessionId();
-	for (const entry of getDeferredBranch(ctx.sessionManager)) {
+	for (const entry of entries) {
 		if (entry.type === "custom") {
 			if (
 				entry.customType === PENDING &&
@@ -183,7 +187,7 @@ export function registerPendingQuestions(
 			if (
 				controller.signal.aborted ||
 				request.sessionId !== ctx.sessionManager.getSessionId() ||
-				!pendingOnBranch(ctx).has(request.id)
+				!pendingOnBranch(ctx, getDeferredBranch(ctx.sessionManager)).has(request.id)
 			) {
 				return;
 			}
@@ -216,17 +220,25 @@ export function registerPendingQuestions(
 		}
 	}
 
-	function reset(ctx: ExtensionContext, restore: boolean): void {
+	function reset(ctx: ExtensionContext, restore: boolean, event?: object): void {
 		active?.controller.abort();
 		drafts.clear();
 		active = undefined;
 		sending = undefined;
 		blocking = false;
-		pending = restore && ctx.hasUI ? pendingOnBranch(ctx) : new Map<string, Pending>();
+		if (restore && ctx.hasUI) {
+			const entries =
+				event === undefined
+					? getDeferredBranch(ctx.sessionManager)
+					: deferredBranchForEvent(event, ctx);
+			pending = pendingOnBranch(ctx, entries);
+		} else {
+			pending = new Map<string, Pending>();
+		}
 		refresh(ctx);
 	}
-	pi.on("session_start", (_event, ctx) => reset(ctx, true));
-	pi.on("session_tree", (_event, ctx) => reset(ctx, true));
+	pi.on("session_start", (event, ctx) => reset(ctx, true, event));
+	pi.on("session_tree", (event, ctx) => reset(ctx, true, event));
 	pi.on("session_shutdown", (_event, ctx) => reset(ctx, false));
 	pi.registerMessageRenderer(REPLY, (message) => {
 		if (typeof message.content !== "string") {
@@ -249,7 +261,7 @@ export function registerPendingQuestions(
 		// prompts aren't evidence that our reply survived an abort.
 		if (sending !== undefined && (aborted || !ctx.hasPendingMessages())) {
 			sending = undefined;
-			pending = pendingOnBranch(ctx);
+			pending = pendingOnBranch(ctx, getDeferredBranch(ctx.sessionManager));
 			refresh(ctx);
 		}
 	});

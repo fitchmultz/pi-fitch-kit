@@ -29,6 +29,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type Terminal } from "@earendil-works/pi-tui";
 import { QUESTION_TIMEOUT_MS } from "../extensions/ask-question/types.ts";
+import askQuestion from "../extensions/ask-question.ts";
 import type { OverlayCustomFactory } from "../extensions/ctx-info/overlay.ts";
 import { renderDecorator } from "../extensions/emphasis/render.ts";
 import { pill, toneOf } from "../extensions/emphasis/style.ts";
@@ -45,6 +46,7 @@ import {
 	jsonString,
 	loadFactory,
 	requireRecord,
+	soleExtension,
 } from "./test-harness.ts";
 
 const cwd = mkdtempSync(join(tmpdir(), "pi-kit-folded-"));
@@ -628,6 +630,52 @@ await test("pending questions survive reload, follow the active branch and close
 	} finally {
 		await disposeSession(session);
 	}
+});
+
+await test("ask-question shares one deferred branch scan across pending and grill-me restore", async (t) => {
+	const journal = SessionManager.inMemory(cwd);
+	journal.appendCustomEntry("fitch-kit-pending-question", {
+		sessionId: journal.getSessionId(),
+		id: "shared-scan-question",
+		questions: [
+			{
+				id: "question_1",
+				question: "Ship shared scan?",
+				options: ["Yes", "No"],
+				multiSelect: false,
+			},
+		],
+	});
+	journal.appendCustomEntry("ask-question.grill-me", { enabled: true });
+	const loaded = await loadFactory(cwd, askQuestion);
+	const handlers = drivenHandlers(soleExtension(loaded));
+	const getBranch = t.mock.method(journal, "getBranch");
+	let widget: unknown;
+	const ctx = {
+		hasUI: true,
+		mode: "rpc",
+		sessionManager: journal,
+		ui: {
+			setWidget: (_key: string, content: unknown) => {
+				widget = content;
+			},
+			setStatus: () => undefined,
+			notify: () => undefined,
+			theme: { fg: (_color: string, text: string) => text },
+		},
+	};
+	const startEvent = { type: "session_start", reason: "startup" };
+	for (const handler of handlers.session_start ?? []) {
+		await handler(startEvent, ctx);
+	}
+	assert.equal(getBranch.mock.callCount(), 1, "session_start must read the deferred branch once");
+	assert.ok(Array.isArray(widget));
+	assert.match(widget.join("\n"), /Ship shared scan\?/);
+	const treeEvent = { type: "session_tree", oldLeafId: null, newLeafId: null };
+	for (const handler of handlers.session_tree ?? []) {
+		await handler(treeEvent, ctx);
+	}
+	assert.equal(getBranch.mock.callCount(), 2, "session_tree must read the deferred branch once");
 });
 
 await test("dismiss only the requested pending question, never a queued reply", async (t) => {
