@@ -19,7 +19,7 @@ At [faf0042](https://github.com/fitchmultz/pi-fitch-kit/commit/faf0042c51e7df1ec
 
 ## Quality exceptions
 
-Both exceptions apply only to `typescript/no-unsafe-type-assertion` at the indicated operation, with the tool versions above. Unused directives are errors. Recheck on SDK, tool or consumer changes.
+These exceptions apply only to `typescript/no-unsafe-type-assertion` at the indicated operation, with the tool versions above. Unused directives are errors. Recheck on SDK, tool or consumer changes.
 
 ### QX-002 — Invoking a registered command with a partial scenario
 
@@ -32,6 +32,10 @@ The cast cannot prove that every property a command might start reading is prese
 ### QX-007 — Configured stash shortcut IDs
 
 [`resolveShortcut`](../extensions/stash.ts) accepts a nonblank configured string and passes it unchanged to Pi's `KeyId` API. `false` disables registration; other invalid types fail. This check does not establish membership in the literal union. Pi's public `parseKey` decodes terminal input, not binding IDs. A second parser or a fixed key list would duplicate Pi's matcher or reject supported names. An unknown string may never match. The [stash regression](../scripts/stash-copy-calc-regression.ts) loads custom and disabled bindings and passes the registered key to Pi's `matchesKey`. Remove the assertion if Pi exposes a binding-ID parser or accepts strings directly.
+
+### QX-008 — Deferred `AssistantMessageEventStream` without loading `compat`
+
+[`deferredAssistantStream`](../extensions/fast-mode-policy.ts) returns a `DeferredAssistantMessageEventStream` implementing the full public surface of `@earendil-works/pi-ai`'s `AssistantMessageEventStream` (`push`, `end`, `result`, `[Symbol.asyncIterator]`, FIFO queues, and monotonic `durationMs` timing), checked via `Pick<AssistantMessageEventStream, ...>`. At startup under Pi's Jiti loader, `@earendil-works/pi-ai` resolves to `pi-ai-extension-view.js` (which statically re-exports `@earendil-works/pi-ai/compat`), `@earendil-works/pi-ai/utils/event-stream` fails under that root alias, and `@earendil-works/pi-coding-agent` does not re-export `AssistantMessageEventStream` or `createAssistantMessageEventStream`. Because `AssistantMessageEventStream` declares `#private` and private class fields, returning the public implementation from `streamSimple` requires one `as unknown as AssistantMessageEventStream` assertion. Remove this class and exception once Pi exposes a Jiti-safe `createAssistantMessageEventStream` without loading `@earendil-works/pi-ai/compat`, or accepts the public structural stream surface on `streamSimple`.
 
 ### Retired during this upgrade
 

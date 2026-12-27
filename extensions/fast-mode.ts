@@ -29,7 +29,7 @@ import {
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { onProviderStream } from "./hook-options.ts";
 import { FastModeSession } from "./fast-mode-session.ts";
-import { GOOGLE_TIER_STATE_PATH, registerGoogleTier } from "./google-tier.ts";
+import { googleTierStatePath, registerGoogleTier } from "./google-tier.ts";
 
 export { fastRates } from "./fast-mode-policy.ts";
 
@@ -447,13 +447,16 @@ function fastMode(pi: ExtensionAPI): void {
 
 	// service_tier is OpenAI/xAI priority; gate by provider so other
 	// OpenAI-compatible endpoints never receive it.
-	pi.on("before_provider_request", (event, ctx) => applyPriorityTier(event, ctx, session));
+	pi.on("before_provider_request", (event, ctx) => {
+		stateWatcher.sync();
+		return applyPriorityTier(event, ctx, session);
+	});
 	onProviderStream(pi, ULTRAFAST_PROVIDERS, (event, ctx) => session.observeReply(event, ctx));
 	pi.on("message_end", (event, ctx) => session.observeMessage(event, ctx));
 
 	const refreshListeners: Array<() => void> = [() => session.refreshFooter()];
 	const stateWatcher = createStateWatcher(
-		[...TOGGLES.map((toggle) => toggle.statePath), GOOGLE_TIER_STATE_PATH],
+		() => [...TOGGLES.map((toggle) => toggle.statePath), googleTierStatePath()],
 		() => {
 			for (const refresh of refreshListeners) {
 				refresh();
@@ -475,10 +478,14 @@ function fastMode(pi: ExtensionAPI): void {
 		session.release();
 	});
 	pi.on("session_tree", (_event, ctx) => {
+		stateWatcher.sync();
 		session.adoptBranch(ctx);
 		session.updateFooter(ctx);
 	});
-	pi.on("model_select", (_event, ctx) => session.updateFooter(ctx));
+	pi.on("model_select", (_event, ctx) => {
+		stateWatcher.sync();
+		session.updateFooter(ctx);
+	});
 
 	const registerToggleCommand = (name: string, toggle: Toggle, emptyMeansToggle = false): void => {
 		const options = toggleOptions(toggle);
@@ -487,8 +494,10 @@ function fastMode(pi: ExtensionAPI): void {
 				? `Alias for /${toggle.name} (toggles priority with no arguments; /${toggle.name} reports status)`
 				: toggle.description,
 			getArgumentCompletions: (prefix) => completeCommandOptions(options, prefix),
-			handler: (args, ctx) =>
-				runToggleCommand(args, ctx, session, { name, toggle, emptyMeansToggle }),
+			handler: (args, ctx) => {
+				stateWatcher.sync();
+				return runToggleCommand(args, ctx, session, { name, toggle, emptyMeansToggle });
+			},
 		});
 	};
 	for (const toggle of TOGGLES) {
@@ -499,9 +508,12 @@ function fastMode(pi: ExtensionAPI): void {
 		description:
 			"Toggle OpenAI Ultrafast globally, or use --session for a session-only override (up to 6x API/credit price)",
 		getArgumentCompletions: completeUltrafastArgs,
-		handler: (args, ctx) => runUltrafastCommand(args, ctx, session, pi),
+		handler: (args, ctx) => {
+			stateWatcher.sync();
+			return runUltrafastCommand(args, ctx, session, pi);
+		},
 	});
-	refreshListeners.push(registerGoogleTier(pi));
+	refreshListeners.push(registerGoogleTier(pi, () => stateWatcher.sync()));
 }
 
 export default Object.assign(fastMode, { supportsLiveSteering: true as const });
