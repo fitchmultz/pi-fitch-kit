@@ -1,6 +1,17 @@
 export type FastModel =
-	| { id?: string; provider?: string; api?: string; baseUrl?: string; headers?: ProviderHeaders }
+	| {
+			id?: string;
+			provider?: string;
+			underlyingProvider?: string;
+			api?: string;
+			baseUrl?: string;
+			headers?: ProviderHeaders;
+	  }
 	| undefined;
+
+// Roam identifies the configured provider by Thing ID and retains its pi-ai name separately.
+export const effectiveProvider = (model: FastModel): string | undefined =>
+	model?.underlyingProvider ?? model?.provider;
 
 export const ANTHROPIC_FAST_BETA = "fast-mode-2026-02-01";
 const ANTHROPIC_FAST_MODEL_PREFIXES = ["claude-opus-5", "claude-opus-4-8"];
@@ -8,8 +19,7 @@ const ANTHROPIC_FAST_MODEL_PREFIXES = ["claude-opus-5", "claude-opus-4-8"];
 export const ANTHROPIC_FAST_PROVIDERS = ["anthropic", "cloudflare-ai-gateway"];
 export const anthropicEligible = (model: FastModel): boolean =>
 	model?.api === "anthropic-messages" &&
-	model.provider !== undefined &&
-	ANTHROPIC_FAST_PROVIDERS.includes(model.provider) &&
+	ANTHROPIC_FAST_PROVIDERS.includes(effectiveProvider(model) ?? "") &&
 	ANTHROPIC_FAST_MODEL_PREFIXES.some((prefix) => model.id?.startsWith(prefix) === true);
 
 export function mergeAnthropicFastBetas(values: (string | null)[]): string {
@@ -59,7 +69,7 @@ const NATIVE_CODEX_BASE_URLS = new Set([
 
 function nativeUltrafastRoute(model: NonNullable<FastModel>): boolean {
 	const baseUrl = (model.baseUrl ?? "").replace(/\/+$/, "");
-	switch (model.provider ?? "") {
+	switch (effectiveProvider(model) ?? "") {
 		case OPENAI:
 			return (
 				model.api === "openai-responses" &&
@@ -111,17 +121,24 @@ const openAIWire = (model: FastModel): boolean =>
 	model?.api === "openai-completions" ||
 	model?.api === "openai-codex-responses";
 
-export const openAIEligible = (model: FastModel): boolean =>
-	model?.provider !== undefined &&
-	openAIWire(model) &&
-	(OPENAI_PROVIDERS.has(model.provider) ||
-		(model.provider === "cloudflare-ai-gateway" &&
-			(model.id?.startsWith("gpt-") === true || OPENAI_PRIORITY_O_MODELS.has(model.id ?? ""))));
+export const openAIEligible = (model: FastModel): boolean => {
+	const provider = effectiveProvider(model);
+	return (
+		openAIWire(model) &&
+		(OPENAI_PROVIDERS.has(provider ?? "") ||
+			(provider === "cloudflare-ai-gateway" &&
+				(model?.id?.startsWith("gpt-") === true || OPENAI_PRIORITY_O_MODELS.has(model?.id ?? ""))))
+	);
+};
 
-export const xaiEligible = (model: FastModel): boolean =>
-	openAIWire(model) &&
-	(model?.provider === "xai" ||
-		(model?.provider === "cloudflare-ai-gateway" && model.id?.startsWith("grok-") === true));
+export const xaiEligible = (model: FastModel): boolean => {
+	const provider = effectiveProvider(model);
+	return (
+		openAIWire(model) &&
+		(provider === "xai" ||
+			(provider === "cloudflare-ai-gateway" && model?.id?.startsWith("grok-") === true))
+	);
+};
 
 export function applyOpenAiOrXaiTierToPayload(
 	payload: unknown,
@@ -145,8 +162,8 @@ export const isGoogleTier = (value: unknown): value is GoogleTier =>
 	value === "standard" || value === "flex" || value === "priority";
 
 export const googleEligible = (model: FastModel): boolean =>
-	model?.provider === "google" &&
-	(model.api === "google-generative-ai" || model.api === "google-interactions");
+	effectiveProvider(model) === "google" &&
+	(model?.api === "google-generative-ai" || model?.api === "google-interactions");
 
 export function applyGoogleTierToPayload(
 	payload: unknown,

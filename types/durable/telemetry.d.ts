@@ -13,6 +13,7 @@ type AssistantResponse = {
 	readonly model: string;
 	readonly api: string;
 	readonly provider: string;
+	readonly underlyingProvider?: string;
 	readonly usage: Usage;
 };
 export type GeminiCacheSample = GenerationApi & {

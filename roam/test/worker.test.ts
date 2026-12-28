@@ -40,6 +40,7 @@ import {
 	owner,
 	person,
 	type PagePerson,
+	PolicySnapshots,
 	ROOT_CONVERSATION,
 	TEST_MODEL_PROVIDER,
 	type TestHarness,
@@ -189,6 +190,15 @@ async function guardHarness(server: TestServer) {
 		},
 		context,
 	);
+}
+
+async function seededSettings(server: TestServer) {
+	return server.host.root(async (ctx) => {
+		const seed = await ctx.get(OneThing, { kind: FitchKitSettingsKind.name });
+		const id = await until(seed.thing, (value) => value !== "", within("Fitch Kit seed", ctx));
+		const workspace = await (await ctx.get(Things, {})).pi({}, ctx);
+		return { workspace, thing: ids.thing(id, FitchKitSettingsKind) };
+	}, context);
 }
 
 async function runTool(harness: TestHarness, tool: string, args: JsonObject) {
@@ -781,28 +791,15 @@ await describe("Fitch Kit session requests", async () => {
 	});
 
 	await it("commits independent configuration edits and keeps the settings across server restart", async () => {
-		const { thing, workspace } = await server.host.root(async (ctx) => {
-			const things = await ctx.get(Things, {});
-			const home = await things.pi({}, ctx);
-			const made = await makeThing(
-				things,
-				FitchKitSettingsKind,
-				{
-					workspace: home,
-					name: "Kit",
-					input: { tmuxGuard: false },
-					by: { kind: "person", person: by.person },
-				},
-				ctx,
-			);
-			return { thing: made.thing, workspace: home };
-		}, context);
+		const { thing, workspace } = await seededSettings(server);
 		await asOwner(async (ctx) => {
 			const edit = withTicks(
 				await ctx.get(FitchKitSettingsKind.contract, { thing, workspace }),
 				"edit",
 			);
 			assert.ok(edit);
+			assert.equal(edit.tmuxGuard.value, true);
+			await edit.configure({ tmuxGuard: false }, ctx);
 			await edit.configure({ openaiTier: "priority", googleTier: "flex" }, ctx);
 			await edit.configure(
 				{ anthropicFast: true, geminiTelemetry: true, backtickGuard: false },
@@ -856,6 +853,70 @@ await describe("Fitch Kit session requests", async () => {
 	});
 });
 
+await it("pushes pi.json values to the seeded settings and locks edits at commit", async (t) => {
+	const server = await testServer({ plugins: [PLUGIN_ROOT, TEST_MODEL_PROVIDER] }, context);
+	t.after(() => server.close(context));
+	const seed = await seededSettings(server);
+	const value = {
+		anthropicImageGuard: true,
+		localDate: true,
+		geminiTelemetry: true,
+		googleTier: "flex",
+	};
+	const configure = async (lock: boolean) => {
+		const kinds = { [FitchKitSettingsKind.name]: { value, lock } };
+		await writeFile(join(server.dataDir, "pi.json"), JSON.stringify({ kinds }), { mode: 0o600 });
+	};
+	const principal = await owner(server, context);
+	await configure(false);
+	await server.host.root(
+		async (ctx) => {
+			const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, seed), "edit");
+			assert.ok(edit);
+			await until(edit.googleTier, (tier) => tier === "flex", within("unlocked policy", ctx));
+			await edit.configure({ calculator: false }, ctx);
+		},
+		context,
+		{ principal },
+	);
+	await configure(true);
+	await until(
+		await server.host.registry(PolicySnapshots, context),
+		(now) => now?.locked.has(FitchKitSettingsKind.name) === true,
+		within("Fitch Kit policy", context),
+	);
+	await server.host.root(
+		async (ctx) => {
+			const settings = await ctx.get(FitchKitSettingsKind.contract, seed);
+			assert.equal(settings.name.value, "Fitch Kit settings");
+			assert.equal(withTicks(settings, "edit"), undefined);
+			const read = withTicks(settings, "read");
+			assert.ok(read);
+			assert.equal(read.anthropicImageGuard.value, true);
+			assert.equal(read.localDate.value, true);
+			assert.equal(read.geminiTelemetry.value, true);
+			assert.equal(read.googleTier.value, "flex");
+			assert.equal(read.calculator.value, false);
+		},
+		context,
+		{ principal },
+	);
+	await server.host.root(async (ctx) => {
+		const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, seed), "edit");
+		assert.ok(edit);
+		await assert.rejects(edit.configure({ googleTier: "off" }, ctx), { code: "forbidden" });
+	}, context);
+	const worker = await guardHarness(server);
+	t.after(() => worker.close(context));
+	await worker.held(seed.thing, (held) => held.granted.has("read"), within("policy seed", context));
+	worker.respond([fauxAssistantMessage([fauxText("Done.")])]);
+	assert.equal((await worker.ask("First request", context)).status, "done");
+
+	assert.ok(worker.sections().has("fitch_kit_local_date"));
+	assert.doesNotMatch(worker.sections().get("codemode") ?? "", /fitchmultz__fitch_kit/);
+	assert.deepEqual(server.errors, []);
+});
+
 await describe("Fitch Kit", async () => {
 	let server: TestServer | undefined;
 	let harness: TestHarness | undefined;
@@ -907,10 +968,34 @@ await describe("Fitch Kit", async () => {
 		return localHarness;
 	}
 
-	await it("offers calculator directly and preserves decimal precision", async () => {
-		const result = await call("calculator", { expression: "0.1 + 0.2" });
+	await it("keeps questions and session naming in the main conversation", async () => {
+		assert.ok(harness);
+		const plugins = await harness.host.registry(HarnessPlugins, context);
+		const interaction = plugins.value.get(fitchKitPlugin.id("interaction"))?.value;
+		for (const name of ["ask_question", "name_session"]) {
+			assert.partialDeepStrictEqual(
+				interaction?.tools?.find((tool) => tool.name === name),
+				{
+					direct: true,
+					scope: "main",
+				},
+			);
+		}
+	});
+
+	await it("offers calculator only through code mode and preserves decimal precision", async () => {
+		assert.ok(harness);
+		const result = await call("codemode", {
+			code: 'return (await tools.calculator({ expression: "0.1 + 0.2" })).value',
+		});
 		assert.equal(result.isError, false, result.text);
-		assert.equal(result.text, "0.3");
+		assert.equal(result.text.trim().split("\n").at(-1), "0.3");
+		assert.match(
+			harness.sections().get("codemode") ?? "",
+			/fitchmultz__fitch_kit: Fitch Kit tools\./,
+		);
+		const direct = await call("calculator", { expression: "1+2" });
+		assert.ok(direct.isError);
 	});
 
 	await it("blocks backtick substitution before bash runs", async () => {
@@ -976,31 +1061,29 @@ await describe("Fitch Kit", async () => {
 		assert.ok(server && harness);
 		const by = await owner(server, context);
 		const workspace = harness.workspace;
-		const parent = await server.host.root(async (ctx) => {
-			const things = await ctx.get(Things, {});
-			const home = await things.pi({}, ctx);
-			return makeThing(
-				things,
-				FitchKitSettingsKind,
-				{
-					workspace: home,
-					name: "Parent Kit",
-					input: { calculator: false, backtickGuard: true, localDate: false },
-					by: { kind: "person", person: by.person },
-				},
-				ctx,
-			);
-		}, context);
+		const parent = await seededSettings(server);
+		await server.host.root(
+			async (ctx) => {
+				const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, parent), "edit");
+				assert.ok(edit);
+				await edit.configure({ calculator: false }, ctx);
+			},
+			context,
+			{ principal: by },
+		);
 		await harness.held(
 			parent.thing,
 			(held) => held.granted.has("read"),
 			within("inherited parent settings", context),
 		);
-		assert.equal((await call("calculator", { expression: "1+2" })).isError, true);
 		assert.match(
 			(await call("bash", { command: "echo `echo blocked`" })).text,
 			/Blocked: backtick/,
 		);
+		const root = await (await harness.harness(context)).durable.root(context);
+		const hasCalculator = async () =>
+			(await root.agent(context)).callable.some(({ name }) => name === "calculator");
+		assert.ok(!(await hasCalculator()));
 		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
 
 		const { thing } = await server.host.root(
@@ -1023,9 +1106,9 @@ await describe("Fitch Kit", async () => {
 			(held) => held.granted.has("read"),
 			within("Fitch Kit settings", context),
 		);
-		assert.equal((await call("calculator", { expression: "1+2" })).text, "3");
 		const result = await call("bash", { command: "echo `echo allowed`" });
 		assert.equal(result.text.trim(), "allowed");
+		assert.ok(await hasCalculator());
 		assert.match(
 			harness.sections().get("fitch_kit_local_date") ?? "",
 			/Local date: \d{4}-\d\d-\d\d/,
@@ -1063,7 +1146,7 @@ await describe("Fitch Kit", async () => {
 		const blocked = await call("bash", { command: "echo `echo blocked`" });
 		assert.match(blocked.text, /Blocked: backtick/);
 		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
-		assert.ok((await call("calculator", { expression: "1+2" })).isError);
+		assert.ok(!(await hasCalculator()));
 	});
 
 	await it("requires Admin to remove settings things", async () => {
@@ -1149,7 +1232,8 @@ await describe("Fitch Kit", async () => {
 		const requestHandlers = handlers.flatMap((handler) =>
 			handler.beforeProviderRequest === undefined ? [] : [handler.beforeProviderRequest],
 		);
-		const applyBefore = async (model: Record<string, unknown>, payload: unknown) => {
+		const applyBefore = async (native: Record<string, unknown>, payload: unknown) => {
+			const model = { ...native, provider: uuidv7(), underlyingProvider: native.provider };
 			let current = payload;
 			for (const handler of requestHandlers) {
 				const changed = await handler(

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Roam now applies service tiers and records Gemini cache usage by native provider name. Configure the automatically created **Fitch Kit settings** in `pi.json`. The calculator runs through code mode, and only the main conversation can ask questions or rename the session.
+
 - The compact footer shows `directory@branch` and the latest cache hit rate on its first line when they fit. `calculator` now loads on demand through `tool_search` and remains available in `codemode`.
 
 - `/copy-message` now shows, numbers, and copies only user and assistant messages by default. Use `--all`, press `Alt+A`, or click the picker title pill to include tools, summaries, and other messages.

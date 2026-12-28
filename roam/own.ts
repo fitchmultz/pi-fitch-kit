@@ -234,7 +234,7 @@ export const FitchAskQuestionSteerRequest = fitchKitPlugin.request(
 
 export const OPENAI_TIERS = ["off", "priority", "ultrafast"] as const;
 export const GOOGLE_TIERS = ["off", "standard", "flex", "priority"] as const;
-const fields = {
+export const fields = {
 	calculator: bool(),
 	backtickGuard: bool(),
 	tmuxGuard: bool(),
@@ -246,7 +246,7 @@ const fields = {
 	localDate: bool(),
 	geminiTelemetry: bool(),
 };
-const settings = obj(fields);
+export const settings = obj(fields);
 export type FitchKitSettingsState = Static<typeof settings>;
 export const DEFAULT_FITCH_KIT_SETTINGS: FitchKitSettingsState = {
 	calculator: true,
@@ -260,7 +260,7 @@ export const DEFAULT_FITCH_KIT_SETTINGS: FitchKitSettingsState = {
 	localDate: false,
 	geminiTelemetry: false,
 };
-const changes = obj({
+export const changes = obj({
 	calculator: opt(fields.calculator),
 	backtickGuard: opt(fields.backtickGuard),
 	tmuxGuard: opt(fields.tmuxGuard),
@@ -307,17 +307,8 @@ export const FitchKitSettingsKind = fitchKitPlugin.thing("settings", {
 		},
 	},
 	input: changes,
+	seed: { name: "Fitch Kit settings", input: {} },
 });
-
-export const FitchKitSettingsValue = fitchKitPlugin.thingValue(
-	FitchKitSettingsKind,
-	"configuration",
-	{
-		version: 1,
-		schema: settings,
-		empty: DEFAULT_FITCH_KIT_SETTINGS,
-	},
-);
 
 function protectedTokens(name: string): Set<string> {
 	const lower = name.toLowerCase();

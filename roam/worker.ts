@@ -18,8 +18,10 @@ import {
 	type SessionRequestReceipt,
 	SessionRequests,
 	SessionRequestWrites,
+	sleep,
 	type Static,
 	str,
+	until,
 	withTicks,
 	Workspace,
 } from "@earendil-works/pi-roam/v1";
@@ -187,6 +189,7 @@ function askQuestion(session: SessionId) {
 	return defineTool<typeof AskQuestionArgs, JsonValue, RequestId>({
 		name: "ask_question",
 		direct: true,
+		scope: "main",
 		description:
 			"Ask one or more questions with optional choices and written replies, or wait for a manual step. For each question, list options from most to least recommended. The first is recommended; don't label it as such. Set multiSelect: true only when the user may select multiple options (default false). A typed custom-answer option is added automatically; never include your own. Steer delivers the answer separately. Use readId alone to look up a reply.",
 		parameters: AskQuestionArgs,
@@ -250,6 +253,7 @@ function nameSession(session: SessionId) {
 		name: "name_session",
 		structuredOutputSchema: obj({ name: str() }),
 		direct: true,
+		scope: "main",
 		description:
 			"Name this session for its broad goal in lowercase kebab-case. Preserve coordinator and each exact subagent-<n> identifier.",
 		parameters: obj({
@@ -303,8 +307,12 @@ function kit(settings: FitchKitSettingsState, runtime: WorkerRuntime): Extension
 			? { geminiCacheTelemetry: { onSample: (sample) => console.info("Gemini cache", sample) } }
 			: {}),
 	});
-	const tools = extension.tools?.map((tool) => Object.assign({}, tool, { direct: true }));
-	return { ...extension, tools };
+	return calculator
+		? {
+				...extension,
+				namespace: { name: "fitchmultz__fitch_kit", description: "Fitch Kit tools." },
+			}
+		: extension;
 }
 
 export default defineFacet((host) => {
@@ -320,6 +328,7 @@ export default defineFacet((host) => {
 		const defaults = [tools, kit(DEFAULT_FITCH_KIT_SETTINGS, runtime)];
 		const installed = self.writable<readonly Extension[]>(defaults);
 		self.contribute(HarnessPlugins, installed);
+		const plugins = self.registry(HarnessPlugins);
 		thingHarness(self, FitchKitSettingsKind, (held) => {
 			const thing = held.findLast(({ granted }) => granted.has("read"));
 			const read = thing && withTicks(thing.ref, "read");
@@ -344,6 +353,12 @@ export default defineFacet((host) => {
 			);
 			installed.set([tools, configured]);
 			return {
+				ready: async (ctx) => {
+					// Roam installs HarnessPlugins via self.on. Chord delivers a change that
+					// overlaps its initial callback on the next turn after publication.
+					await until(plugins, (value) => value.get(configured.name)?.value === configured, ctx);
+					await sleep(0, ctx);
+				},
 				again: againWhen<string | boolean, string | boolean>(
 					SETTINGS_READ.map((key) => read[key]),
 					(value) => value,

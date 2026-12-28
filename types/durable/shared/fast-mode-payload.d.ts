@@ -3,11 +3,13 @@ export type FastModel =
 	| {
 			id?: string;
 			provider?: string;
+			underlyingProvider?: string;
 			api?: string;
 			baseUrl?: string;
 			headers?: ProviderHeaders;
 	  }
 	| undefined;
+export declare const effectiveProvider: (model: FastModel) => string | undefined;
 export declare const ANTHROPIC_FAST_BETA = "fast-mode-2026-02-01";
 export declare const ANTHROPIC_FAST_PROVIDERS: string[];
 export declare const anthropicEligible: (model: FastModel) => boolean;

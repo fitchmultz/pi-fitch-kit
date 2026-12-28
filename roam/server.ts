@@ -5,22 +5,57 @@ import {
 	defineFacet,
 	deny,
 	forbidden,
+	type IdOf,
+	keyed,
+	method,
+	obj,
 	SessionRequests,
+	str,
 } from "@earendil-works/pi-roam/v1";
 import {
+	type Applied,
+	checkLocks,
+	policySnapshot,
 	RequestOutcomeOf,
 	serveRequestTypes,
 	thingServer,
 } from "@earendil-works/pi-roam/v1/server";
 import {
 	AskQuestionAnswer,
+	changes,
 	DEFAULT_FITCH_KIT_SETTINGS,
+	fields,
 	FitchAskQuestionOutcome,
 	FitchAskQuestionSteerRequest,
 	FitchAskQuestionWaitRequest,
 	FitchKitSettingsKind,
-	FitchKitSettingsValue,
+	SETTINGS_READ,
+	settings,
 } from "./own.ts";
+import { fitchKitPlugin } from "./plugin.ts";
+
+// Keep the existing thingValue owner, document name, and schema. Owning its transaction lets
+// both configure and policy writes check the lock at commit.
+const Stored = obj({ value: settings });
+const Configurations = fitchKitPlugin.document("configuration", {
+	version: 1,
+	schema: Stored,
+	keyed: true,
+	persist: true,
+	initial: () => ({ value: DEFAULT_FITCH_KIT_SETTINGS }),
+	checkpointWhen: () => true,
+});
+const thingId = str<IdOf<typeof FitchKitSettingsKind>>();
+const SettingsStore = fitchKitPlugin.local("configuration", {
+	version: 2,
+	params: {},
+	members: {
+		configurations: keyed(Stored),
+		set: method(obj({ thing: thingId, patch: changes })),
+		clear: method(obj({ thing: thingId })),
+	},
+});
+const WRITTEN: Applied = { kind: "written" };
 
 function isAnswer(value: unknown): value is AskQuestionAnswer {
 	return checkValue(AskQuestionAnswer, value) === undefined;
@@ -72,27 +107,70 @@ export default defineFacet((host, facet) => {
 				),
 		},
 	);
+	host.serve(SettingsStore, (_params, self) => {
+		const configurations = self.document(Configurations);
+		const policy = policySnapshot(self);
+		return {
+			configurations,
+			set: ({ thing, patch }, ctx) =>
+				self.tx(async (tx) => {
+					const draft = await tx.draft(configurations, thing);
+					const next = { ...draft.value, ...patch };
+					const edits = SETTINGS_READ.map((field) => ({
+						field,
+						from: draft.value[field],
+						to: next[field],
+					}));
+					tx.check(() => checkLocks(policy, FitchKitSettingsKind.name, thing, edits, ctx));
+					draft.value = next;
+					return null;
+				}, ctx),
+			clear: async ({ thing }, ctx) => {
+				await configurations.retire(thing, ctx);
+				return null;
+			},
+		};
+	});
 	thingServer(host, FitchKitSettingsKind, {
-		values: [FitchKitSettingsValue],
 		implement: ({ thing, self }) => {
-			const settings = FitchKitSettingsValue.at(self, thing);
+			const store = self.get(SettingsStore, {});
+			const stored = store.configurations.at(thing);
+			function field<K extends keyof typeof fields>(key: K) {
+				return self.derive([stored], ([{ value }]) => value[key]);
+			}
 			return {
-				calculator: () => self.derive([settings.value], ([state]) => state.calculator),
-				backtickGuard: () => self.derive([settings.value], ([state]) => state.backtickGuard),
-				tmuxGuard: () => self.derive([settings.value], ([state]) => state.tmuxGuard),
-				openaiTier: () => self.derive([settings.value], ([state]) => state.openaiTier),
-				xaiFast: () => self.derive([settings.value], ([state]) => state.xaiFast),
-				anthropicFast: () => self.derive([settings.value], ([state]) => state.anthropicFast),
-				googleTier: () => self.derive([settings.value], ([state]) => state.googleTier),
-				anthropicImageGuard: () =>
-					self.derive([settings.value], ([state]) => state.anthropicImageGuard),
-				localDate: () => self.derive([settings.value], ([state]) => state.localDate),
-				geminiTelemetry: () => self.derive([settings.value], ([state]) => state.geminiTelemetry),
-				configure: (patch, ctx) => settings.update((current) => ({ ...current, ...patch }), ctx),
+				calculator: () => field("calculator"),
+				backtickGuard: () => field("backtickGuard"),
+				tmuxGuard: () => field("tmuxGuard"),
+				openaiTier: () => field("openaiTier"),
+				xaiFast: () => field("xaiFast"),
+				anthropicFast: () => field("anthropicFast"),
+				googleTier: () => field("googleTier"),
+				anthropicImageGuard: () => field("anthropicImageGuard"),
+				localDate: () => field("localDate"),
+				geminiTelemetry: () => field("geminiTelemetry"),
+				configure: (patch, ctx) => store.set({ thing, patch }, ctx),
 			};
 		},
 		making: async ({ thing, input }, ctx) => {
-			await FitchKitSettingsValue.start(thing, { ...DEFAULT_FITCH_KIT_SETTINGS, ...input }, ctx);
+			await (await ctx.get(SettingsStore, {})).set({ thing, patch: input }, ctx);
+		},
+		deleted: async (thing, ctx) => {
+			await (await ctx.get(SettingsStore, {})).clear({ thing }, ctx);
+		},
+		policy: {
+			value: {
+				fields,
+				read: async (thing, ctx) => {
+					const store = await ctx.get(SettingsStore, {});
+					return (await store.configurations.get(thing, ctx))?.value ?? DEFAULT_FITCH_KIT_SETTINGS;
+				},
+				apply: async (thing, patch, ctx) => {
+					await (await ctx.get(SettingsStore, {})).set({ thing, patch }, ctx);
+					return Object.fromEntries(Object.keys(patch).map((field) => [field, WRITTEN]));
+				},
+			},
+			lock: { withholds: ["edit"] },
 		},
 	});
 });
