@@ -26,6 +26,7 @@ import {
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
+import { ModelProvider } from "@earendil-works/pi-roam/v1/providers";
 import { makeThing, makeWorkspace, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
 import {
 	AgentConversation,
@@ -57,7 +58,11 @@ import {
 	fauxToolCall,
 	namespacesOf,
 } from "@earendil-works/pi-roam/v1/worker";
-import { HarnessPlugins, HeldThings } from "@earendil-works/pi-roam/v1/worker/harness";
+import {
+	HarnessPlugins,
+	HeldThings,
+	type InterfaceHeld,
+} from "@earendil-works/pi-roam/v1/worker/harness";
 import {
 	FitchAskQuestionOutcome,
 	FitchAskQuestionSteerRequest,
@@ -330,6 +335,15 @@ await describe("Fitch Kit session requests", async () => {
 						await writeFile(${JSON.stringify(join(probe, "notices"))}, JSON.stringify(notices.map(({ content }) => content)));
 					}
 				} }), {
+					task: "pi.generation",
+					handlers: {
+						async beforeProviderRequest({ model }) {
+							if (model.id === "gemini-2.5-pro") {
+								await writeFile(${JSON.stringify(join(probe, "model.json"))}, JSON.stringify(model));
+							}
+						},
+					},
+				}, {
 					task: "pi.tool",
 					handlers: {
 						async beforeTool(call) {
@@ -369,7 +383,11 @@ await describe("Fitch Kit session requests", async () => {
 		return server.host.root(fn, context, { principal: { kind: "worker", session } });
 	}
 
-	async function sessionScript(script: readonly string[], offline = false) {
+	async function sessionScript(
+		script: readonly string[],
+		offline = false,
+		seen?: { provider?: string },
+	) {
 		const workspace = await server.host.root(
 			async (ctx) => (await ctx.get(Things, {})).pi({}, ctx),
 			context,
@@ -402,6 +420,9 @@ await describe("Fitch Kit session requests", async () => {
 					},
 					context,
 				);
+		if (seen !== undefined) {
+			seen.provider = provider;
+		}
 		const session = await server.host.root(async (ctx) => {
 			const made = await makeWorkspace(
 				await ctx.get(Things, {}),
@@ -471,13 +492,122 @@ await describe("Fitch Kit session requests", async () => {
 			assert.ok(edit);
 			await edit.configure({ googleTier: "flex" }, ctx);
 		});
-		const session = await sessionScript([], true);
+		const seen: { provider?: string } = {};
+		const session = await sessionScript([], true, seen);
 		const view = await transcript(session, (now) =>
 			now.entries.some(({ kind }) => kind === "pi.assistant"),
 		);
 		const reply = view.entries.find(({ kind }) => kind === "pi.assistant");
 		assert.ok(reply);
 		assert.equal(entryText(reply), '{"config":{"serviceTier":"flex"}}');
+		const model: unknown = JSON.parse(await readFile(join(probe, "model.json"), "utf8"));
+		assert.ok(isRecord(model));
+		assert.ok(seen.provider);
+		assert.equal(model.provider, seen.provider);
+		assert.equal("underlyingProvider" in model, false);
+	});
+
+	await it("resolves held provider info live and ignores stale info after withdrawal", async (t) => {
+		const seed = await seededSettings(server);
+		await asOwner(async (ctx) => {
+			const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, seed), "edit");
+			assert.ok(edit);
+			await edit.configure({ googleTier: "flex" }, ctx);
+		});
+		const local = await testHarness(
+			server,
+			{ plugins: [PLUGIN_ROOT, TEST_MODEL_PROVIDER, probe] },
+			context,
+		);
+		t.after(() => local.close(context));
+		const provider = await asOwner(async (ctx) => {
+			const made = await makeThing(
+				await ctx.get(Things, {}),
+				Provider,
+				{
+					workspace: seed.workspace,
+					name: "Offline Held",
+					by: { kind: "person", person: by.person },
+					input: {},
+				},
+				ctx,
+			);
+			return made.thing;
+		});
+		await local.held(
+			seed.thing,
+			(held) => held.granted.has("read"),
+			within("configured settings", context),
+		);
+		const holding = await local.host.registry(HeldThings, context);
+		const heldProvider = () => {
+			for (const list of holding.value?.things.values() ?? []) {
+				const held = list.find((item) => item.thing === provider);
+				if (held !== undefined) {
+					return held as InterfaceHeld<typeof ModelProvider>;
+				}
+			}
+			return undefined;
+		};
+		await until(holding, () => heldProvider() !== undefined, within("held provider", context));
+		const saved = heldProvider();
+		assert.ok(saved);
+		assert.equal(saved.ref.info.value.providerType, "google");
+
+		const plugins = await local.host.registry(HarnessPlugins, context);
+		const agentExtension = () =>
+			[...(plugins.value?.values() ?? [])]
+				.map((item) => item.value)
+				.find(
+					(extension) =>
+						extension.name === fitchKitPlugin.id("agent") &&
+						generationHandlers(extension).some(
+							(handlers) => handlers.beforeProviderRequest !== undefined,
+						),
+				);
+		await until(
+			plugins,
+			() => agentExtension() !== undefined,
+			within("configured kit extension", context),
+		);
+		const extension = agentExtension();
+		assert.ok(extension);
+		const handlers = generationHandlers(extension);
+		const apply = async (model: Record<string, unknown>) => {
+			let payload: unknown = { config: {} };
+			for (const { beforeProviderRequest } of handlers) {
+				const changed = await beforeProviderRequest?.(
+					{ model, payload },
+					{ conversationId: 1, taskId: 2 },
+				);
+				if (isRecord(changed) && "payload" in changed) {
+					payload = changed.payload;
+				}
+			}
+			return payload;
+		};
+		const official = { provider, api: "google-generative-ai", id: "gemini-2.5-pro" };
+		assert.deepEqual(await apply(official), { config: { serviceTier: "flex" } });
+
+		const setAgentRole = (role: "none" | undefined) =>
+			asOwner(async (ctx) => {
+				const share = withTicks(await ctx.get(Workspace, { workspace: local.workspace }), "share");
+				assert.ok(share);
+				const party = { kind: "agent", session: local.session } as const;
+				if (role === undefined) {
+					await share.unsetRole({ thing: provider, party }, ctx);
+				} else {
+					await share.setRole({ thing: provider, party, role }, ctx);
+				}
+			});
+		await setAgentRole("none");
+		await until(holding, () => heldProvider() === undefined, within("provider withdrawn", context));
+		assert.notEqual(saved.ref.state.value.kind, "live");
+		assert.equal(saved.ref.info.value.providerType, "google");
+		assert.deepEqual(await apply(official), { config: {} });
+		await setAgentRole(undefined);
+		await until(holding, () => heldProvider() !== undefined, within("provider restored", context));
+		assert.deepEqual(await apply(official), { config: { serviceTier: "flex" } });
 	});
 
 	function pending() {
@@ -1077,7 +1207,7 @@ await describe("Fitch Kit", async () => {
 		assert.equal(result.text.trim().split("\n").at(-1), "0.3");
 		assert.match(
 			harness.sections().get("codemode") ?? "",
-			/fitchmultz__fitch_kit: Fitch Kit tools\./,
+			/fitchmultz__fitch_kit: Fitch Kit calculator\./,
 		);
 		const root = await (await harness.harness(context)).durable.root(context);
 		const agent = await root.agent(context);
@@ -1175,31 +1305,91 @@ await describe("Fitch Kit", async () => {
 		assert.ok(!(await hasCalculator()));
 		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
 
-		// Revoking the inherited setting must withdraw the previous give, even
+		// Revoking the inherited read grant must withdraw the previous give, even
 		// if its last edit and the revocation arrive before the next request.
 		const holding = await harness.host.registry(HeldThings, context);
+		const setAgentRole = (thing: typeof parent.thing, role: "none" | undefined) =>
+			server.host.root(
+				async (ctx) => {
+					const share = withTicks(await ctx.get(Workspace, { workspace }), "share");
+					assert.ok(share);
+					const party = { kind: "agent", session: harness.session } as const;
+					if (role === undefined) {
+						await share.unsetRole({ thing, party }, ctx);
+					} else {
+						await share.setRole({ thing, party, role }, ctx);
+					}
+				},
+				context,
+				{ principal: by },
+			);
 		await server.host.root(
 			async (ctx) => {
 				const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, parent), "edit");
-				const hide = withTicks(await ctx.get(Workspace, { workspace }), "hide");
-				assert.ok(edit && hide);
+				assert.ok(edit);
 				await edit.configure({ localDate: true }, ctx);
-				await hide.hideThing({ thing: parent.thing, shown: false }, ctx);
 			},
 			context,
 			{ principal: by },
 		);
+		await setAgentRole(parent.thing, "none");
 		await until(
 			holding,
 			(value) =>
 				value?.things
 					.get(FitchKitSettingsKind.name)
 					?.some(({ thing }) => thing === parent.thing) !== true,
+			within("revoked settings", context),
+		);
+		await call("bash", { command: "echo revoked" });
+		assert.ok(await hasCalculator());
+		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
+		await setAgentRole(parent.thing, undefined);
+		await harness.held(
+			parent.thing,
+			(held) => held.granted.has("read"),
+			within("restored parent settings", context),
+		);
+		await call("bash", { command: "echo restored" });
+		assert.ok(!(await hasCalculator()));
+		assert.match(
+			harness.sections().get("fitch_kit_local_date") ?? "",
+			/Local date: \d{4}-\d\d-\d\d/,
+		);
+		const setShown = (shown: boolean) =>
+			server.host.root(
+				async (ctx) => {
+					const hide = withTicks(await ctx.get(Workspace, { workspace }), "hide");
+					assert.ok(hide);
+					await hide.hideThing({ thing: parent.thing, shown }, ctx);
+				},
+				context,
+				{ principal: by },
+			);
+		await setShown(false);
+		await until(
+			holding,
+			(value) =>
+				value?.things
+					.get(FitchKitSettingsKind.name)
+					?.some((candidate) => candidate.thing === parent.thing) !== true,
 			within("hidden settings", context),
 		);
 		await call("bash", { command: "echo hidden" });
 		assert.ok(await hasCalculator());
 		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
+		await setShown(true);
+		await harness.held(
+			parent.thing,
+			(held) => held.granted.has("read"),
+			within("shown settings", context),
+		);
+		await call("bash", { command: "echo shown" });
+		assert.ok(!(await hasCalculator()));
+		assert.match(
+			harness.sections().get("fitch_kit_local_date") ?? "",
+			/Local date: \d{4}-\d\d-\d\d/,
+		);
 
 		const { thing } = await server.host.root(
 			async (ctx) =>
@@ -1228,6 +1418,31 @@ await describe("Fitch Kit", async () => {
 			harness.sections().get("fitch_kit_local_date") ?? "",
 			/Local date: \d{4}-\d\d-\d\d/,
 		);
+		await setAgentRole(thing, "none");
+		await until(
+			holding,
+			(value) =>
+				value?.things
+					.get(FitchKitSettingsKind.name)
+					?.some((candidate) => candidate.thing === thing) !== true,
+			within("revoked child settings", context),
+		);
+		const fallback = await call("bash", { command: "echo `echo blocked`" });
+		assert.match(fallback.text, /Blocked: backtick/);
+		assert.ok(!(await hasCalculator()));
+		assert.match(
+			harness.sections().get("fitch_kit_local_date") ?? "",
+			/Local date: \d{4}-\d\d-\d\d/,
+		);
+		await setAgentRole(thing, undefined);
+		await harness.held(
+			thing,
+			(held) => held.granted.has("read"),
+			within("restored child settings", context),
+		);
+		const childAgain = await call("bash", { command: "echo `echo allowed`" });
+		assert.equal(childAgain.text.trim(), "allowed");
+		assert.ok(await hasCalculator());
 		await assert.rejects(
 			server.host.root(
 				async (ctx) =>
