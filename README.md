@@ -6,7 +6,7 @@ Fitch Kit adds shortcuts to [Pi](https://pi.dev) for writing better prompts, sav
 
 ## Install and try it
 
-Use official Pi or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later with Node.js 24.22.3+ within 24.x or 26.13.1+. If you’re new to Pi, [install it](https://pi.dev) and sign in to a provider first.
+Use official Pi or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later with Node.js 26.13.1+ (Node 24 remains within the declared range but is not CI-qualified). If you’re new to Pi, [install it](https://pi.dev) and sign in to a provider first.
 
 Run these commands in your shell:
 
