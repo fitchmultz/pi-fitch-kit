@@ -3,7 +3,7 @@ export type PromptInput = {
 	readonly conversationId: number;
 };
 export type LocalDateOptions<Input extends PromptInput = PromptInput, C = unknown> = {
-	/** Read the date committed for this conversation, never the worker's wall clock. */
+	/** Pi supplies the host-committed turn date; Roam intentionally supplies formatLocalDate() because it has no separate host-committed turn date. */
 	readonly getDate: (input: Input, context: C) => string | undefined | Promise<string | undefined>;
 };
 export type LocalDateSection<Input extends PromptInput = PromptInput, C = unknown> = {
@@ -11,6 +11,7 @@ export type LocalDateSection<Input extends PromptInput = PromptInput, C = unknow
 	readonly tag: false;
 	readonly render: (input: Input, context: C) => Promise<string | undefined>;
 };
-export declare function createLocalDateSection<Input extends PromptInput, C>({
-	getDate,
-}: LocalDateOptions<Input, C>): LocalDateSection<Input, C>;
+export declare function createLocalDateSection<
+	Input extends PromptInput = PromptInput,
+	C = unknown,
+>({ getDate }: LocalDateOptions<Input, C>): LocalDateSection<Input, C>;

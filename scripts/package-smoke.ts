@@ -57,6 +57,7 @@ type InstalledFooter = (
 ) => { render: (width: number) => string[]; dispose?: () => void };
 
 const root = resolve(import.meta.dirname, "..");
+const normalizePath = (path: string): string => path.replaceAll("\\", "/");
 const packageJson = requireRecord(
 	JSON.parse(readFileSync(join(root, "package.json"), "utf8")),
 	"package.json",
@@ -69,13 +70,16 @@ assert.ok(
 	declaredExtensions.length > 0,
 	"package.json pi.extensions must be a non-empty string list",
 );
-const expectedExtensions = declaredExtensions.map((entry) => resolve(root, entry)).sort();
+const expectedExtensions = declaredExtensions
+	.map((entry) => normalizePath(resolve(root, entry)))
+	.sort();
 const temp = mkdtempSync(join(tmpdir(), "pi-fitch-kit-package-"));
 const home = join(temp, "home");
 const agentDir = join(home, "agent");
 const cwd = join(temp, "project");
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const previousHome = process.env.HOME;
+const previousUserProfile = process.env.USERPROFILE;
 
 try {
 	mkdirSync(agentDir, { recursive: true });
@@ -86,6 +90,7 @@ try {
 		`${JSON.stringify({ packages: [root] }, null, 2)}\n`,
 	);
 	process.env.HOME = home;
+	process.env.USERPROFILE = home;
 	process.env.PI_CODING_AGENT_DIR = "~/agent";
 
 	const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
@@ -285,6 +290,7 @@ try {
 				env: {
 					PATH: process.env.PATH,
 					HOME: home,
+					USERPROFILE: home,
 					PI_CODING_AGENT_DIR: cliAgentDir,
 					PI_SKIP_VERSION_CHECK: "1",
 				},
@@ -344,28 +350,32 @@ try {
 	if (extensions.errors.length > 0) {
 		throw new Error(`Extension load errors: ${JSON.stringify(extensions.errors)}`);
 	}
-	const loadedExtensions = extensions.extensions.map(({ resolvedPath }) => resolvedPath).sort();
+	const loadedExtensions = extensions.extensions
+		.map(({ resolvedPath }) => normalizePath(resolvedPath))
+		.sort();
 	assert.deepStrictEqual(loadedExtensions, expectedExtensions);
+	assert.throws(() => soleExtension(extensions), /expected exactly one loaded extension/);
+	assert.throws(() => soleExtension({ extensions: [] }), /expected exactly one loaded extension/);
 	const cleanFooter = extensions.extensions.find(({ path }) =>
-		path.endsWith("/extensions/clean-footer.js"),
+		normalizePath(path).endsWith("/extensions/clean-footer.js"),
 	);
 	if (!cleanFooter) {
 		throw new Error("Clean-footer extension missing");
 	}
 	const fastMode = extensions.extensions.find(({ path }) =>
-		path.endsWith("/extensions/fast-mode.js"),
+		normalizePath(path).endsWith("/extensions/fast-mode.js"),
 	);
 	if (!fastMode) {
 		throw new Error("Fast-mode extension missing");
 	}
 	const sessionName = extensions.extensions.find(({ path }) =>
-		path.endsWith("/extensions/session-name.js"),
+		normalizePath(path).endsWith("/extensions/session-name.js"),
 	);
 	if (!sessionName) {
 		throw new Error("Session-name extension missing");
 	}
 	const setupModels = extensions.extensions.find(({ path }) =>
-		path.endsWith("/extensions/setup-models.ts"),
+		normalizePath(path).endsWith("/extensions/setup-models.ts"),
 	);
 	const setupModelsTool = [...(setupModels?.tools.values() ?? [])].find(
 		({ definition }) => definition.name === "fitch_setup_models",
@@ -394,18 +404,65 @@ try {
 	}
 	const setupContext = await offlineToolContext(cwd, "models");
 	const baseModel = fauxProvider().getModel();
+	const openaiModel = { ...baseModel, provider: "openai", id: "gpt-6-astra" };
+	const googleModel = { ...baseModel, provider: "google", id: "gemini-4-neon" };
+	const cloudflareModel = {
+		...baseModel,
+		provider: "cloudflare-ai-gateway",
+		id: "claude-sonnet-4-5",
+	};
+	const fireworksModel = {
+		...baseModel,
+		provider: "fireworks",
+		id: "accounts/fireworks/routers/kimi-k3-fast",
+	};
+	const extensionModel = { ...baseModel, provider: "extension-fixture", id: "model" };
+	const virtualModel = {
+		...baseModel,
+		provider: "virtual-fixture",
+		id: "router",
+		api: "pi-virtual",
+	};
 	const models = [
-		{ ...baseModel, provider: "openai", id: "gpt-6-astra" },
-		{ ...baseModel, provider: "google", id: "gemini-4-neon" },
-		{ ...baseModel, provider: "fireworks", id: "accounts/fireworks/routers/kimi-k3-fast" },
+		openaiModel,
+		googleModel,
+		cloudflareModel,
+		fireworksModel,
+		extensionModel,
+		virtualModel,
 	];
 	setupContext.modelRegistry.getAll = () => models;
-	setupContext.modelRegistry.getAvailable = () => models.slice(0, 2);
+	setupContext.modelRegistry.getAvailable = () => [
+		openaiModel,
+		googleModel,
+		cloudflareModel,
+		extensionModel,
+		virtualModel,
+	];
 	setupContext.modelRegistry.getProviderAuthStatus = (provider) => ({
 		configured: true,
 		source: provider === "google" ? "runtime" : "stored",
 		label: "not part of the setup result",
 	});
+	setupContext.modelRegistry.getRegisteredProviderIds = () => [
+		"cloudflare-ai-gateway",
+		"extension-fixture",
+	];
+	setupContext.modelRegistry.getRegisteredNativeProvider = () => undefined;
+	const providerConfigs = new Map([
+		[
+			"cloudflare-ai-gateway",
+			{
+				api: "anthropic-messages",
+				streamSimple: () => {
+					throw new Error("stream-only provider config must not run");
+				},
+			},
+		],
+		["extension-fixture", { apiKey: "fixture" }],
+	]);
+	setupContext.modelRegistry.getRegisteredProviderConfig = (provider) =>
+		providerConfigs.get(provider);
 	setupContext.isProjectTrusted = () => true;
 	const modelStatus = await setupModelsTool.execute(
 		"models",
@@ -413,8 +470,11 @@ try {
 			routes: [
 				"openai/gpt-6-astra",
 				"google/gemini-4-neon",
+				"cloudflare-ai-gateway/claude-sonnet-4-5",
 				"fireworks/accounts/fireworks/routers/kimi-k3-fast",
 				"anthropic/missing",
+				"extension-fixture/model",
+				"virtual-fixture/router",
 			],
 		},
 		undefined,
@@ -431,19 +491,60 @@ try {
 	assert.equal(typeof supportsCompactView, "boolean");
 	const expectedStatus = {
 		projectTrusted: true,
+		agentDir,
 		supportsBuiltinChangeWorkingDir,
 		supportsToolExposure,
 		supportsCompactView,
 		routes: [
-			{ route: "openai/gpt-6-astra", known: true, available: true, sessionOnly: false },
-			{ route: "google/gemini-4-neon", known: true, available: true, sessionOnly: true },
+			{
+				route: "openai/gpt-6-astra",
+				known: true,
+				available: true,
+				sessionOnly: false,
+				extensionProvider: false,
+			},
+			{
+				route: "google/gemini-4-neon",
+				known: true,
+				available: true,
+				sessionOnly: true,
+				extensionProvider: false,
+			},
+			{
+				route: "cloudflare-ai-gateway/claude-sonnet-4-5",
+				known: true,
+				available: true,
+				sessionOnly: false,
+				extensionProvider: false,
+			},
 			{
 				route: "fireworks/accounts/fireworks/routers/kimi-k3-fast",
 				known: true,
 				available: false,
 				sessionOnly: false,
+				extensionProvider: false,
 			},
-			{ route: "anthropic/missing", known: false, available: false, sessionOnly: false },
+			{
+				route: "anthropic/missing",
+				known: false,
+				available: false,
+				sessionOnly: false,
+				extensionProvider: false,
+			},
+			{
+				route: "extension-fixture/model",
+				known: true,
+				available: true,
+				sessionOnly: false,
+				extensionProvider: true,
+			},
+			{
+				route: "virtual-fixture/router",
+				known: true,
+				available: true,
+				sessionOnly: false,
+				extensionProvider: true,
+			},
 		],
 	};
 	const statusText = modelStatus.content.at(0);
@@ -465,7 +566,7 @@ try {
 		throw new Error("Model inspection migrated project commands");
 	}
 	const writePrompt = extensions.extensions.find(({ path }) =>
-		path.endsWith("/extensions/write-prompt.js"),
+		normalizePath(path).endsWith("/extensions/write-prompt.js"),
 	);
 	if (!writePrompt) {
 		throw new Error("Write-prompt extension missing");
@@ -530,12 +631,14 @@ try {
 	}
 	await sessionNameStart({}, { hasUI: true });
 	for (const ext of extensions.extensions.filter(({ path }) =>
-		/\/extensions\/(stash|copy-message|calculator|ask-question|ctx-info|tts)\.js$/.test(path),
+		/\/extensions\/(stash|copy-message|calculator|ask-question|ctx-info|tts)\.js$/.test(
+			normalizePath(path),
+		),
 	)) {
 		await ext.handlers.get("session_start")?.[0]?.(
 			{},
 			{
-				hasUI: ext.path.endsWith("/ask-question.js"),
+				hasUI: normalizePath(ext.path).endsWith("/ask-question.js"),
 				cwd,
 				sessionManager: SessionManager.inMemory(cwd),
 			},
@@ -759,6 +862,11 @@ try {
 		delete process.env.HOME;
 	} else {
 		process.env.HOME = previousHome;
+	}
+	if (previousUserProfile === undefined) {
+		delete process.env.USERPROFILE;
+	} else {
+		process.env.USERPROFILE = previousUserProfile;
 	}
 	rmSync(temp, { recursive: true, force: true });
 }

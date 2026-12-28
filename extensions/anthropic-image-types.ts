@@ -13,6 +13,12 @@ export type ImageBlock = { type: string; source: Source; content?: unknown; text
 /** A note block attached after a request-size resize. */
 export type NoteBlock = { type: string; text: string };
 
+/** Width and height of an image before or after a resize. */
+export type ImageDimensions = { readonly width: number; readonly height: number };
+
+/** A text block that replaces a dropped image, keeping other native markers. */
+export type OmittedBlock = { type: string; source?: undefined; text: string };
+
 /** One collected image and the content list it lives in. */
 export type ImageCapture = {
 	content: unknown[];
@@ -84,8 +90,24 @@ export const collectImages = (payload: object): ImageCapture[] => {
 	return images;
 };
 
+type ByteLengthHost = { readonly byteLength: (text: string, encoding: string) => number };
+
+const isByteLengthHost = (value: unknown): value is ByteLengthHost =>
+	(typeof value === "function" || typeof value === "object") &&
+	value !== null &&
+	"byteLength" in value &&
+	typeof value.byteLength === "function";
+
+const nativeByteLength = ((): ((text: string) => number) | undefined => {
+	const host: unknown = Reflect.get(globalThis, "Buffer");
+	return isByteLengthHost(host) ? (text) => host.byteLength(text, "utf8") : undefined;
+})();
+
 /** Computes UTF-8 byte length of a UTF-16 string without allocating a byte buffer. */
 export const utf8ByteLength = (text: string): number => {
+	if (nativeByteLength !== undefined) {
+		return nativeByteLength(text);
+	}
 	let bytes = 0;
 	for (let index = 0; index < text.length; index += 1) {
 		const code = text.charCodeAt(index);
@@ -111,6 +133,52 @@ export const utf8ByteLength = (text: string): number => {
 /** Native Anthropic streaming restores this field after onPayload replacements. */
 export const payloadBytes = (payload: object): number =>
 	utf8ByteLength(JSON.stringify({ ...payload, stream: true }));
+
+// Base64 data serializes verbatim, so its byte length is O(1) without a full copy.
+export const blockBytes = (block: object): number => {
+	if ("source" in block && typeof block.source === "object" && block.source !== null) {
+		const source = block.source;
+		if ("data" in source && typeof source.data === "string") {
+			return (
+				utf8ByteLength(JSON.stringify({ ...block, source: { ...source, data: "" } })) +
+				source.data.length
+			);
+		}
+	}
+	if ("data" in block && typeof block.data === "string") {
+		return utf8ByteLength(JSON.stringify({ ...block, data: "" })) + block.data.length;
+	}
+	return utf8ByteLength(JSON.stringify(block));
+};
+
+/** The request-size omission replacement for an image block. */
+export const omittedImageBlock = (image: ImageBlock): OmittedBlock => ({
+	...image,
+	type: "text",
+	source: undefined,
+	text: "[Image omitted: Anthropic request size limit.]",
+});
+
+/** The coordinate mapping note for an image resized from original to displayed dimensions. */
+export const formatImageCoordinateNote = (
+	original: ImageDimensions,
+	displayed: ImageDimensions,
+): string =>
+	`[Image: original ${original.width}x${original.height}, displayed at ${displayed.width}x${displayed.height}. Multiply coordinates by ${(original.width / displayed.width).toFixed(2)} to map to original image.]`;
+
+/** The request-size coordinate mapping note for a resized image. */
+export const formatResizeNote = (
+	original: ImageDimensions,
+	displayed: ImageDimensions,
+): NoteBlock | undefined => {
+	if (original.width === displayed.width && original.height === displayed.height) {
+		return undefined;
+	}
+	return {
+		type: "text",
+		text: `[Additional request-size resize: ${formatImageCoordinateNote(original, displayed)} Apply this coordinate mapping before any earlier mapping for this image.]`,
+	};
+};
 
 export type ImagePart = { type: "image"; mimeType: string; data: string };
 export const isImagePart = (part: unknown): part is ImagePart =>

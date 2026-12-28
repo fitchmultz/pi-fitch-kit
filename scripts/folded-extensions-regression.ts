@@ -870,17 +870,25 @@ await test("only an explicit manual handoff response completes the step", async 
 	const { session } = await makeSession(SessionManager.inMemory(cwd), ["ask-question"]);
 	try {
 		const ui = session.extensionRunner.createContext().ui;
-		let selected = 0;
+		let selected: number | undefined = 0;
 		let note: string | undefined = "";
+		let cancelNote = false;
 		await session.bindExtensions({
 			mode: "rpc",
 			uiContext: {
 				...ui,
 				select: async (_title, options) => {
 					assert.deepEqual(options, ["Done", "Unable to complete"]);
-					return options[selected];
+					return selected === undefined ? undefined : options[selected];
 				},
-				input: async () => note,
+				input: async () => {
+					if (cancelNote) {
+						cancelNote = false;
+						selected = undefined;
+						return;
+					}
+					return note;
+				},
 			},
 		});
 		const tool = session.extensionRunner.getToolDefinition("ask_question");
@@ -895,13 +903,13 @@ await test("only an explicit manual handoff response completes the step", async 
 			);
 		await assert.rejects(ask({ delivery: "steer" }), /delivery wait/);
 		await assert.rejects(ask({ options: ["Yes"] }), /without options/);
-		assert.equal(requireRecord((await ask()).details, "done").handoff, "done");
+		assert.equal(requireRecord((await ask({ options: [] })).details, "done").handoff, "done");
 		selected = 1;
 		note = "Device is offline";
 		const failure = await ask();
 		assert.equal(requireRecord(failure.details, "unable").handoff, "unable");
 		assert.match(JSON.stringify(failure.content), /Unable to complete: Device is offline/);
-		note = undefined;
+		cancelNote = true;
 		const cancelled = requireRecord((await ask()).details, "cancelled");
 		assert.equal(cancelled.cancelled, true);
 		assert.equal(cancelled.handoff, undefined);
@@ -1310,6 +1318,13 @@ await test(
 			terminal: device.terminal,
 			initialThemeSetting: "dark",
 		});
+		const waitForOutput = (pattern: RegExp) =>
+			t.waitFor(
+				() => {
+					assert.match(device.output(), pattern);
+				},
+				{ interval: 10, timeout: 2_000 },
+			);
 		try {
 			await mode.init();
 			const tool = runtime.session.state.tools.find(({ name }) => name === "ask_question");
@@ -1339,39 +1354,43 @@ await test(
 			assert.ok(device.output().includes(`enter/${modifier}+x select`));
 			device.clear();
 			device.send("\x1b[6~");
-			await delay(35);
-			assert.match(device.output(), /Decision line (1[1-9]|2\d)\b/);
+			await waitForOutput(/Decision line (1[1-9]|2\d)\b/);
 			device.clear();
 			device.send("\x1b[<64;5;20M");
-			await delay(35);
-			assert.match(device.output(), /Decision line \d+/);
+			await waitForOutput(/Decision line \d+/);
 			device.send("\x0f");
-			await delay(35);
-			assert.match(device.output(), /return to question/);
+			await waitForOutput(/return to question/);
+			const beforePageUp = device.output();
 			device.send("\x1b[5~");
 			device.send("\x1b[5~");
-			await delay(35);
-			assert.match(device.output(), /Command output line \d+\b/);
+			await t.waitFor(
+				() => {
+					const output = device.output();
+					assert.match(output.slice(beforePageUp.length), /Command output line \d+\b/);
+				},
+				{ interval: 10, timeout: 2_000 },
+			);
 			assert.equal(prompts.started(summary, false), id);
 			device.clear();
 			device.send("\x0f");
-			await delay(35);
-			assert.match(device.output(), /ctrl\+o read context/);
+			await waitForOutput(/ctrl\+o read context/);
 			device.clear();
 			device.send("\x0f");
-			await delay(35);
-			assert.match(device.output(), /return to question/);
+			await waitForOutput(/return to question/);
 			device.clear();
 			device.send("\x1b");
-			await delay(35);
-			assert.match(device.output(), /ctrl\+o read context/);
+			await waitForOutput(/ctrl\+o read context/);
 			device.send("\x1b[B");
 			device.send("\x1b[B");
 			device.send("\r");
 			device.send("reviewing");
-			await delay(35);
-			assert.match(device.output(), /reviewing/);
-			assert.deepEqual(states.at(-1), { status: "closed", promptId: id });
+			await t.waitFor(
+				() => {
+					assert.match(device.output(), /reviewing/);
+					assert.deepEqual(states.at(-1), { status: "closed", promptId: id });
+				},
+				{ interval: 10, timeout: 2_000 },
+			);
 			assert.equal(prompts.started(summary, false), id);
 			device.send("\x1b");
 			device.send("\x1b[A");
@@ -1385,12 +1404,17 @@ await test(
 				question: "  \x1b[1mSign\x1b[0m \n\t in  ",
 				handoff: true,
 			});
-			await delay(35);
+			await t.waitFor(
+				() => {
+					prompts.started("Sign in", true);
+					assert.deepEqual(custom.mock.calls[1]?.arguments[1]?.blocked, {
+						kind: "question",
+						message: "Sign in",
+					});
+				},
+				{ interval: 10, timeout: 2_000 },
+			);
 			const manualId = prompts.started("Sign in", true);
-			assert.deepEqual(custom.mock.calls[1]?.arguments[1]?.blocked, {
-				kind: "question",
-				message: "Sign in",
-			});
 			device.send("\r");
 			device.send("\r");
 			assert.equal(requireRecord((await manual).details, "handoff").handoff, "done");
@@ -1402,8 +1426,7 @@ await test(
 				delivery: "steer",
 			});
 			assert.equal(requireRecord(pending.details, "pending").pending, true);
-			await delay(35);
-			assert.match(device.output(), /Pending question · \/answer · F8 · Choose format/);
+			await waitForOutput(/Pending question · \/answer · F8 · Choose format/);
 			const send = t.mock.method(runtime.session, "sendCustomMessage", async () => {
 				/* inspect submission below */
 			});
@@ -1411,11 +1434,15 @@ await test(
 			const command = runner.getCommand("answer");
 			assert.ok(command);
 			const deferred = command.handler("", runner.createCommandContext());
-			await delay(35);
-			assert.match(device.output(), /Ready · question pending · f8 later/);
-			assert.deepEqual(prompts.events, []);
-			assert.ok(
-				!("blocked" in requireRecord(custom.mock.calls[2]?.arguments[1], "deferred overlay")),
+			await t.waitFor(
+				() => {
+					assert.match(device.output(), /Ready · question pending · f8 later/);
+					assert.deepEqual(prompts.events, []);
+					assert.ok(
+						!("blocked" in requireRecord(custom.mock.calls[2]?.arguments[1], "deferred overlay")),
+					);
+				},
+				{ interval: 10, timeout: 2_000 },
 			);
 			device.send("\x1b[B");
 			device.send("\x1b[B");
@@ -1424,36 +1451,43 @@ await test(
 			device.clear();
 			device.send("\x1b[19~");
 			await deferred;
-			await delay(35);
-			assert.equal(send.mock.callCount(), 0);
-			assert.match(device.output(), /Pending question · \/answer/);
-			assert.deepEqual(prompts.events, []);
+			await t.waitFor(
+				() => {
+					assert.equal(send.mock.callCount(), 0);
+					assert.match(device.output(), /Pending question · \/answer/);
+					assert.deepEqual(prompts.events, []);
+				},
+				{ interval: 10, timeout: 2_000 },
+			);
 			device.clear();
 			device.send("\x1b[19~");
-			await delay(35);
-			assert.match(device.output(), /draft/);
+			await waitForOutput(/draft/);
 			const interrupt = tool.execute("blocking", {
 				question: "Destination?",
 				options: ["Local", "Cloud"],
 			});
-			await delay(35);
-			assert.match(device.output(), /Destination\?/);
+			await waitForOutput(/Destination\?/);
 			device.send("\r");
 			assert.match(JSON.stringify((await interrupt).content), /Local/);
 			device.clear();
 			device.send("\x1b[19~");
-			await delay(35);
-			assert.match(device.output(), /draft/);
+			await waitForOutput(/draft/);
+			device.clear();
 			device.send("\x1b");
-			await delay(35);
+			await waitForOutput(/options/);
 			// JSON is the sixth row from the bottom of the 24-line terminal.
 			device.send("\x1b[<0;6;19M");
 			device.send("\x1b[<64;6;19M");
+			device.clear();
 			device.resize(75);
-			await delay(35);
+			await waitForOutput(/JSON/);
 			device.send("\x1b[<0;6;19m");
-			await delay(35);
-			assert.equal(send.mock.callCount(), 1);
+			await t.waitFor(
+				() => {
+					assert.equal(send.mock.callCount(), 1);
+				},
+				{ interval: 10, timeout: 2_000 },
+			);
 			assert.match(
 				jsonString(send.mock.calls[0]?.arguments[0]?.content, "submitted answer"),
 				/Choose format\nJSON/,
@@ -2265,4 +2299,109 @@ await test("agent_before_settle restoring a reply aborts an open reopened answer
 	} finally {
 		await disposeSession(session);
 	}
+});
+
+await test("clean footer notifies outside the TUI and reconciles once after disabled updates", async (t) => {
+	const { default: cleanFooter } = await import("../extensions/clean-footer.ts");
+	const loaded = await loadFactory(cwd, cleanFooter);
+	const extension = soleExtension(loaded);
+	const handlers = drivenHandlers(extension);
+	const notices: Array<[string, string | undefined]> = [];
+	const footerFactories: unknown[] = [];
+	const entries = [
+		{
+			type: "session_info",
+			id: "i1",
+			parentId: null,
+			timestamp: "2026-12-28T00:00:00.000Z",
+			name: "While disabled",
+		},
+		{
+			type: "message",
+			id: "m1",
+			parentId: "i1",
+			timestamp: "2026-12-28T00:00:01.000Z",
+			message: { role: "assistant", usage: { input: 10, cacheRead: 90, cacheWrite: 0 } },
+		},
+	];
+	let entryScans = 0;
+	const sessionManager = {
+		getSessionId: () => "s1",
+		getSessionFile: () => "s1.jsonl",
+		getLeafId: () => "m1",
+		getCwd: () => cwd,
+		getBranch: () => entries,
+		getEntries: () => {
+			entryScans += 1;
+			return entries;
+		},
+		getEntry: () => entries[1],
+	};
+	const notify = (message: string, level?: string): void => {
+		notices.push([message, level]);
+	};
+	const tuiCtx = {
+		mode: "tui",
+		hasUI: true,
+		sessionManager,
+		ui: {
+			setFooter: (factory: unknown) => {
+				footerFactories.push(factory);
+			},
+			notify,
+		},
+	};
+	const rpcCtx = {
+		mode: "rpc",
+		hasUI: true,
+		sessionManager,
+		ui: { notify },
+	};
+	const printCtx = {
+		mode: "print",
+		hasUI: false,
+		sessionManager,
+		ui: { notify },
+	};
+	const command = commandFor(extension.commands, "clean-footer");
+	await command.handler("", rpcCtx);
+	assert.deepEqual(notices.at(-1), ["Clean footer requires interactive mode", "warning"]);
+
+	const stderr: string[] = [];
+	const stderrMock = t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => {
+		stderr.push(String(chunk));
+		return true;
+	});
+	const noticesBeforePrint = notices.length;
+	await command.handler("", printCtx);
+	stderrMock.mock.restore();
+	assert.deepEqual(stderr, ["Clean footer requires interactive mode\n"]);
+	assert.equal(notices.length, noticesBeforePrint);
+
+	await handlerFor(handlers, "session_start")({ type: "session_start", reason: "startup" }, tuiCtx);
+	assert.equal(entryScans, 1);
+	await command.handler("", tuiCtx);
+	assert.equal(footerFactories.at(-1), undefined);
+
+	entryScans = 0;
+	await handlerFor(handlers, "message_end")(
+		{
+			type: "message_end",
+			message: { role: "assistant", usage: { input: 1, cacheRead: 9, cacheWrite: 0 } },
+		},
+		tuiCtx,
+	);
+	await handlerFor(handlers, "session_info_changed")(
+		{ type: "session_info_changed", name: "Renamed while disabled" },
+		tuiCtx,
+	);
+	await handlerFor(handlers, "model_select")({ type: "model_select" }, tuiCtx);
+	await handlerFor(handlers, "session_tree")({ type: "session_tree" }, tuiCtx);
+	await handlerFor(handlers, "session_compact")({ type: "session_compact" }, tuiCtx);
+	await handlerFor(handlers, "agent_settled")({ type: "agent_settled" }, tuiCtx);
+	assert.equal(entryScans, 0, "disabled footer events must not scan session history");
+
+	await command.handler("", tuiCtx);
+	assert.equal(entryScans, 1, "re-enabling reconciles stale footer facts once");
+	assert.equal(notices.at(-1)?.[0], "Clean footer enabled");
 });

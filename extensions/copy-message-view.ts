@@ -63,11 +63,11 @@ export function filterLabel(
 	view: ViewContext,
 	label: string,
 	enabled: boolean,
-	color: "accent" | "warning" | "dim",
+	color: "accent" | "warning" | "muted",
 ): string {
 	const name = view.width >= WIDE_LAYOUT_WIDTH ? `${label} ` : label.charAt(0).toUpperCase();
 	const text = `${name}${enabled ? "✓" : "-"}`;
-	return view.theme.fg(enabled ? color : "muted", text);
+	return view.theme.fg(enabled ? color : "dim", text);
 }
 
 export function hotkeyHint(theme: CopyMessageTheme, text: string): string {
@@ -157,6 +157,7 @@ export function renderMessageLine(
 	index: number,
 	selected: boolean,
 	view: ViewContext,
+	preview = compactPreview(message.text, 300),
 ): string {
 	const numberWidth = String(view.total).length;
 	const number = `${String(index + 1).padStart(numberWidth)}.`;
@@ -169,9 +170,12 @@ export function renderMessageLine(
 	const separator = view.theme.fg("dim", "·");
 	const meta = `${arrow} ${styledNumber} ${role} ${separator} ${time}`;
 	const previewWidth = Math.max(0, view.width - visibleWidth(meta) - 2);
-	const preview = truncateToWidth(compactPreview(message.text, 300), previewWidth, "…");
-	const styledPreview = styleRoleText(view.theme, message.role, preview, selected);
-	return preview === "" ? meta : `${meta}  ${styledPreview}`;
+	const visiblePreview = truncateToWidth(preview, previewWidth, "…");
+	const styledPreview = view.theme.fg(
+		"text",
+		selected ? view.theme.bold(visiblePreview) : visiblePreview,
+	);
+	return visiblePreview === "" ? meta : `${meta}  ${styledPreview}`;
 }
 
 export function renderPeekLines(
@@ -179,21 +183,24 @@ export function renderPeekLines(
 	width: number,
 	theme: CopyMessageTheme,
 	format: CopyFormat,
+	maxLines?: number,
 ): string[] {
 	const contentWidth = Math.max(1, width - 2);
+	const limit =
+		maxLines === undefined ? MAX_PEEK_LINES : Math.min(MAX_PEEK_LINES, Math.max(0, maxLines));
 	let wrapped: string[] = [];
 	let complete = false;
 	for (let chars = PEEK_WRAP_CHARS; ; chars *= 2) {
 		complete = chars >= message.text.length;
 		const prefix = { ...message, text: complete ? message.text : message.text.slice(0, chars) };
 		const text = safeDisplayText(formatMessageForCopy(prefix, format));
-		const styled = styleRoleText(theme, message.role, complete ? text : text.trimEnd(), false);
+		const styled = theme.fg("text", complete ? text : text.trimEnd());
 		wrapped = wrapTextWithAnsi(styled, contentWidth);
-		if (complete || wrapped.length >= MAX_PEEK_LINES + 2) {
+		if (complete || wrapped.length >= limit + 2) {
 			break;
 		}
 	}
-	const shown = wrapped.slice(0, MAX_PEEK_LINES);
+	const shown = wrapped.slice(0, limit);
 	const remaining = wrapped.length - shown.length;
 	const kind = format === "metadata" ? "metadata" : "raw";
 	const title = theme.fg("dim", `Peek ${kind} ${roleLabel(message.role)} message`);
@@ -239,12 +246,16 @@ function joinHints(hints: Array<string | undefined>): string {
 
 function optionalHints(
 	view: ViewContext,
+	allPresentVisible: boolean,
 	hasNonDefault: boolean,
 	hasOther: boolean,
 ): Array<string | undefined> {
 	const keybindings = view.keybindings;
+	const showAllAction = hasNonDefault || !allPresentVisible;
 	const all =
-		hasNonDefault && available(ALL_HINT.data, keybindings) ? `${ALL_HINT.label} all` : undefined;
+		showAllAction && available(ALL_HINT.data, keybindings)
+			? `${ALL_HINT.label} ${allPresentVisible ? "chat" : "all"}`
+			: undefined;
 	const jumps = JUMP_HINTS[view.tuiMode].filter((hint) => available(hint.data, keybindings));
 	const jumpHint =
 		jumps.length > 0 ? `${jumps.map((hint) => hint.label).join("/")} jump` : undefined;
@@ -258,7 +269,12 @@ function optionalHints(
 	return [all, filterHint, other, peek, meta, jumpHint];
 }
 
-export function helpLines(view: ViewContext, hasNonDefault: boolean, hasOther: boolean): string[] {
+export function helpLines(
+	view: ViewContext,
+	allPresentVisible: boolean,
+	hasNonDefault: boolean,
+	hasOther: boolean,
+): string[] {
 	const up = bindingHint(view.keybindings, "up");
 	const down = bindingHint(view.keybindings, "down");
 	const confirm = bindingHint(view.keybindings, "confirm");
@@ -268,7 +284,7 @@ export function helpLines(view: ViewContext, hasNonDefault: boolean, hasOther: b
 		? [`${up} older`, `${down} newer`, `${confirm} copy`, `${cancel} cancel`]
 		: [`${up}/${down} nav`, `${confirm} copy`, `${cancel} cancel`];
 
-	const optional = optionalHints(view, hasNonDefault, hasOther).filter(
+	const optional = optionalHints(view, allPresentVisible, hasNonDefault, hasOther).filter(
 		(hint) => hint !== undefined,
 	);
 	return wrapHints([...core, ...optional], view.width);

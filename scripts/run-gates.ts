@@ -3,6 +3,7 @@
 // so one failing gate cannot hide the outcome of the others.
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 
 const testFiles = [
 	"scripts/shared-infra-regression.ts",
@@ -30,33 +31,80 @@ const testFiles = [
 ] as const;
 
 /** One acceptance gate and the command that runs it. */
-type Gate = { name: string; command: readonly [string, ...string[]] };
+type Gate = {
+	name: string;
+	command: readonly [string, ...string[]];
+	cwd?: string;
+};
 
-const lint = ["oxlint", "--type-aware", "--deny-warnings"] as const;
-const gates: Gate[] = [
-	{ name: "typecheck", command: ["tsc", "--noEmit"] },
-	{ name: "lint", command: [...lint, "."] },
-];
+const tsc = resolve("node_modules/typescript/bin/tsc");
+const oxlint = resolve("node_modules/oxlint/bin/oxlint");
+const oxfmt = resolve("node_modules/oxfmt/bin/oxfmt");
+const lint = ["--type-aware", "--deny-warnings"] as const;
+const hasRoamSdk = existsSync("roam/node_modules/@earendil-works/pi-roam");
+const roamOnly = process.argv[2] === "roam";
+
+if (roamOnly && !hasRoamSdk) {
+	console.error("Roam SDK is not installed: run npm install --prefix roam --no-package-lock.");
+	process.exit(1);
+}
+
+const gates: Gate[] = roamOnly
+	? []
+	: [
+			{ name: "typecheck", command: [process.execPath, tsc, "--noEmit"] },
+			{ name: "lint", command: [process.execPath, oxlint, ...lint, "."] },
+		];
 
 // Roam's SDK requires a newer Node than the coding-agent matrix supports.
-if (existsSync("roam/node_modules/@earendil-works/pi-roam")) {
+if (hasRoamSdk) {
+	const roamNode = [
+		process.execPath,
+		"--disable-warning=ExperimentalWarning",
+		"--import",
+		"@earendil-works/pi-roam/v1/testing/register",
+		"--test",
+	] as const;
 	gates.push(
-		{ name: "roam typecheck", command: ["tsc", "--noEmit", "-p", "roam/tsconfig.json"] },
+		{
+			name: "roam typecheck",
+			command: [process.execPath, tsc, "--noEmit", "-p", "roam/tsconfig.json"],
+		},
 		{
 			name: "roam lint",
-			command: [...lint, "--no-ignore=config", "--tsconfig", "roam/tsconfig.json", "roam"],
+			command: [
+				process.execPath,
+				oxlint,
+				...lint,
+				"--no-ignore=config",
+				"--tsconfig",
+				"roam/tsconfig.json",
+				"roam",
+			],
+		},
+		{
+			name: "roam worker tests",
+			command: [...roamNode, "test/worker.test.ts"],
+			cwd: "roam",
+		},
+		{
+			name: "roam component tests",
+			command: [...roamNode, "--test-force-exit", "test/web.component.test.tsx"],
+			cwd: "roam",
 		},
 	);
 } else {
 	console.log(
-		"Skipping Roam typecheck and lint: install the SDK with npm install --prefix roam --no-package-lock.",
+		"Skipping Roam typecheck, lint, and tests: install the SDK with npm install --prefix roam --no-package-lock.",
 	);
 }
 
-gates.push(
-	{ name: "format", command: ["oxfmt", "--check", "."] },
-	{ name: "tests", command: ["node", "--test", ...testFiles] },
-);
+if (!roamOnly) {
+	gates.push(
+		{ name: "format", command: [process.execPath, oxfmt, "--check", "."] },
+		{ name: "tests", command: [process.execPath, "--test", ...testFiles] },
+	);
+}
 
 const failures: string[] = [];
 // Boundary tests create their own main and delegated sessions. Don't let an
@@ -69,6 +117,7 @@ for (const gate of gates) {
 	const result = spawnSync(command, args, {
 		stdio: "inherit",
 		env: gate.name === "tests" ? testEnv : process.env,
+		...(gate.cwd === undefined ? {} : { cwd: gate.cwd }),
 	});
 	if (result.error !== undefined) {
 		console.error(`failed to start ${gate.name} (${command}): ${result.error.message}`);

@@ -66,7 +66,7 @@ function nativeImageBudget(model: ImageModel): { maxDimension: number | undefine
 		: undefined;
 }
 
-export function hasNativeImageBudget(model: ImageModel): boolean {
+function hasNativeImageBudget(model: ImageModel): boolean {
 	return nativeImageBudget(model) !== undefined;
 }
 

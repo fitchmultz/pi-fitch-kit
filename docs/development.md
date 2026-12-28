@@ -11,10 +11,10 @@ npm run check:compat
 
 - `npm run build` bundles the enabled coding-agent extensions in `dist/extensions/`, copies the writer skill, and builds the subpath bundles (`dist/durable/index.js` and `dist/tts/index.js`). Run `npm run build` before loading a source checkout installed with `--ignore-scripts` and after editing extensions or `durable/` modules. Git installs run `prepare` automatically. `extensions/setup-models.ts` keeps its original path so existing package filters still exclude it.
 - `npm run types:generate` regenerates the public declarations in `types/tts.d.ts` and `types/durable/*`. Commit them with API changes. `scripts/export-types-smoke.ts` checks that they match fresh output and compile for consumers.
-- `npm run check` builds the package, then `scripts/run-gates.ts` runs the root typecheck, type-aware Oxlint, Oxfmt, and the offline `node --test` suites listed in that script. It also typechecks and lints `roam/` when the nested Roam SDK is installed. The host checks below run separately.
+- `npm run check` builds the package, then `scripts/run-gates.ts` runs the root typecheck, type-aware Oxlint, Oxfmt, and the offline `node --test` suites listed in that script. When the nested Roam SDK is installed, it also typechecks, lints, and tests `roam/`, running both worker and component tests through `@earendil-works/pi-roam/v1/testing/register`; the register hook selects Chrome or Chromium and reports skipped component tests when none is available. The host checks below run separately.
 - `scripts/validate.ts` verifies structural agreement across `setup-manifest.json`, `package.json`, `package-lock.json`, `examples/settings.json`, `templates/working-agreement.md`, `types/`, and the built subpath exports (`./durable`, `./tts`). Even without the Roam SDK, it checks plugin registration and version alignment, requires `decimal.js`, `expr-eval-fork`, and `unbash` at the root versions, and rejects runtime dependencies supplied by the host.
 - `npm run smoke` (`scripts/package-smoke.ts`) loads the checkout through the selected Pi host's `DefaultResourceLoader` and offline CLI to verify prompt, extension, tool, hook, footer, and `calm` theme registration without diagnostics.
-- `npm run check:compat` runs `check` plus `smoke` against the installed host graph. CI (`.github/workflows/pi-compatibility.yml`) qualifies both latest stable official Pi and current Fitch Pi across Node 24 and 26 on Ubuntu using each host's independent SDK, declaration, and CLI graphs without running paid providers. Audit the locked development cohort separately from any globally installed `pi` binary.
+- `npm run check:compat` runs `check` plus `smoke` against the installed host graph. CI (`.github/workflows/pi-compatibility.yml`) qualifies both latest stable official Pi and current Fitch Pi across Node 24 and 26 on Ubuntu using each host's independent SDK, declaration, and CLI graphs without running paid providers. A separate Node 26 Roam job on Ubuntu installs the nested Roam SDK and runs `node scripts/run-gates.ts roam` for the Roam typecheck, lint, and both worker and component tests with the runner's Chrome. Audit the locked development cohort separately from any globally installed `pi` binary.
 
 ## Pi Roam qualification
 
@@ -25,9 +25,9 @@ npm install --prefix roam --no-package-lock
 npm run check
 ```
 
-This adds `tsc --noEmit -p roam/tsconfig.json` and `oxlint --type-aware --deny-warnings --no-ignore=config --tsconfig roam/tsconfig.json roam` to the check, including the `.tsx` web UI and component tests. The lint command overrides the root configuration's `roam/` exclusion.
+This adds `tsc --noEmit -p roam/tsconfig.json`, `oxlint --type-aware --deny-warnings --no-ignore=config --tsconfig roam/tsconfig.json roam`, and the Roam worker and component tests to the check, including the `.tsx` web UI. The Roam lint command overrides the root configuration's remaining `roam/` exclusions for the host-dependent sources; the root lint still covers the shared `roam/math.ts` and `roam/unbash.ts` modules.
 
-From `roam/`, check the plugin and run the worker and Chromium component tests separately. If Roam can't find Chrome or Chromium, it skips the component tests. Set `CHROMIUM_BIN` to the browser executable in that case.
+From `roam/`, check the plugin and run the worker and component tests separately. Both use Pi Roam's `register` hook; component tests need Chrome or Chromium, and `register` selects one via `CHROMIUM_BIN`, `PATH`, an installed app, or Playwright's download, skipping them when none is available.
 
 ```bash
 node_modules/.bin/pi-roam plugin check .. --json

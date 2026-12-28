@@ -1,8 +1,19 @@
 import { hash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Api, clampThinkingLevel, type Message, type Model } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import {
+	type Api,
+	clampThinkingLevel,
+	type Message,
+	type Model,
+	type UserMessage,
+} from "@earendil-works/pi-ai";
+import type {
+	ExtensionAPI,
+	ExtensionCommandContext,
+	ProjectedSessionEntry,
+	SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import { errnoCode } from "./errno.ts";
 import { codingAgent, resolveAgentDir } from "./host.ts";
 import { getDeferredBranch } from "./session-entries.ts";
@@ -10,6 +21,9 @@ import { getDeferredBranch } from "./session-entries.ts";
 export const WRITE_PROMPT_FILE = "write-prompt.json";
 
 export type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+
 const THINKING_LEVELS: readonly ThinkingLevel[] = [
 	"off",
 	"minimal",
@@ -141,6 +155,14 @@ function overrideTarget(
 export const MEDIA_MODALITIES = ["image", "audio", "video", "document"] as const;
 export type MediaModality = (typeof MEDIA_MODALITIES)[number];
 export const NO_OMITTED_MEDIA: ReadonlySet<MediaModality> = new Set();
+export type MessageContentBlock = Extract<UserMessage["content"], readonly unknown[]>[number];
+
+export function blockMediaModality(part: unknown): MediaModality | undefined {
+	if (!isRecord(part)) {
+		return undefined;
+	}
+	return MEDIA_MODALITIES.find((candidate) => candidate === part.type);
+}
 
 /** Determines which media modalities Pi omits for a model's declared `input` list. */
 export function omittedMediaModalities(input: unknown): ReadonlySet<MediaModality> {
@@ -200,9 +222,6 @@ function defaultCandidates(
 			candidates.push({ model: sessionModel, requestedThinking, announce: announceSession });
 		}
 	}
-	if (candidates.length === 0) {
-		throw new Error("No model selected");
-	}
 	return candidates;
 }
 
@@ -217,7 +236,16 @@ export function resolveWriterCandidates(
 		if (config.provider !== undefined || config.model !== undefined) {
 			return [{ model: overrideModel(config, ctx), requestedThinking, announce: true }];
 		}
-		return defaultCandidates(ctx, requestedThinking, config.thinkingLevel !== undefined);
+		const candidates = defaultCandidates(
+			ctx,
+			requestedThinking,
+			config.thinkingLevel !== undefined,
+		);
+		if (candidates.length === 0) {
+			ctx.ui.notify("No model selected", "error");
+			return undefined;
+		}
+		return candidates;
 	} catch (error) {
 		ctx.ui.notify(
 			`${WRITE_PROMPT_FILE}: ${error instanceof Error ? error.message : String(error)}`,
@@ -269,36 +297,183 @@ export type SessionPrefixSnapshot = {
 	compactionIndex?: number;
 };
 
-export function sessionPrefixSnapshot(
-	ctx: Pick<ExtensionCommandContext, "sessionManager">,
-	includeImages = true,
+const DISABLED_IMAGE_PLACEHOLDER = "Image reading is disabled.";
+
+type DeferredMediaLocation = { entryId: string; index: number };
+type DeferredMediaMap = WeakMap<MessageContentBlock, DeferredMediaLocation>;
+
+export type DeferredPrefixSnapshot = SessionPrefixSnapshot & {
+	hydrate: (messages: Message[], omitted: ReadonlySet<MediaModality>) => Message[];
+};
+
+const isDisabledImagePlaceholder = (block: MessageContentBlock | undefined): boolean =>
+	block?.type === "text" && block.text === DISABLED_IMAGE_PLACEHOLDER;
+
+function replaceBlockedImages(message: Message): Message {
+	if (
+		(message.role !== "user" && message.role !== "toolResult") ||
+		!Array.isArray(message.content)
+	) {
+		return message;
+	}
+	const filtered: MessageContentBlock[] = [];
+	for (const part of message.content) {
+		const next: MessageContentBlock =
+			part.type === "image" ? { type: "text", text: DISABLED_IMAGE_PLACEHOLDER } : part;
+		if (isDisabledImagePlaceholder(next) && isDisabledImagePlaceholder(filtered.at(-1))) {
+			continue;
+		}
+		filtered.push(next);
+	}
+	return { ...message, content: filtered };
+}
+
+function recordDeferredBlocks(message: Message, ownerId: string, owners: DeferredMediaMap): void {
+	if (
+		(message.role !== "user" && message.role !== "toolResult") ||
+		!Array.isArray(message.content)
+	) {
+		return;
+	}
+	for (const [index, part] of message.content.entries()) {
+		if (blockMediaModality(part) !== undefined && "data" in part && part.data === "") {
+			owners.set(part, { entryId: ownerId, index });
+		}
+	}
+}
+
+function isContentBlock(part: unknown): part is MessageContentBlock {
+	return isRecord(part) && (part.type === "text" || blockMediaModality(part) !== undefined);
+}
+
+function liveContentBlock(entry: SessionEntry, index: number): MessageContentBlock | undefined {
+	let block: unknown;
+	if (entry.type === "custom_message") {
+		block = Array.isArray(entry.content) ? entry.content[index] : undefined;
+	} else if (entry.type === "context_edit") {
+		const content = entry.replacement?.content;
+		block = Array.isArray(content) ? content[index] : undefined;
+	} else if (entry.type === "message") {
+		const { message } = entry;
+		if (message.role === "user" || message.role === "toolResult" || message.role === "custom") {
+			block = Array.isArray(message.content) ? message.content[index] : undefined;
+		}
+	}
+	return isContentBlock(block) ? block : undefined;
+}
+
+function hydrateMessage(
+	message: Message,
+	replacements: ReadonlyMap<MessageContentBlock, MessageContentBlock>,
+): Message {
+	if (
+		(message.role !== "user" && message.role !== "toolResult") ||
+		!Array.isArray(message.content)
+	) {
+		return message;
+	}
+	const original = message.content;
+	const content = original.map((part) => replacements.get(part) ?? part);
+	return content.every((part, index) => part === original[index])
+		? message
+		: { ...message, content };
+}
+
+function createMediaHydrator(
+	manager: Pick<ExtensionCommandContext["sessionManager"], "getEntry">,
+	owners: DeferredMediaMap,
+): (messages: Message[], omitted: ReadonlySet<MediaModality>) => Message[] {
+	return (messages, omitted) => {
+		const replacements = new Map<MessageContentBlock, MessageContentBlock>();
+		const loaded = new Map<string, SessionEntry | undefined>();
+		for (const message of messages) {
+			if (
+				(message.role !== "user" && message.role !== "toolResult") ||
+				!Array.isArray(message.content)
+			) {
+				continue;
+			}
+			for (const block of message.content) {
+				const location = owners.get(block);
+				const modality = blockMediaModality(block);
+				if (location === undefined || modality === undefined || omitted.has(modality)) {
+					continue;
+				}
+				if (!loaded.has(location.entryId)) {
+					loaded.set(location.entryId, manager.getEntry(location.entryId));
+				}
+				const entry = loaded.get(location.entryId);
+				const live = entry === undefined ? undefined : liveContentBlock(entry, location.index);
+				if (live !== undefined) {
+					replacements.set(block, live);
+				}
+			}
+		}
+		return replacements.size === 0
+			? messages
+			: messages.map((message) => hydrateMessage(message, replacements));
+	};
+}
+
+function projectSessionMessages(
+	entries: readonly ProjectedSessionEntry[],
+	owners?: DeferredMediaMap,
 ): SessionPrefixSnapshot {
-	const manager = ctx.sessionManager;
-	const raw = includeImages
-		? manager.buildSessionProjection().messages
-		: codingAgent().buildSessionContext(getDeferredBranch(manager), manager.getLeafId()).messages;
-	// Pi's provider conversion handles images on text-only routes, including
-	// preserving a placeholder for a user message that contained only an image.
-	// Track Pi's typed compactionSummary entry before convertToLlm turns it into user text.
+	const edits = new Map<string, string>();
+	for (const { sourceEntry } of entries) {
+		if (sourceEntry.type === "context_edit") {
+			edits.set(sourceEntry.targetId, sourceEntry.id);
+		}
+	}
 	const messages: Message[] = [];
 	let compactionIndex: number | undefined;
-	for (const entry of raw) {
-		const converted = codingAgent().convertToLlm([entry]);
-		for (const item of converted) {
-			if (entry.role === "compactionSummary") {
-				compactionIndex = messages.length;
+	for (const { sourceEntry, messages: rawMessages } of entries) {
+		let ownerId = edits.get(sourceEntry.id);
+		if (
+			ownerId === undefined &&
+			(sourceEntry.type === "message" || sourceEntry.type === "custom_message")
+		) {
+			ownerId = sourceEntry.id;
+		}
+		for (const rawMessage of rawMessages) {
+			for (const item of codingAgent().convertToLlm([rawMessage])) {
+				if (rawMessage.role === "compactionSummary") {
+					compactionIndex = messages.length;
+				}
+				messages.push(item);
+				if (owners !== undefined && ownerId !== undefined) {
+					recordDeferredBlocks(item, ownerId, owners);
+				}
 			}
-			messages.push(item);
 		}
 	}
 	return compactionIndex === undefined ? { messages } : { messages, compactionIndex };
 }
 
-export function sessionPrefix(
+/**
+ * Snapshots the session prefix from deferred branch entries so bounded rewriters
+ * can compact before materializing media for surviving tail entries. Blocked
+ * images are replaced with Pi's disabled-image placeholder before streaming.
+ */
+export function deferredSessionPrefixSnapshot(
 	ctx: Pick<ExtensionCommandContext, "sessionManager">,
-	includeImages = true,
-): Message[] {
-	return sessionPrefixSnapshot(ctx, includeImages).messages;
+	blockImages: boolean,
+): DeferredPrefixSnapshot {
+	const manager = ctx.sessionManager;
+	const owners: DeferredMediaMap = new WeakMap();
+	const projection = codingAgent().buildSessionProjection(
+		getDeferredBranch(manager),
+		manager.getLeafId(),
+	);
+	const snapshot = projectSessionMessages(projection.entries, owners);
+	const messages = blockImages ? snapshot.messages.map(replaceBlockedImages) : snapshot.messages;
+	return {
+		messages,
+		...(snapshot.compactionIndex === undefined
+			? {}
+			: { compactionIndex: snapshot.compactionIndex }),
+		hydrate: createMediaHydrator(manager, owners),
+	};
 }
 
 // One provider session per Pi session keeps prompt-cache affinity and accounting

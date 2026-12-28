@@ -1,5 +1,5 @@
 import { codingAgent } from "./host.ts";
-import { formatLocalDateMetadata } from "./local-date-metadata.ts";
+import { formatLocalDate, formatLocalDateMetadata } from "./local-date-metadata.ts";
 import { onReadOnlyContext, type ReadonlyContext } from "./hook-options.ts";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch, type DeferredImageOptions } from "./session-entries.ts";
@@ -9,13 +9,6 @@ type Manager = ExtensionContext["sessionManager"] & {
 	getEntry: (id: string, options?: DeferredImageOptions) => SessionEntry | undefined;
 };
 type Messages = ReadonlyContext["messages"];
-
-const localDate = (): string => {
-	const now = new Date();
-	const month = String(now.getMonth() + 1).padStart(2, "0");
-	const day = String(now.getDate()).padStart(2, "0");
-	return `${now.getFullYear()}-${month}-${day}`;
-};
 
 const marker = (date: string) => ({
 	customType: TYPE,
@@ -158,7 +151,7 @@ function localDateExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", reset);
 	pi.on("session_tree", reset);
 	pi.on("before_agent_start", (_event, ctx) => {
-		const date = localDate();
+		const date = formatLocalDate();
 		return dates.current(ctx.sessionManager, date) ? undefined : { message: marker(date) };
 	});
 	pi.on("turn_start", () => {
@@ -173,7 +166,7 @@ function localDateExtension(pi: ExtensionAPI): void {
 		}
 		let replay = dates.replay(event.messages);
 		if (last !== undefined) {
-			const date = localDate();
+			const date = formatLocalDate();
 			if (replay.latest !== formatLocalDateMetadata(date)) {
 				// A streaming sendMessage would land *after* the reply. Record the
 				// boundary now without queuing work or adding a trailing user turn.

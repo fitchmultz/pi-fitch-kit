@@ -20,6 +20,7 @@ const REQUEST_ID = toRequestId("req_test_1");
 type HarnessProps = {
 	readonly page: ComponentPage;
 	readonly input: AskQuestionInput;
+	readonly request?: RequestId;
 	readonly compact?: boolean;
 	readonly status?: RequestFormProps<AskQuestionInput, AskQuestionAnswer>["status"];
 	readonly canAnswer?: boolean;
@@ -27,7 +28,6 @@ type HarnessProps = {
 	readonly failed?: boolean;
 
 	readonly mine?: AskQuestionAnswer | null | undefined;
-	readonly initialDraft?: AskQuestionAnswer | undefined;
 	readonly onAnswer?: (value: AskQuestionAnswer) => void;
 	readonly onDecline?: () => void;
 	readonly onExpand?: () => void;
@@ -36,6 +36,7 @@ type HarnessProps = {
 function AskFormHarness({
 	page,
 	input,
+	request = REQUEST_ID,
 	compact = false,
 	status = "open",
 	canAnswer = true,
@@ -43,12 +44,11 @@ function AskFormHarness({
 	failed = false,
 
 	mine,
-	initialDraft,
 	onAnswer,
 	onDecline,
 	onExpand,
 }: HarnessProps): ReactElement {
-	const [draft, setDraft] = useState<AskQuestionAnswer | undefined>(initialDraft);
+	const [draft, setDraft] = useState<AskQuestionAnswer | undefined>(undefined);
 
 	return (
 		<FitchAskQuestionForm
@@ -72,7 +72,7 @@ function AskFormHarness({
 			place="Team"
 			progress={{ answered: 0, declined: 0, of: 1 }}
 			refreshing={refreshing}
-			request={REQUEST_ID}
+			request={request}
 			setDraft={setDraft}
 			status={status}
 			why=""
@@ -433,15 +433,19 @@ suite("FitchAskQuestionForm", () => {
 		};
 		page.render(
 			<AskFormHarness
-				canAnswer={false}
+				canAnswer
 				input={batchInput}
 				mine={batchMine}
 				page={page}
 				status="resolved"
 			/>,
 		);
-		await page.screen.findByText("Target env?");
-		await page.screen.findByText("Staging");
+		const settledPrompt = await page.screen.findByText("Target env?");
+		const settledAnswer = await page.screen.findByText("Staging");
+		for (const element of [settledPrompt, settledAnswer]) {
+			assert.equal(getComputedStyle(element).whiteSpace, "pre-wrap");
+			assert.equal(getComputedStyle(element).overflowWrap, "anywhere");
+		}
 
 		const handoffMine: AskQuestionAnswer = {
 			mode: "handoff",
@@ -450,7 +454,7 @@ suite("FitchAskQuestionForm", () => {
 		};
 		page.render(
 			<AskFormHarness
-				canAnswer={false}
+				canAnswer
 				input={{ mode: "handoff", question: "Sign in" }}
 				mine={handoffMine}
 				page={page}
@@ -459,7 +463,9 @@ suite("FitchAskQuestionForm", () => {
 		);
 
 		await page.screen.findByText("Done");
-		await page.screen.findByText("Completed manually");
+		const settledNote = await page.screen.findByText("Completed manually");
+		assert.equal(getComputedStyle(settledNote).whiteSpace, "pre-wrap");
+		assert.equal(getComputedStyle(settledNote).overflowWrap, "anywhere");
 	});
 
 	testCase("adapts action bar layout to stacked touch targets on mobile viewports", async () => {
@@ -529,6 +535,14 @@ suite("FitchAskQuestionForm", () => {
 			const declineRect = declineButton.getBoundingClientRect();
 
 			assert.ok(
+				sendRect.height >= 48,
+				`Expected Send answer button >= 48px, got ${sendRect.height}`,
+			);
+			assert.ok(
+				declineRect.height >= 48,
+				`Expected Decline button >= 48px, got ${declineRect.height}`,
+			);
+			assert.ok(
 				expandRect.height >= 44,
 				`Expected Expand button >= 44px, got ${expandRect.height}`,
 			);
@@ -539,6 +553,14 @@ suite("FitchAskQuestionForm", () => {
 			assert.ok(
 				sendRect.top < declineRect.top,
 				`Expected Send answer (${sendRect.top}) above Decline (${declineRect.top})`,
+			);
+			await page.user.click(queryElement('[data-fitchkit-other="deploy"]'));
+			const singleWriteIn = await waitFor(() =>
+				queryInput('[data-fitchkit-custom-input="deploy"]'),
+			);
+			assert.ok(
+				singleWriteIn.getBoundingClientRect().height >= 48,
+				`Expected single-select write-in input >= 48px, got ${singleWriteIn.getBoundingClientRect().height}`,
 			);
 
 			page.render(
@@ -572,6 +594,14 @@ suite("FitchAskQuestionForm", () => {
 					`Expected checkbox row >= 44px, got ${row.getBoundingClientRect().height}`,
 				);
 			}
+			await page.user.click(queryElement('[data-fitchkit-other="targets"]'));
+			const multiWriteIn = await waitFor(() =>
+				queryInput('[data-fitchkit-custom-input="targets"]'),
+			);
+			assert.ok(
+				multiWriteIn.getBoundingClientRect().height >= 48,
+				`Expected multi-select write-in input >= 48px, got ${multiWriteIn.getBoundingClientRect().height}`,
+			);
 
 			page.render(
 				<AskFormHarness
@@ -585,6 +615,16 @@ suite("FitchAskQuestionForm", () => {
 				handoffExpand.getBoundingClientRect().height >= 44,
 				`Expected handoff Expand button >= 44px, got ${handoffExpand.getBoundingClientRect().height}`,
 			);
+			for (const button of [
+				queryElement('[data-fitchkit-handoff="done"]'),
+				queryElement('[data-fitchkit-handoff="unable"]'),
+				page.screen.getByRole("button", { name: "Decline" }),
+			]) {
+				assert.ok(
+					button.getBoundingClientRect().height >= 48,
+					`Expected handoff action button >= 48px, got ${button.getBoundingClientRect().height}`,
+				);
+			}
 		},
 	);
 
@@ -762,7 +802,7 @@ suite("FitchAskQuestionForm", () => {
 							Toggle refresh
 						</button>
 						<AskFormHarness
-							canAnswer={!refreshing}
+							canAnswer
 							input={input}
 							onAnswer={(value) => {
 								answers.push(value);
@@ -871,6 +911,171 @@ suite("FitchAskQuestionForm", () => {
 			assert.ok(legend.getBoundingClientRect().width <= 1);
 		},
 	);
+
+	testCase("scrolls to and focuses the first invalid question control on failed Send", async () => {
+		const page = await componentPage();
+		page.render(
+			<AskFormHarness
+				input={{
+					mode: "questions",
+					questions: [
+						{ id: "first", question: "First?", options: ["A"] },
+						{ id: "second", question: "Second?", options: ["B"] },
+					],
+				}}
+				page={page}
+			/>,
+		);
+		await page.screen.findByText("Question 2 of 2");
+		await page.user.click(queryElement('[data-fitchkit-option="A"]'));
+		const scrolls: Array<{ target: Element; options: ScrollIntoViewOptions | undefined }> = [];
+		const original = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+		assert.ok(original);
+		Element.prototype.scrollIntoView = function (
+			this: Element,
+			options?: boolean | ScrollIntoViewOptions,
+		) {
+			scrolls.push({
+				target: this,
+				options: typeof options === "object" ? options : undefined,
+			});
+		};
+		try {
+			await page.user.click(page.screen.getByRole("button", { name: "Send answer" }));
+			await waitFor(() => {
+				const second = queryElement('[data-fitchkit-question="second"]');
+				assert.ok(document.activeElement instanceof HTMLElement);
+				assert.ok(second.contains(document.activeElement));
+			});
+			const focused = document.activeElement;
+			assert.ok(focused instanceof HTMLElement);
+			assert.ok(
+				scrolls.some(({ target, options }) => target === focused && options?.block === "nearest"),
+			);
+		} finally {
+			Object.defineProperty(Element.prototype, "scrollIntoView", original);
+		}
+	});
+
+	testCase(
+		"restores a partial draft on reload and keeps it through failed sends and lost access until settlement",
+		async () => {
+			const page = await componentPage();
+			const request = toRequestId("req_test_draft_storage");
+			const storageKey = `fitchkit.ask-question-draft:${request}`;
+			const input: AskQuestionInput = {
+				mode: "questions",
+				questions: [
+					{ id: "notes", question: "Deployment notes" },
+					{ id: "owner", question: "Who will deploy?" },
+				],
+			};
+			const notes = () => queryTextArea('[data-fitchkit-text-input="notes"]');
+			const owner = () => queryTextArea('[data-fitchkit-text-input="owner"]');
+			let visit = 0;
+			let attempts = 0;
+			const renderForm = (
+				state: Pick<HarnessProps, "request" | "status" | "canAnswer" | "failed"> = {},
+			) => {
+				visit += 1;
+				page.render(
+					<AskFormHarness
+						input={input}
+						key={visit}
+						onAnswer={() => {
+							attempts += 1;
+						}}
+						page={page}
+						request={request}
+						{...state}
+					/>,
+				);
+			};
+
+			renderForm();
+			await page.user.type(await waitFor(notes), "After lunch");
+			const partial = sessionStorage.getItem(storageKey);
+			assert.ok(partial !== null);
+			// A fresh form must read only the tab's saved draft, not a module-level copy.
+			sessionStorage.removeItem(storageKey);
+			renderForm();
+			await waitFor(() => assert.equal(notes().value, ""));
+			sessionStorage.setItem(storageKey, partial);
+			renderForm();
+			await waitFor(() => assert.equal(notes().value, "After lunch"));
+			assert.equal(owner().value, "");
+			await page.user.type(owner(), "Alex");
+			const complete = sessionStorage.getItem(storageKey);
+			assert.ok(complete !== null);
+
+			// Roam resolves the callback even when it reports failure through props.
+			await page.user.click(page.screen.getByRole("button", { name: "Send answer" }));
+			await waitFor(() => assert.equal(attempts, 1));
+			renderForm({ failed: true });
+			await page.screen.findByRole("alert");
+			assert.equal(sessionStorage.getItem(storageKey), complete);
+			renderForm({ canAnswer: false });
+			await waitFor(() => assert.equal(document.querySelector("[data-fitchkit-ask-form]"), null));
+			assert.equal(sessionStorage.getItem(storageKey), complete);
+			renderForm();
+			await waitFor(() => assert.equal(owner().value, "Alex"));
+			assert.equal(notes().value, "After lunch");
+			renderForm({ request: toRequestId("req_test_draft_other") });
+			await waitFor(() => assert.equal(notes().value, ""));
+			assert.equal(owner().value, "");
+			renderForm({ status: "declined" });
+			await waitFor(() => assert.equal(sessionStorage.getItem(storageKey), null));
+			renderForm();
+			await waitFor(() => assert.equal(notes().value, ""));
+			assert.equal(owner().value, "");
+		},
+	);
+
+	testCase(
+		"labels each question's write-in input and asks for text when Other is blank",
+		async () => {
+			const page = await componentPage();
+			page.render(
+				<AskFormHarness
+					input={{
+						mode: "questions",
+						questions: [
+							{ id: "single", question: "Pick one", options: ["A", "B"] },
+							{
+								id: "multi",
+								question: "Pick many",
+								options: ["C", "D"],
+								multiSelect: true,
+							},
+						],
+					}}
+					page={page}
+				/>,
+			);
+			await page.screen.findByText("Question 2 of 2");
+			await page.user.click(queryElement('[data-fitchkit-other="single"]'));
+			await page.user.click(queryElement('[data-fitchkit-other="multi"]'));
+			const singleInput = await waitFor(() =>
+				page.screen.getByRole("textbox", { name: "Write your answer: Pick one" }),
+			);
+			const multiInput = page.screen.getByRole("textbox", {
+				name: "Write your answer: Pick many",
+			});
+			assert.notEqual(singleInput, multiInput);
+
+			await page.user.click(page.screen.getByRole("button", { name: "Send answer" }));
+			await waitFor(() => {
+				assert.equal(
+					queryElement('[data-fitchkit-field-error="single"]').textContent,
+					"Write an answer.",
+				);
+				assert.equal(
+					queryElement('[data-fitchkit-field-error="multi"]').textContent,
+					"Write an answer.",
+				);
+			});
+		},
+	);
 });
 
 suite("FitchKitSettings UI", () => {
@@ -890,6 +1095,26 @@ suite("FitchKitSettings UI", () => {
 
 			const calcSwitch = await waitFor(() => queryElement('[data-fitchkit-setting="calculator"]'));
 			assert.equal(calcSwitch.hasAttribute("data-checked"), true);
+			for (const [setting, description] of [
+				[
+					"openaiTier",
+					"Off uses the provider default. Priority or Ultrafast requests that service tier.",
+				],
+				[
+					"googleTier",
+					"Off uses the provider default. Standard, Flex, or Priority requests that service tier.",
+				],
+				["xaiFast", "Requests the Priority service tier for xAI."],
+				["anthropicFast", "Requests Anthropic Fast mode where supported."],
+				[
+					"anthropicImageGuard",
+					"Resizes images to meet the Claude model’s declared image limit and the 32 MB request limit.",
+				],
+				["geminiTelemetry", "Logs Gemini cache usage samples to the server log."],
+			] as const) {
+				const shown = await page.screen.findByText(description);
+				assert.ok(shown.textContent.includes(description), `Expected ${setting} description`);
+			}
 
 			await page.user.click(calcSwitch);
 			await waitFor(() => assert.equal(calcSwitch.hasAttribute("data-checked"), false));
@@ -909,24 +1134,56 @@ suite("FitchKitSettings UI", () => {
 
 			// Refused write shows the kit's error line.
 			page.calls.refuse(FitchKitSettingsKind, "configure", new Error("Policy blocked"));
-			await page.user.click(queryElement('[data-fitchkit-setting="localDate"]'));
-			await waitFor(() =>
-				assert.match(
-					document.querySelector("[data-error-line]")?.textContent ?? "",
-					/Policy blocked/,
-				),
+			await page.user.click(calcSwitch);
+			const errorLine = await waitFor(() => {
+				const line = queryElement("[data-error-line]");
+				assert.match(line.textContent, /Policy blocked/);
+				return line;
+			});
+			const toolsGroup = queryElement('[data-fitchkit-group="tools-guards"]');
+			const fastHeading = page.screen.getByText("Fast & priority tiers");
+			assert.ok(
+				(toolsGroup.compareDocumentPosition(errorLine) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+				"Expected the error line after its changed group",
+			);
+			assert.ok(
+				(errorLine.compareDocumentPosition(fastHeading) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+				"Expected the tools-guards error before the next group",
 			);
 
 			// Switching role to viewer makes switches disabled and removes tier comboboxes.
+			const configureCalls = page.calls.log.filter((call) => call.method === "configure").length;
 			await page.setRole("viewer");
-			await waitFor(() =>
+			const viewerCalc = await waitFor(() => {
 				assert.equal(
 					document.querySelector('[data-fitchkit-setting="openaiTier"] [role="combobox"]'),
 					null,
-				),
+				);
+				const row = queryElement('[data-fitchkit-setting="calculator"]');
+				assert.equal(row.hasAttribute("data-disabled"), true);
+				return row;
+			});
+			const viewerChecked = viewerCalc.hasAttribute("data-checked");
+			await page.user.click(viewerCalc);
+			assert.equal(viewerCalc.hasAttribute("data-checked"), viewerChecked);
+			assert.equal(
+				page.calls.log.filter((call) => call.method === "configure").length,
+				configureCalls,
 			);
 		},
 	);
+
+	testCase("keeps readOnly switches disabled and ignores clicks", async () => {
+		const page = await componentPage({ as: "admin" });
+		const settings = await page.make(FitchKitSettingsKind, { name: "Read only kit" });
+		page.render(<ThingPart part="Settings" readOnly thing={settings} workspace={page.team} />);
+		const calcSwitch = await waitFor(() => queryElement('[data-fitchkit-setting="calculator"]'));
+		assert.equal(calcSwitch.hasAttribute("data-checked"), true);
+		assert.equal(calcSwitch.hasAttribute("data-disabled"), true);
+		await page.user.click(calcSwitch);
+		assert.equal(calcSwitch.hasAttribute("data-checked"), true);
+		assert.equal(page.calls.log.filter((call) => call.method === "configure").length, 0);
+	});
 
 	testCase("stages choices in FitchKitSettingsMake and submits them via Make", async () => {
 		const page = await componentPage({ as: "admin" });
@@ -950,6 +1207,10 @@ suite("FitchKitSettings UI", () => {
 		await waitFor(() => {
 			const makeCalls = page.calls.log.filter((call) => call.method === "makeThing");
 			assert.equal(makeCalls.length, 1);
+			assert.partialDeepStrictEqual(makeCalls[0]?.args[0], {
+				kind: FitchKitSettingsKind.name,
+				input: { anthropicFast: true },
+			});
 		});
 	});
 	testCase(
@@ -1009,4 +1270,27 @@ suite("FitchKitSettings UI", () => {
 			await waitFor(() => assert.equal(openaiCombo.textContent, "Ultrafast"));
 		},
 	);
+
+	testCase("keeps the selected tier readable on phone viewports", async () => {
+		const page = await componentPage({ as: "admin", viewport: PHONE });
+		const settings = await page.make(FitchKitSettingsKind, { name: "Phone settings" });
+		page.render(
+			<ThingPart part="Settings" readOnly={false} thing={settings} workspace={page.team} />,
+		);
+		const combo = await waitFor(() =>
+			queryElement('[data-fitchkit-setting="openaiTier"] [role="combobox"]'),
+		);
+		await page.user.click(combo);
+		const ultrafast = await waitFor(() =>
+			queryElement('[data-open] [data-pick-option="ultrafast"]'),
+		);
+		await page.user.click(ultrafast);
+		await waitFor(() => assert.equal(combo.textContent, "Ultrafast"));
+		const value = combo.querySelector("span:not([aria-hidden])");
+		assert.ok(value instanceof HTMLElement);
+		assert.ok(
+			value.scrollWidth <= value.clientWidth,
+			`Expected Ultrafast to fit without ellipsis (${value.scrollWidth} > ${value.clientWidth})`,
+		);
+	});
 });

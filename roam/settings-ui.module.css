@@ -1,0 +1,6 @@
+@media (width < 48rem) {
+	.settings :global([data-fitchkit-setting="openaiTier"]),
+	.settings :global([data-fitchkit-setting="googleTier"]) {
+		grid-template-columns: minmax(0, 1fr) max-content;
+	}
+}

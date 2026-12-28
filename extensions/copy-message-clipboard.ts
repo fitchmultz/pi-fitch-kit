@@ -109,12 +109,12 @@ function resolveRemoteReason(output: CopyOutput): ClipboardLocality | undefined 
 function unverifiedRemoteNotice(selected: CopyableMessage, locality: ClipboardLocality): string {
 	const role = roleLabel(selected.role);
 	if (locality === "rpc") {
-		return `Copy requested for ${role} message; RPC mode cannot verify clipboard delivery.`;
+		return `Copy requested for ${role} message; RPC mode cannot verify clipboard delivery. Paste to verify.`;
 	}
 	if (locality === "ssh") {
-		return `Copy requested for ${role} message; SSH session cannot verify local clipboard delivery.`;
+		return `Copy requested for ${role} message; SSH session cannot verify local clipboard delivery. Paste to verify.`;
 	}
-	return `Copy requested for ${role} message; non-interactive mode cannot verify clipboard delivery.`;
+	return `Copy requested for ${role} message; non-interactive mode cannot verify clipboard delivery. Paste to verify.`;
 }
 
 export async function copySelectedMessage(
@@ -138,7 +138,10 @@ export async function copySelectedMessage(
 			return;
 		}
 		if (actual !== text) {
-			output.notify("Clipboard command completed, but delivery could not be verified.", "warning");
+			output.notify(
+				"Clipboard command completed, but delivery could not be verified. Paste to verify.",
+				"warning",
+			);
 			return;
 		}
 		output.notify(copyNotificationText(selected), "info");

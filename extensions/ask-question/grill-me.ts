@@ -8,6 +8,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { isPreviewSectionsRequest, PREVIEW_SECTIONS_EVENT } from "../system-prompt-preview.ts";
+import { isDelegatedSubagent } from "../delegated-subagent.ts";
 import { deferredBranchForEvent } from "./branch-cache.ts";
 
 type GrillMeState = {
@@ -84,8 +85,8 @@ export function registerGrillMe(pi: ExtensionAPI): void {
 		pi.appendEntry<GrillMeState>(GRILL_ME_STATE_TYPE, { enabled: grillMeMode });
 	}
 
-	function updateGrillMeStatus(ctx: Pick<ExtensionContext, "mode" | "ui">): void {
-		if (ctx.mode !== "tui") {
+	function updateGrillMeStatus(ctx: Pick<ExtensionContext, "hasUI" | "ui">): void {
+		if (!ctx.hasUI) {
 			return;
 		}
 		ctx.ui.setStatus(
@@ -124,7 +125,7 @@ export function registerGrillMe(pi: ExtensionAPI): void {
 			return;
 		}
 		unsubscribePreview = pi.events.on(PREVIEW_SECTIONS_EVENT, (request) => {
-			if (grillMeMode && isPreviewSectionsRequest(request)) {
+			if (grillMeMode && isPreviewSectionsRequest(request) && !isDelegatedSubagent(request.ctx)) {
 				const { sections } = request;
 				sections.grill_me = grillMePrompt(
 					request.ctx.hasUI && pi.getActiveTools().includes("ask_question"),
@@ -153,7 +154,7 @@ export function registerGrillMe(pi: ExtensionAPI): void {
 	pi.on(
 		"before_agent_start",
 		async (event, ctx): Promise<BeforeAgentStartEventResult | undefined> => {
-			if (!grillMeMode) {
+			if (!grillMeMode || isDelegatedSubagent(ctx)) {
 				return;
 			}
 			const useTool = ctx.hasUI && pi.getActiveTools().includes("ask_question");

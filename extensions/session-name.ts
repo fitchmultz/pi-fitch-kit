@@ -13,6 +13,7 @@ import type {
 import { onReadOnlyContext, type ReadonlyContext } from "./hook-options.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredEntry, getDeferredSystemMessages } from "./session-entries.ts";
+import { NamingQueue } from "./session-name-policy.ts";
 
 const TOOL_NAME = "name_session";
 const METADATA_TYPE = "pi-session-name";
@@ -349,23 +350,32 @@ const removedProtectedTokens = (
 	return removed;
 };
 
-const protectedRenameRefusal = (mode: ExtensionContext["mode"]): string =>
+const formatRemovedTokens = (tokens: ReadonlySet<string>): string => [...tokens].sort().join(", ");
+
+const removedTokenLabel = (tokens: ReadonlySet<string>): string =>
+	tokens.size === 1 ? "token" : "tokens";
+
+const protectedRenameRefusal = (
+	mode: ExtensionContext["mode"],
+	removedTokens: ReadonlySet<string>,
+): string =>
 	mode === "rpc"
-		? "The current session name contains a protected role or identifier. Keep it in the name, or ask the user to confirm interactively or rename it with set_session_name."
-		: "The current session name contains a protected role or identifier. Keep it in the name; removing a protected identifier requires interactive user confirmation, which is unavailable without an interactive UI.";
+		? `Refusing to remove protected role or identifier: ${formatRemovedTokens(removedTokens)}. Keep it in the name, or ask the user to confirm interactively or rename it with set_session_name.`
+		: `Refusing to remove protected role or identifier: ${formatRemovedTokens(removedTokens)}. Keep it in the name; removing a protected identifier requires interactive user confirmation, which is unavailable without an interactive UI.`;
 
 /** Confirms a protected-name change with the user, or explains why it cannot be asked. */
 const confirmProtectedRename = async (
 	ctx: ExtensionToolContext,
 	signal: AbortSignal | undefined,
 	requestedName: string,
+	removedTokens: ReadonlySet<string>,
 ): Promise<void> => {
 	if (!ctx.hasUI) {
-		throw new Error(protectedRenameRefusal(ctx.mode));
+		throw new Error(protectedRenameRefusal(ctx.mode, removedTokens));
 	}
 	const confirmed = await ctx.ui.confirm(
 		"Change a protected session name?",
-		`Use the new name "${requestedName}"?`,
+		`Use the new name "${requestedName}"? This removes the protected ${removedTokenLabel(removedTokens)} ${formatRemovedTokens(removedTokens)}.`,
 		signal !== undefined ? { signal } : {},
 	);
 	if (signal?.aborted === true) {
@@ -400,7 +410,7 @@ const applyNaming = async (
 		if (!unconfirmed) {
 			break;
 		}
-		await confirmProtectedRename(ctx, signal, requestedName);
+		await confirmProtectedRename(ctx, signal, requestedName, removed);
 		for (const token of removed) {
 			confirmedTokens.add(token);
 		}
@@ -423,25 +433,6 @@ type SessionNameState = {
 	tracker: BranchTracker;
 };
 
-/** Serializes naming calls so queued protected-name confirmations cannot interleave. */
-class NamingQueue {
-	private tail: Promise<void> = Promise.resolve();
-
-	run<T>(task: () => Promise<T>): Promise<T> {
-		const next = this.tail.then(task);
-		this.tail = this.drain(next);
-		return next;
-	}
-
-	private async drain(call: Promise<unknown>): Promise<void> {
-		try {
-			await call;
-		} catch {
-			// A failed naming call must not break the queue for the next caller.
-		}
-	}
-}
-
 /**
  * Keeps one compaction recovery at its originally submitted position, and
  * covers a context-only request that lost its turn_end draft.
@@ -453,28 +444,28 @@ const reconcileRecovery = (
 ): { messages: ReadonlyContext["messages"] } | undefined => {
 	// Returned turn_end compactions commit after handlers; reconcile the leaf here.
 	const { compaction } = state.tracker.current(ctx.sessionManager);
+	const assistantIndex = event.messages.findIndex((message) => message.role === "assistant");
+	// Context-only sends persist after the response. Keep this one recovery
+	// at its originally submitted position, without rewriting its saved name.
+	if (assistantIndex >= 0) {
+		const misplaced = event.messages.filter(
+			(message, index) => index > assistantIndex && recoveryCompactionId(message) !== undefined,
+		);
+		if (misplaced.length === 0) {
+			return;
+		}
+		const misplacedSet = new Set(misplaced);
+		const messages = event.messages.filter((message) => !misplacedSet.has(message));
+		messages.splice(assistantIndex, 0, ...misplaced);
+		return { messages };
+	}
 	if (compaction === undefined || compaction.firstKeptEntryId !== compaction.id) {
 		return;
 	}
 	const recoveryIndex = event.messages.findIndex(
 		(message) => recoveryCompactionId(message) === compaction.id,
 	);
-	const assistantIndex = event.messages.findIndex((message) => message.role === "assistant");
-	// Context-only sends persist after the response. Keep this one recovery
-	// at its originally submitted position, without rewriting its saved name.
 	if (recoveryIndex >= 0) {
-		if (assistantIndex >= 0 && recoveryIndex > assistantIndex) {
-			const messages = [...event.messages];
-			const [recovery] = messages.splice(recoveryIndex, 1);
-			if (recovery === undefined) {
-				return;
-			}
-			messages.splice(assistantIndex, 0, recovery);
-			return { messages };
-		}
-		return;
-	}
-	if (assistantIndex >= 0) {
 		return;
 	}
 	const message = buildMetadata(state.pi, event.messages, isDelegatedSubagent(ctx));
@@ -498,6 +489,7 @@ function sessionName(pi: ExtensionAPI): void {
 	const queue = new NamingQueue();
 	const state: SessionNameState = { pi, tracker };
 	let inRun = false;
+	let agentEnded = false;
 
 	pi.registerTool({
 		name: TOOL_NAME,
@@ -537,6 +529,10 @@ function sessionName(pi: ExtensionAPI): void {
 	// A continuation can compact after agent_end, before the run settles.
 	pi.on("agent_start", () => {
 		inRun = true;
+		agentEnded = false;
+	});
+	pi.on("agent_end", () => {
+		agentEnded = true;
 	});
 	pi.on("agent_settled", () => {
 		inRun = false;
@@ -588,10 +584,13 @@ function sessionName(pi: ExtensionAPI): void {
 			() => tracker.current(ctx.sessionManager).name?.content,
 			isDelegatedSubagent(ctx),
 		);
-		// Overflow already schedules a retry. Queue metadata with that request;
-		// context-only sends during streaming would wait until after its response.
+		// Before agent_end a threshold compaction must steer metadata into the
+		// next request; after agent_end it appends before settlement. Overflow
+		// already schedules a retry, so queue metadata with that request.
 		if (message !== undefined) {
-			pi.sendMessage(message, { triggerTurn: event.willRetry });
+			pi.sendMessage(message, {
+				triggerTurn: event.willRetry || (event.reason === "threshold" && !agentEnded),
+			});
 		}
 	});
 }

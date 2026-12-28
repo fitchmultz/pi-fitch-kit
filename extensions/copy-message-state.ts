@@ -15,7 +15,7 @@ import {
 	messageBucket,
 	type MessageVisibility,
 } from "./copy-message-content.ts";
-import { isPrintableSearchInput, splitGraphemes } from "./copy-message-display.ts";
+import { compactPreview, isPrintableSearchInput, splitGraphemes } from "./copy-message-display.ts";
 import {
 	type CopyMessageTheme,
 	filterLabel,
@@ -34,6 +34,16 @@ import {
 export type PickerInputResult = "copy" | "cancel" | "render" | "none";
 
 type RuleResult = PickerInputResult | undefined;
+
+/** Pi's built-in footer uses two rows plus one for extension statuses. */
+const PI_FOOTER_ROWS = 3;
+const MAX_PEEK_LINES = 16;
+
+function visibleCountFor(finiteRows: number | undefined, fixedRows: number): number {
+	return finiteRows === undefined
+		? MAX_VISIBLE_MESSAGES
+		: Math.max(1, Math.min(MAX_VISIBLE_MESSAGES, finiteRows - PI_FOOTER_ROWS - fixedRows));
+}
 
 function step(action: (typeof SELECT_ACTIONS)[number]): number {
 	return action.startsWith("page") ? MAX_VISIBLE_MESSAGES : 1;
@@ -64,9 +74,11 @@ export class CopyMessagePickerState {
 	peek = false;
 	private searchAnchor: CopyableMessage | undefined;
 	private readonly messages: CopyableMessage[];
+	private readonly previews = new Map<CopyableMessage, string>();
 	private readonly buckets = new Set<FilterField>();
 	private matchingMessages: CopyableMessage[];
 	private firstVisibleIndex = 0;
+	private visibleCount = MAX_VISIBLE_MESSAGES;
 	private pressedIndex: number | "outside" | undefined;
 	private pressedTitleToggle = false;
 	private titleToggle: { startX: number; endX: number } | undefined;
@@ -100,6 +112,7 @@ export class CopyMessagePickerState {
 		theme: CopyMessageTheme,
 		keybindings: PickerKeybindings,
 		tuiMode: TuiMode = "regular",
+		rows?: number,
 	): string[] {
 		const view: ViewContext = {
 			width,
@@ -117,15 +130,45 @@ export class CopyMessagePickerState {
 				: undefined,
 		);
 		this.titleToggle = title.toggle;
+		const help = helpLines(
+			view,
+			allPresentVisible,
+			this.hasNonDefaultMessages(),
+			this.hasOtherMessages(),
+		);
+		const selected = this.selectedMessage();
+		const peekOpen = this.peek && selected !== undefined;
+		const finiteRows = rows !== undefined && Number.isFinite(rows) ? rows : undefined;
+		let peekOutput: string[] | undefined;
+		let blankBeforePeek = true;
+		let blankBeforeHelp = true;
+		let trailingBlank = true;
+		if (peekOpen) {
+			const fullPeek = renderPeekLines(selected, width, theme, this.format);
+			if (finiteRows !== undefined) {
+				const planned = this.fitPeek(fullPeek, theme, help.length, finiteRows);
+				peekOutput = planned.output;
+				blankBeforePeek = planned.blanks >= 1;
+				blankBeforeHelp = planned.blanks >= 2;
+				trailingBlank = planned.blanks >= 3;
+			} else {
+				peekOutput = fullPeek;
+				this.visibleCount = MAX_VISIBLE_MESSAGES;
+			}
+		} else {
+			this.visibleCount = visibleCountFor(finiteRows, 5 + help.length);
+		}
 		const lines = [title.line, "", ...this.listLines(view, hiddenMatches)];
 		// Pi bottom-aligns custom components. Keep a second click on the title, not a new list row.
-		const listHeight = Math.min(this.matchingMessages.length, MAX_VISIBLE_MESSAGES);
+		const listHeight = Math.min(this.matchingMessages.length, this.visibleCount);
 		while (lines.length < 2 + listHeight) {
 			lines.push("");
 		}
-		const selected = this.selectedMessage();
-		if (this.peek && selected !== undefined) {
-			lines.push("", ...renderPeekLines(selected, width, theme, this.format));
+		if (peekOutput !== undefined) {
+			if (blankBeforePeek) {
+				lines.push("");
+			}
+			lines.push(...peekOutput);
 		}
 		lines.push(
 			renderFooterLine(view, {
@@ -135,14 +178,47 @@ export class CopyMessagePickerState {
 				format: this.formatState(theme),
 			}),
 		);
-		lines.push(
-			"",
-			...helpLines(view, this.hasNonDefaultMessages(), this.hasOtherMessages()).map((line) =>
-				hotkeyHint(theme, line),
-			),
-			"",
-		);
+		if (blankBeforeHelp) {
+			lines.push("");
+		}
+		lines.push(...help.map((line) => hotkeyHint(theme, line)));
+		if (trailingBlank) {
+			lines.push("");
+		}
 		return lines.map((line) => truncateToWidth(line, width, ""));
+	}
+
+	private fitPeek(
+		full: string[],
+		theme: CopyMessageTheme,
+		helpRows: number,
+		rows: number,
+	): { output: string[]; blanks: number } {
+		const budget = rows - PI_FOOTER_ROWS;
+		const hasTrailer = full.length > MAX_PEEK_LINES + 1;
+		const body = hasTrailer ? full.slice(1, -1) : full.slice(1);
+		const minSpare = budget - 4 - helpRows;
+		const idealPeek = !hasTrailer && body.length <= 3 ? 1 + body.length : 5;
+		const blanks = minSpare >= idealPeek ? Math.min(3, minSpare - idealPeek) : 0;
+		const floor = minSpare >= idealPeek ? 3 : Math.max(0, minSpare - 2);
+		const floorPeekHeight = !hasTrailer && body.length <= floor ? 1 + body.length : floor + 2;
+		const base = 3 + helpRows + blanks;
+		this.visibleCount = Math.max(
+			1,
+			Math.min(MAX_VISIBLE_MESSAGES, budget - base - floorPeekHeight),
+		);
+		const listHeight = Math.min(this.matchingMessages.length, this.visibleCount);
+		const leftover = budget - base - listHeight;
+		const contentLimit =
+			!hasTrailer && 1 + body.length <= leftover ? body.length : Math.max(floor, leftover - 2);
+		if (contentLimit >= body.length) {
+			return { output: full, blanks };
+		}
+		const hidden = body.length - contentLimit;
+		const trailer = hasTrailer
+			? theme.fg("dim", "  … more wrapped lines")
+			: theme.fg("dim", `  … ${hidden} more wrapped ${hidden === 1 ? "line" : "lines"}`);
+		return { output: [full[0] ?? "", ...body.slice(0, contentLimit), trailer], blanks };
 	}
 
 	handleInput(data: string, keybindings: PickerKeybindings): PickerInputResult {
@@ -226,7 +302,7 @@ export class CopyMessagePickerState {
 			return undefined;
 		}
 		const row = event.y - 2;
-		if (row < 0 || row >= MAX_VISIBLE_MESSAGES) {
+		if (row < 0 || row >= this.visibleCount) {
 			return undefined;
 		}
 		const index = this.firstVisibleIndex + row;
@@ -318,7 +394,7 @@ export class CopyMessagePickerState {
 	}
 
 	private listLines(view: ViewContext, hiddenMatches: number): string[] {
-		const maxVisible = Math.min(this.visibleMessages.length, MAX_VISIBLE_MESSAGES);
+		const maxVisible = Math.min(this.visibleMessages.length, this.visibleCount);
 		const start = this.windowStart(maxVisible);
 		this.firstVisibleIndex = start;
 		if (maxVisible === 0) {
@@ -328,10 +404,28 @@ export class CopyMessagePickerState {
 		for (let i = start; i < start + maxVisible; i++) {
 			const message = this.visibleMessages[i];
 			if (message !== undefined) {
-				lines.push(renderMessageLine(message, i, i === this.selectedIndex, view));
+				lines.push(
+					renderMessageLine(
+						message,
+						i,
+						i === this.selectedIndex,
+						view,
+						this.messagePreview(message),
+					),
+				);
 			}
 		}
 		return lines;
+	}
+
+	private messagePreview(message: CopyableMessage): string {
+		const cached = this.previews.get(message);
+		if (cached !== undefined) {
+			return cached;
+		}
+		const preview = compactPreview(message.text, 300);
+		this.previews.set(message, preview);
+		return preview;
 	}
 
 	windowStart(maxVisible: number): number {
@@ -353,10 +447,10 @@ export class CopyMessagePickerState {
 		const labels = [
 			filterLabel(view, "user", this.visibility.showUser, "warning"),
 			filterLabel(view, "assistant", this.visibility.showAssistant, "accent"),
-			filterLabel(view, "tools", this.visibility.showTools, "dim"),
+			filterLabel(view, "tools", this.visibility.showTools, "muted"),
 		];
 		if (this.hasOtherMessages()) {
-			labels.push(filterLabel(view, "other", this.visibility.showOther, "dim"));
+			labels.push(filterLabel(view, "other", this.visibility.showOther, "muted"));
 		}
 		return labels;
 	}
@@ -399,10 +493,10 @@ export class CopyMessagePickerState {
 
 	private refreshMessages(preferred = this.selectedMessage()): void {
 		this.clearPress();
-		const row = this.selectedIndex - this.windowStart(MAX_VISIBLE_MESSAGES);
+		const row = this.selectedIndex - this.windowStart(this.visibleCount);
 		this.visibleMessages = filteredMessages(this.matchingMessages, this.visibility);
 		this.selectedIndex = this.nearestIndex(preferred);
-		const maxStart = Math.max(0, this.visibleMessages.length - MAX_VISIBLE_MESSAGES);
+		const maxStart = Math.max(0, this.visibleMessages.length - this.visibleCount);
 		this.firstVisibleIndex = Math.max(0, Math.min(this.selectedIndex - row, maxStart));
 	}
 

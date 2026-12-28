@@ -18,8 +18,7 @@ import fs, {
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { test, type TestContext } from "node:test";
 import {
 	DefaultResourceLoader,
 	initTheme,
@@ -28,13 +27,18 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
 	CombinedAutocompleteProvider,
+	getKeybindings,
 	getNativeClipboard,
 	KeybindingsManager,
 	matchesKey,
 	TUI_KEYBINDINGS,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { evaluateExpression } from "../extensions/calculator-eval.ts";
+import {
+	CALCULATOR_DESCRIPTION,
+	CALCULATOR_EXPRESSION_DESCRIPTION,
+	evaluateExpression,
+} from "../extensions/calculator-eval.ts";
 import calculator from "../extensions/calculator.ts";
 import {
 	collectCopyableMessages,
@@ -46,6 +50,7 @@ import { CopyMessagePickerState } from "../extensions/copy-message-state.ts";
 import { EXECUTION_CWD_CHANGED_EVENT } from "../extensions/execution-cwd.ts";
 import stash from "../extensions/stash.ts";
 import type { DeferredImageOptions } from "../extensions/session-entries.ts";
+import { stripAnsi } from "../extensions/visible-text.ts";
 import {
 	commandFor,
 	drivenHandlers,
@@ -59,9 +64,97 @@ import {
 const root = resolve(import.meta.dirname, "..");
 initTheme("dark", false);
 
+const readStoredDrafts = (file: string): unknown =>
+	requireRecord(JSON.parse(readFileSync(file, "utf8")), "stored stash").drafts;
+
+type StashCtxOptions = {
+	hasUI?: boolean;
+	mode?: "tui" | "rpc" | "print";
+	ui?: object;
+};
+
+type StashHarnessOptions = {
+	prefix: string;
+	cwdName?: string;
+	ui?: object;
+};
+
+async function stashHarness(t: TestContext, options: StashHarnessOptions) {
+	const temp = mkdtempSync(join(tmpdir(), options.prefix));
+	const agentDir = join(temp, "agent");
+	const cwd = join(temp, options.cwdName ?? "project");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+	t.after(() => {
+		rmSync(temp, { recursive: true, force: true });
+	});
+	const loaded = await loadFactory(agentDir, stash);
+	const stashExt = soleExtension(loaded);
+	const stashCmd = commandFor(stashExt.commands, "stash");
+	const stashListCmd = commandFor(stashExt.commands, "stash-list");
+	const file = join(agentDir, "pi-stash", `${hash("sha256", cwd, "hex").slice(0, 16)}.json`);
+	const manager = SessionManager.inMemory(cwd);
+	const baseCtx = await offlineToolContext(cwd, "fixture", manager);
+	const notices: Array<{ message: string; level: string | undefined }> = [];
+	const makeCtx = (ctxOptions: StashCtxOptions = {}) => ({
+		...baseCtx,
+		cwd,
+		agentDir,
+		hasUI: ctxOptions.hasUI ?? true,
+		mode: ctxOptions.mode ?? "tui",
+		sessionManager: manager,
+		ui: {
+			...baseCtx.ui,
+			theme: baseCtx.ui.theme,
+			getEditorText: () => "",
+			setEditorText: () => undefined,
+			pasteToEditor: () => undefined,
+			setStatus: () => undefined,
+			notify: (message: string, level?: string) => {
+				notices.push({ message, level });
+			},
+			confirm: async () => true,
+			...options.ui,
+			...ctxOptions.ui,
+		},
+	});
+	for (const handler of drivenHandlers(stashExt).session_start ?? []) {
+		await handler({}, makeCtx());
+	}
+	t.after(async () => {
+		for (const handler of drivenHandlers(stashExt).session_shutdown ?? []) {
+			await handler({}, makeCtx());
+		}
+	});
+	return {
+		temp,
+		agentDir,
+		cwd,
+		file,
+		stashExt,
+		stashCmd,
+		stashListCmd,
+		manager,
+		baseCtx,
+		notices,
+		makeCtx,
+	};
+}
+
 await test("calculator is registered for on-demand discovery", async () => {
 	const extension = soleExtension(await loadFactory(root, calculator));
-	assert.equal(extension.tools.get("calculator")?.definition.exposure, "deferred");
+	const definition = extension.tools.get("calculator")?.definition;
+	assert.ok(definition);
+	assert.equal(definition.exposure, "deferred");
+	assert.equal(definition.description, CALCULATOR_DESCRIPTION);
+	const expression = requireRecord(
+		requireRecord(definition.parameters, "calculator parameters").properties,
+		"calculator properties",
+	).expression;
+	assert.equal(
+		requireRecord(expression, "calculator expression").description,
+		CALCULATOR_EXPRESSION_DESCRIPTION,
+	);
 });
 
 await test("calculator evaluates 40-digit decimals, exact sparse sums, statistics, arrays, and safety bounds", () => {
@@ -84,7 +177,26 @@ await test("calculator evaluates 40-digit decimals, exact sparse sums, statistic
 	assert.throws(() => evaluateExpression("1 / 0"), /division by zero/);
 	assert.throws(() => evaluateExpression("1; 2"), /multiple expressions/);
 	assert.throws(() => evaluateExpression("1 /* comment */ + 2"), /comments/);
+	assert.throws(() => evaluateExpression("1.2.3"), {
+		message: /^Invalid expression: Expected EOF$/,
+	});
+	assert.throws(() => evaluateExpression("(42 + 4"), {
+		message: /^Invalid expression: Expected \)$/,
+	});
 	assert.throws(() => evaluateExpression("1001!"), /factorial operand too large/);
+	assert.throws(
+		() => evaluateExpression("[[1]]"),
+		/Nested arrays are not supported; return a flat array of numbers/,
+	);
+	const atan = evaluateExpression("atan2(1, 1)").value;
+	assert.equal(typeof atan === "string" && atan.startsWith("0.78539816"), true);
+	assert.equal(evaluateExpression("hypot(3, 4)").value, "5");
+	assert.equal(evaluateExpression("min(3, 1, 2)").value, "1");
+	assert.equal(evaluateExpression("max([3, 1, 2])").value, "3");
+	assert.equal(evaluateExpression("abs(-5)").value, "5");
+	assert.equal(evaluateExpression("ceil(1.2)").value, "2");
+	assert.equal(evaluateExpression("floor(1.8)").value, "1");
+	assert.equal(evaluateExpression("round(2.5)").value, "3");
 });
 
 await test("copy-message skips invisible assistant replies and preserves visible text verbatim", () => {
@@ -345,6 +457,97 @@ await test("copy-message keeps filters, format and help readable at 80 columns",
 	}
 });
 
+await test("copy-message matches the title action in help when every present bucket is visible", () => {
+	const state = new CopyMessagePickerState(copyHistory(), "raw", true);
+	const lines = state.render(80, copyTheme, copyKeys);
+	assert.match(lines[0] ?? "", /Alt\+A chat only/);
+	assert.ok(lines.some((line) => line.includes("Alt+A chat")));
+	assert.ok(!lines.some((line) => line.includes("Alt+A all")));
+});
+
+await test("copy-message caches compact previews per message across renders", () => {
+	let reads = 0;
+	const message = { id: "cached", role: "user", text: "" };
+	Object.defineProperty(message, "text", {
+		configurable: true,
+		get() {
+			reads += 1;
+			return "large body\n".repeat(100);
+		},
+	});
+	const state = new CopyMessagePickerState([message]);
+	state.render(120, copyTheme, copyKeys);
+	state.render(120, copyTheme, copyKeys);
+	state.render(120, copyTheme, copyKeys);
+	assert.equal(reads, 1);
+});
+
+await test("copy-message bounds peek at 80x24 and keeps its truncation notice visible", () => {
+	const body = Array.from({ length: 40 }, (_, index) => `line ${index + 1}`).join("\n");
+	const state = new CopyMessagePickerState([{ id: "1", role: "assistant", text: body }]);
+	state.handleInput("\t", copyKeys);
+	const unbounded = state.render(80, copyTheme, copyKeys);
+	const visibleBodyLines = (lines: readonly string[]): number =>
+		lines.filter((line) => /^  line \d+$/.test(line)).length;
+	assert.equal(visibleBodyLines(unbounded), 16);
+	const bounded = state.render(80, copyTheme, copyKeys, "regular", 24);
+	assert.ok(bounded.length <= 21, `expected at most 21 rows, got ${bounded.length}`);
+	assert.ok(visibleBodyLines(bounded) < 16);
+	const text = bounded.join("\n");
+	assert.match(text, /Peek raw assistant message/);
+	assert.match(text, /… more wrapped lines|… \d+ more wrapped lines/);
+	assert.match(text, /\(1\/1\)/);
+	assert.match(text, /Tab peek/);
+	assert.match(text, /Alt\+M meta/);
+});
+
+await test("copy-message shrinks the list window to keep peek chrome visible on short viewports", () => {
+	const messages = Array.from({ length: 8 }, (_, index) => ({
+		id: String(index),
+		role: "user",
+		text:
+			index === 7
+				? Array.from({ length: 40 }, (_entry, line) => `line ${line + 1}`).join("\n")
+				: "short",
+	}));
+	const state = new CopyMessagePickerState(messages);
+	state.handleInput("\t", copyKeys);
+	const rows = 18;
+	const lines = state.render(80, copyTheme, copyKeys, "regular", rows);
+	const text = lines.join("\n");
+	assert.ok(
+		lines.length <= rows - 3,
+		`expected picker to stay within ${rows - 3} rows, got ${lines.length}`,
+	);
+	assert.match(text, /Peek raw user message/);
+	assert.match(text, /… more wrapped lines|… \d+ more wrapped lines/);
+	assert.match(text, /\(8\/8\)/);
+	assert.match(text, /Tab peek/);
+	assert.ok(
+		lines.some((line) => line.startsWith("→ 8.")),
+		"selected message must remain visible after shrinking the list",
+	);
+	for (const shortRows of [13, 17]) {
+		const shortLines = state.render(80, copyTheme, copyKeys, "regular", shortRows);
+		const shortText = shortLines.join("\n");
+		const bodyLines = shortLines.filter((line) => /^  line \d+$/.test(line)).length;
+		assert.ok(
+			shortLines.length <= shortRows - 3,
+			`expected picker to stay within ${shortRows - 3} rows at ${shortRows} rows, got ${shortLines.length}`,
+		);
+		assert.ok(
+			bodyLines >= 2,
+			`expected at least 2 Peek content lines at ${shortRows} rows, got ${bodyLines}`,
+		);
+		assert.match(shortText, /Peek raw user message/);
+		assert.match(shortText, /\(8\/8\)/);
+		assert.ok(
+			shortLines.some((line) => line.startsWith("→ 8.")),
+			`selected message must remain visible at ${shortRows} rows`,
+		);
+	}
+});
+
 await test("copy-message copies the pressed row when a taller peek shifts the picker under the pointer", () => {
 	const state = new CopyMessagePickerState([
 		{ id: "first", role: "user", text: "first line\nsecond line" },
@@ -585,6 +788,7 @@ await test("copy-message selectors and completions use the requested scope and s
 	sessionManager.appendContextEdit(id, { content: "projected active text" });
 	const branch = t.mock.method(sessionManager, "getBranch");
 	const projection = t.mock.method(sessionManager, "buildSessionProjection");
+	t.mock.method(process.stderr, "write", () => true);
 	const ctx = { cwd, hasUI: false, mode: "tui", sessionManager } as const;
 	for (const handler of drivenHandlers(extension).session_start ?? []) {
 		await handler({}, ctx);
@@ -698,14 +902,21 @@ await test("copy-message selectors and completions use the requested scope and s
 				...context.ui,
 				custom: (
 					factory: (
-						tui: { mode: string },
+						tui: { mode: string; terminal: { rows: number } },
 						theme: typeof copyTheme,
 						keys: typeof copyKeys,
 						done: (result: null) => void,
 					) => { render: (width: number) => string[] },
+					options?: unknown,
 				) => {
-					const component = factory({ mode: "fullscreen" }, copyTheme, copyKeys, () =>
-						assert.fail("unexpected picker completion"),
+					assert.deepEqual(options, {
+						blocked: { kind: "question", message: "Choose a message to copy" },
+					});
+					const component = factory(
+						{ mode: "fullscreen", terminal: { rows: 24 } },
+						copyTheme,
+						copyKeys,
+						() => assert.fail("unexpected picker completion"),
 					);
 					rendered.push(component.render(80).join("\n"));
 					return Promise.resolve(null);
@@ -831,25 +1042,35 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 				confirm: async () => true,
 				custom: async (
 					factory: (
-						tui: { requestRender: () => void; mode: "fullscreen" },
+						tui: {
+							requestRender: () => void;
+							mode: "fullscreen";
+							terminal: { rows: number; columns: number };
+						},
 						theme: { fg: (_c: string, t: string) => string; bold: (t: string) => string },
-						kb: undefined,
+						kb: typeof copyKeys,
 						done: (value: unknown) => void,
 					) => Record<string, unknown>,
+					options?: { blocked?: { kind?: string; message?: string } },
 				) =>
 					await new Promise((done) => {
+						const blocked = options?.blocked;
+						assert.ok(blocked);
+						assert.equal(blocked.kind, "question");
+						assert.match(blocked.message ?? "", /stashed draft/);
 						const comp = factory(
 							{
 								requestRender: () => {
 									return;
 								},
 								mode: "fullscreen",
+								terminal: { rows: 24, columns: 80 },
 							},
 							{
 								fg: (_c: string, text: string) => text,
 								bold: (text: string) => text,
 							},
-							undefined,
+							copyKeys,
 							done,
 						);
 						capturedPicker = comp;
@@ -861,6 +1082,14 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 						if (typeof renderFn === "function" && typeof mouseFn === "function") {
 							const lines: unknown = Reflect.apply(renderFn, comp, [80]);
 							assert.ok(Array.isArray(lines));
+							assert.ok(
+								lines.some((line) => String(line).includes("Stashed Drafts (2)")),
+								"expected picker title",
+							);
+							assert.ok(
+								lines.some((line) => String(line).includes("project-b")),
+								"expected picker scope subtitle",
+							);
 							const item1Row = lines.findIndex((line) => String(line).includes("2. first B draft"));
 							assert.ok(item1Row >= 0, "expected second stashed item in rendered picker");
 							Reflect.apply(mouseFn, comp, [
@@ -925,14 +1154,43 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 
 		const standaloneLock = `${stashFile(cwdA)}.lock`;
 		mkdirSync(standaloneLock, { recursive: true, mode: 0o700 });
-		const save = stashCmd.handler("", makeCtx());
-		const releaseLiveLock = delay(50).then(() => {
+		const originalMkdir = fs.promises.mkdir;
+		const mkdirDesc = Object.getOwnPropertyDescriptor(fs.promises, "mkdir");
+		assert.ok(mkdirDesc);
+		let markLockAttempted: (() => void) | undefined;
+		const lockAttempted = new Promise<void>((settle) => {
+			markLockAttempted = settle;
+		});
+		Object.defineProperty(fs.promises, "mkdir", {
+			configurable: true,
+			enumerable: mkdirDesc.enumerable ?? true,
+			writable: true,
+			value: async (
+				path: string,
+				options?: { recursive?: boolean; mode?: number },
+			): Promise<unknown> => {
+				try {
+					return await Reflect.apply(originalMkdir, fs.promises, [path, options]);
+				} catch (error) {
+					if (path === standaloneLock && options?.recursive !== true) {
+						markLockAttempted?.();
+					}
+					throw error;
+				}
+			},
+		});
+		syncBuiltinESMExports();
+		try {
+			const save = stashCmd.handler("", makeCtx());
+			await lockAttempted;
 			assert.equal(editorText, "draft in project A");
 			assert.equal(existsSync(stashFile(cwdA)), false);
 			rmdirSync(standaloneLock);
-			return null;
-		});
-		await Promise.all([save, releaseLiveLock]);
+			await save;
+		} finally {
+			Object.defineProperty(fs.promises, "mkdir", mkdirDesc);
+			syncBuiltinESMExports();
+		}
 		assert.equal(editorText, "");
 		assert.match(statuses.get("pi-stash") ?? "", /1 draft/);
 		assert.equal(existsSync(`${stashFile(cwdA)}.lock`), false);
@@ -963,7 +1221,7 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 
 		cwdState.virtualCwd = cwdB;
 		await stashListCmd.handler("", makeCtx());
-		assert.equal(notifications.at(-1), "No stashed drafts");
+		assert.equal(notifications.at(-1), "No stashed drafts in project-b");
 		assert.equal(statuses.get("pi-stash"), undefined);
 		cwdState.virtualCwd = cwdA;
 		assert.ok(emitCwdChanged !== undefined);
@@ -1056,7 +1314,11 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 				...base.ui,
 				custom: async (
 					factory: (
-						tui: { requestRender: () => void; mode: "fullscreen" },
+						tui: {
+							requestRender: () => void;
+							mode: "fullscreen";
+							terminal: { rows: number; columns: number };
+						},
 						theme: { fg: (_c: string, t: string) => string; bold: (t: string) => string },
 						kb: undefined,
 						done: (value: unknown) => void,
@@ -1070,6 +1332,7 @@ await test("stash atomically saves by virtual cwd, updates its footer, avoids br
 										return;
 									},
 									mode: "fullscreen",
+									terminal: { rows: 24, columns: 80 },
 								},
 								{
 									fg: (_c: string, text: string) => text,
@@ -1410,6 +1673,7 @@ await test("copy-message handles AbortError, avoids remote readback, and writes 
 		const notice = notices.at(-1);
 		assert.ok(notice !== undefined, `${label} must emit an unverified notice`);
 		assert.match(notice.message, pattern);
+		assert.match(notice.message, / Paste to verify\.$/);
 		assert.equal(notice.level, "warning");
 	};
 
@@ -1435,6 +1699,22 @@ await test("copy-message handles AbortError, avoids remote readback, and writes 
 	);
 	delete process.env.SSH_CLIENT;
 
+	process.env.MOSH_CONNECTION = "mosh";
+	await checkUnverified(
+		baseCtx,
+		"MOSH_CONNECTION",
+		/Copy requested for user message; SSH session cannot verify local clipboard delivery/,
+	);
+	delete process.env.MOSH_CONNECTION;
+
+	process.env.PI_CLIPBOARD_OSC52 = "1";
+	await checkUnverified(
+		baseCtx,
+		"PI_CLIPBOARD_OSC52",
+		/Copy requested for user message; SSH session cannot verify local clipboard delivery/,
+	);
+	delete process.env.PI_CLIPBOARD_OSC52;
+
 	await checkUnverified(
 		{ ...baseCtx, hasUI: true, mode: "print" },
 		"non-interactive mode",
@@ -1442,22 +1722,42 @@ await test("copy-message handles AbortError, avoids remote readback, and writes 
 	);
 
 	const printCtx = { ...baseCtx, hasUI: false, mode: "print" };
+	const stderr: string[] = [];
+	t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => {
+		stderr.push(String(chunk));
+		return true;
+	});
 	await copyCmd.handler("latest", printCtx);
 	assert.equal(readGetTextCalls(), 0);
 	assert.equal(existsSync(readbackLog), false, "print mode must not invoke clipboard readers");
+	assert.equal(stderr.length, 1);
+	assert.equal(
+		stderr[0],
+		"Copy requested for user message; non-interactive mode cannot verify clipboard delivery. Paste to verify.\n",
+	);
+	stderr.length = 0;
 
 	process.env.SSH_CONNECTION = "";
 	process.env.SSH_TTY = "   ";
 	process.env.SSH_CLIENT = "";
+	process.env.MOSH_CONNECTION = "";
+	process.env.PI_CLIPBOARD_OSC52 = "0";
 	await copyCmd.handler("latest", baseCtx);
 	delete process.env.SSH_CONNECTION;
 	delete process.env.SSH_TTY;
 	delete process.env.SSH_CLIENT;
+	delete process.env.MOSH_CONNECTION;
+	delete process.env.PI_CLIPBOARD_OSC52;
 	assert.equal(
 		readGetTextCalls() > 0 || existsSync(readbackLog),
 		true,
 		"local TUI with blank SSH env vars still verifies clipboard readback",
 	);
+	assert.equal(
+		notices.at(-1)?.message,
+		"Clipboard command completed, but delivery could not be verified. Paste to verify.",
+	);
+	assert.equal(notices.at(-1)?.level, "warning");
 
 	failSet = true;
 	delete process.env.TERMUX_VERSION;
@@ -1465,14 +1765,11 @@ await test("copy-message handles AbortError, avoids remote readback, and writes 
 		process.env.DISPLAY = ":99";
 	}
 	process.env.PATH = emptyBin;
-	const stderr: string[] = [];
-	t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => {
-		stderr.push(String(chunk));
-		return true;
-	});
 	await copyCmd.handler("latest", printCtx);
 	assert.equal(stderr.length, 1);
-	assert.match(stderr[0] ?? "", /clipboard unavailable/i);
+	const firstError = stderr.at(0);
+	assert.ok(firstError !== undefined);
+	assert.match(firstError, /clipboard unavailable/i);
 });
 
 await test("stash trims shortcuts, uses ctx.agentDir, catches AbortError, rejects corrupt stash JSON, and guards RPC error recovery", async () => {
@@ -1557,6 +1854,15 @@ await test("stash trims shortcuts, uses ctx.agentDir, catches AbortError, reject
 		for (const handler of drivenHandlers(stashExt).session_start ?? []) {
 			await handler({}, makeCtx("tui"));
 		}
+		notifications.length = 0;
+		editorText = "unsent rpc editor";
+		await stashCmd.handler("", makeCtx("rpc"));
+		assert.equal(notifications.at(-1)?.level, "warning");
+		assert.match(
+			notifications.at(-1)?.message ?? "",
+			/RPC mode cannot read the editor.*\/stash <text>/,
+		);
+		assert.equal(editorText, "unsent rpc editor");
 		await stashCmd.handler("scoped draft", makeCtx("tui"));
 		assert.equal(existsSync(sessionFile), true);
 		assert.equal(existsSync(globalFile), false);
@@ -1600,42 +1906,26 @@ await test("stash trims shortcuts, uses ctx.agentDir, catches AbortError, reject
 });
 
 await test("stash restore is crash-safe across delivery, save, rollback, missing draft, and RPC durability", async (t) => {
-	const temp = mkdtempSync(join(tmpdir(), "pi-kit-stash-restore-"));
-	const agentDir = join(temp, "agent");
-	const cwd = join(temp, "project");
-	mkdirSync(agentDir, { recursive: true });
-	mkdirSync(cwd, { recursive: true });
-	const file = join(agentDir, "pi-stash", `${hash("sha256", cwd, "hex").slice(0, 16)}.json`);
-	t.after(() => {
-		rmSync(temp, { recursive: true, force: true });
-	});
-
-	const loaded = await loadFactory(agentDir, stash);
-	const stashExt = soleExtension(loaded);
-	const stashCmd = commandFor(stashExt.commands, "stash");
-	const stashListCmd = commandFor(stashExt.commands, "stash-list");
-	const manager = SessionManager.inMemory(cwd);
-	const baseCtx = await offlineToolContext(cwd, "fixture", manager);
-	const notices: Array<{ message: string; level: string | undefined }> = [];
 	let editorText = "existing unsent text";
 	let failDeliver = false;
 	let failRollback = false;
 	let setCalls = 0;
-	let pasteCalls = 0;
-	const makeCtx = (mode: "tui" | "rpc", onConfirm?: () => Promise<boolean>) => ({
-		...baseCtx,
+	const pasteInputs: string[] = [];
+	const {
 		cwd,
-		agentDir,
-		hasUI: true,
-		mode,
-		sessionManager: manager,
+		file,
+		stashExt,
+		stashCmd,
+		stashListCmd,
+		notices,
+		makeCtx: makeHarnessCtx,
+	} = await stashHarness(t, {
+		prefix: "pi-kit-stash-restore-",
 		ui: {
-			...baseCtx.ui,
-			theme: baseCtx.ui.theme,
 			getEditorText: () => editorText,
 			setEditorText: (text: string) => {
 				setCalls += 1;
-				if (failDeliver && text === "keep me") {
+				if (failDeliver && text.includes("keep me")) {
 					throw new Error("editor delivery failed");
 				}
 				if (failRollback && text === "existing unsent text") {
@@ -1644,32 +1934,24 @@ await test("stash restore is crash-safe across delivery, save, rollback, missing
 				editorText = text;
 			},
 			pasteToEditor: (text: string) => {
-				pasteCalls += 1;
+				pasteInputs.push(text);
 				if (failDeliver) {
 					throw new Error("editor delivery failed");
 				}
 				editorText += text;
 			},
-			setStatus: () => undefined,
-			notify: (message: string, level?: string) => {
-				notices.push({ message, level });
-			},
-			confirm: onConfirm ?? (async () => true),
 		},
 	});
+	const makeCtx = (mode: "tui" | "rpc", onConfirm?: () => Promise<boolean>) =>
+		makeHarnessCtx({
+			mode,
+			ui: { confirm: onConfirm ?? (async () => true) },
+		});
 	const makePickerCtx = (onPick: () => Promise<unknown>) => {
 		const ctx = makeCtx("tui");
 		return { ...ctx, ui: { ...ctx.ui, custom: onPick } };
 	};
 	const defaultPick = async () => ({ action: "restore", index: 0 });
-	for (const handler of drivenHandlers(stashExt).session_start ?? []) {
-		await handler({}, makeCtx("tui"));
-	}
-	t.after(async () => {
-		for (const handler of drivenHandlers(stashExt).session_shutdown ?? []) {
-			await handler({}, makeCtx("tui"));
-		}
-	});
 
 	await stashCmd.handler("keep me", makeCtx("tui"));
 
@@ -1682,6 +1964,7 @@ await test("stash restore is crash-safe across delivery, save, rollback, missing
 	failDeliver = false;
 	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { cwd, drafts: ["keep me"] });
 	assert.equal(editorText, "existing unsent text");
+	assert.equal(pasteInputs.at(-1), "keep me");
 
 	// 2. Save failure rolls back TUI editor text and retains the durable stash copy.
 	const origRenameSync = fs.renameSync;
@@ -1708,6 +1991,7 @@ await test("stash restore is crash-safe across delivery, save, rollback, missing
 	setFailRename(true);
 	await assert.rejects(stashListCmd.handler("", makePickerCtx(defaultPick)), /ENOSPC/);
 	assert.equal(editorText, "existing unsent text");
+	assert.equal(pasteInputs.at(-1), "keep me");
 	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { cwd, drafts: ["keep me"] });
 
 	// 3. Save failure plus rollback failure keeps editor draft, retains stash copy, and warns.
@@ -1717,6 +2001,7 @@ await test("stash restore is crash-safe across delivery, save, rollback, missing
 	failRollback = false;
 	setFailRename(false);
 	assert.equal(editorText, "existing unsent textkeep me");
+	assert.equal(pasteInputs.at(-1), "keep me");
 	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { cwd, drafts: ["keep me"] });
 	assert.match(notices.at(-1)?.message ?? "", /kept in stash/);
 	assert.equal(notices.at(-1)?.level, "warning");
@@ -1733,7 +2018,7 @@ await test("stash restore is crash-safe across delivery, save, rollback, missing
 
 	// 5. Missing draft before delivery (TUI and RPC) does not mutate editor or report success.
 	setCalls = 0;
-	pasteCalls = 0;
+	pasteInputs.length = 0;
 	notices.length = 0;
 	await stashListCmd.handler(
 		"",
@@ -1743,7 +2028,7 @@ await test("stash restore is crash-safe across delivery, save, rollback, missing
 		}),
 	);
 	assert.equal(setCalls, 0);
-	assert.equal(pasteCalls, 0);
+	assert.equal(pasteInputs.length, 0);
 	assert.equal(notices.at(-1)?.message, "Draft is no longer in stash");
 	assert.equal(notices.at(-1)?.level, "warning");
 
@@ -1759,4 +2044,441 @@ await test("stash restore is crash-safe across delivery, save, rollback, missing
 	assert.equal(setCalls, 0);
 	assert.equal(notices.at(-1)?.message, "Draft is no longer in stash");
 	assert.equal(notices.at(-1)?.level, "warning");
+});
+
+await test("stash reports the dropped oldest draft when capacity is reached", async (t) => {
+	const { file, notices, stashCmd, makeCtx } = await stashHarness(t, {
+		prefix: "pi-kit-stash-capacity-",
+	});
+	for (let index = 1; index <= 10; index++) {
+		await stashCmd.handler(`draft ${index}`, makeCtx());
+	}
+	notices.length = 0;
+	await stashCmd.handler("draft 11", makeCtx());
+	assert.equal(
+		notices.at(-1)?.message,
+		"Stash full (10 drafts); stashed: draft 11; dropped oldest: draft 1",
+	);
+	assert.equal(notices.at(-1)?.level, "info");
+	const stored = requireRecord(JSON.parse(readFileSync(file, "utf8")), "stored stash");
+	assert.deepEqual(stored.drafts, [
+		"draft 11",
+		"draft 10",
+		"draft 9",
+		"draft 8",
+		"draft 7",
+		"draft 6",
+		"draft 5",
+		"draft 4",
+		"draft 3",
+		"draft 2",
+	]);
+});
+
+await test("stash-list supports restore, delete, clear, scoped notices, and headless summaries", async (t) => {
+	let editorText = "";
+	const pasteInputs: string[] = [];
+	let confirmCalls = 0;
+	const { file, stashCmd, stashListCmd, notices, makeCtx } = await stashHarness(t, {
+		prefix: "pi-kit-stash-list-",
+		cwdName: "project-scope",
+		ui: {
+			getEditorText: () => editorText,
+			setEditorText: (text: string) => {
+				editorText = text;
+			},
+			pasteToEditor: (text: string) => {
+				pasteInputs.push(text);
+				editorText += text;
+			},
+			confirm: async () => {
+				confirmCalls += 1;
+				return true;
+			},
+		},
+	});
+	await stashCmd.handler("first draft", makeCtx());
+	await stashCmd.handler("second draft", makeCtx());
+
+	editorText = "old";
+	notices.length = 0;
+	await stashListCmd.handler("restore", makeCtx({ mode: "rpc" }));
+	assert.equal(editorText, "second draft");
+	assert.deepEqual(readStoredDrafts(file), ["second draft", "first draft"]);
+	assert.match(notices.at(-1)?.message ?? "", /kept it in stash.*unacknowledged/i);
+
+	editorText = "";
+	await stashListCmd.handler("restore 2", makeCtx({ mode: "rpc" }));
+	assert.equal(editorText, "first draft");
+	notices.length = 0;
+	await stashListCmd.handler("restore 3", makeCtx({ mode: "rpc" }));
+	assert.equal(notices.at(-1)?.message, "No stashed draft #3 (found 2)");
+	assert.equal(notices.at(-1)?.level, "warning");
+
+	editorText = "";
+	notices.length = 0;
+	await stashListCmd.handler("restore 1", makeCtx());
+	assert.equal(editorText, "second draft");
+	assert.equal(pasteInputs.length, 0, "blank editor restore should replace editor text");
+	assert.deepEqual(readStoredDrafts(file), ["first draft"]);
+	editorText = "existing";
+	await stashListCmd.handler("restore", makeCtx());
+	assert.equal(editorText, "existingfirst draft");
+	assert.equal(pasteInputs.at(-1), "first draft");
+	assert.deepEqual(readStoredDrafts(file), []);
+	notices.length = 0;
+	await stashListCmd.handler("restore", makeCtx());
+	assert.equal(notices.at(-1)?.message, "No stashed drafts in project-scope");
+	assert.equal(notices.at(-1)?.level, "warning");
+
+	await stashCmd.handler("after newline", makeCtx());
+	editorText = "existing\n";
+	await stashListCmd.handler("restore", makeCtx());
+	assert.equal(editorText, "existing\nafter newline");
+	assert.equal(pasteInputs.at(-1), "after newline");
+	assert.deepEqual(readStoredDrafts(file), []);
+
+	await stashCmd.handler("alpha", makeCtx());
+	await stashCmd.handler("beta", makeCtx());
+	notices.length = 0;
+	await stashListCmd.handler("", makeCtx({ mode: "rpc" }));
+	assert.equal(
+		notices.at(-1)?.message,
+		"Stashed drafts in project-scope (latest first):\n1. beta\n2. alpha\nUse /stash-list restore [N], /stash-list delete <N>, or /stash-list clear.",
+	);
+	assert.equal(notices.at(-1)?.level, "info");
+	confirmCalls = 0;
+	notices.length = 0;
+	await stashListCmd.handler("delete 2", makeCtx({ mode: "rpc" }));
+	assert.equal(confirmCalls, 0);
+	assert.deepEqual(readStoredDrafts(file), ["beta"]);
+	assert.equal(notices.at(-1)?.message, "Deleted stashed draft: alpha");
+	notices.length = 0;
+	await stashListCmd.handler("delete 5", makeCtx());
+	assert.equal(notices.at(-1)?.message, "No stashed draft #5 (found 1)");
+	notices.length = 0;
+	await stashListCmd.handler("bogus", makeCtx());
+	assert.match(notices.at(-1)?.message ?? "", /Unknown \/stash-list action/);
+	assert.equal(notices.at(-1)?.level, "warning");
+
+	const stderr: string[] = [];
+	const stderrMock = t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => {
+		stderr.push(String(chunk));
+		return true;
+	});
+	await stashListCmd.handler("", makeCtx({ hasUI: false, mode: "print" }));
+	assert.equal(
+		stderr[0],
+		"Stashed drafts in project-scope (latest first):\n1. beta\nUse /stash-list delete <N> to remove a draft.\n",
+	);
+
+	await stashCmd.handler("", makeCtx({ hasUI: false, mode: "print" }));
+	assert.equal(
+		stderr[1],
+		"Headless mode cannot read the editor; use /stash <text> to stash text.\n",
+	);
+	await stashListCmd.handler("bogus", makeCtx({ hasUI: false, mode: "print" }));
+	assert.match(stderr[2] ?? "", /^Unknown \/stash-list action/);
+	await stashListCmd.handler("restore 1", makeCtx({ hasUI: false, mode: "print" }));
+	assert.equal(stderr[3], "Restore requires an interactive editor; nothing restored.\n");
+	assert.deepEqual(readStoredDrafts(file), ["beta"]);
+	await stashListCmd.handler("clear", makeCtx({ hasUI: false, mode: "print" }));
+	assert.equal(stderr[4], "Clear requires an interactive UI to confirm; nothing cleared.\n");
+	assert.deepEqual(readStoredDrafts(file), ["beta"]);
+	await stashListCmd.handler("delete 1", makeCtx({ hasUI: false, mode: "print" }));
+	assert.equal(stderr[5], "Deleted stashed draft: beta\n");
+	assert.deepEqual(readStoredDrafts(file), []);
+
+	await stashCmd.handler("gamma", makeCtx());
+	await stashCmd.handler("delta", makeCtx());
+	confirmCalls = 0;
+	notices.length = 0;
+	await stashListCmd.handler("clear", makeCtx({ mode: "rpc" }));
+	assert.equal(confirmCalls, 1);
+	assert.deepEqual(readStoredDrafts(file), []);
+	assert.equal(notices.at(-1)?.message, "Cleared stashed drafts");
+	confirmCalls = 0;
+	notices.length = 0;
+	await stashListCmd.handler("clear", makeCtx({ mode: "rpc" }));
+	assert.equal(confirmCalls, 0, "clearing an empty stash must not prompt");
+	assert.deepEqual(notices.at(-1), {
+		message: "No stashed drafts in project-scope",
+		level: "warning",
+	});
+	await stashListCmd.handler("clear", makeCtx({ hasUI: false, mode: "print" }));
+	await stashListCmd.handler("", makeCtx({ hasUI: false, mode: "print" }));
+	stderrMock.mock.restore();
+	assert.equal(stderr[6], "No stashed drafts in project-scope\n");
+	assert.equal(stderr[7], "No stashed drafts in project-scope\n");
+});
+
+await test("stash picker confirms deletes, handles aborts, and detects stale deletes", async (t) => {
+	const confirms: Array<{ title: string; message: string; signal: AbortSignal | undefined }> = [];
+	const statuses = new Map<string, string | undefined>();
+	let confirmResult = true;
+	let confirmError: Error | undefined;
+	let customImpl: () => Promise<{ action: string; index?: number }> = async () => ({
+		action: "cancel",
+	});
+	const { cwd, file, stashCmd, stashListCmd, notices, makeCtx } = await stashHarness(t, {
+		prefix: "pi-kit-stash-delete-",
+		ui: {
+			setStatus: (key: string, text: string | undefined) => {
+				statuses.set(key, text);
+			},
+			confirm: async (title: string, message: string, options?: { signal?: AbortSignal }) => {
+				confirms.push({ title, message, signal: options?.signal });
+				if (confirmError !== undefined) {
+					throw confirmError;
+				}
+				return confirmResult;
+			},
+			custom: async () => await customImpl(),
+		},
+	});
+	await stashCmd.handler("only draft", makeCtx());
+
+	let picks = 0;
+	customImpl = async () => (picks++ === 0 ? { action: "delete", index: 0 } : { action: "cancel" });
+	confirmResult = false;
+	confirms.length = 0;
+	await stashListCmd.handler("", makeCtx());
+	assert.equal(confirms.length, 1);
+	const confirmation = confirms[0];
+	assert.ok(confirmation);
+	assert.equal(confirmation.title, "Delete stashed draft?");
+	assert.match(confirmation.message, /only draft/);
+	assert.ok(confirmation.signal instanceof AbortSignal);
+	assert.deepEqual(readStoredDrafts(file), ["only draft"]);
+
+	confirmResult = true;
+	picks = 0;
+	notices.length = 0;
+	await stashListCmd.handler("", makeCtx());
+	assert.deepEqual(readStoredDrafts(file), []);
+	assert.equal(notices.at(-1)?.message, "Deleted stashed draft: only draft");
+
+	await stashCmd.handler("abort draft", makeCtx());
+	confirmError = Object.assign(new Error("confirm aborted"), { name: "AbortError" });
+	customImpl = async () => ({ action: "delete", index: 0 });
+	notices.length = 0;
+	await stashListCmd.handler("", makeCtx());
+	assert.deepEqual(readStoredDrafts(file), ["abort draft"]);
+	assert.equal(notices.length, 0);
+
+	confirmError = undefined;
+	confirmResult = true;
+	customImpl = async () => {
+		writeFileSync(file, JSON.stringify({ cwd, drafts: [] }));
+		return { action: "delete", index: 0 };
+	};
+	notices.length = 0;
+	await stashListCmd.handler("", makeCtx());
+	assert.equal(notices.at(-1)?.message, "Draft is no longer in stash");
+	assert.equal(notices.at(-1)?.level, "warning");
+
+	await stashCmd.handler("live one", makeCtx());
+	await stashCmd.handler("live two", makeCtx());
+	confirmResult = true;
+	confirmError = undefined;
+	picks = 0;
+	let reopenedStatus: string | undefined;
+	customImpl = async () => {
+		if (picks++ === 0) {
+			return { action: "delete", index: 0 };
+		}
+		reopenedStatus = statuses.get("pi-stash");
+		return { action: "cancel" };
+	};
+	await stashListCmd.handler("", makeCtx());
+	assert.match(reopenedStatus ?? "", /1 draft/);
+});
+
+await test("stash picker fits small terminals, resizes with selection, truncates labels, and honors custom keybindings", async (t) => {
+	let restoredText = "";
+	const {
+		stashCmd,
+		stashListCmd,
+		makeCtx: makeBaseCtx,
+	} = await stashHarness(t, {
+		prefix: "pi-kit-stash-picker-",
+		ui: {
+			setEditorText: (text: string) => {
+				restoredText = text;
+			},
+		},
+	});
+	for (let index = 1; index <= 8; index++) {
+		await stashCmd.handler(`draft ${index}`, makeBaseCtx());
+	}
+	await stashCmd.handler(`long ${"word ".repeat(40)}`, makeBaseCtx());
+
+	const globalKeys = getKeybindings();
+	const previousBindings = globalKeys.getUserBindings();
+	let terminalRows = 15;
+	let rendered: readonly string[] = [];
+	let resized: readonly string[] = [];
+	const pickerCtxFor = (
+		keys: KeybindingsManager,
+		drive: (component: {
+			render: (width: number) => readonly string[];
+			handleInput: (data: string) => void;
+		}) => void,
+	) => ({
+		...makeBaseCtx(),
+		ui: {
+			...makeBaseCtx().ui,
+			custom: async (
+				factory: (
+					tui: {
+						requestRender: () => void;
+						mode: "fullscreen";
+						terminal: { rows: number; columns: number };
+					},
+					theme: { fg: (_c: string, text: string) => string; bold: (text: string) => string },
+					keybindings: KeybindingsManager,
+					done: (value: unknown) => void,
+				) => {
+					render: (width: number) => readonly string[];
+					handleInput: (data: string) => void;
+					capturesViewportInput: boolean;
+				},
+				options?: { blocked?: { kind?: string; message?: string } },
+			) =>
+				await new Promise<unknown>((settle) => {
+					const blocked = options?.blocked;
+					assert.ok(blocked);
+					assert.equal(blocked.kind, "question");
+					assert.match(blocked.message ?? "", /Choose a stashed draft in project/);
+					const component = factory(
+						{
+							requestRender: () => undefined,
+							mode: "fullscreen",
+							terminal: {
+								get rows() {
+									return terminalRows;
+								},
+								columns: 80,
+							},
+						},
+						{ fg: (_c: string, text: string) => text, bold: (text: string) => text },
+						keys,
+						settle,
+					);
+					drive(component);
+				}),
+		},
+	});
+	try {
+		globalKeys.setUserBindings({
+			...previousBindings,
+			"tui.select.up": "k",
+			"tui.select.down": "j",
+			"tui.select.confirm": "space",
+			"tui.select.cancel": "x",
+		});
+		await stashListCmd.handler(
+			"",
+			pickerCtxFor(globalKeys, (component) => {
+				rendered = component.render(80);
+				component.handleInput("j");
+				terminalRows = 12;
+				resized = component.render(80);
+				component.handleInput("x");
+			}),
+		);
+		await stashListCmd.handler(
+			"",
+			pickerCtxFor(globalKeys, (component) => {
+				component.render(80);
+				component.handleInput("j");
+				component.handleInput(" ");
+			}),
+		);
+		assert.equal(restoredText, "draft 8", "custom confirm key (space) restores the selected draft");
+
+		globalKeys.setUserBindings({
+			...previousBindings,
+			"tui.select.up": [],
+			"tui.select.down": [],
+			"tui.select.confirm": [],
+			"tui.select.cancel": "x",
+		});
+		let unboundHints = "";
+		await stashListCmd.handler(
+			"",
+			pickerCtxFor(globalKeys, (component) => {
+				unboundHints = stripAnsi(component.render(80).join("\n"));
+				component.handleInput("x");
+			}),
+		);
+		assert.doesNotMatch(unboundHints, /unbound/);
+		assert.doesNotMatch(unboundHints, /navigate/);
+		assert.doesNotMatch(unboundHints, /restore/);
+		assert.match(unboundHints, /x cancel/);
+	} finally {
+		globalKeys.setUserBindings(previousBindings);
+	}
+
+	assert.ok(
+		rendered.length <= 12,
+		`expected picker to leave 3 footer rows at 80x15, got ${rendered.length} rows`,
+	);
+	const text = stripAnsi(rendered.join("\n"));
+	assert.ok(text.includes("Stashed Drafts (9) · project"));
+	assert.ok(rendered.every((line) => visibleWidth(line) <= 80));
+	assert.ok(text.includes("…"), "long latest draft should truncate with an ellipsis");
+	assert.ok(text.includes("(1/9)"), "the scroll row should be budgeted into the picker height");
+	assert.ok(
+		rendered.some((line) => stripAnsi(line).startsWith("→ 1.")),
+		"the selected latest draft should stay visible",
+	);
+	assert.match(text, /k\/j navigate/);
+	assert.match(text, /space restore/);
+	assert.match(text, /x cancel/);
+	assert.match(text, /ctrl\+d delete/);
+	assert.ok(
+		rendered.every((line) => !line.trim().startsWith("•") && !line.trim().endsWith("•")),
+		"hints should wrap on hint boundaries without splitting separators",
+	);
+	assert.ok(
+		resized.length <= 9,
+		`expected picker to leave 3 footer rows at 80x12, got ${resized.length} rows`,
+	);
+	assert.ok(
+		resized.some((line) => line.startsWith("→ 2. draft 8")),
+		"resizing should preserve the selected draft",
+	);
+
+	const defaultKeys = new KeybindingsManager(TUI_KEYBINDINGS);
+	const defaultShortRenders: Array<{ width: number; lines: readonly string[] }> = [];
+	await stashListCmd.handler(
+		"",
+		pickerCtxFor(defaultKeys, (component) => {
+			terminalRows = 15;
+			defaultShortRenders.push({ width: 80, lines: component.render(80) });
+			defaultShortRenders.push({ width: 66, lines: component.render(66) });
+			defaultShortRenders.push({ width: 40, lines: component.render(40) });
+			component.handleInput("\x1b");
+		}),
+	);
+	for (const shortRender of defaultShortRenders) {
+		const shortText = stripAnsi(shortRender.lines.join("\n"));
+		assert.ok(
+			shortRender.lines.length <= 12,
+			`expected picker to leave 3 footer rows at ${shortRender.width}x15, got ${shortRender.lines.length} rows`,
+		);
+		assert.ok(shortRender.lines.every((line) => visibleWidth(line) <= shortRender.width));
+		assert.match(shortText, /Stashed Drafts \(8\) · project/);
+		assert.match(shortText, /up\/down navigate/);
+		assert.match(shortText, /escape\/ctrl\+c cancel/);
+		assert.match(shortText, /\(1\/8\)/);
+		assert.ok(
+			shortRender.lines.some((line) => stripAnsi(line).startsWith("→ 1.")),
+			`the selected draft should stay visible at ${shortRender.width}x15`,
+		);
+	}
+	const narrowRender = defaultShortRenders.find((render) => render.width === 66);
+	assert.ok(narrowRender !== undefined);
+	assert.match(stripAnsi(narrowRender.lines.join("\n")), /1 line • 205 chars • latest/);
 });

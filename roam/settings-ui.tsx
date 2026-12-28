@@ -25,30 +25,30 @@ import {
 	OPENAI_TIERS,
 	SETTINGS_READ,
 } from "./own.ts";
+import styles from "./settings-ui.module.css";
 
 export { SETTINGS_READ };
 
 type OpenAiTier = (typeof OPENAI_TIERS)[number];
 type GoogleTier = (typeof GOOGLE_TIERS)[number];
+type SettingsGroup = "tools-guards" | "fast-tiers" | "context-telemetry";
 type SettingsMakeProps = MakeProps<InputOf<typeof FitchKitSettingsKind>>;
-
-function settle(promise: Promise<unknown>): void {
-	void promise.catch(() => undefined);
-}
 
 function SettingsFields({
 	values,
 	error,
+	errorGroup,
 	pending,
-	busy = false,
 	onChange,
 	row: Row = SwitchRow,
 }: {
 	readonly values: FitchKitSettingsState;
 	readonly error?: string | undefined;
+	readonly errorGroup?: SettingsGroup | undefined;
 	readonly pending: boolean;
-	readonly busy?: boolean;
-	readonly onChange: ((patch: Partial<FitchKitSettingsState>) => void) | undefined;
+	readonly onChange:
+		| ((patch: Partial<FitchKitSettingsState>, group: SettingsGroup) => void)
+		| undefined;
 	readonly row?: typeof CheckRow | typeof SwitchRow;
 }): ReactElement {
 	const { t } = useMessages(messages);
@@ -63,7 +63,13 @@ function SettingsFields({
 	);
 
 	return (
-		<Stack align="stretch" aria-busy={busy} data-fitchkit-settings="" gap="xxSmall">
+		<Stack
+			align="stretch"
+			aria-busy={pending}
+			className={styles.settings}
+			data-fitchkit-settings=""
+			gap="xxSmall"
+		>
 			<RowNote>{t("settingsHelp")}</RowNote>
 
 			<RowHeading>{t("groupToolsGuards")}</RowHeading>
@@ -77,7 +83,7 @@ function SettingsFields({
 						onChange === undefined
 							? undefined
 							: (calculator) => {
-									onChange({ calculator });
+									onChange({ calculator }, "tools-guards");
 								}
 					}
 				/>
@@ -90,7 +96,7 @@ function SettingsFields({
 						onChange === undefined
 							? undefined
 							: (backtickGuard) => {
-									onChange({ backtickGuard });
+									onChange({ backtickGuard }, "tools-guards");
 								}
 					}
 				/>
@@ -103,22 +109,24 @@ function SettingsFields({
 						onChange === undefined
 							? undefined
 							: (tmuxGuard) => {
-									onChange({ tmuxGuard });
+									onChange({ tmuxGuard }, "tools-guards");
 								}
 					}
 				/>
 			</RowList>
+			{errorGroup === "tools-guards" ? <ErrorLine text={error} /> : null}
 
 			<RowHeading>{t("groupFastTiers")}</RowHeading>
 			<RowList data={{ "data-fitchkit-group": "fast-tiers" }}>
 				<PickRow<OpenAiTier>
 					data={{ "data-fitchkit-setting": "openaiTier" }}
+					description={t("openaiTierDescription")}
 					label={t("openaiTier")}
 					onPick={
 						onChange === undefined
 							? undefined
 							: (openaiTier) => {
-									onChange({ openaiTier });
+									onChange({ openaiTier }, "fast-tiers");
 								}
 					}
 					options={openaiOptions}
@@ -128,12 +136,13 @@ function SettingsFields({
 				/>
 				<PickRow<GoogleTier>
 					data={{ "data-fitchkit-setting": "googleTier" }}
+					description={t("googleTierDescription")}
 					label={t("googleTier")}
 					onPick={
 						onChange === undefined
 							? undefined
 							: (googleTier) => {
-									onChange({ googleTier });
+									onChange({ googleTier }, "fast-tiers");
 								}
 					}
 					options={googleOptions}
@@ -144,43 +153,47 @@ function SettingsFields({
 				<Row
 					checked={values.xaiFast}
 					data={{ "data-fitchkit-setting": "xaiFast" }}
+					description={t("xaiFastDescription")}
 					disabled={pending}
 					label={t("xaiFast")}
 					onChange={
 						onChange === undefined
 							? undefined
 							: (xaiFast) => {
-									onChange({ xaiFast });
+									onChange({ xaiFast }, "fast-tiers");
 								}
 					}
 				/>
 				<Row
 					checked={values.anthropicFast}
 					data={{ "data-fitchkit-setting": "anthropicFast" }}
+					description={t("anthropicFastDescription")}
 					disabled={pending}
 					label={t("anthropicFast")}
 					onChange={
 						onChange === undefined
 							? undefined
 							: (anthropicFast) => {
-									onChange({ anthropicFast });
+									onChange({ anthropicFast }, "fast-tiers");
 								}
 					}
 				/>
 			</RowList>
+			{errorGroup === "fast-tiers" ? <ErrorLine text={error} /> : null}
 
 			<RowHeading>{t("groupContextTelemetry")}</RowHeading>
 			<RowList data={{ "data-fitchkit-group": "context-telemetry" }}>
 				<Row
 					checked={values.anthropicImageGuard}
 					data={{ "data-fitchkit-setting": "anthropicImageGuard" }}
+					description={t("anthropicImageGuardDescription")}
 					disabled={pending}
 					label={t("anthropicImageGuard")}
 					onChange={
 						onChange === undefined
 							? undefined
 							: (anthropicImageGuard) => {
-									onChange({ anthropicImageGuard });
+									onChange({ anthropicImageGuard }, "context-telemetry");
 								}
 					}
 				/>
@@ -193,26 +206,26 @@ function SettingsFields({
 						onChange === undefined
 							? undefined
 							: (localDate) => {
-									onChange({ localDate });
+									onChange({ localDate }, "context-telemetry");
 								}
 					}
 				/>
 				<Row
 					checked={values.geminiTelemetry}
 					data={{ "data-fitchkit-setting": "geminiTelemetry" }}
+					description={t("geminiTelemetryDescription")}
 					disabled={pending}
 					label={t("geminiTelemetry")}
 					onChange={
 						onChange === undefined
 							? undefined
 							: (geminiTelemetry) => {
-									onChange({ geminiTelemetry });
+									onChange({ geminiTelemetry }, "context-telemetry");
 								}
 					}
 				/>
 			</RowList>
-
-			<ErrorLine text={error} />
+			{errorGroup === "context-telemetry" ? <ErrorLine text={error} /> : null}
 		</Stack>
 	);
 }
@@ -223,6 +236,7 @@ export function FitchKitSettings({
 }: ThingSettingsProps<typeof FitchKitSettingsKind, typeof SETTINGS_READ>): ReactElement {
 	const edit = readOnly ? undefined : held.can.edit;
 	const action = useAction(held);
+	const [errorGroup, setErrorGroup] = useState<SettingsGroup | undefined>(undefined);
 
 	const values: FitchKitSettingsState = {
 		calculator: held.data.calculator,
@@ -239,17 +253,17 @@ export function FitchKitSettings({
 
 	return (
 		<SettingsFields
-			busy={action.pending}
 			error={action.error}
+			errorGroup={errorGroup}
 			onChange={
 				edit === undefined
 					? undefined
-					: (patch) => {
-							settle(action.run((ctx) => edit.configure(patch, ctx)));
+					: (patch, group) => {
+							setErrorGroup(group);
+							void action.run((ctx) => edit.configure(patch, ctx)).catch(reportError);
 						}
 			}
 			pending={action.pending}
-			row={SwitchRow}
 			values={values}
 		/>
 	);

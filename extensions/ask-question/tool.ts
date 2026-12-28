@@ -195,7 +195,7 @@ function questionsFor(params: Static<typeof AskQuestionParams>): NormalizedQuest
 		if (
 			params.delivery === "steer" ||
 			params.questions ||
-			params.options ||
+			(params.options?.length ?? 0) > 0 ||
 			params.multiSelect === true
 		) {
 			throw new Error("Manual handoffs require delivery wait and one question without options.");
@@ -287,7 +287,7 @@ export function createAskQuestionTool(
 			}
 
 			if (params.dismissId !== undefined) {
-				const id = params.dismissId;
+				const id = params.dismissId.trim();
 				const outcome = pending.dismiss(ctx, id);
 				const text = {
 					dismissed: "Question dismissed. No answer or approval.",

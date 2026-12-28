@@ -51,7 +51,8 @@ import type {
 import type { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { pathBasename, resolvePathAgainstDir } from "../extensions/tmux-guard-argv.ts";
 import type { TmuxGuardEnv } from "../extensions/tmux-guard-inspect.ts";
-import { resolveTargetPath } from "../extensions/tmux-guard-script.ts";
+import { formatShellOutputCall, resolveTargetPath } from "../extensions/tmux-guard-script.ts";
+import { FAST_TRIGGER_RE } from "../extensions/tmux-guard-trigger.ts";
 import {
 	inspectScriptSource,
 	inspectShellCommand,
@@ -110,105 +111,106 @@ if (aiRoot === undefined) {
 }
 
 const temp = mkdtempSync(join(tmpdir(), "pi-tmux-guard-"));
-const cwd = join(temp, "project");
-const movedDir = join(temp, "moved");
-const bgDir = join(temp, "bg-dir");
-const fakeBin = join(temp, "bin");
-const isolatedTmuxTmp = join(temp, "tmux-tmp");
-const stubLog = join(temp, "stub-calls.log");
-mkdirSync(cwd);
-mkdirSync(movedDir);
-mkdirSync(bgDir);
-mkdirSync(fakeBin);
-mkdirSync(isolatedTmuxTmp);
-let activeExecCwd: string | undefined;
-let activeExecError: string | undefined;
-
-/** Installs non-destructive stub executables so the test can never invoke host tmux/pkill/killall. */
-for (const name of ["tmux", "pkill", "killall"]) {
-	const target = join(fakeBin, name);
-	writeFileSync(target, `#!/bin/sh\nprintf '%s %s\\n' '${name}' "$*" >> '${stubLog}'\nexit 0\n`);
-	chmodSync(target, 0o755);
-}
-
 const originalPath = process.env.PATH ?? "";
 const originalBashEnv = process.env.BASH_ENV;
 const originalEnv = process.env.ENV;
 const originalTmux = process.env.TMUX;
 const originalTmuxPane = process.env.TMUX_PANE;
 const originalTmuxTmpdir = process.env.TMUX_TMPDIR;
-process.env.PATH = `${fakeBin}:${originalPath}`;
-delete process.env.BASH_ENV;
-delete process.env.ENV;
-delete process.env.TMUX;
-delete process.env.TMUX_PANE;
-process.env.TMUX_TMPDIR = isolatedTmuxTmp;
-process.env.PI_CODING_AGENT_DIR = temp;
-process.env.PI_PACKAGE_DIR = host;
-process.env.PI_OFFLINE = "1";
 const originalFetch = globalThis.fetch;
-
-/** Builds a spawnSync fixture line without writing a literal kill-server call in this test source. */
-const makeSpawnLine = (argsExpr: string): string => {
-	const fn = ["Bun", "spawnSync"].join(".");
-	return `${fn}(${argsExpr});`;
-};
-
-const requests: Array<Record<string, unknown>> = [];
-/** The tool call the fixture model issues on its next request. */
-let scripted: { name: string; args: Record<string, unknown> } | undefined;
-globalThis.fetch = async (
-	url: Parameters<typeof fetch>[0],
-	init: Parameters<typeof fetch>[1],
-): Promise<Response> => {
-	assert.equal(url, "https://guard.invalid/v1/responses", "no network may leave the fixture");
-	if (init === undefined || typeof init.body !== "string") {
-		throw new Error("fixture capture lost its request body");
-	}
-	requests.push(requireRecord(JSON.parse(init.body), "captured request"));
-	const item: Record<string, unknown> =
-		scripted === undefined
-			? {
-					id: `msg_${requests.length}`,
-					type: "message",
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "DONE", annotations: [] }],
-				}
-			: {
-					type: "function_call",
-					id: `fc_${requests.length}`,
-					call_id: `call_${requests.length}`,
-					name: scripted.name,
-					arguments: JSON.stringify(scripted.args),
-					status: "completed",
-				};
-	scripted = undefined;
-	const events = [
-		{
-			type: "response.output_item.added",
-			output_index: 0,
-			item: { ...item, ...(item.type === "message" ? { content: [] } : { arguments: "" }) },
-		},
-		{ type: "response.output_item.done", output_index: 0, item },
-		{
-			type: "response.completed",
-			response: {
-				id: `resp_${requests.length}`,
-				status: "completed",
-				output: [item],
-				usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
-			},
-		},
-	];
-	return new Response(
-		events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
-		{ headers: { "content-type": "text/event-stream" } },
-	);
-};
-
 let session: AgentSession | undefined;
+
 try {
+	const cwd = join(temp, "project");
+	const movedDir = join(temp, "moved");
+	const bgDir = join(temp, "bg-dir");
+	const fakeBin = join(temp, "bin");
+	const isolatedTmuxTmp = join(temp, "tmux-tmp");
+	const stubLog = join(temp, "stub-calls.log");
+	mkdirSync(cwd);
+	mkdirSync(movedDir);
+	mkdirSync(bgDir);
+	mkdirSync(fakeBin);
+	mkdirSync(isolatedTmuxTmp);
+	let activeExecCwd: string | undefined;
+	let activeExecError: string | undefined;
+
+	/** Installs non-destructive stub executables so the test can never invoke host tmux/pkill/killall. */
+	for (const name of ["tmux", "pkill", "killall"]) {
+		const target = join(fakeBin, name);
+		writeFileSync(target, `#!/bin/sh\nprintf '%s %s\\n' '${name}' "$*" >> '${stubLog}'\nexit 0\n`);
+		chmodSync(target, 0o755);
+	}
+
+	process.env.PATH = `${fakeBin}:${originalPath}`;
+	delete process.env.BASH_ENV;
+	delete process.env.ENV;
+	delete process.env.TMUX;
+	delete process.env.TMUX_PANE;
+	process.env.TMUX_TMPDIR = isolatedTmuxTmp;
+	process.env.PI_CODING_AGENT_DIR = temp;
+	process.env.PI_PACKAGE_DIR = host;
+	process.env.PI_OFFLINE = "1";
+
+	/** Builds a spawnSync fixture line without writing a literal kill-server call in this test source. */
+	const makeSpawnLine = (argsExpr: string): string => {
+		const fn = ["Bun", "spawnSync"].join(".");
+		return `${fn}(${argsExpr});`;
+	};
+
+	const requests: Array<Record<string, unknown>> = [];
+	/** The tool call the fixture model issues on its next request. */
+	let scripted: { name: string; args: Record<string, unknown> } | undefined;
+	globalThis.fetch = async (
+		url: Parameters<typeof fetch>[0],
+		init: Parameters<typeof fetch>[1],
+	): Promise<Response> => {
+		assert.equal(url, "https://guard.invalid/v1/responses", "no network may leave the fixture");
+		if (init === undefined || typeof init.body !== "string") {
+			throw new Error("fixture capture lost its request body");
+		}
+		requests.push(requireRecord(JSON.parse(init.body), "captured request"));
+		const item: Record<string, unknown> =
+			scripted === undefined
+				? {
+						id: `msg_${requests.length}`,
+						type: "message",
+						role: "assistant",
+						status: "completed",
+						content: [{ type: "output_text", text: "DONE", annotations: [] }],
+					}
+				: {
+						type: "function_call",
+						id: `fc_${requests.length}`,
+						call_id: `call_${requests.length}`,
+						name: scripted.name,
+						arguments: JSON.stringify(scripted.args),
+						status: "completed",
+					};
+		scripted = undefined;
+		const events = [
+			{
+				type: "response.output_item.added",
+				output_index: 0,
+				item: { ...item, ...(item.type === "message" ? { content: [] } : { arguments: "" }) },
+			},
+			{ type: "response.output_item.done", output_index: 0, item },
+			{
+				type: "response.completed",
+				response: {
+					id: `resp_${requests.length}`,
+					status: "completed",
+					output: [item],
+					usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+				},
+			},
+		];
+		return new Response(
+			events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+			{ headers: { "content-type": "text/event-stream" } },
+		);
+	};
+
 	// Safety invariant: verify every destructive command resolves to our temp stub under /bin/bash
 	// (not just Node's PATH) before any test runs.
 	for (const bin of ["tmux", "pkill", "killall"]) {
@@ -308,11 +310,24 @@ try {
 	for (const [name, body] of [
 		["existing-danger.sh", "tmux kill-server\n"],
 		["existing-danger.mjs", `${makeSpawnLine("['tmux','kill-server']")}\n`],
+		["direct-exec", "tmux kill-server\n"],
+		["direct-exec-sh", "#!/bin/sh\ntmux kill-server\n"],
+		["direct-exec-node", `#!/usr/bin/env node\n${makeSpawnLine("['tmux','kill-server']")}\n`],
+		["direct-misnamed.mjs", "#!/bin/sh\ntmux kill-server\n"],
+		["direct-safe", "echo safe\n"],
 		["safe.sh", "echo safe\n"],
 		["safe.mjs", "console.log('safe');\n"],
 		["safe.py", "print('safe')\n"],
 		["cases.txt", "tmux kill-server\n"],
 		["data.json", '{"note":"execSync(\'tmux kill-server\')"}\n'],
+		[
+			"lookup-kill.mjs",
+			`import { execSync } from 'node:child_process';\nexecSync('kill $(pgrep tmux)');\n`,
+		],
+		[
+			"lookup-pidof.mjs",
+			`import { execSync } from 'node:child_process';\nexecSync('kill $(pidof tmux)');\n`,
+		],
 	] as const) {
 		writeFileSync(join(cwd, name), body);
 	}
@@ -322,10 +337,25 @@ try {
 	mkdirSync(join(movedDir, "child"));
 	writeFileSync(join(movedDir, "child/child-cleanup.sh"), "tmux kill-server\n");
 	writeFileSync(join(bgDir, "bg-cleanup.sh"), "tmux kill-server\n");
+	for (const dir of ["space dir", "local-bin"]) {
+		mkdirSync(join(cwd, dir));
+		writeFileSync(join(cwd, dir, "cleanup"), "tmux kill-server\n");
+		writeFileSync(join(cwd, dir, "safe"), "echo safe\n");
+	}
 
 	assert.equal(unbashLoaded, false, "loading tmux-guard must not load unbash");
-	for (const command of ["ls -la", "git status", "npm --version"]) {
+	for (const command of [
+		"ls -la",
+		"git status",
+		"npm --version",
+		"git add .",
+		"find . -name '*.ts'",
+		"cp foo .",
+	]) {
 		assert.equal(await inspectShellCommand(command, cwd), undefined, `plain command: ${command}`);
+	}
+	for (const command of [".\\run.cmd", "C:\\scripts\\run.bat", "if true; then . cleanup; fi"]) {
+		assert.ok(FAST_TRIGGER_RE.test(command), `must trigger parsing: ${command}`);
 	}
 	for (const command of ["ls -la", "git status"]) {
 		await modelCalls("bash", { command });
@@ -341,6 +371,9 @@ try {
 		'env -S "-u TMUX tmux" kill-server',
 		`env -C ${movedDir} bash moved-cleanup.sh`,
 		`env --chdir=${movedDir} bash moved-cleanup.sh`,
+		`sudo -D ${movedDir} ./moved-cleanup.sh`,
+		`sudo --chdir ${movedDir} bash moved-cleanup.sh`,
+		`sudo --chdir=${movedDir} bash moved-cleanup.sh`,
 		`cd ${movedDir} && bash moved-cleanup.sh`,
 		`cd ${movedDir}/child && bash child-cleanup.sh`,
 		`(cd ${movedDir} && bash moved-cleanup.sh) && bash safe.sh`,
@@ -360,11 +393,41 @@ try {
 		"tmux -u kill-server",
 		"env -u TMUX tmux kill-server",
 		"env --unset TMUX --chdir /tmp tmux kill-server",
+		"env -iu TMUX tmux kill-server",
+		"env -iS 'tmux kill-server'",
 		"sudo -u alice tmux kill-server",
 		"sudo -n -u alice tmux kill-server",
 		"sudo -g staff tmux kill-server",
+		"sudo --user alice tmux kill-server",
+		"sudo --chdir /tmp tmux kill-server",
 		"timeout -s KILL 10 tmux kill-server",
 		"nice -10 tmux kill-server",
+		"nice --adjustment 10 tmux kill-server",
+		"kill $(pgrep tmux)",
+		"kill -9 $(pgrep tmux)",
+		"kill $(pidof tmux)",
+		"kill -0 -9 $(pgrep tmux)",
+		'kill -0 "$PID" -TERM $(pgrep tmux)',
+		"pkill -0 -TERM tmux",
+		"./existing-danger.sh",
+		join(cwd, "existing-danger.sh"),
+		"./direct-exec",
+		join(cwd, "direct-exec"),
+		"./direct-exec-sh",
+		"./direct-exec-node",
+		"./direct-misnamed.mjs",
+		"! ./existing-danger.sh",
+		"case audit in x) ./existing-danger.mjs;; esac",
+		'FOO="a b" ./existing-danger.mjs',
+		"node lookup-kill.mjs",
+		"node lookup-pidof.mjs",
+		`"${join(cwd, "space dir", "cleanup")}"`,
+		"local-bin/cleanup",
+		"source ./existing-danger.sh",
+		". ./existing-danger.sh",
+		"if true; then . existing-danger.sh; fi",
+		"source ./direct-exec",
+		`. ${join(cwd, "direct-exec")}`,
 		"bash -euo pipefail -c 'tmux kill-server'",
 		"tmux -S /private/tmp/tmux-501/default kill-server",
 		"tmux -S /private/tmp/tmux-501/default/ kill-server",
@@ -393,6 +456,8 @@ try {
 		"printf '%s %s' tmux kill-server > cleanup.sh && bash cleanup.sh",
 		"printf -- 'tmux kill-server' > cleanup.sh && bash cleanup.sh",
 		"echo -n 'tmux kill-server' > cleanup.sh && bash cleanup.sh",
+		"sed '' <<'EOF' > sed-cleanup.sh\ntmux kill-server\nEOF\nbash sed-cleanup.sh",
+		"sed '' <<'EOF' | tee sed-tee.sh\ntmux kill-server\nEOF\nbash sed-tee.sh",
 		"bash -c 'printf \"tmux kill-server\\n\" > c3.sh; bash c3.sh'",
 		"printf 'tmux kill-server\\n' | bash",
 		`env FOO=1 node - <<'EOF'\n${makeSpawnLine("['tmux','kill-server']")}\nEOF`,
@@ -459,6 +524,8 @@ try {
 		"sudo -nEualice tmux kill-server",
 		"pkill -f 'tmux: server'",
 		"pkill -f '^tmux:server'",
+		"pkill -0 -RTMIN+1 tmux",
+		"pkill -0 -INFO tmux",
 		"python3 -c'import os; os.system(\"tmux kill-server\")'",
 		"python3 -c'x=1; os.system(\"tmux kill-server\")'",
 		"perl -e'system(\"tmux kill-server\")'",
@@ -487,6 +554,15 @@ try {
 		"tmux kill-session -fa -t =disposable",
 		"git commit -m 'block tmux kill-server'",
 		"cat <<'EOF' > doc.md\ntmux kill-server\nEOF",
+		"./safe.sh",
+		join(cwd, "safe.sh"),
+		"./direct-safe",
+		`"${join(cwd, "space dir", "safe")}"`,
+		"local-bin/safe",
+		"source ./safe.sh",
+		". ./safe.sh",
+		"source ./direct-safe",
+		'cd "$DIR" && ./direct-safe',
 		"bash safe.sh < cases.txt",
 		"sh -c 'cat' < cases.txt",
 		"node -e 'console.log(1)' < data.json",
@@ -502,6 +578,16 @@ try {
 		"pkill -f 'tmux_helper'",
 		"pkill -f 'tmux-qa'",
 		"pkill -f 'tmux.conf'",
+		"pkill -0 -x tmux",
+		"pkill -0 -f '^tmux'",
+		"pkill -x -0 tmux",
+		"pkill -f -0 tmux",
+		"killall -0 -q tmux",
+		"kill -0 $(pgrep tmux)",
+		"kill -0 $(pidof tmux)",
+		'kill -0 "$(pgrep -x tmux)"',
+		'kill -0 "$TMUX_PID" $(pgrep tmux)',
+		"kill $(pgrep tmux-helper)",
 		"python3 -c'print(1)'",
 		"perl -e'print 1'",
 		"ruby -e'puts 1'",
@@ -512,8 +598,18 @@ try {
 		makeSpawnLine("['tmux', '-L', 'default', 'kill-server']"),
 		makeSpawnLine("['tmux', 'kill-server'], { cwd: process.cwd() }"),
 		makeSpawnLine("['pkill', 'tmux'], { env: Object.assign({}, process.env) }"),
+		"spawnSync('tmux', ['kill-server']);",
+		"spawnSync('env', ['-u', 'TMUX', 'tmux', 'kill-server']);",
+		"spawnSync('sh', ['-c', 'tmux kill-server']);",
+		"import * as proc from 'node:child_process'; proc.exec('tmux kill-server');",
+		"child_process.exec('tmux kill-server');",
 		"subprocess.run(['killall', 'tmux'], env=os.environ.copy())",
+		'subprocess.run(args=["tmux", "kill-server"])',
+		'subprocess.run(args="tmux kill-server", shell=True)',
+		'Bun.spawn({ cmd: ["tmux", "kill-server"] })',
 		"execSync('pkill tmux', { cwd: process.cwd() });",
+		"execSync('kill $(pgrep tmux)');",
+		"execSync('kill $(pidof tmux)');",
 		"execSync('tmux -L default kill-server');",
 		"execSync('tmux -S /tmp/tmux-501/default kill-server');",
 		"execSync('tmux -S \"/tmp/tmux-501/default\" kill-server');",
@@ -524,8 +620,15 @@ try {
 	const scriptAllowed = [
 		"execSync('tmux -S /tmp/pi-qa.sock kill-server');",
 		"execSync('tmux -S \"/tmp/pi-qa.sock\" kill-server');",
+		"execSync('kill $(pgrep tmux-helper)');",
 		makeSpawnLine("['tmux', '-S', '/tmp/pi-qa.sock', 'kill-server']"),
 		makeSpawnLine("['tmux', '-L', sock, 'kill-server']"),
+		"spawnSync('echo', ['tmux', 'kill-server']);",
+		"spawnSync('echo', ['tmux kill-server']);",
+		"subprocess.run(['echo', 'tmux kill-server']);",
+		'Bun.spawn({ cmd: ["echo", "tmux kill-server"] })',
+		"const re = /tmux/; re.exec('tmux kill-server');",
+		"/tmux/.exec('tmux kill-server');",
 	];
 	const checkAll = async (
 		items: readonly string[],
@@ -559,6 +662,8 @@ try {
 			assert.ok(!source.includes("execution-cwd.ts"), `${rel} must not import execution-cwd.ts`);
 		}
 	}
+	assert.equal(formatShellOutputCall("echo", ["# cleanup"]), "# cleanup\n");
+	assert.equal(formatShellOutputCall("echo", ["-ne", "# cleanup"]), "# cleanup");
 	assert.equal(pathBasename("/tmp/dir\\tmux"), "dir\\tmux");
 	assert.equal(pathBasename("/tmp/foo\\"), "foo\\");
 	assert.equal(pathBasename("C:\\Windows\\tmux.exe"), "tmux.exe");
@@ -894,6 +999,14 @@ try {
 			errScript.includes("Nothing ran."),
 			`unavailable cwd refusal must include ADVICE: ${errScript}`,
 		);
+		assert.ok(
+			errScript.includes("Use an absolute path or restore the working directory"),
+			`unavailable cwd refusal must give cwd-specific guidance: ${errScript}`,
+		);
+		assert.ok(
+			!errScript.includes("Pass an explicit non-default socket"),
+			`unavailable cwd refusal must not give tmux-socket advice: ${errScript}`,
+		);
 		assert.ok(!existsSync(inProject("err-bash-ran")));
 		const nonRelativeAllowedByGuard = await modelCalls("bash", {
 			command: 'node -e "process.stdout.write(String(1 + 1))"',
@@ -951,14 +1064,21 @@ try {
 		["bash scripts/outer.sh", "blocked"],
 		["node scripts/outer.mjs", "blocked"],
 		["pkill -0 tmux", "ran"],
+		["pkill -0 -x tmux", "ran"],
+		["pkill -0 -f '^tmux'", "ran"],
 		["pkill --signal 0 tmux", "ran"],
 		["pkill --signal=0 tmux", "ran"],
 		["killall -0 tmux", "ran"],
+		["killall -0 -q tmux", "ran"],
 		["killall -s 0 tmux", "ran"],
 		["killall --signal 0 tmux", "ran"],
 		["killall --signal=0 tmux", "ran"],
 		["pkill -s 0 tmux", "blocked"],
 		["pkill -0 --signal TERM tmux", "blocked"],
+		["pkill -0 -9 tmux", "blocked"],
+		["pkill -0 -TERM tmux", "blocked"],
+		["pkill -0 -RTMIN+1 tmux", "blocked"],
+		["killall -0 -s TERM tmux", "blocked"],
 		['SIGNAL=--signal=TERM; pkill -0 "$SIGNAL" tmux', "blocked"],
 		['SOCK=default; tmux -L "$SOCK" kill-server', "blocked"],
 		['tmux -S"$(printf /tmp/tmux-501/default)" kill-server', "blocked"],

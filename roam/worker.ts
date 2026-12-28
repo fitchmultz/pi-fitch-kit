@@ -20,7 +20,6 @@ import {
 	SessionRequestWrites,
 	type Static,
 	str,
-	until,
 	withTicks,
 	Workspace,
 } from "@earendil-works/pi-roam/v1";
@@ -44,6 +43,8 @@ import {
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { createFitchKitDurableExtension } from "../durable/index.ts";
 import { normalize } from "../extensions/ask-question/normalize.ts";
+import { formatLocalDate } from "../extensions/local-date-metadata.ts";
+import { NamingQueue } from "../extensions/session-name-policy.ts";
 import {
 	type AskQuestionAnswer,
 	AskQuestionArgs,
@@ -55,6 +56,7 @@ import {
 	FitchKitSettingsKind,
 	type FitchKitSettingsState,
 	normalizeAskQuestionArgs,
+	prepareAskQuestionArgs,
 	SETTINGS_READ,
 	validateSessionName,
 } from "./own.ts";
@@ -186,8 +188,9 @@ function askQuestion(session: SessionId) {
 		name: "ask_question",
 		direct: true,
 		description:
-			"Ask one or more questions with optional choices and written replies, or wait for a manual step. Steer delivers the answer separately. Use readId alone to look up a reply.",
+			"Ask one or more questions with optional choices and written replies, or wait for a manual step. For each question, list options from most to least recommended. The first is recommended; don't label it as such. Set multiSelect: true only when the user may select multiple options (default false). A typed custom-answer option is added automatically; never include your own. Steer delivers the answer separately. Use readId alone to look up a reply.",
 		parameters: AskQuestionArgs,
+		prepareArguments: prepareAskQuestionArgs,
 		structuredOutputSchema: AskQuestionResult,
 		replay: "safe",
 		execute: async (args, api, context) => {
@@ -242,6 +245,7 @@ function askQuestion(session: SessionId) {
 }
 
 function nameSession(session: SessionId) {
+	const queue = new NamingQueue();
 	return defineTool({
 		name: "name_session",
 		structuredOutputSchema: obj({ name: str() }),
@@ -258,34 +262,20 @@ function nameSession(session: SessionId) {
 			),
 		}),
 		replay: "safe",
-		executionMode: "sequential",
 		execute: async ({ name, confirmDropReserved }, _api, context) =>
-			chord(async (ctx) => {
-				const place = await ctx.get(Workspace, { workspace: session });
-				const rename = withTicks(place, "rename");
-				if (rename === undefined) {
-					throw forbidden("Your role cannot rename this session.");
-				}
-				validateSessionName(place.info.value.name, name, confirmDropReserved);
-				await rename.setName({ name }, ctx);
-				return answered({ name });
-			}, context),
+			queue.run(() =>
+				chord(async (ctx) => {
+					const place = await ctx.get(Workspace, { workspace: session });
+					const rename = withTicks(place, "rename");
+					if (rename === undefined) {
+						throw forbidden("Your role cannot rename this session.");
+					}
+					validateSessionName(place.info.value.name, name, confirmDropReserved);
+					await rename.setName({ name }, ctx);
+					return answered({ name });
+				}, context),
+			),
 	});
-}
-
-/** The date of the session's committed activity in the worker's local time zone. */
-function sessionDate(session: SessionId, context: Context) {
-	return chord(async (ctx) => {
-		const place = withTicks(await ctx.get(Workspace, { workspace: session }), "present");
-		if (place === undefined) {
-			return;
-		}
-		const { touchedAt } = await until(place.activity, () => true, ctx);
-		const date = new Date(touchedAt);
-		const month = String(date.getMonth() + 1).padStart(2, "0");
-		const day = String(date.getDate()).padStart(2, "0");
-		return `${date.getFullYear()}-${month}-${day}`;
-	}, context);
 }
 
 function kit(settings: FitchKitSettingsState, runtime: WorkerRuntime): Extension {
@@ -304,7 +294,10 @@ function kit(settings: FitchKitSettingsState, runtime: WorkerRuntime): Extension
 		},
 		...(settings.anthropicImageGuard ? { anthropicImageGuard: { processor: runtime.images } } : {}),
 		...(settings.localDate
-			? { localDate: { getDate: (_, ctx) => sessionDate(runtime.session, ctx) } }
+			? {
+					// Roam has no separate host-committed turn date, so the worker reads the local date for each prompt.
+					localDate: { getDate: () => formatLocalDate() },
+				}
 			: {}),
 		...(settings.geminiTelemetry
 			? { geminiCacheTelemetry: { onSample: (sample) => console.info("Gemini cache", sample) } }

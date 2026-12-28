@@ -23,6 +23,8 @@ function scrollOffset(offset: number, max: number, lines: number): number {
 /** Scroll positions and window sizes for question, choice, and review sections. */
 export class FormScrolls {
 	optionScroll = 0;
+	optionOverflow = false;
+	optionPageStep = 1;
 	labelScroll = 0;
 	pageRows = 0;
 	maxLabelScroll = 0;
@@ -35,6 +37,8 @@ export class FormScrolls {
 
 	resetForWidth(): void {
 		this.optionScroll = 0;
+		this.optionOverflow = false;
+		this.optionPageStep = 1;
 		this.labelScroll = 0;
 		this.questionScroll = 0;
 	}
@@ -128,8 +132,11 @@ export class FormScrolls {
 		const visibleOptions = Math.max(1, available - (page.lines.length - optionLines.length));
 		let optionStatus = "";
 		if (optionLines.length > visibleOptions) {
+			this.optionOverflow = true;
 			optionStatus = this.scrollOptionsIntoView(page, view, optionLines, visibleOptions);
 		} else {
+			this.optionOverflow = false;
+			this.optionPageStep = 1;
 			this.optionScroll = 0;
 			this.labelScroll = 0;
 			this.maxLabelScroll = 0;
@@ -173,6 +180,7 @@ export class FormScrolls {
 			optionLines.length,
 			...optionLines.slice(startLine, endLine),
 		);
+		this.optionPageStep = Math.max(1, end - this.optionScroll);
 		return `${above}${view.option + 1}/${view.choices().length}${below}`;
 	}
 
@@ -208,9 +216,10 @@ export class FormScrolls {
 						question.lineCount,
 					)}/${question.lineCount}`
 				: "";
+		const scrollable = this.maxQuestionScroll > 0 || this.maxLabelScroll > 0;
 		const read =
-			!view.editing && (this.maxQuestionScroll > 0 || this.maxLabelScroll > 0)
-				? ` • ${view.keyText("tui.select.pageUp")}/${view.keyText("tui.select.pageDown")} read (Shift+Page fullscreen)`
+			!view.editing && (scrollable || this.optionOverflow)
+				? ` • ${view.keyText("tui.select.pageUp")}/${view.keyText("tui.select.pageDown")} ${scrollable ? "read" : "page options"} (Shift+Page fullscreen)`
 				: "";
 		const status =
 			view.editing && this.maxQuestionScroll > 0

@@ -1,12 +1,12 @@
 /** Dialog-mode ask flow for RPC UIs. */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { clean, handoffAnswer, orderedAnswers, uniqueOptionLabel } from "./normalize.ts";
+import { AnswerSheet, type QuestionDraft } from "./form-answers.ts";
+import { clean, handoffAnswer, uniqueOptionLabel } from "./normalize.ts";
 import {
 	CUSTOM_OPTION,
 	DONE_OPTION,
 	HANDOFF_OPTIONS,
-	type Answer,
 	type NormalizedQuestion,
 	type QuestionResult,
 	type QuestionTimeout,
@@ -25,10 +25,7 @@ type DialogMenu = {
 	doneOption: string;
 };
 
-type DialogAnswer =
-	| { status: "retry" }
-	| { status: "cancel" }
-	| { status: "picked"; answer: string; wasCustom: boolean };
+type DialogAnswer = { status: "retry" } | { status: "picked"; answer: string; wasCustom: boolean };
 
 /** Ask one question set through sequential select/input dialogs. */
 export async function askWithDialogs(
@@ -37,49 +34,67 @@ export async function askWithDialogs(
 	timeout: QuestionTimeout,
 	signal: AbortSignal | undefined,
 	handoff = false,
+	draft?: {
+		draft: QuestionDraft | undefined;
+		saveDraft: (draft: QuestionDraft) => void;
+	},
 ): Promise<QuestionResult> {
-	const answers = new Map<string, Answer>();
-	for (const question of questions) {
-		if (signal?.aborted === true) {
-			return { answers: orderedAnswers(questions, answers), cancelled: true };
+	const sheet = draft?.draft?.sheet ?? new AnswerSheet();
+	const start = Math.max(0, Math.min(draft?.draft?.tab ?? 0, questions.length));
+	let index = start;
+	const onAbort = (): void => {
+		draft?.saveDraft({ sheet, tab: index, option: 0 });
+	};
+	signal?.addEventListener("abort", onAbort, { once: true });
+	try {
+		const ask = handoff ? askHandoff : askOneByDialog;
+		for (const [offset, question] of questions.slice(start).entries()) {
+			index = start + offset;
+			if (signal?.aborted === true) {
+				return { answers: sheet.ordered(questions), cancelled: true };
+			}
+			const cancelled = await ask(question, sheet, { ui, timeout, signal });
+			if (cancelled) {
+				return { answers: sheet.ordered(questions), cancelled: true };
+			}
 		}
-		const cancelled = handoff
-			? await askHandoff(question, answers, { ui, timeout, signal })
-			: await askOneByDialog(question, answers, { ui, timeout, signal });
-		if (cancelled) {
-			return { answers: orderedAnswers(questions, answers), cancelled: true };
-		}
+		return { answers: sheet.ordered(questions), cancelled: false };
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
 	}
-	return { answers: orderedAnswers(questions, answers), cancelled: false };
 }
 
 async function askHandoff(
 	question: NormalizedQuestion,
-	answers: Map<string, Answer>,
+	sheet: AnswerSheet,
 	{ ui, timeout, signal }: DialogContext,
 ): Promise<boolean> {
 	const options = signal ? { signal } : {};
-	const picked = await ui.select(question.question, [...HANDOFF_OPTIONS], options);
-	if (picked === undefined) {
-		return true;
+	while (true) {
+		const picked = await ui.select(question.question, [...HANDOFF_OPTIONS], options);
+		if (picked === undefined) {
+			return true;
+		}
+		timeout.stop();
+		const note = await ui.input(`${picked} · Optional note`, "Leave blank to submit", options);
+		if (note === undefined) {
+			if (signal?.aborted === true) {
+				return true;
+			}
+			continue;
+		}
+		sheet.answers.set(question.id, handoffAnswer(question, picked, note));
+		return false;
 	}
-	timeout.stop();
-	const note = await ui.input(`${picked} · Optional note`, "Leave blank to submit", options);
-	if (note === undefined) {
-		return true;
-	}
-	answers.set(question.id, handoffAnswer(question, picked, note));
-	return false;
 }
 
 async function askOneByDialog(
 	question: NormalizedQuestion,
-	answers: Map<string, Answer>,
+	sheet: AnswerSheet,
 	context: DialogContext,
 ): Promise<boolean> {
-	const selected: string[] = [];
-
 	while (true) {
+		const selected = [...sheet.selectedSet(question)];
 		const menu = buildDialogMenu(question, selected);
 		const choice = await context.ui.select(
 			question.question,
@@ -95,13 +110,13 @@ async function askOneByDialog(
 		}
 
 		const resolved = await resolveDialogAnswer(question, menu, choice, context);
-		if (resolved.status === "cancel") {
-			return true;
-		}
 		if (resolved.status === "retry") {
+			if (context.signal?.aborted === true) {
+				return true;
+			}
 			continue;
 		}
-		applyDialogSelection(question, answers, selected, resolved);
+		applyDialogSelection(question, sheet, resolved);
 		if (!question.multiSelect) {
 			return false;
 		}
@@ -141,7 +156,7 @@ async function resolveDialogAnswer(
 		...(context.signal ? [{ signal: context.signal }] : []),
 	);
 	if (input === undefined) {
-		return { status: "cancel" };
+		return { status: "retry" };
 	}
 	const custom = clean(input);
 	if (custom === undefined) {
@@ -152,27 +167,15 @@ async function resolveDialogAnswer(
 
 function applyDialogSelection(
 	question: NormalizedQuestion,
-	answers: Map<string, Answer>,
-	selected: string[],
+	sheet: AnswerSheet,
 	picked: { answer: string; wasCustom: boolean },
 ): void {
-	const index = selected.indexOf(picked.answer);
-	if (question.multiSelect && !picked.wasCustom && index !== -1) {
-		selected.splice(index, 1);
-	} else if (index === -1) {
-		selected.push(picked.answer);
-	}
-	if (selected.length === 0) {
-		answers.delete(question.id);
+	if (!question.multiSelect) {
+		sheet.setSingle(question, picked.answer, picked.wasCustom);
 		return;
 	}
-	answers.set(question.id, {
-		id: question.id,
-		question: question.question,
-		answer: question.multiSelect ? selected.join(", ") : picked.answer,
-		...(question.multiSelect ? { selectedOptions: [...selected] } : {}),
-		wasCustom: question.multiSelect
-			? selected.some((answer) => !question.options.includes(answer))
-			: picked.wasCustom,
-	});
+	if (!picked.wasCustom || !sheet.selectedSet(question).has(picked.answer)) {
+		sheet.toggleMultiChoice(question, picked.answer);
+	}
+	sheet.syncMultiAnswer(question);
 }

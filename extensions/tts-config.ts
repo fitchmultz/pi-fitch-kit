@@ -1,13 +1,14 @@
-import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { KeyId } from "@earendil-works/pi-tui";
+import { errnoCode } from "./errno.ts";
 import { getAgentDir } from "./host.ts";
-import { errnoCode, isRecord } from "./stash-state.ts";
+import { isRecord } from "./stash-state.ts";
 import {
 	invalidateStateFileCache,
 	readStateFileCached,
 	type StateFileCache,
+	writeStateFileAtomic,
 } from "./state-file.ts";
 import { DEFAULT_TTS_CONFIG, normalizeTtsRate, resolvePrebuiltTtsVoice } from "./tts-core.ts";
 
@@ -140,7 +141,7 @@ export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
 			if (invalid.includes("baseUrl")) {
 				return blocked(
 					config,
-					"Invalid baseUrl in tts.json. Set an HTTP or HTTPS URL or remove the field.",
+					`Invalid baseUrl in ${path}. Set an HTTP or HTTPS URL or remove the field.`,
 				);
 			}
 			return invalid.length === 0
@@ -150,10 +151,13 @@ export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
 						warning: `Invalid tts.json settings: ${invalid.join(", ")}. Using defaults for these settings.`,
 					};
 		});
-	} catch {
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		const code = errnoCode(error);
+		const suffix = code !== undefined && !message.includes(code) ? ` (${code})` : "";
 		return blocked(
 			{ ...DEFAULT_PI_TTS_CONFIG },
-			"Cannot read tts.json. Check file access and JSON object syntax.",
+			message.includes(path) ? `${message}${suffix}` : `Cannot read ${path}: ${message}${suffix}`,
 		);
 	}
 }
@@ -162,15 +166,6 @@ export function saveTtsConfig(patch: Partial<TtsConfig>, agentDir = getAgentDir(
 	const raw = readFields(agentDir);
 	mkdirSync(agentDir, { recursive: true, mode: 0o700 });
 	const path = ttsConfigFile(agentDir);
-	const temp = `${path}.${randomUUID()}.tmp`;
-	try {
-		writeFileSync(temp, `${JSON.stringify({ ...raw, ...patch }, null, 2)}\n`, {
-			flag: "wx",
-			mode: 0o600,
-		});
-		renameSync(temp, path);
-		invalidateStateFileCache(ttsConfigCache, path);
-	} finally {
-		rmSync(temp, { force: true });
-	}
+	writeStateFileAtomic(path, `${JSON.stringify({ ...raw, ...patch }, null, 2)}\n`);
+	invalidateStateFileCache(ttsConfigCache, path);
 }

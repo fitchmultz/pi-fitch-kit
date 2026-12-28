@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { getApiProvider } from "@earendil-works/pi-ai/compat";
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
-import { build } from "esbuild";
+import { build, transform } from "esbuild";
 import {
 	createAnthropicImageGuardHook,
 	createBacktickGuardHook,
@@ -18,17 +19,28 @@ import {
 	createTmuxGuardToolWrap,
 	type DurableEnv,
 	type DurableToolApi,
+	type FastModeTiers,
 	type GeminiCacheSample,
 	type PayloadHook,
 } from "../durable/index.ts";
 import { collectImages, MAX_REQUEST_BYTES, payloadBytes } from "../extensions/anthropic-images.ts";
-import { MAX_EXPRESSION_LENGTH } from "../extensions/calculator-eval.ts";
+import {
+	CALCULATOR_DESCRIPTION,
+	CALCULATOR_EXPRESSION_DESCRIPTION,
+	MAX_EXPRESSION_LENGTH,
+} from "../extensions/calculator-eval.ts";
 import { formatLocalDateMetadata } from "../extensions/local-date-metadata.ts";
+import { makeStoredPng } from "./test-harness.ts";
 
 await test("Durable bundles as standalone neutral ESM with no Pi, host, or Node runtime", async () => {
+	const root = join(import.meta.dirname, "..");
 	const result = await build({
-		absWorkingDir: join(import.meta.dirname, ".."),
-		entryPoints: ["durable/index.ts"],
+		absWorkingDir: root,
+		stdin: {
+			resolveDir: root,
+			contents: `export * from "./durable/index.ts";
+				export { payloadBytes } from "./extensions/anthropic-image-types.ts";`,
+		},
 		tsconfig: "tsconfig.json",
 		bundle: true,
 		format: "esm",
@@ -49,7 +61,17 @@ await test("Durable bundles as standalone neutral ESM with no Pi, host, or Node 
 		Object.values(result.metafile.outputs).flatMap(({ imports }) => imports),
 		[],
 	);
-	assert.equal(result.outputFiles[0]?.text.match(/\bBuffer\b|["']node:|@earendil-works\//), null);
+	const bundleText = result.outputFiles[0]?.text ?? "";
+	assert.equal(bundleText.match(/["']node:|@earendil-works\//), null);
+	// Run in a fresh realm without Buffer, including at module initialization.
+	const { code } = await transform(bundleText, { format: "iife", globalName: "kit" });
+	const payload = { messages: [{ role: "user", content: "café 世界 🕊️" }] };
+	const bytes: unknown = runInNewContext(`${code}\nkit.payloadBytes(payload)`, {
+		payload,
+		TextEncoder,
+		TextDecoder,
+	});
+	assert.equal(bytes, Buffer.byteLength(JSON.stringify({ ...payload, stream: true }), "utf8"));
 });
 
 await test("only the deferred calculator and both shell guards are enabled by default", () => {
@@ -104,9 +126,17 @@ await test("only the deferred calculator and both shell guards are enabled by de
 await test("calculator has safe replay, bounded JSON schema, exact decimals, and structured results", async () => {
 	const calculator = createCalculatorTool();
 	assert.equal(calculator.replay, "safe");
+	assert.equal(calculator.description, CALCULATOR_DESCRIPTION);
 	assert.deepEqual(calculator.parameters, {
 		type: "object",
-		properties: { expression: { type: "string", minLength: 1, maxLength: MAX_EXPRESSION_LENGTH } },
+		properties: {
+			expression: {
+				type: "string",
+				minLength: 1,
+				maxLength: MAX_EXPRESSION_LENGTH,
+				description: CALCULATOR_EXPRESSION_DESCRIPTION,
+			},
+		},
 		required: ["expression"],
 		additionalProperties: false,
 	});
@@ -139,11 +169,13 @@ await test("calculator rejects invalid arguments with a single matching diagnost
 	]) {
 		const result = await calculator.execute(args);
 		assert.ok("isError" in result && result.isError);
-		const message = result.output[0]?.text;
-		assert.ok(message !== undefined && message !== "");
-		assert.deepEqual(result.diagnostics, [
-			{ severity: "error", code: "invalid_expression", message },
-		]);
+		assert.deepEqual(result.output, []);
+		const [diagnostic] = result.diagnostics;
+		assert.equal(result.diagnostics.length, 1);
+		assert.ok(diagnostic);
+		assert.equal(diagnostic.severity, "error");
+		assert.equal(diagnostic.code, "invalid_expression");
+		assert.ok(diagnostic.message !== "");
 	}
 });
 
@@ -203,7 +235,7 @@ await test("both beforeTool guards inspect only background launches", async () =
 
 const context = { request: 1 };
 type ToolApi = DurableToolApi<typeof context>;
-function remote(mode: "ok" | "large" | "error" | "throw" = "ok") {
+function remote(mode: "ok" | "large" | "error" | "throw" | "symlink" | "symlink-large" = "ok") {
 	const opened: string[] = [];
 	const closed: string[] = [];
 	const reads: number[] = [];
@@ -224,11 +256,20 @@ function remote(mode: "ok" | "large" | "error" | "throw" = "ok") {
 			if (path === "/workspace/sub" || path === "/home/remote") {
 				return ok({ kind: "directory", size: 0 });
 			}
-			return path === "/workspace/sub/remote.sh" ||
+			if (
+				path === "/workspace/sub/remote.sh" ||
 				path === "/home/remote/nuke.sh" ||
 				path === "/home/remote/scripts/nuke.sh"
-				? ok({ kind: "file", size: mode === "large" ? 256 * 1024 + 1 : 16 })
-				: missing;
+			) {
+				if (mode === "symlink" || mode === "symlink-large") {
+					return ok({
+						kind: "symlink",
+						size: mode === "symlink" ? 256 * 1024 + 1 : 16,
+					});
+				}
+				return ok({ kind: "file", size: mode === "large" ? 256 * 1024 + 1 : 16 });
+			}
+			return missing;
 		},
 		async openBinaryReader(path, options, ctx) {
 			assert.equal(ctx, context);
@@ -242,7 +283,12 @@ function remote(mode: "ok" | "large" | "error" | "throw" = "ok") {
 					if (mode === "throw") {
 						throw new Error("transport lost");
 					}
-					return mode === "error" ? missing : ok(new TextEncoder().encode("tmux kill-server"));
+					if (mode === "error") {
+						return missing;
+					}
+					return mode === "symlink-large"
+						? ok(new Uint8Array(length))
+						: ok(new TextEncoder().encode("tmux kill-server"));
 				},
 				async close(closeContext: typeof context) {
 					assert.equal(closeContext, context);
@@ -288,11 +334,15 @@ await test("bash rechecks changed arguments and reads only the execution host's 
 	for (const command of ["cd sub && bash remote.sh", "echo `date`", "tmux kill-server"]) {
 		const result = await wrapped.execute({ command }, host, context);
 		assert.ok("isError" in result && result.isError);
-		assert.deepEqual(result.diagnostics, [
-			{ severity: "error", code: "blocked", message: result.output[0]?.text },
-		]);
+		assert.deepEqual(result.output, []);
+		const [diagnostic] = result.diagnostics;
+		assert.equal(result.diagnostics.length, 1);
+		assert.ok(diagnostic);
+		assert.equal(diagnostic.severity, "error");
+		assert.equal(diagnostic.code, "blocked");
+		assert.ok(diagnostic.message !== "");
 	}
-	assert.deepEqual(host.reads, [256 * 1024]);
+	assert.deepEqual(host.reads, [256 * 1024 + 1]);
 	assert.deepEqual(host.opened, ["/workspace/sub/remote.sh"]);
 	assert.deepEqual(host.closed, host.opened);
 	assert.deepEqual(executed, []);
@@ -305,7 +355,7 @@ await test("bash inspects home-relative scripts and cd on the execution host", a
 		const host = remote();
 		const result = await wrapped.execute({ command }, host, context);
 		assert.ok("isError" in result && result.isError, command);
-		assert.match(result.output[0]?.text ?? "", /tmux/);
+		assert.match(result.diagnostics[0]?.message ?? "", /tmux/);
 		assert.deepEqual(host.opened, ["/home/remote/nuke.sh"]);
 		assert.deepEqual(host.closed, host.opened);
 	}
@@ -332,7 +382,7 @@ await test("background launches inspect scripts in the host cwd override and lea
 	]) {
 		const result = await wrapped.execute(input, host, context);
 		assert.ok("isError" in result && result.isError);
-		assert.match(result.output[0]?.text ?? "", /tmux/);
+		assert.match(result.diagnostics[0]?.message ?? "", /tmux/);
 	}
 	assert.deepEqual(executed, []);
 	for (const action of ["status", "cancel"]) {
@@ -346,6 +396,90 @@ await test("background launches inspect scripts in the host cwd override and lea
 		"/home/remote/scripts/nuke.sh",
 	]);
 	assert.deepEqual(host.closed, host.opened);
+});
+
+await test("symlinked scripts are inspected with a bounded read instead of link metadata", async () => {
+	const { base, park, executed } = bashBase();
+	const wrapped = createTmuxGuardToolWrap().wrap(base);
+	const link = remote("symlink");
+	const blocked = await wrapped.execute({ command: "bash sub/remote.sh" }, link, context);
+	assert.ok("isError" in blocked && blocked.isError);
+	assert.match(blocked.diagnostics[0]?.message ?? "", /tmux/);
+	assert.deepEqual(link.reads, [256 * 1024 + 1]);
+	assert.deepEqual(link.closed, link.opened);
+	const large = remote("symlink-large");
+	assert.equal(await wrapped.execute({ command: "bash sub/remote.sh" }, large, context), park);
+	assert.deepEqual(large.opened, ["/workspace/sub/remote.sh"]);
+	assert.deepEqual(large.reads, [256 * 1024 + 1]);
+	assert.deepEqual(large.closed, large.opened);
+	assert.deepEqual(executed, ["bash sub/remote.sh"]);
+});
+
+await test("Windows root-relative paths resolve through absolutePath instead of joinPath", async () => {
+	const absolute: string[] = [];
+	const joined: string[][] = [];
+	const ok = <T>(value: T) => ({ ok: true as const, value });
+	const env: DurableEnv<typeof context> = {
+		cwd: "C:\\workspace",
+		async absolutePath(path, ctx) {
+			assert.equal(ctx, context);
+			absolute.push(path);
+			if (path === "~") {
+				return ok("C:\\Users\\mitch");
+			}
+			return ok(path === "\\scripts" ? "C:\\scripts" : path);
+		},
+		async joinPath(parts, ctx) {
+			assert.equal(ctx, context);
+			joined.push(parts);
+			return ok(parts.join("\\"));
+		},
+		async fileInfo(path, ctx) {
+			assert.equal(ctx, context);
+			return path === "C:\\scripts\\nuke.sh"
+				? ok({ kind: "file", size: 16 })
+				: { ok: false as const, error: new Error("not found") };
+		},
+		async openBinaryReader(path, options, ctx) {
+			assert.equal(ctx, context);
+			assert.equal(options, undefined);
+			assert.equal(path, "C:\\scripts\\nuke.sh");
+			return ok({
+				async read(offset: number, _length: number, readContext: typeof context) {
+					assert.equal(readContext, context);
+					assert.equal(offset, 0);
+					return ok(new TextEncoder().encode("tmux kill-server"));
+				},
+				async close(closeContext: typeof context) {
+					assert.equal(closeContext, context);
+				},
+			});
+		},
+	};
+	const executed: unknown[] = [];
+	const wrapped = createTmuxGuardToolWrap(true, "background_command").wrap({
+		async execute(
+			input: { command: string; cwd?: string; action?: string },
+			api: DurableToolApi<typeof context>,
+			ctx: typeof context,
+		) {
+			assert.equal(api.env, env);
+			assert.equal(ctx, context);
+			executed.push(input);
+			return input;
+		},
+	});
+	const result = await wrapped.execute(
+		{ command: "bash nuke.sh", cwd: "\\scripts", action: "start" },
+		{ env },
+		context,
+	);
+	assert.ok("isError" in result && result.isError);
+	assert.match(result.diagnostics[0]?.message ?? "", /tmux/);
+	assert.deepEqual(joined, []);
+	assert.ok(absolute.includes("~"));
+	assert.ok(absolute.includes("\\scripts"));
+	assert.deepEqual(executed, []);
 });
 
 await test("remote script size, read errors, and reader lifetime follow Durable's env contract", async () => {
@@ -379,6 +513,14 @@ await test("bash prepare inspects the prefixed or rewritten command in its final
 		async () => check({ ...execution, command: "echo `date`\necho ok" }, host, context),
 		/backtick/,
 	);
+});
+
+await test("bash prepare can skip backtick checks when the host disables them", async () => {
+	const host = remote();
+	const execution = { command: "echo `date`", cwd: host.env.cwd, env: {}, inheritEnv: true };
+	await assert.doesNotReject(async () => {
+		await createTmuxGuardBashPrepare(undefined, false)(execution, host, context);
+	});
 });
 
 await test("disabling the backtick guard also disables its defensive wrapper check", async () => {
@@ -515,10 +657,8 @@ await test("Anthropic Fast skips ineligible models and case-insensitive beta tom
 });
 
 await test("pricing is explicit, provider-specific, and idempotent", async () => {
-	const { beforeProviderRequest } = createFastModePayloadHook({
-		openaiTier: "priority",
-		googleTier: "flex",
-	}).handlers;
+	const tiers: FastModeTiers = { openaiTier: "priority", googleTier: "flex" };
+	const { beforeProviderRequest } = createFastModePayloadHook(tiers).handlers;
 	const payload = Object.freeze({ config: { temperature: 0.5 } });
 	assert.deepEqual(await beforeProviderRequest({ model: gpt, payload }, api), {
 		payload: { ...payload, service_tier: "priority" },
@@ -590,6 +730,21 @@ function oversized(...blocks: object[]) {
 			},
 		],
 	};
+}
+function contentOf(payload: object): unknown[] {
+	if (!("messages" in payload) || !Array.isArray(payload.messages)) {
+		throw new Error("expected messages");
+	}
+	const message: unknown = payload.messages[0];
+	if (
+		typeof message !== "object" ||
+		message === null ||
+		!("content" in message) ||
+		!Array.isArray(message.content)
+	) {
+		throw new Error("expected message content");
+	}
+	return message.content;
 }
 async function fitted(hook: PayloadHook, payload: object): Promise<object> {
 	const changed = await hook.handlers.beforeProviderRequest({ model: claude, payload }, api);
@@ -667,6 +822,186 @@ await test("processor failures are omitted before healthy earlier captures; no p
 	assert.equal(collectImages(payload).length, 2);
 });
 
+await test("no processor passes images through without decoding base64 and omits malformed newer images first", async (t) => {
+	const older = makeStoredPng(14, 14);
+	const newer = makeStoredPng(15, 15);
+	const decoder = t.mock.method(globalThis, "atob");
+	const copy = await fitted(createAnthropicImageGuardHook(), oversized(image(older), image(newer)));
+	assert.equal(decoder.mock.callCount(), 0);
+	assert.deepEqual(
+		collectImages(copy).map(({ image: block }) => block.source.data),
+		[newer],
+	);
+	const malformed = "!".repeat(newer.length);
+	const withMalformed = await fitted(
+		createAnthropicImageGuardHook(),
+		oversized(image(older), image(malformed)),
+	);
+	assert.equal(decoder.mock.callCount(), 0);
+	assert.deepEqual(
+		collectImages(withMalformed).map(({ image: block }) => block.source.data),
+		[older],
+	);
+});
+
+const markedImage = (data: string) => ({
+	...image(data),
+	cache_control: { type: "ephemeral" },
+});
+const omittedBlocks = (content: unknown[]): unknown[] =>
+	content.filter(
+		(block) =>
+			typeof block === "object" &&
+			block !== null &&
+			"text" in block &&
+			typeof block.text === "string" &&
+			block.text.includes("Image omitted"),
+	);
+const carriesCacheControl = (block: unknown): boolean =>
+	typeof block === "object" && block !== null && "cache_control" in block;
+
+await test("omitting an image preserves cache_control markers with exact replacement bytes", async () => {
+	const marked = markedImage("A".repeat(3000));
+	const copy = await fitted(createAnthropicImageGuardHook(), oversized(marked));
+	const blocks = contentOf(copy);
+	assert.equal(collectImages(copy).length, 0);
+	assert.deepEqual(blocks.at(-1), {
+		...marked,
+		type: "text",
+		source: undefined,
+		text: "[Image omitted: Anthropic request size limit.]",
+	});
+	const first = markedImage("A".repeat(1200));
+	const second = markedImage("B".repeat(1200));
+	const replacement = {
+		...first,
+		type: "text",
+		source: undefined,
+		text: "[Image omitted: Anthropic request size limit.]",
+	};
+	const probe = {
+		messages: [{ role: "user", content: [{ type: "text", text: "" }, replacement, second] }],
+	};
+	const text = { type: "text", text: "x".repeat(MAX_REQUEST_BYTES + 1 - payloadBytes(probe)) };
+	const guarded = await fitted(createAnthropicImageGuardHook(), {
+		messages: [{ role: "user", content: [text, first, second] }],
+	});
+	assert.equal(collectImages(guarded).length, 0);
+	const omissions = omittedBlocks(contentOf(guarded));
+	assert.equal(omissions.length, 2);
+	assert.equal(omissions.filter(carriesCacheControl).length, 2);
+});
+
+await test("multi-image omissions keep marked blocks instead of splicing them", async () => {
+	const first = markedImage("A".repeat(1200));
+	const second = markedImage("B".repeat(1200));
+	const third = image("C".repeat(1200));
+	const copy = await fitted(createAnthropicImageGuardHook(), oversized(first, second, third));
+	assert.deepEqual(
+		collectImages(copy).map(({ image: block }) => block.source.data),
+		[third.source.data],
+	);
+	const omissions = omittedBlocks(contentOf(copy));
+	assert.equal(omissions.length, 2);
+	assert.equal(omissions.filter(carriesCacheControl).length, 2);
+});
+
+await test("preflight counts marked blocks as replaced rather than spliced", async () => {
+	const text = { type: "text", text: "" };
+	const base = { messages: [{ role: "user", content: [text] }] };
+	text.text = "x".repeat(MAX_REQUEST_BYTES - payloadBytes(base));
+	const payload = {
+		messages: [{ role: "user", content: [text, markedImage("A".repeat(1200))] }],
+	};
+	assert.equal(
+		await createAnthropicImageGuardHook().handlers.beforeProviderRequest(
+			{ model: claude, payload },
+			api,
+		),
+		undefined,
+	);
+});
+
+await test("processor resize dimensions insert a following coordinate note", async () => {
+	const copy = await fitted(
+		createAnthropicImageGuardHook({
+			processor: {
+				async prepare() {
+					return {
+						data: "AAAA",
+						mimeType: "image/png",
+						resized: {
+							from: { width: 4000, height: 3000 },
+							to: { width: 1000, height: 750 },
+						},
+					};
+				},
+			},
+		}),
+		oversized(image("A".repeat(3000))),
+	);
+	const content = contentOf(copy);
+	const capture = collectImages(copy)[0];
+	assert.ok(capture);
+	const index = content.indexOf(capture.image);
+	assert.ok(index >= 0);
+	assert.equal(content.length, index + 2);
+	assert.deepEqual(content[index + 1], {
+		type: "text",
+		text: "[Additional request-size resize: [Image: original 4000x3000, displayed at 1000x750. Multiply coordinates by 4.00 to map to original image.] Apply this coordinate mapping before any earlier mapping for this image.]",
+	});
+});
+
+await test("resize notes count toward request bytes and disappear when their image is omitted", async () => {
+	const resizedImage = image("AAAA");
+	const probe = {
+		messages: [{ role: "user", content: [{ type: "text", text: "" }, resizedImage] }],
+	};
+	const text = {
+		type: "text",
+		text: "x".repeat(MAX_REQUEST_BYTES - payloadBytes(probe)),
+	};
+	const copy = await fitted(
+		createAnthropicImageGuardHook({
+			processor: {
+				async prepare() {
+					return {
+						data: "AAAA",
+						mimeType: "image/png",
+						resized: {
+							from: { width: 4000, height: 3000 },
+							to: { width: 1000, height: 750 },
+						},
+					};
+				},
+			},
+		}),
+		{ messages: [{ role: "user", content: [text, image("A".repeat(4000))] }] },
+	);
+	const content = contentOf(copy);
+	assert.equal(collectImages(copy).length, 0);
+	assert.ok(
+		content.some(
+			(block) =>
+				typeof block === "object" &&
+				block !== null &&
+				"text" in block &&
+				typeof block.text === "string" &&
+				block.text.includes("Image omitted"),
+		),
+	);
+	assert.ok(
+		!content.some(
+			(block) =>
+				typeof block === "object" &&
+				block !== null &&
+				"text" in block &&
+				typeof block.text === "string" &&
+				block.text.includes("Additional request-size resize"),
+		),
+	);
+});
+
 await test("dropping a failed capture stops processing once the remaining images fit", async () => {
 	const healthy = "A".repeat(1200);
 	const payload = oversized(image("!".repeat(1200)), image(healthy));
@@ -685,6 +1020,66 @@ await test("dropping a failed capture stops processing once the remaining images
 	);
 	assert.equal(calls, 1);
 	assert.equal(collectImages(copy)[0]?.image.source.data, healthy);
+});
+
+await test("removing unmarked omission notices happens before sacrificing a healthy capture", async () => {
+	const failed = "!".repeat(1200);
+	const healthy = "A".repeat(1200);
+	const failedImage = image(failed);
+	const healthyImage = image(healthy);
+	const replacement = {
+		...failedImage,
+		type: "text",
+		source: undefined,
+		text: "[Image omitted: Anthropic request size limit.]",
+	};
+	const probe = {
+		messages: [{ role: "user", content: [{ type: "text", text: "" }, replacement, healthyImage] }],
+	};
+	const text = { type: "text", text: "x".repeat(MAX_REQUEST_BYTES + 1 - payloadBytes(probe)) };
+	const copy = await fitted(
+		createAnthropicImageGuardHook({
+			fitImage: async (part) => {
+				if (part.data === failed) {
+					throw new Error("decode failed");
+				}
+				return part;
+			},
+		}),
+		{ messages: [{ role: "user", content: [text, failedImage, healthyImage] }] },
+	);
+	assert.deepEqual(
+		collectImages(copy).map(({ image: block }) => block.source.data),
+		[healthy],
+	);
+});
+
+await test("a second omission trim pass never splices an unrelated block", async () => {
+	const failed = "!".repeat(1200);
+	const healthy = "A".repeat(1200);
+	const text = { type: "text", text: "" };
+	const trailing = { type: "text", text: "keep" };
+	const base = { messages: [{ role: "user", content: [text, trailing] }] };
+	text.text = "x".repeat(MAX_REQUEST_BYTES - 10 - payloadBytes(base));
+	const copy = await fitted(
+		createAnthropicImageGuardHook({
+			fitImage: async (part) => {
+				if (part.data === failed) {
+					throw new Error("decode failed");
+				}
+				return part;
+			},
+		}),
+		{
+			messages: [
+				{
+					role: "user",
+					content: [text, image(failed), image(healthy), trailing],
+				},
+			],
+		},
+	);
+	assert.deepEqual(contentOf(copy), [text, trailing]);
 });
 
 await test("the remaining image budget grows after an earlier failed capture is dropped", async () => {

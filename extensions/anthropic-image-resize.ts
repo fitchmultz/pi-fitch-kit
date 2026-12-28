@@ -1,16 +1,19 @@
 import { availableParallelism } from "node:os";
 import type * as Agent from "@earendil-works/pi-coding-agent";
 import {
+	blockBytes,
 	type CachedImage,
-	type ImageBlock,
 	type ImageCapture,
 	type ImageGuardCache,
 	type ImageMessage,
 	type ImagePart,
+	formatImageCoordinateNote,
+	formatResizeNote,
 	hasImageParts,
 	isImagePart,
 	MAX_REQUEST_BYTES,
 	type NoteBlock,
+	omittedImageBlock,
 	payloadBytes,
 	type Resized,
 	type Source,
@@ -24,7 +27,7 @@ const RESIZE_CONCURRENCY = Math.max(1, Math.min(4, availableParallelism() - 1));
 const ANTHROPIC_IMAGE_MIME_TYPES = new Set(["image/gif", "image/jpeg", "image/png", "image/webp"]);
 
 // Official Pi supplies its modules to the extension loader, not native lazy imports.
-type ImageHost = Pick<typeof Agent, "formatDimensionNote" | "resizeImage">;
+type ImageHost = Pick<typeof Agent, "resizeImage">;
 
 /** Bounded native-resize worker pool. */
 type ResizePool = {
@@ -74,9 +77,6 @@ function anthropicMimeType(mimeType: string): string | undefined {
 		: undefined;
 }
 
-/** A text block that replaces a dropped image, keeping other native markers. */
-type OmittedBlock = { type: string; source?: undefined; text: string };
-
 /** The running request-size reduction for one over-limit payload. */
 export class RequestFit {
 	private readonly payload: object;
@@ -107,27 +107,13 @@ export class RequestFit {
 		this.captures = new Set(images.map(({ image }) => image.source.data));
 	}
 
-	blockBytes(block: object): number {
-		return Buffer.byteLength(JSON.stringify(block));
-	}
-
-	/** The text replacement for a dropped image, keeping native cache-control markers. */
-	omitted(image: ImageBlock): OmittedBlock {
-		return {
-			...image,
-			type: "text",
-			source: undefined,
-			text: "[Image omitted: Anthropic request size limit.]",
-		};
-	}
-
 	/** True when dropping every image still fits the request under the limit. */
 	withoutImagesFits(): boolean {
 		const withoutImages =
 			this.bytes -
 			this.images.reduce(
 				(total, capture) =>
-					total + this.blockBytes(capture.image) - this.blockBytes(this.omitted(capture.image)),
+					total + blockBytes(capture.image) - blockBytes(omittedImageBlock(capture.image)),
 				0,
 			);
 		// Text/tool overflow belongs to Pi and the provider; image handling cannot heal it.
@@ -166,6 +152,10 @@ export class RequestFit {
 		}
 		const { content, image } = entry;
 		const source = image.source;
+		if (source.data.length > MAX_IMAGE_BASE64_CHARS) {
+			this.drop(entry);
+			return;
+		}
 		const maxBytes = this.budgetFor(source);
 		const resized = await this.attemptResize(smaller, source, maxBytes);
 		if (resized === null || resized === undefined) {
@@ -183,7 +173,7 @@ export class RequestFit {
 		if (note !== undefined) {
 			entry.note = note;
 			content.splice(content.indexOf(image) + 1, 0, note);
-			this.bytes += this.blockBytes(note) + 1;
+			this.bytes += blockBytes(note) + 1;
 		}
 	}
 
@@ -251,7 +241,7 @@ export class RequestFit {
 		source: Source,
 		maxBytes: number,
 	): Promise<Resized | undefined> {
-		if (maxBytes <= 0 || source.data.length > MAX_IMAGE_BASE64_CHARS) {
+		if (maxBytes <= 0) {
 			return undefined;
 		}
 		this.visited.add(source.data);
@@ -275,33 +265,31 @@ export class RequestFit {
 		if (note === undefined) {
 			return;
 		}
-		content.splice(content.indexOf(note), 1);
-		this.bytes -= this.blockBytes(note) + 1; // The note and its array comma.
+		const noteIndex = content.indexOf(note);
+		if (noteIndex !== -1) {
+			content.splice(noteIndex, 1);
+			this.bytes -= blockBytes(note) + 1; // The note and its array comma.
+		}
 	}
 
 	/** Builds the additional-resize note when dimensions changed from the original. */
 	private dimensionNote(entry: ImageCapture, resized: NonNullable<Resized>): NoteBlock | undefined {
-		if (resized.width === entry.originalWidth && resized.height === entry.originalHeight) {
+		if (!resized.wasResized) {
 			return undefined;
 		}
-		const note = this.host.formatDimensionNote({
-			...resized,
-			...(entry.originalWidth !== undefined ? { originalWidth: entry.originalWidth } : {}),
-			...(entry.originalHeight !== undefined ? { originalHeight: entry.originalHeight } : {}),
-		});
-		if (note === undefined) {
-			return undefined;
-		}
-		return {
-			type: "text",
-			text: `[Additional request-size resize: ${note} Apply this coordinate mapping before any earlier mapping for this image.]`,
-		};
+		return formatResizeNote(
+			{
+				width: entry.originalWidth ?? resized.originalWidth,
+				height: entry.originalHeight ?? resized.originalHeight,
+			},
+			resized,
+		);
 	}
 
 	private drop(capture: ImageCapture): void {
 		this.images.splice(this.images.indexOf(capture), 1);
-		const replacement = this.omitted(capture.image);
-		this.bytes += this.blockBytes(replacement) - this.blockBytes(capture.image);
+		const replacement = omittedImageBlock(capture.image);
+		this.bytes += blockBytes(replacement) - blockBytes(capture.image);
 		capture.content[capture.content.indexOf(capture.image)] = replacement;
 		this.removeNote(capture.content, capture.note);
 	}
@@ -385,10 +373,7 @@ const planMessage = (message: ImageMessage, admission: Admission): PlannedPart[]
 };
 
 /** Awaits one resize job and returns its replacement content parts. */
-const resolveJob = async (
-	job: ResizeJob,
-	{ cache, host }: Admission,
-): Promise<unknown[] | undefined> => {
+const resolveJob = async (job: ResizeJob, { cache }: Admission): Promise<unknown[] | undefined> => {
 	const { image, mimeType, pending } = job;
 	const resized = await pending;
 	if (!resized) {
@@ -414,7 +399,13 @@ const resolveJob = async (
 		}
 		return [{ ...image, mimeType: resized.mimeType }];
 	}
-	const note = host.formatDimensionNote(resized);
+	const note =
+		resized.width !== resized.originalWidth || resized.height !== resized.originalHeight
+			? formatImageCoordinateNote(
+					{ width: resized.originalWidth, height: resized.originalHeight },
+					resized,
+				)
+			: undefined;
 	const parts: unknown[] = [{ type: "image", data: resized.data, mimeType: resized.mimeType }];
 	if (note !== undefined) {
 		parts.unshift(omission(note));

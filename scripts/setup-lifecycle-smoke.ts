@@ -25,67 +25,71 @@ const manifest: Record<string, unknown> = requireRecord(
 );
 const runtimePi = jsonString(jsonField(manifest, "runtime", "manifest runtime").pi, "runtime.pi");
 const temp = mkdtempSync(join(tmpdir(), "pi-fitch-kit-lifecycle-"));
-const agentDir = join(temp, "agent");
-const home = join(temp, "home");
-const cwd = join(temp, "project");
-const settingsPath = join(agentDir, "settings.json");
-mkdirSync(agentDir, { recursive: true });
-mkdirSync(home);
-mkdirSync(cwd);
-
-const packageDir = fileURLToPath(
-	new URL("..", import.meta.resolve("@earendil-works/pi-coding-agent")),
-);
-const env = {
-	...process.env,
-	HOME: home,
-	PI_CODING_AGENT_DIR: agentDir,
-	PI_PACKAGE_DIR: packageDir,
-	PI_OFFLINE: "1",
-};
-const hostPackage: Record<string, unknown> = requireRecord(
-	JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")),
-	"host package.json",
-);
-const installedCli = resolve(
-	packageDir,
-	jsonString(jsonField(hostPackage, "bin", "host bin").pi, "host bin.pi"),
-);
-const cli = process.env.PI_HOST_CLI ?? installedCli;
-assert.equal(
-	realpathSync(cli),
-	realpathSync(installedCli),
-	"Child CLI must match the installed SDK/types graph",
-);
-if (process.env.PI_COMPAT_EXPECTED_PACKAGE_DIR !== undefined) {
-	assert.equal(realpathSync(packageDir), realpathSync(process.env.PI_COMPAT_EXPECTED_PACKAGE_DIR));
-}
-if (process.env.PI_HOST_INDEX !== undefined) {
-	assert.equal(
-		realpathSync(process.env.PI_HOST_INDEX),
-		realpathSync(join(packageDir, "dist/index.js")),
-	);
-}
-if (process.env.PI_COMPAT_EXPECTED_VERSION !== undefined) {
-	assert.equal(hostPackage.version, process.env.PI_COMPAT_EXPECTED_VERSION);
-}
-console.log(
-	JSON.stringify({
-		host: process.env.PI_COMPAT_HOST ?? "local",
-		version: hostPackage.version,
-		packageDir,
-		cli,
-	}),
-);
-const pi = (...args: string[]) =>
-	execFileSync(process.execPath, [cli, ...args, "--no-approve"], {
-		cwd,
-		encoding: "utf8",
-		env,
-		stdio: ["ignore", "pipe", "pipe"],
-	});
-
 try {
+	const agentDir = join(temp, "agent");
+	const home = join(temp, "home");
+	const cwd = join(temp, "project");
+	const settingsPath = join(agentDir, "settings.json");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(home);
+	mkdirSync(cwd);
+
+	const packageDir = fileURLToPath(
+		new URL("..", import.meta.resolve("@earendil-works/pi-coding-agent")),
+	);
+	const env = {
+		...process.env,
+		HOME: home,
+		USERPROFILE: home,
+		PI_CODING_AGENT_DIR: agentDir,
+		PI_PACKAGE_DIR: packageDir,
+		PI_OFFLINE: "1",
+	};
+	const hostPackage: Record<string, unknown> = requireRecord(
+		JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")),
+		"host package.json",
+	);
+	const installedCli = resolve(
+		packageDir,
+		jsonString(jsonField(hostPackage, "bin", "host bin").pi, "host bin.pi"),
+	);
+	const cli = process.env.PI_HOST_CLI ?? installedCli;
+	assert.equal(
+		realpathSync(cli),
+		realpathSync(installedCli),
+		"Child CLI must match the installed SDK/types graph",
+	);
+	if (process.env.PI_COMPAT_EXPECTED_PACKAGE_DIR !== undefined) {
+		assert.equal(
+			realpathSync(packageDir),
+			realpathSync(process.env.PI_COMPAT_EXPECTED_PACKAGE_DIR),
+		);
+	}
+	if (process.env.PI_HOST_INDEX !== undefined) {
+		assert.equal(
+			realpathSync(process.env.PI_HOST_INDEX),
+			realpathSync(join(packageDir, "dist/index.js")),
+		);
+	}
+	if (process.env.PI_COMPAT_EXPECTED_VERSION !== undefined) {
+		assert.equal(hostPackage.version, process.env.PI_COMPAT_EXPECTED_VERSION);
+	}
+	console.log(
+		JSON.stringify({
+			host: process.env.PI_COMPAT_HOST ?? "local",
+			version: hostPackage.version,
+			packageDir,
+			cli,
+		}),
+	);
+	const pi = (...args: string[]) =>
+		execFileSync(process.execPath, [cli, ...args, "--no-approve"], {
+			cwd,
+			encoding: "utf8",
+			env,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
 	const piVersion = pi("--version").trim();
 	assert.ok(semver.satisfies(piVersion, runtimePi), `Pi ${piVersion} must satisfy ${runtimePi}`);
 	pi("install", root);

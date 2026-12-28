@@ -55,7 +55,7 @@ export type QuestionTimeout = {
 export const QUESTION_TIMEOUT_MINUTES = 10;
 export const QUESTION_TIMEOUT_MS = QUESTION_TIMEOUT_MINUTES * 60 * 1000;
 export const TIMEOUT_MESSAGE =
-	"Mitch is currently AFK. A timeout does not answer a material scope, safety, or acceptance question or grant approval. Continue already-authorized work and use your best judgement for routine choices.";
+	"The user is currently AFK. A timeout does not answer a material scope, safety, or acceptance question or grant approval. Continue already-authorized work and use your best judgement for routine choices.";
 export const CUSTOM_OPTION = "Type a custom answer";
 export const HANDOFF_OPTIONS = ["Done", "Unable to complete"] as const;
 export const DONE_OPTION = "Done selecting";

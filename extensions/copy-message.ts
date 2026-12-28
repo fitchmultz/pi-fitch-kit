@@ -114,7 +114,7 @@ class PickerSession {
 					ctx.ui.notify(message, type);
 					return;
 				}
-				if (type === "error") {
+				if (type === "error" || type === "warning") {
 					process.stderr.write(`${message}\n`);
 				}
 			},
@@ -177,7 +177,13 @@ function pickerComponent(
 	return {
 		capturesViewportInput: true,
 		render(width) {
-			return state.render(width, handles.theme, handles.keybindings, handles.tui.mode);
+			return state.render(
+				width,
+				handles.theme,
+				handles.keybindings,
+				handles.tui.mode,
+				handles.tui.terminal.rows,
+			);
 		},
 		invalidate(): void {
 			// The picker caches no render state; every line is rebuilt from current state on demand.
@@ -212,17 +218,19 @@ async function pickMessage(
 		return null;
 	}
 	try {
-		return await ctx.ui.custom<PickResult>((tui, theme, keybindings, done) =>
-			pickerComponent(
-				new CopyMessagePickerState(messages, parsed.format, parsed.includeAll),
-				done,
-				signal,
-				{
-					tui,
-					theme,
-					keybindings,
-				},
-			),
+		return await ctx.ui.custom<PickResult>(
+			(tui, theme, keybindings, done) =>
+				pickerComponent(
+					new CopyMessagePickerState(messages, parsed.format, parsed.includeAll),
+					done,
+					signal,
+					{
+						tui,
+						theme,
+						keybindings,
+					},
+				),
+			{ blocked: { kind: "question", message: "Choose a message to copy" } },
 		);
 	} catch (error) {
 		if (isCancelled() || isAbortError(error)) {

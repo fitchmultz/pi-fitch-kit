@@ -18,8 +18,8 @@ Audit all unstructured agent-facing text in scope (`AGENTS.md`, `CLAUDE.md`, loc
    - Pick 1 to 2 representative real tasks from this repo with an objective rubric and stress tests.
    - Pre-register a prune rule before running (for example: drop the larger text set unless its median beats the smaller set by at least 2 points).
    - Run 3 fresh isolated replicates per condition on clean commits that differ **only** in the text under test:
-     - **A:** full current instructions/skills
-     - **B:** domain-only instructions
+     - **A:** full current instructions/skills (all root instructions, skills, and referenced docs)
+     - **B:** domain-only instructions (root instructions plus only the skills and docs directly relevant to the selected task's domain; drop unrelated skills and docs)
      - **C:** minimal root instructions only (0 skills/extra docs)
    - Audit transcripts for leaks (verify which files were actually opened vs. just sitting in the system prompt).
    - Grade blinded diffs and built artifacts only (strip branch names, SHAs, and notes) using a separate judge model plus automated probe tests.

@@ -57,23 +57,23 @@ assert.deepEqual(
 for (const [actual, pattern] of [
 	[
 		copyNotice("answer", "rpc", {}),
-		/Copy requested for answer; RPC mode cannot verify clipboard delivery/,
+		/Copy requested for answer; RPC mode cannot verify clipboard delivery\. Paste to verify\.$/,
 	],
 	[
 		copyNotice("prompt", "tui", { SSH_CONNECTION: "remote" }),
-		/Copy requested for prompt; SSH session cannot verify local clipboard delivery/,
+		/Copy requested for prompt; SSH session cannot verify local clipboard delivery\. Paste to verify\.$/,
 	],
 	[
 		copyNotice("answer", "tui", { SSH_TTY: "/dev/pts/0" }),
-		/Copy requested for answer; SSH session cannot verify local clipboard delivery/,
+		/Copy requested for answer; SSH session cannot verify local clipboard delivery\. Paste to verify\.$/,
 	],
 	[
 		copyNotice("prompt", "tui", { SSH_CLIENT: "10.0.0.1 1234 22" }),
-		/Copy requested for prompt; SSH session cannot verify local clipboard delivery/,
+		/Copy requested for prompt; SSH session cannot verify local clipboard delivery\. Paste to verify\.$/,
 	],
 	[
 		copyNotice("prompt", "print", {}),
-		/Copy requested for prompt; non-interactive mode cannot verify clipboard delivery/,
+		/Copy requested for prompt; non-interactive mode cannot verify clipboard delivery\. Paste to verify\.$/,
 	],
 ] as const) {
 	assert.equal(actual.type, "warning");
@@ -366,6 +366,7 @@ assert.deepEqual(flattenToolHistory(plainSystemWithUser), [
 const loaded = await loadFactory(agentDir, writePrompt);
 const { commands } = soleExtension(loaded);
 const writerCommand = (name: string) => commandFor(commands, name);
+loaded.runtime.getSettings = () => ({});
 let sent: string | undefined;
 let sendOptions: { deliverAs?: string } | undefined;
 let sendFailure: Error | undefined;
@@ -435,6 +436,32 @@ type WriterRegistry = {
 	) => Promise<unknown>;
 };
 
+type XaiCompletion = { text: string; stopReason?: piAi.StopReason };
+const xaiModel = { provider: "xai", id: "grok-4.6", reasoning: true };
+
+function xaiRegistry(
+	complete: (
+		model: StreamArgs[0],
+		context: StreamArgs[1],
+		options: NonNullable<StreamArgs[2]>,
+	) => Promise<XaiCompletion> | XaiCompletion,
+): WriterRegistry {
+	return {
+		find: (provider, id) =>
+			provider === xaiModel.provider && id === xaiModel.id ? xaiModel : undefined,
+		hasConfiguredAuth: () => true,
+		getAvailable: () => [xaiModel],
+		complete: async (model, context, options) => {
+			const reply = await complete(model, context, options);
+			return {
+				...piAi.fauxAssistantMessage(reply.text, { stopReason: reply.stopReason ?? "stop" }),
+				provider: xaiModel.provider,
+				model: xaiModel.id,
+			};
+		},
+	};
+}
+
 function writerText(message: piAi.Message | undefined): string {
 	assert.ok(message?.role === "user");
 	return typeof message.content === "string"
@@ -452,7 +479,7 @@ function ctx(overrides: Record<string, unknown> & { modelRegistry?: WriterRegist
 		getSystemPrompt: () => "session system",
 		sessionManager: {
 			getEntries: () => [],
-			buildSessionProjection: () => ({ messages: [] }),
+			buildSessionProjection: () => buildSessionProjection([], null),
 			getLeafId: () => null,
 			getBranch: (): SavedDraft[] => [],
 		},
@@ -633,6 +660,62 @@ for (const [raw, diagnostic] of [
 }
 rmSync(join(agentDir, WRITE_PROMPT_FILE));
 
+// Missing default model is not a write-prompt.json error, so it omits the config prefix.
+{
+	notices.length = 0;
+	await writerCommand("draft").handler(
+		"no session or default model",
+		ctx({
+			model: undefined,
+			modelRegistry: xaiRegistry(() => assert.fail("No writer call without a selected model")),
+		}),
+	);
+	const missingModelNotice = notices[0];
+	assert.equal(missingModelNotice, "No model selected");
+}
+
+// Route announcements and thinking-clamp warnings emit at most once per command,
+// including across composition and Tweak passes that reuse the same request.
+{
+	const configPath = join(agentDir, WRITE_PROMPT_FILE);
+	writeFileSync(
+		configPath,
+		JSON.stringify({ provider: "xai", model: "grok-4.6", thinkingLevel: "max" }),
+	);
+	notices.length = 0;
+	let completions = 0;
+	let selections = 0;
+	try {
+		await writerCommand("xqc").handler(
+			"repeat notices",
+			ctx({
+				modelRegistry: xaiRegistry(() => {
+					completions += 1;
+					return { text: `pass ${completions}` };
+				}),
+				ui: {
+					...baseUi,
+					editor: async (title: string) => (title === "Tweak notes" ? "shorter" : undefined),
+					select: async () => (selections++ === 0 ? "Tweak" : "Deny"),
+				},
+			}),
+		);
+	} finally {
+		rmSync(configPath, { force: true });
+	}
+	assert.equal(completions, 4, "xqc initial and Tweak passes each run extraction and composition");
+	assert.equal(
+		notices.filter((note) => note === "Using xai/grok-4.6 (high thinking)").length,
+		1,
+		"route announcement emits once across composition and Tweak",
+	);
+	assert.equal(
+		notices.filter((note) => /does not support max thinking; using high/.test(note)).length,
+		1,
+		"thinking-clamp warning emits once across composition and Tweak",
+	);
+}
+
 // Availability exclusions from filterModels or scoped refreshes must block both
 // explicit overrides and default candidates even when find() and hasConfiguredAuth()
 // still report the model.
@@ -785,10 +868,12 @@ const routeCases: Array<{
 	google?: string;
 	googleText?: string;
 	claude?: string;
+	xai?: string;
 	want: FixtureProvider[];
 	used?: FixtureProvider;
 	sessionEffort?: string;
 	explicit?: boolean;
+	truncated?: boolean;
 }> = [
 	{ label: "missing config", want: ["google"], used: "google" },
 	{ label: "empty config", config: {}, want: ["google"], used: "google" },
@@ -807,8 +892,33 @@ const routeCases: Array<{
 		used: "anthropic",
 	},
 	{
-		label: "Google output truncated",
+		label: "Google output truncated with partial text",
 		google: "length",
+		want: ["google", "anthropic"],
+		used: "anthropic",
+	},
+	{
+		label: "all routes truncated with partial text",
+		google: "length",
+		claude: "length",
+		xai: "length",
+		want: ["google", "anthropic", "xai"],
+		used: "google",
+		truncated: true,
+	},
+	{
+		label: "truncated then remaining routes fail",
+		google: "length",
+		claude: "throw",
+		xai: "error",
+		want: ["google", "anthropic", "xai"],
+		used: "google",
+		truncated: true,
+	},
+	{
+		label: "Google output limit empty",
+		google: "length",
+		googleText: "",
 		want: ["google", "anthropic"],
 		used: "anthropic",
 	},
@@ -883,6 +993,7 @@ for (const item of routeCases) {
 	const outcomes = new Map<string, string | undefined>([
 		["google", item.google],
 		["anthropic", item.claude],
+		["xai", item.xai],
 	]);
 	const usageStart = usageRecords.length;
 	const calls: Array<[string, string | undefined]> = [];
@@ -966,12 +1077,101 @@ for (const item of routeCases) {
 		item.want.length - 1,
 		item.label,
 	);
+	assert.equal(
+		notices.some((note) => note.includes("this draft may be incomplete")),
+		item.truncated === true,
+		item.label,
+	);
 	if (item.explicit === true) {
 		assert.equal(notices.at(-1), "Rate limited", item.label);
 	}
 }
 rmSync(join(agentDir, WRITE_PROMPT_FILE));
 console.log(`PASS ${routeCases.length} writer route and cancellation cases`);
+
+// Output-limit stops preserve usable partial drafts with a warning; stops without
+// usable text give each reason its own recovery guidance.
+{
+	notices.length = 0;
+	let reviewed: string | undefined;
+	await writerCommand("draft").handler(
+		"length partial",
+		ctx({
+			modelRegistry: xaiRegistry(() => ({
+				text: "partial usable draft",
+				stopReason: "length",
+			})),
+			ui: {
+				...baseUi,
+				select: async (text: string) => {
+					reviewed = text;
+					return "Deny";
+				},
+			},
+		}),
+	);
+	assert.equal(reviewed, "partial usable draft", "length stop preserves partial draft for review");
+	assert.ok(
+		notices.some((note) => /hit the output limit.*incomplete.*shorten the text/i.test(note)),
+		"length stop reports a clear truncation warning",
+	);
+
+	notices.length = 0;
+	await writerCommand("draft").handler(
+		"length empty",
+		ctx({
+			modelRegistry: xaiRegistry(() => ({ text: "", stopReason: "length" })),
+		}),
+	);
+	assert.match(
+		notices.join("\n"),
+		/hit the output limit before returning text; shorten the text or choose a writer model/i,
+	);
+
+	for (const [stopReason, pattern] of [
+		["error", /Writer failed before returning text/i],
+		["toolUse", /tried to call a tool/i],
+		["pending", /still pending/i],
+		["deferred", /deferred its response/i],
+	] as const) {
+		notices.length = 0;
+		await writerCommand("draft").handler(
+			`stop reason ${stopReason}`,
+			ctx({
+				modelRegistry: xaiRegistry(() => ({ text: "", stopReason })),
+			}),
+		);
+		assert.match(notices.at(-1) ?? "", pattern, stopReason);
+		assert.doesNotMatch(notices.at(-1) ?? "", /output limit/i, stopReason);
+	}
+
+	// /xqc does not expose the internal brief or hide a failed composition pass.
+	notices.length = 0;
+	let xqcCalls = 0;
+	let xqcReviewed: string | undefined;
+	await writerCommand("xqc").handler(
+		"length partial brief",
+		ctx({
+			modelRegistry: xaiRegistry(async () => {
+				xqcCalls += 1;
+				if (xqcCalls === 1) {
+					return { text: "partial brief cues", stopReason: "length" };
+				}
+				throw new Error("composition unavailable");
+			}),
+			ui: {
+				...baseUi,
+				select: async (text: string) => {
+					xqcReviewed = text;
+					return "Deny";
+				},
+			},
+		}),
+	);
+	assert.equal(xqcCalls, 2);
+	assert.equal(xqcReviewed, undefined, "xqc does not return the internal brief");
+	assert.ok(notices.includes("composition unavailable"));
+}
 
 // Zero-usage errors do not add entries, and accounting errors never trigger a retry.
 for (const scenario of ["zero-error", "accounting-error", "accounting-success"] as const) {
@@ -1526,6 +1726,7 @@ const themeKey = Symbol.for("@earendil-works/pi-coding-agent:theme");
 const priorGlobalTheme: unknown = Reflect.get(globalThis, themeKey);
 Reflect.set(globalThis, themeKey, { fg: (_color: string, text: string) => text });
 type DialogView = {
+	capturesViewportInput?: boolean;
 	render: (width: number) => string[];
 	invalidate: () => void;
 	handleInput: (data: string) => unknown;
@@ -1588,6 +1789,11 @@ const defaultBindings = new KeybindingsManager(TUI_KEYBINDINGS);
 setKeybindings(defaultBindings);
 const scrolledView = dialogFactory(smallTui, fakeTheme, defaultBindings, (value) =>
 	chosen.push(value),
+);
+assert.equal(
+	scrolledView.capturesViewportInput,
+	true,
+	"DraftDialog captures fullscreen viewport keys for PageUp/PageDown scrolling",
 );
 const firstPage = scrolledView.render(80);
 assert.ok(
@@ -1818,22 +2024,42 @@ for (const command of ["draft", "side-question"]) {
 		stopReason: "stop" as const,
 		content: [{ type: "text" as const, text: "Earlier reply" }],
 	};
-	const history = [
-		{ role: "user" as const, content: "Earlier question", timestamp: 1 },
-		{
-			...reply,
-			persistent: true,
-			providerThinkingLevel: "persistent",
-			persistentDeadline: deadline,
-			reasoningDeadline: deadline,
-			openaiResponsesReplay: {
-				contentLength: 1,
-				timingItems: [{ beforeContentIndex: 0, item: { type: "reasoning_deadline", ...deadline } }],
-			},
+	const earlierQuestion = { role: "user" as const, content: "Earlier question", timestamp: 1 };
+	const earlierReply = {
+		...reply,
+		persistent: true,
+		providerThinkingLevel: "persistent",
+		persistentDeadline: deadline,
+		reasoningDeadline: deadline,
+		openaiResponsesReplay: {
+			contentLength: 1,
+			timingItems: [
+				{
+					beforeContentIndex: 0,
+					item: { type: "reasoning_deadline" as const, id: "rd-1", ...deadline },
+				},
+			],
 		},
-	];
+	};
+	const history = [earlierQuestion, earlierReply];
 	const before = structuredClone(history);
 	const requests: { context: piAi.Context; options: piAi.SimpleStreamOptions }[] = [];
+	const branchEntries: SessionEntry[] = [
+		{
+			type: "message",
+			id: "u1",
+			parentId: null,
+			timestamp: "2026-01-01T00:00:00.000Z",
+			message: earlierQuestion,
+		},
+		{
+			type: "message",
+			id: "a1",
+			parentId: "u1",
+			timestamp: "2026-01-01T00:00:01.000Z",
+			message: earlierReply,
+		},
+	];
 	await writerCommand(command).handler(
 		"Follow up",
 		ctx({
@@ -1848,8 +2074,9 @@ for (const command of ["draft", "side-question"]) {
 				},
 			}),
 			sessionManager: {
-				getBranch: () => [],
-				buildSessionProjection: () => ({ messages: history }),
+				getBranch: () => branchEntries,
+				getLeafId: () => "a1",
+				buildSessionProjection: () => buildSessionProjection(branchEntries, "a1"),
 			},
 			modelRegistry: {
 				complete: async (
@@ -2465,6 +2692,7 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	let calls = 0;
 	let editorText = "";
 	let menuIdle = true;
+	notices.length = 0;
 	sent = undefined;
 	await writerCommand("draft").handler(
 		"original TUI input",
@@ -2522,13 +2750,41 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		assert.equal(sent, undefined);
 		assert.equal(editorText, action === "Restore original" ? "/draft original TUI input" : "");
 	}
+	if (action === "Cancel") {
+		assert.equal(
+			notices.includes("Denied"),
+			false,
+			"Escape/cancel returns silently instead of reporting Denied",
+		);
+	}
 }
 
+// Explicit Deny keeps its notice; cancel (undefined action) stays silent for both menus.
+notices.length = 0;
+await writerCommand("draft").handler(
+	"explicit deny",
+	ctx({ ui: { ...baseUi, select: async () => "Deny" } }),
+);
+assert.equal(notices.at(-1), "Denied");
+notices.length = 0;
+await writerCommand("draft").handler(
+	"cancel draft",
+	ctx({ ui: { ...baseUi, select: async () => undefined } }),
+);
+assert.deepEqual(notices, []);
+notices.length = 0;
+await writerCommand("side-question").handler(
+	"cancel answer",
+	ctx({ ui: { ...baseUi, select: async () => undefined } }),
+);
+assert.deepEqual(notices, []);
+
 // Drive Pi's real projection with the two image-bearing entry shapes that a
-// selective getEntry scan missed. A text-only writer must request deferral and
-// leave an image-only turn for Pi's provider-side placeholder conversion.
+// selective getEntry scan missed. A deferred snapshot avoids eager image
+// hydration, hydrates vision images on demand, and replaces blocked images
+// with Pi's disabled-image placeholder.
 {
-	const { sessionPrefix } = await import("../extensions/write-prompt-config.ts");
+	const { deferredSessionPrefixSnapshot } = await import("../extensions/write-prompt-config.ts");
 	const manager = SessionManager.inMemory(agentDir);
 	const image = (data: string) => ({ type: "image" as const, mimeType: "image/png", data });
 	const user = manager.appendMessage({ role: "user", timestamp: 1, content: [image("original")] });
@@ -2543,29 +2799,295 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 	const getBranch = mock.method(manager, "getBranch");
 	const nativeProjection = mock.method(manager, "buildSessionProjection");
 	const commandCtx = { sessionManager: manager };
-	const vision = sessionPrefix(commandCtx);
-	assert.equal(nativeProjection.mock.callCount(), 1);
+	const vision = deferredSessionPrefixSnapshot(commandCtx, false);
+	assert.equal(nativeProjection.mock.callCount(), 0);
+	assert.deepEqual(getBranch.mock.calls.at(0)?.arguments, [undefined, { images: "defer" }]);
+	const hydrated = vision.hydrate(vision.messages, new Set());
 	assert.deepEqual(
-		vision.flatMap((message) =>
+		hydrated.flatMap((message) =>
 			message.role === "user" && Array.isArray(message.content) ? message.content : [],
 		),
 		[image("replacement"), image("custom-image")],
 	);
 	getBranch.mock.resetCalls();
-	const textOnly = sessionPrefix(commandCtx, false);
+	const textOnly = deferredSessionPrefixSnapshot(commandCtx, true);
 	assert.equal(
 		nativeProjection.mock.callCount(),
-		1,
-		"text-only avoids image hydration through the native vision path",
+		0,
+		"deferred snapshot avoids eager image hydration through the native projection path",
 	);
-	assert.deepEqual(getBranch.mock.calls[0]?.arguments, [undefined, { images: "defer" }]);
-	assert.equal(textOnly[0]?.role, "user");
-	assert.notDeepEqual(
-		textOnly[0].content,
-		[],
-		"an image-only turn retains its image slot for native conversion",
-	);
+	assert.deepEqual(getBranch.mock.calls.at(0)?.arguments, [undefined, { images: "defer" }]);
+	assert.equal(textOnly.messages[0]?.role, "user");
+	assert.deepEqual(textOnly.messages[0].content, [
+		{ type: "text", text: "Image reading is disabled." },
+	]);
 	mock.restoreAll();
+}
+
+// Bounded rewriters compact deferred entries with fixed media estimates, then
+// materialize only surviving tail entries; /side-question keeps full hydration.
+{
+	const entries: SessionEntry[] = [];
+	const hydrated = new Map<string, SessionEntry>();
+	let parentId: string | null = null;
+	let timestamp = 1;
+	const addMessage = (
+		id: string,
+		message: piAi.Message,
+		hydratedMessage: piAi.Message = message,
+	): void => {
+		const entry: SessionEntry = {
+			type: "message",
+			id,
+			parentId,
+			timestamp: new Date(timestamp * 1000).toISOString(),
+			message,
+		};
+		entries.push(entry);
+		hydrated.set(id, { ...entry, message: hydratedMessage });
+		parentId = id;
+		timestamp += 1;
+	};
+	const imageContent = (data: string) => [{ type: "image" as const, mimeType: "image/png", data }];
+	addMessage(
+		"early-image",
+		{ role: "user", timestamp: 1, content: imageContent("") },
+		{ role: "user", timestamp: 1, content: imageContent("early-hydrated-secret") },
+	);
+	for (let index = 0; index < 25; index += 1) {
+		addMessage(`bulk-u-${index}`, {
+			role: "user",
+			timestamp,
+			content: `BULK_USER_${index} ${"u".repeat(2_000)}`,
+		});
+		addMessage(`bulk-a-${index}`, {
+			...assistantBase,
+			stopReason: "stop",
+			content: [{ type: "text", text: `BULK_ASSISTANT_${index} ${"a".repeat(2_000)}` }],
+			timestamp,
+		});
+	}
+	addMessage(
+		"recent-image",
+		{ role: "user", timestamp, content: imageContent("") },
+		{ role: "user", timestamp, content: imageContent("recent-user-hydrated") },
+	);
+	addMessage(
+		"recent-tool-image",
+		{
+			role: "toolResult",
+			toolCallId: "image-call",
+			toolName: "browser",
+			isError: false,
+			timestamp,
+			content: [
+				{ type: "text", text: "tool result text" },
+				{ type: "image", mimeType: "image/png", data: "" },
+			],
+		},
+		{
+			role: "toolResult",
+			toolCallId: "image-call",
+			toolName: "browser",
+			isError: false,
+			timestamp,
+			content: [
+				{ type: "text", text: "tool result text" },
+				{ type: "image", mimeType: "image/png", data: "recent-tool-hydrated" },
+			],
+		},
+	);
+	const customImage = { type: "image" as const, mimeType: "image/png", data: "" };
+	const customEntry: SessionEntry = {
+		type: "custom_message",
+		id: "recent-custom",
+		parentId,
+		timestamp: new Date(timestamp * 1000).toISOString(),
+		customType: "test",
+		display: false,
+		content: [{ type: "text", text: "custom message" }, customImage],
+	};
+	entries.push(customEntry);
+	hydrated.set("recent-custom", {
+		...customEntry,
+		content: [
+			{ type: "text", text: "custom message" },
+			{ type: "image", mimeType: "image/png", data: "custom-hydrated" },
+		],
+	});
+	parentId = "recent-custom";
+	timestamp += 1;
+	addMessage(
+		"edit-target",
+		{ role: "user", timestamp, content: imageContent("") },
+		{ role: "user", timestamp, content: imageContent("target-old-should-not-leak") },
+	);
+	const editEntry: SessionEntry = {
+		type: "context_edit",
+		id: "edit-replacement",
+		parentId,
+		timestamp: new Date(timestamp * 1000).toISOString(),
+		targetId: "edit-target",
+		replacement: {
+			content: [
+				{ type: "text", text: "edited target" },
+				{ type: "image", mimeType: "image/png", data: "" },
+			],
+		},
+	};
+	entries.push(editEntry);
+	hydrated.set("edit-replacement", {
+		...editEntry,
+		replacement: {
+			content: [
+				{ type: "text", text: "edited target" },
+				{ type: "image", mimeType: "image/png", data: "edit-hydrated" },
+			],
+		},
+	});
+	parentId = "edit-replacement";
+	timestamp += 1;
+	const leafEntry = entries.at(-1);
+	assert.ok(leafEntry !== undefined);
+	const leafId = leafEntry.id;
+	const materialized: string[] = [];
+	const fullProjectionCalls: number[] = [];
+	const sessionManager = {
+		getBranch: () => entries,
+		getLeafId: () => leafId,
+		getEntry: (id: string) => {
+			materialized.push(id);
+			return hydrated.get(id);
+		},
+		buildSessionProjection: () => {
+			fullProjectionCalls.push(1);
+			const hydratedEntries = entries.map((entry) => hydrated.get(entry.id) ?? entry);
+			return buildSessionProjection(hydratedEntries, leafId);
+		},
+	};
+	let draftMessages: piAi.Message[] | undefined;
+	await writerCommand("draft").handler(
+		"deferred hydration",
+		ctx({
+			sessionManager,
+			modelRegistry: xaiRegistry((_model, context) => {
+				draftMessages = context.messages;
+				return { text: "ok draft" };
+			}),
+			ui: { ...baseUi, select: async () => "Deny" },
+		}),
+	);
+	assert.ok(draftMessages !== undefined);
+	assert.equal(fullProjectionCalls.length, 0, "bounded rewriter avoids full projection hydration");
+	assert.deepEqual(
+		[...materialized].sort(),
+		["edit-replacement", "recent-custom", "recent-image", "recent-tool-image"],
+		"only surviving tail image entries materialize",
+	);
+	const draftPayload = JSON.stringify(draftMessages);
+	assert.ok(draftPayload.includes("recent-user-hydrated"));
+	assert.ok(draftPayload.includes("recent-tool-hydrated"));
+	assert.ok(draftPayload.includes("custom-hydrated"));
+	assert.ok(draftPayload.includes("edit-hydrated"));
+	assert.ok(!draftPayload.includes("target-old-should-not-leak"));
+	assert.ok(!draftPayload.includes("early-hydrated-secret"));
+	assert.ok(!draftPayload.includes("BULK_USER_0"));
+
+	materialized.length = 0;
+	let sideMessages: piAi.Message[] | undefined;
+	await writerCommand("side-question").handler(
+		"full hydration",
+		ctx({
+			sessionManager,
+			modelRegistry: xaiRegistry((_model, context) => {
+				sideMessages = context.messages;
+				return { text: "ok answer" };
+			}),
+			ui: { ...baseUi, select: async () => "Dismiss" },
+		}),
+	);
+	assert.ok(sideMessages !== undefined);
+	assert.equal(fullProjectionCalls.length, 0, "/side-question avoids full projection hydration");
+	assert.deepEqual(
+		[...materialized].sort(),
+		["early-image", "edit-replacement", "recent-custom", "recent-image", "recent-tool-image"],
+		"/side-question hydrates every surviving deferred image",
+	);
+	const sidePayload = JSON.stringify(sideMessages);
+	assert.ok(sidePayload.includes("early-hydrated-secret"));
+	assert.ok(sidePayload.includes("recent-user-hydrated"));
+	assert.ok(sidePayload.includes("recent-tool-hydrated"));
+	assert.ok(sidePayload.includes("custom-hydrated"));
+	assert.ok(sidePayload.includes("edit-hydrated"));
+	assert.ok(sidePayload.includes("BULK_USER_0"));
+}
+
+// images.blockImages avoids hydration and replaces images with Pi's disabled-image
+// text placeholder, matching the SDK's consecutive-placeholder dedupe.
+{
+	const blockedEntry: SessionEntry = {
+		type: "message",
+		id: "blocked-image",
+		parentId: null,
+		timestamp: "2026-01-01T00:00:00.000Z",
+		message: {
+			role: "user",
+			timestamp: 1,
+			content: [
+				{ type: "text", text: "look" },
+				{ type: "image", mimeType: "image/png", data: "blocked-image-should-not-reach" },
+				{ type: "image", mimeType: "image/png", data: "" },
+			],
+		},
+	};
+	const hydrationCalls: string[] = [];
+	const sessionManager = {
+		getBranch: () => [blockedEntry],
+		getLeafId: () => "blocked-image",
+		getEntry: (id: string) => {
+			hydrationCalls.push(`getEntry:${id}`);
+			throw new Error("blockImages must not materialize images");
+		},
+		buildSessionProjection: () => {
+			hydrationCalls.push("buildSessionProjection");
+			throw new Error("blockImages must not hydrate the full projection");
+		},
+	};
+	loaded.runtime.getSettings = () => ({ images: { blockImages: true } });
+	try {
+		for (const command of ["draft", "side-question"] as const) {
+			let blockedMessages: piAi.Message[] | undefined;
+			await writerCommand(command).handler(
+				"blocked image",
+				ctx({
+					sessionManager,
+					modelRegistry: xaiRegistry((_model, context) => {
+						blockedMessages = context.messages;
+						return { text: "ok" };
+					}),
+					ui: {
+						...baseUi,
+						select: async () => (command === "draft" ? "Deny" : "Dismiss"),
+					},
+				}),
+			);
+			assert.ok(blockedMessages !== undefined, `${command} reaches the provider`);
+			const payload = JSON.stringify(blockedMessages);
+			assert.ok(!payload.includes('"type":"image"'), `${command} sends no image blocks`);
+			assert.ok(
+				!payload.includes("blocked-image-should-not-reach"),
+				`${command} never carries image data`,
+			);
+			assert.equal(
+				(payload.match(/Image reading is disabled\./g) ?? []).length,
+				1,
+				`${command} dedupes consecutive disabled-image placeholders`,
+			);
+		}
+		assert.deepEqual(hydrationCalls, []);
+	} finally {
+		loaded.runtime.getSettings = () => ({});
+	}
 }
 
 {
@@ -3137,8 +3659,8 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		timestamp: 501,
 	});
 
-	const { sessionPrefixSnapshot } = await import("../extensions/write-prompt-config.ts");
-	const hugeSnapshot = sessionPrefixSnapshot({ sessionManager: hugeSession });
+	const { deferredSessionPrefixSnapshot } = await import("../extensions/write-prompt-config.ts");
+	const hugeSnapshot = deferredSessionPrefixSnapshot({ sessionManager: hugeSession }, false);
 	assert.equal(
 		hugeSnapshot.compactionIndex,
 		0,
@@ -3476,6 +3998,40 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		true,
 		"compacted text-only media prefix stays well under 200 tokens",
 	);
+	// Boundary truncation preserves media as placeholders with non-empty content
+	// for image-only and mixed text+image messages.
+	const imageOnlyBoundary = compactRewriterPrefix(
+		[
+			{
+				role: "user",
+				content: [{ type: "image", mimeType: "image/png", data: "AAAA" }],
+				timestamp: 1,
+			},
+		],
+		300,
+	);
+	assert.deepEqual(imageOnlyBoundary, [
+		{ role: "user", content: [{ type: "text", text: "[image omitted]" }], timestamp: 1 },
+	]);
+	const mixedBoundary = compactRewriterPrefix(
+		[
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: `MIXED_HEAD ${"R".repeat(2_000)} MIXED_TAIL` },
+					{ type: "image", mimeType: "image/png", data: "AAAA" },
+				],
+				timestamp: 2,
+			},
+		],
+		600,
+	);
+	const mixedText = JSON.stringify(mixedBoundary);
+	assert.ok(mixedText.includes("MIXED_HEAD"));
+	assert.ok(mixedText.includes("[truncated"));
+	assert.ok(mixedText.includes("[image omitted]"));
+	assert.ok(!mixedText.includes('"text":""'));
+	assert.ok(estimateContextTokens("", mixedBoundary) <= 600);
 	// Per-modality check via model.input on /draft preview metadata: on ["text", "image"],
 	// image stays priced at 1,200 tokens while audio/video/document become short placeholders (12 tok).
 	const imagePlusNonImage: piAi.Message[] = [
@@ -4103,6 +4659,66 @@ for (const action of ["Accept", "Restore original", "Cancel"] as const) {
 		tweakMetaLines[1],
 		"failed Tweak preserves the previous draft metadata",
 	);
+}
+
+// Length-truncated partial drafts stay reviewable in the TUI dialog with a warning.
+{
+	notices.length = 0;
+	sent = undefined;
+	let phase = 0;
+	let dialogScreen = "";
+	await writerCommand("draft").handler(
+		"truncated tui",
+		ctx({
+			mode: "tui",
+			modelRegistry: xaiRegistry(() => ({
+				text: "partial tui draft",
+				stopReason: "length",
+			})),
+			ui: {
+				...baseUi,
+				custom: (factory: WidgetFactory) => {
+					phase += 1;
+					if (phase === 1) {
+						return new Promise((resolve) => {
+							const widget = factory(
+								{ requestRender() {} },
+								{ fg: (_color: string, text: string) => text },
+								bindings,
+								(value: unknown) => {
+									if (typeof widget.dispose === "function") {
+										widget.dispose();
+									}
+									resolve(value);
+								},
+							);
+						});
+					}
+					return new Promise((resolve) => {
+						const widget = factory(
+							{ requestRender() {}, terminal: { rows: 20 } },
+							{ fg: (_color: string, text: string) => text },
+							bindings,
+							(value: unknown) => {
+								if (typeof widget.dispose === "function") {
+									widget.dispose();
+								}
+								resolve(value);
+							},
+						);
+						dialogScreen = widget.render(80).join("\n");
+						resolve("Deny");
+					});
+				},
+			},
+		}),
+	);
+	assert.match(dialogScreen, /partial tui draft/);
+	assert.match(dialogScreen, /output limit/i);
+	assert.match(dialogScreen, /Copy prompt/);
+	assert.match(dialogScreen, /Tweak/);
+	assert.match(dialogScreen, /Restore original/);
+	assert.ok(notices.some((note) => /hit the output limit/i.test(note)));
 }
 
 console.log("write-prompt regression ok");

@@ -314,7 +314,8 @@
         "scripts/*-smoke.ts",
         "scripts/ambitious-live.ts",
         "scripts/stash-process-fixture.ts",
-        "scripts/test-harness.ts"
+        "scripts/test-harness.ts",
+        "roam/test/**/*.test.{ts,tsx}"
       ],
       "rules": {
         "no-empty-function": "off",

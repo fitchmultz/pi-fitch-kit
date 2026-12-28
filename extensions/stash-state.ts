@@ -1,6 +1,5 @@
+import { basename } from "node:path";
 import { tui } from "./host.ts";
-
-export { errnoCode } from "./errno.ts";
 
 export const MAX_STASHED_DRAFTS = 10;
 
@@ -65,4 +64,10 @@ export function previewDraft(draft: string, maxLength = 72): string {
 
 export function countLabel(count: number): string {
 	return count === 1 ? "1 draft" : `${count} drafts`;
+}
+
+/** Compact scope label for a stash keyed by its active working directory. */
+export function compactCwdScope(cwd: string): string {
+	const base = basename(cwd);
+	return base === "" ? cwd : base;
 }

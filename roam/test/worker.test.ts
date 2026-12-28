@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, rmSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { after, before, describe, it } from "node:test";
+import { join, relative, sep } from "node:path";
+import { after, before, describe, it, type TestContext } from "node:test";
 import {
 	BACKGROUND_CONTEXT as context,
 	type Ctx,
 	idOf,
+	type InputOf,
 	type JsonObject,
 	type JsonValue,
 	type PiRoamPrincipal,
@@ -34,8 +35,10 @@ import {
 import {
 	builtInPlugin,
 	callAnswer,
+	callsAnswer,
 	ids,
 	owner,
+	person,
 	type PagePerson,
 	ROOT_CONVERSATION,
 	TEST_MODEL_PROVIDER,
@@ -48,14 +51,84 @@ import {
 } from "@earendil-works/pi-roam/v1/testing";
 import type { ConversationView, EntryRecord, LiveState } from "@earendil-works/pi-roam/v1/web";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-roam/v1/worker";
+import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
 import {
 	FitchAskQuestionOutcome,
 	FitchAskQuestionSteerRequest,
 	FitchAskQuestionWaitRequest,
 	FitchKitSettingsKind,
 } from "../own.ts";
+import { fitchKitPlugin } from "../plugin.ts";
 
 const REPO_ROOT = join(import.meta.dirname, "../..");
+const RUNTIME_DEPENDENCIES = ["decimal.js", "expr-eval-fork", "unbash"] as const;
+
+async function stagePluginFixture(): Promise<string> {
+	const fixture = await mkdtemp(join(tmpdir(), "zzz-fitchkit-plugin-"));
+	try {
+		await cp(join(REPO_ROOT, "package.json"), join(fixture, "package.json"));
+		for (const directory of ["extensions", "durable"]) {
+			await cp(join(REPO_ROOT, directory), join(fixture, directory), { recursive: true });
+		}
+		const roam = join(REPO_ROOT, "roam");
+		await cp(roam, join(fixture, "roam"), {
+			recursive: true,
+			filter: (source) => {
+				const top = relative(roam, source).split(sep)[0];
+				return top !== "node_modules" && top !== "test";
+			},
+		});
+		const modules = join(fixture, "roam", "node_modules");
+		await mkdir(modules, { recursive: true });
+		for (const dependency of RUNTIME_DEPENDENCIES) {
+			await cp(join(roam, "node_modules", dependency), join(modules, dependency), {
+				recursive: true,
+			});
+		}
+		return fixture;
+	} catch (error) {
+		await rm(fixture, { recursive: true, force: true });
+		throw error;
+	}
+}
+
+const PLUGIN_ROOT = await stagePluginFixture();
+process.once("exit", () => rmSync(PLUGIN_ROOT, { recursive: true, force: true }));
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+type GenerationHandlers = {
+	readonly beforeProviderRequest?: (
+		request: { readonly model: unknown; readonly payload: unknown },
+		api: unknown,
+	) => unknown;
+	readonly afterResponse?: (message: unknown, api: unknown) => Promise<void> | void;
+};
+
+function isGenerationHandlers(value: unknown): value is GenerationHandlers {
+	if (!isRecord(value)) {
+		return false;
+	}
+	const { beforeProviderRequest, afterResponse } = value;
+	return (
+		(beforeProviderRequest === undefined || typeof beforeProviderRequest === "function") &&
+		(afterResponse === undefined || typeof afterResponse === "function")
+	);
+}
+
+function generationHandlers(extension: {
+	readonly hooks?: readonly { readonly task: string; readonly handlers: object }[];
+}): GenerationHandlers[] {
+	const result: GenerationHandlers[] = [];
+	for (const hook of extension.hooks ?? []) {
+		if (hook.task === "pi.generation" && isGenerationHandlers(hook.handlers)) {
+			result.push(hook.handlers);
+		}
+	}
+	return result;
+}
 
 function isView(value: unknown): value is ConversationView {
 	return (
@@ -111,7 +184,7 @@ async function guardHarness(server: TestServer) {
 	return testHarness(
 		server,
 		{
-			plugins: [REPO_ROOT, builtInPlugin("environments"), builtInPlugin("tools")],
+			plugins: [PLUGIN_ROOT, builtInPlugin("environments"), builtInPlugin("tools")],
 			location: { machine, folder: ids.folder(server.home) },
 		},
 		context,
@@ -153,10 +226,11 @@ await describe("Fitch Kit session requests", async () => {
 		await writeFile(
 			join(probe, "worker.ts"),
 			`
+			import { existsSync } from "node:fs";
 			import { writeFile } from "node:fs/promises";
-			import { defineFacet, untilAborted } from "@earendil-works/pi-roam/v1";
+			import { bool, defineFacet, obj, untilAborted } from "@earendil-works/pi-roam/v1";
 			import { GenerationTask, hook } from "@earendil-works/pi-roam/v1/worker";
-			import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
+			import { answered, defineTool, HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
 			export default defineFacet((_host, self) => self.contribute(HarnessPlugins, [{
 				name: "test.fitch-kit-probe.notices",
 				// Hold the first attempt after the raise, before Durable can store the park.
@@ -183,17 +257,41 @@ await describe("Fitch Kit session requests", async () => {
 						return result;
 					},
 				}) }],
+				tools: [defineTool({
+					name: "batch_sibling",
+					direct: true,
+					replay: "safe",
+					parameters: obj({}),
+					structuredOutputSchema: obj({ ok: bool() }),
+					execute: async () => {
+						await writeFile(${JSON.stringify(join(probe, "sibling-ran"))}, "1");
+						return answered({ ok: true });
+					},
+				})],
 				hooks: [hook(GenerationTask, { beforeRequest: async ({ messages }) => {
 					const notices = messages.filter((message) => message.role === "user" &&
 						typeof message.content === "string" && message.content.startsWith("Request status update"));
 					if (notices.length > 0) {
 						await writeFile(${JSON.stringify(join(probe, "notices"))}, JSON.stringify(notices.map(({ content }) => content)));
 					}
-				} })],
+				} }), {
+					task: "pi.tool",
+					handlers: {
+						async beforeTool(call) {
+							if (call.name !== "name_session" || call.arguments?.name !== "wait-for-sibling") return;
+							const marker = ${JSON.stringify(join(probe, "sibling-ran"))};
+							const deadline = Date.now() + 2000;
+							while (!existsSync(marker) && Date.now() < deadline) {
+								await new Promise((resolve) => setTimeout(resolve, 10));
+							}
+							await writeFile(${JSON.stringify(join(probe, "naming-wait"))}, existsSync(marker) ? "parallel" : "serial");
+						},
+					},
+				}],
 			}]));
 		`,
 		);
-		server = await testServer({ plugins: [REPO_ROOT, TEST_MODEL_PROVIDER, probe] }, context);
+		server = await testServer({ plugins: [PLUGIN_ROOT, TEST_MODEL_PROVIDER, probe] }, context);
 		by = await owner(server, context);
 	});
 
@@ -215,7 +313,7 @@ await describe("Fitch Kit session requests", async () => {
 		return server.host.root(fn, context, { principal: { kind: "worker", session } });
 	}
 
-	async function sessionAsking(args: JsonObject, followUp = ["Steered."]) {
+	async function sessionScript(script: readonly string[]) {
 		const workspace = await server.host.root(
 			async (ctx) => (await ctx.get(Things, {})).pi({}, ctx),
 			context,
@@ -226,7 +324,7 @@ await describe("Fitch Kit session requests", async () => {
 				workspace,
 				by,
 				name: uuidv7(),
-				script: [callAnswer("ask_question", args), "Done.", ...followUp],
+				script,
 			},
 			context,
 		);
@@ -246,6 +344,10 @@ await describe("Fitch Kit session requests", async () => {
 		}, context);
 		await send(session);
 		return session;
+	}
+
+	async function sessionAsking(args: JsonObject, followUp = ["Steered."]) {
+		return sessionScript([callAnswer("ask_question", args), "Done.", ...followUp]);
 	}
 
 	function send(session: SessionId) {
@@ -345,6 +447,89 @@ await describe("Fitch Kit session requests", async () => {
 			await settled(session, reply);
 		});
 	}
+
+	await it("repairs JSON-stringified options and questions arrays before validation", async () => {
+		const direct = await sessionAsking({
+			question: "Which fruit?",
+			options: JSON.stringify(["Apple", "Pear"]),
+		});
+		let row = await pending();
+		assert.ok(row.type === FitchAskQuestionWaitRequest.name);
+		assert.deepEqual(row.input, {
+			mode: "questions",
+			questions: [
+				{
+					id: "question_1",
+					question: "Which fruit?",
+					options: ["Apple", "Pear"],
+					multiSelect: false,
+				},
+			],
+		});
+		let reply = { mode: "questions", answers: [choice("question_1", ["Apple"])] };
+		await answer(row.request, reply);
+		await settled(direct, reply);
+
+		const batched = await sessionAsking({
+			question: "Ignored single question",
+			readId: null,
+			options: { ignored: true },
+			questions: JSON.stringify([
+				{
+					id: "fruit",
+					question: "Which fruit?",
+					multiSelect: null,
+					options: JSON.stringify(["Apple", "Pear"]),
+				},
+			]),
+		});
+		row = await pending();
+		assert.ok(row.type === FitchAskQuestionWaitRequest.name);
+		assert.deepEqual(row.input, {
+			mode: "questions",
+			questions: [
+				{ id: "fruit", question: "Which fruit?", options: ["Apple", "Pear"], multiSelect: false },
+			],
+		});
+		reply = { mode: "questions", answers: [choice("fruit", ["Pear"])] };
+		await answer(row.request, reply);
+		await settled(batched, reply);
+	});
+
+	await it("runs name_session in parallel batches while serializing naming calls", async () => {
+		await rm(join(probe, "sibling-ran"), { force: true });
+		await rm(join(probe, "naming-wait"), { force: true });
+		const parallel = await sessionScript([
+			callsAnswer([
+				{ tool: "name_session", args: { name: "wait-for-sibling" } },
+				{ tool: "batch_sibling", args: {} },
+			]),
+			"Done.",
+		]);
+		await finished(parallel);
+		assert.equal(await readFile(join(probe, "naming-wait"), "utf8"), "parallel");
+
+		const workspaceName = (session: SessionId) =>
+			asOwner(async (ctx) => (await ctx.get(Workspace, { workspace: session })).info.value.name);
+		assert.equal(await workspaceName(parallel), "wait-for-sibling");
+
+		const ordered = await sessionScript([
+			callsAnswer([
+				{ tool: "name_session", args: { name: "alpha-coordinator" } },
+				{ tool: "name_session", args: { name: "beta" } },
+			]),
+			"Done.",
+		]);
+		const view = await finished(ordered);
+		assert.equal(await workspaceName(ordered), "alpha-coordinator");
+		const results = view.entries.flatMap((entry) =>
+			entry.kind === "pi.tool-result" ? [entry.model?.[0]] : [],
+		);
+		assert.equal(
+			results.filter((message) => message?.role === "toolResult" && message.isError).length,
+			1,
+		);
+	});
 
 	function live({ docs }: ConversationView): LiveState | undefined {
 		return docs["pi.live"];
@@ -563,7 +748,7 @@ await describe("Fitch Kit session requests", async () => {
 	});
 
 	await it("leaves person-typed notices unchanged and still delivers the next answer", async (t) => {
-		const harness = await testHarness(server, { plugins: [REPO_ROOT] }, context);
+		const harness = await testHarness(server, { plugins: [PLUGIN_ROOT] }, context);
 		t.after(() => harness.close(context));
 		const result = await runTool(harness, "ask_question", { ...choices, delivery: "steer" });
 		assert.equal(result.isError, false, result.text);
@@ -676,7 +861,7 @@ await describe("Fitch Kit", async () => {
 	let harness: TestHarness | undefined;
 
 	before(async () => {
-		server = await testServer({ plugins: [REPO_ROOT, TEST_MODEL_PROVIDER] }, context);
+		server = await testServer({ plugins: [PLUGIN_ROOT, TEST_MODEL_PROVIDER] }, context);
 		harness = await guardHarness(server);
 	});
 
@@ -691,6 +876,35 @@ await describe("Fitch Kit", async () => {
 	async function call(tool: string, args: JsonObject) {
 		assert.ok(harness);
 		return runTool(harness, tool, args);
+	}
+
+	async function settingsHarness(t: TestContext, input: InputOf<typeof FitchKitSettingsKind>) {
+		const localServer = await testServer({ plugins: [PLUGIN_ROOT, TEST_MODEL_PROVIDER] }, context);
+		t.after(() => localServer.close(context));
+		const localHarness = await guardHarness(localServer);
+		t.after(() => localHarness.close(context));
+		const by = await owner(localServer, context);
+		const { thing } = await localServer.host.root(
+			async (ctx) =>
+				makeThing(
+					await ctx.get(Things, {}),
+					FitchKitSettingsKind,
+					{
+						workspace: localHarness.workspace,
+						name: "Kit",
+						input,
+						by: { kind: "person", person: by.person },
+					},
+					ctx,
+				),
+			context,
+		);
+		await localHarness.held(
+			thing,
+			(held) => held.granted.has("read"),
+			within("configured settings", context),
+		);
+		return localHarness;
 	}
 
 	await it("offers calculator directly and preserves decimal precision", async () => {
@@ -758,10 +972,37 @@ await describe("Fitch Kit", async () => {
 		assert.equal(await name(), "new-goal");
 	});
 
-	await it("applies the nearest settings and follows edits without restarting the worker", async () => {
+	await it("applies the nearest settings across workspaces and refuses duplicate settings things", async () => {
 		assert.ok(server && harness);
 		const by = await owner(server, context);
 		const workspace = harness.workspace;
+		const parent = await server.host.root(async (ctx) => {
+			const things = await ctx.get(Things, {});
+			const home = await things.pi({}, ctx);
+			return makeThing(
+				things,
+				FitchKitSettingsKind,
+				{
+					workspace: home,
+					name: "Parent Kit",
+					input: { calculator: false, backtickGuard: true, localDate: false },
+					by: { kind: "person", person: by.person },
+				},
+				ctx,
+			);
+		}, context);
+		await harness.held(
+			parent.thing,
+			(held) => held.granted.has("read"),
+			within("inherited parent settings", context),
+		);
+		assert.equal((await call("calculator", { expression: "1+2" })).isError, true);
+		assert.match(
+			(await call("bash", { command: "echo `echo blocked`" })).text,
+			/Blocked: backtick/,
+		);
+		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
+
 		const { thing } = await server.host.root(
 			async (ctx) =>
 				makeThing(
@@ -770,7 +1011,7 @@ await describe("Fitch Kit", async () => {
 					{
 						workspace,
 						name: "Kit",
-						input: { backtickGuard: false, localDate: true },
+						input: { calculator: true, backtickGuard: false, localDate: true },
 						by: { kind: "person", person: by.person },
 					},
 					ctx,
@@ -782,11 +1023,30 @@ await describe("Fitch Kit", async () => {
 			(held) => held.granted.has("read"),
 			within("Fitch Kit settings", context),
 		);
+		assert.equal((await call("calculator", { expression: "1+2" })).text, "3");
 		const result = await call("bash", { command: "echo `echo allowed`" });
 		assert.equal(result.text.trim(), "allowed");
 		assert.match(
 			harness.sections().get("fitch_kit_local_date") ?? "",
 			/Local date: \d{4}-\d\d-\d\d/,
+		);
+		await assert.rejects(
+			server.host.root(
+				async (ctx) =>
+					makeThing(
+						await ctx.get(Things, {}),
+						FitchKitSettingsKind,
+						{
+							workspace,
+							name: "Duplicate Kit",
+							input: {},
+							by: { kind: "person", person: by.person },
+						},
+						ctx,
+					),
+				context,
+			),
+			{ code: "invalid" },
 		);
 		await server.host.root(
 			async (ctx) => {
@@ -804,5 +1064,214 @@ await describe("Fitch Kit", async () => {
 		assert.match(blocked.text, /Blocked: backtick/);
 		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
 		assert.ok((await call("calculator", { expression: "1+2" })).isError);
+	});
+
+	await it("requires Admin to remove settings things", async () => {
+		const activeServer = server;
+		assert.ok(activeServer);
+		const by = await owner(activeServer, context);
+		const workspace = await activeServer.host.root(async (ctx) => {
+			const things = await ctx.get(Things, {});
+			const home = await things.pi({}, ctx);
+			const made = await makeWorkspace(
+				things,
+				SessionWorkspace,
+				{
+					workspace: home,
+					name: "Settings roles",
+					by: { kind: "person", person: by.person },
+					input: { model: null, location: null },
+				},
+				ctx,
+			);
+			const settings = await makeThing(
+				things,
+				FitchKitSettingsKind,
+				{
+					workspace: made.workspace,
+					name: "Kit",
+					input: {},
+					by: { kind: "person", person: by.person },
+				},
+				ctx,
+			);
+			return { workspace: made.workspace, thing: settings.thing };
+		}, context);
+		const editor = await person(
+			activeServer,
+			{ name: "Settings editor", in: [workspace.workspace], role: "editor" },
+			context,
+		);
+		const removeSettings = (principal: PagePerson) =>
+			activeServer.host.root(
+				async (ctx) => {
+					const place = await ctx.get(Workspace, { workspace: workspace.workspace });
+					const move = withTicks(place, "move");
+					assert.ok(move);
+					await move.removeThing({ thing: workspace.thing }, ctx);
+				},
+				context,
+				{ principal },
+			);
+		await assert.rejects(removeSettings(editor), (error: unknown) => {
+			assert.ok(isRecord(error));
+			assert.equal(error.code, "forbidden");
+			assert.match(String(error.message), /admin/i);
+			return true;
+		});
+		await removeSettings(by);
+	});
+
+	await it("wires fast tiers, image guard, and Gemini telemetry from settings", async (t) => {
+		const localHarness = await settingsHarness(t, {
+			openaiTier: "priority",
+			googleTier: "standard",
+			xaiFast: true,
+			anthropicFast: true,
+			anthropicImageGuard: true,
+			geminiTelemetry: true,
+		});
+		const plugins = await localHarness.host.registry(HarnessPlugins, context);
+		const kitName = fitchKitPlugin.id("agent");
+		const installed = await until(
+			plugins,
+			(extensions) =>
+				[...extensions.values()].some(
+					({ value }) => value.name === kitName && generationHandlers(value).length > 0,
+				),
+			within("configured kit hooks", context),
+		);
+		const extension = [...installed.values()]
+			.map(({ value }) => value)
+			.find((candidate) => candidate.name === kitName && generationHandlers(candidate).length > 0);
+		assert.ok(extension);
+		const handlers = generationHandlers(extension);
+		const requestHandlers = handlers.flatMap((handler) =>
+			handler.beforeProviderRequest === undefined ? [] : [handler.beforeProviderRequest],
+		);
+		const applyBefore = async (model: Record<string, unknown>, payload: unknown) => {
+			let current = payload;
+			for (const handler of requestHandlers) {
+				const changed = await handler(
+					{ model, payload: current },
+					{ conversationId: 1, taskId: 2 },
+				);
+				if (isRecord(changed) && "payload" in changed) {
+					current = changed.payload;
+				}
+			}
+			return current;
+		};
+		const openAi = await applyBefore(
+			{
+				api: "openai-responses",
+				provider: "openai",
+				id: "gpt-6.2-astra",
+				baseUrl: "https://api.openai.com/v1",
+			},
+			{ model: "gpt-6.2-astra" },
+		);
+		assert.ok(isRecord(openAi));
+		assert.equal(openAi.service_tier, "priority");
+		const xai = await applyBefore(
+			{
+				api: "openai-completions",
+				provider: "xai",
+				id: "grok-4",
+				baseUrl: "https://api.x.ai/v1",
+			},
+			{ model: "grok-4" },
+		);
+		assert.ok(isRecord(xai));
+		assert.equal(xai.service_tier, "priority");
+		const google = await applyBefore(
+			{ api: "google-generative-ai", provider: "google", id: "gemini-2.5-pro" },
+			{ config: {} },
+		);
+		assert.ok(isRecord(google) && isRecord(google.config));
+		assert.equal(google.config.serviceTier, "standard");
+		const claude = await applyBefore(
+			{
+				api: "anthropic-messages",
+				provider: "anthropic",
+				id: "claude-opus-5",
+				baseUrl: "https://api.anthropic.com",
+			},
+			{
+				messages: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "image",
+								source: {
+									type: "base64",
+									media_type: "image/png",
+									data: "A".repeat(32_000_001),
+								},
+							},
+						],
+					},
+				],
+			},
+		);
+		assert.ok(isRecord(claude) && Array.isArray(claude.messages));
+		const claudeMessage: unknown = claude.messages[0];
+		assert.ok(isRecord(claudeMessage) && Array.isArray(claudeMessage.content));
+		const claudeBlock: unknown = claudeMessage.content[0];
+		assert.ok(isRecord(claudeBlock));
+		assert.notEqual(claudeBlock.type, "image");
+		assert.match(String(claudeBlock.text), /Image omitted|resize/);
+		assert.equal(claude.speed, "fast");
+		const betas = claude.betas;
+		assert.ok(Array.isArray(betas));
+		assert.ok(betas.includes("fast-mode-2026-02-01"));
+
+		const samples: unknown[][] = [];
+		const originalInfo = console.info;
+		console.info = (...args: unknown[]) => {
+			samples.push(args);
+		};
+		try {
+			for (const handler of handlers) {
+				if (handler.afterResponse !== undefined) {
+					await handler.afterResponse(
+						{
+							model: "gemini-4-pro",
+							api: "google-generative-ai",
+							provider: "google",
+							usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: 10 },
+						},
+						{ conversationId: 7, taskId: 8 },
+					);
+				}
+			}
+		} finally {
+			console.info = originalInfo;
+		}
+		assert.equal(samples.length, 1);
+		assert.equal(samples[0]?.[0], "Gemini cache");
+	});
+
+	await it("uses the current local date on fresh sessions and across local midnight", async (t) => {
+		const localHarness = await settingsHarness(t, { localDate: true });
+		t.mock.timers.enable({
+			apis: ["Date"],
+			now: new Date(2031, 11, 31, 23, 50, 0).getTime(),
+		});
+		t.after(() => t.mock.timers.reset());
+		localHarness.respond([fauxAssistantMessage([fauxText("First")])]);
+		assert.equal((await localHarness.ask("First", context)).status, "done");
+		assert.match(
+			localHarness.sections().get("fitch_kit_local_date") ?? "",
+			/Local date: 2031-12-31/,
+		);
+		t.mock.timers.setTime(new Date(2032, 0, 1, 0, 10, 0).getTime());
+		localHarness.respond([fauxAssistantMessage([fauxText("Second")])]);
+		assert.equal((await localHarness.ask("Second", context)).status, "done");
+		assert.match(
+			localHarness.sections().get("fitch_kit_local_date") ?? "",
+			/Local date: 2032-01-01/,
+		);
 	});
 });

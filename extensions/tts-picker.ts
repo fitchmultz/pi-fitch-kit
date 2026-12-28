@@ -66,12 +66,16 @@ export async function pickTtsSetting(
 		container.addChild(new DynamicBorder(accent));
 		container.addChild(new Text(accent(theme.bold(title))));
 		container.addChild(list);
+		const hint = (bound: readonly string[], description: string): string =>
+			bound.length > 0 ? rawKeyHint(bound.join("/"), description) : "";
 		const hints = [
-			rawKeyHint("up/down", "navigate"),
-			rawKeyHint(keys.getKeys("tui.select.confirm")[0] ?? "unbound", "select"),
-			rawKeyHint(keys.getKeys("tui.select.cancel")[0] ?? "unbound", "cancel"),
-		];
-		container.addChild(new Text(dim(hints.join(" · "))));
+			hint([...keys.getKeys("tui.select.up"), ...keys.getKeys("tui.select.down")], "navigate"),
+			hint(keys.getKeys("tui.select.confirm"), "select"),
+			hint(keys.getKeys("tui.select.cancel"), "cancel"),
+		].filter((item) => item !== "");
+		if (hints.length > 0) {
+			container.addChild(new Text(dim(hints.join(" · "))));
+		}
 		container.addChild(new DynamicBorder(accent));
 		if (signal.aborted) {
 			queueMicrotask(cancel);

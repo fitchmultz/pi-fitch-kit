@@ -253,9 +253,40 @@ if (selected === undefined || selected === "wire") {
 		assert.ok(payloadBytes(payload) <= MAX_REQUEST_BYTES);
 	});
 
+	await test("an oversized source drops itself without evicting a healthy older image", async () => {
+		const { RequestFit } = await import("../extensions/anthropic-image-resize.ts");
+		const { resizeImage } = await import("@earendil-works/pi-coding-agent");
+		const healthy = png(10, 10);
+		const oversized = "A".repeat(32 * 1024 * 1024 + 1);
+		const payload = {
+			messages: [
+				{
+					role: "user",
+					content: [healthy, oversized].map((data) => ({
+						type: "image",
+						source: { type: "base64", media_type: "image/png", data },
+					})),
+				},
+			],
+		};
+		const fit = new RequestFit(
+			payload,
+			payloadBytes(payload),
+			collectImages(payload),
+			new ImageGuardCache(),
+			{ resizeImage },
+		);
+		await fit.reduce();
+		assert.deepEqual(
+			collectImages(payload).map(({ image }) => image.source.data),
+			[healthy],
+		);
+		assert.ok(payloadBytes(payload) <= MAX_REQUEST_BYTES);
+	});
+
 	await test("failure decoding a previously resized capture omits only that capture", async () => {
 		const { RequestFit } = await import("../extensions/anthropic-image-resize.ts");
-		const { resizeImage, formatDimensionNote } = await import("@earendil-works/pi-coding-agent");
+		const { resizeImage } = await import("@earendil-works/pi-coding-agent");
 		const older = png(10, 10);
 		const newest = png(20, 20);
 		const payload = {
@@ -280,7 +311,6 @@ if (selected === undefined || selected === "wire") {
 			collectImages(payload),
 			new ImageGuardCache(),
 			{
-				formatDimensionNote,
 				resizeImage: async (input, mimeType, options) => {
 					const data = Buffer.from(input).toString("base64");
 					if (data === failedData) {
@@ -300,6 +330,36 @@ if (selected === undefined || selected === "wire") {
 		assert.equal(collectImages(payload).length, 1);
 		assert.match(JSON.stringify(payload.messages), /original 10x10/);
 		assert.ok(payloadBytes(payload) <= MAX_REQUEST_BYTES);
+	});
+
+	await test("same-dimension re-encodes omit a coordinate note", async () => {
+		const { resizeContextImages } = await import("../extensions/anthropic-image-resize.ts");
+		const original = "b3JpZ2luYWw=";
+		const resizedData = "cmVzaXplZA==";
+		const outgoing = await resizeContextImages(
+			[
+				{
+					role: "user",
+					content: [{ type: "image", mimeType: "image/png", data: original }],
+				},
+			],
+			new ImageGuardCache(),
+			{
+				resizeImage: async () => ({
+					data: resizedData,
+					mimeType: "image/png",
+					originalWidth: 20,
+					originalHeight: 20,
+					width: 20,
+					height: 20,
+					wasResized: true,
+				}),
+			},
+		);
+		assert.ok(outgoing);
+		assert.deepEqual(outgoing[0]?.content, [
+			{ type: "image", data: resizedData, mimeType: "image/png" },
+		]);
 	});
 
 	const { runtime } = await loadFactory(agentDir, fastMode);

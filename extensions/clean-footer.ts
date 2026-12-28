@@ -591,33 +591,45 @@ function cleanFooter(pi: ExtensionAPI): void {
 	let snapshot = new FooterSnapshot();
 
 	pi.on("message_end", (event, ctx) => {
+		if (!enabled) {
+			return;
+		}
 		if (event.message.role === "assistant") {
 			snapshot.invalidateFacts(ctx);
 		}
 		snapshot.dirty = true;
 	});
-	pi.on("session_info_changed", (event) =>
-		snapshot.apply({ type: "session_info", name: event.name }),
-	);
+	pi.on("session_info_changed", (event) => {
+		if (!enabled) {
+			return;
+		}
+		snapshot.apply({ type: "session_info", name: event.name });
+	});
 	const dirtyUsage = () => {
+		if (!enabled) {
+			return;
+		}
 		snapshot.dirty = true;
 	};
-	pi.on("session_tree", (_event, ctx) => {
-		if (enabled && ctx.mode === "tui") {
+	const reconcileTree = (_event: unknown, ctx: ExtensionContext) => {
+		if (!enabled) {
+			return;
+		}
+		if (ctx.mode === "tui") {
 			snapshot.reconcileFull(ctx);
 		} else {
 			snapshot.invalidateFacts(undefined, true);
 		}
-	});
-	pi.on("session_compact", (_event, ctx) => {
-		if (enabled && ctx.mode === "tui") {
-			snapshot.reconcileFull(ctx);
-		} else {
-			snapshot.invalidateFacts(undefined, true);
-		}
-	});
+	};
+	pi.on("session_tree", reconcileTree);
+	pi.on("session_compact", reconcileTree);
 	pi.on("model_select", dirtyUsage);
-	pi.on("agent_settled", (_event, ctx) => snapshot.settle(ctx));
+	pi.on("agent_settled", (_event, ctx) => {
+		if (!enabled) {
+			return;
+		}
+		snapshot.settle(ctx);
+	});
 
 	pi.on("session_start", (event, ctx) => {
 		snapshot = new FooterSnapshot();
@@ -633,7 +645,12 @@ function cleanFooter(pi: ExtensionAPI): void {
 	pi.registerCommand("clean-footer", {
 		description: "Toggle the compact footer without cumulative usage counters",
 		handler: async (_args, ctx) => {
+			if (!ctx.hasUI) {
+				process.stderr.write("Clean footer requires interactive mode\n");
+				return;
+			}
 			if (ctx.mode !== "tui") {
+				ctx.ui.notify("Clean footer requires interactive mode", "warning");
 				return;
 			}
 			enabled = !enabled;
@@ -643,6 +660,7 @@ function cleanFooter(pi: ExtensionAPI): void {
 				}
 				installFooter(pi, ctx, snapshot);
 			} else {
+				snapshot.invalidateFacts(undefined, true);
 				ctx.ui.setFooter(undefined);
 			}
 			ctx.ui.notify(`Clean footer ${enabled ? "enabled" : "disabled"}`, "info");

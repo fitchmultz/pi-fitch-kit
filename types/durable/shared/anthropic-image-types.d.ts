@@ -18,6 +18,17 @@ export type NoteBlock = {
 	type: string;
 	text: string;
 };
+/** Width and height of an image before or after a resize. */
+export type ImageDimensions = {
+	readonly width: number;
+	readonly height: number;
+};
+/** A text block that replaces a dropped image, keeping other native markers. */
+export type OmittedBlock = {
+	type: string;
+	source?: undefined;
+	text: string;
+};
 /** One collected image and the content list it lives in. */
 export type ImageCapture = {
 	content: unknown[];
@@ -32,6 +43,19 @@ export declare const collectImages: (payload: object) => ImageCapture[];
 export declare const utf8ByteLength: (text: string) => number;
 /** Native Anthropic streaming restores this field after onPayload replacements. */
 export declare const payloadBytes: (payload: object) => number;
+export declare const blockBytes: (block: object) => number;
+/** The request-size omission replacement for an image block. */
+export declare const omittedImageBlock: (image: ImageBlock) => OmittedBlock;
+/** The coordinate mapping note for an image resized from original to displayed dimensions. */
+export declare const formatImageCoordinateNote: (
+	original: ImageDimensions,
+	displayed: ImageDimensions,
+) => string;
+/** The request-size coordinate mapping note for a resized image. */
+export declare const formatResizeNote: (
+	original: ImageDimensions,
+	displayed: ImageDimensions,
+) => NoteBlock | undefined;
 export type ImagePart = {
 	type: "image";
 	mimeType: string;

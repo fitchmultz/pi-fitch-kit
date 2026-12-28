@@ -39,7 +39,7 @@ for await (const args of requests) {
 	const ctx = {
 		cwd,
 		hasUI: true,
-		mode: "rpc",
+		mode: "tui",
 		sessionManager: SessionManager.inMemory(cwd),
 		ui: {
 			getEditorText: () => editor,

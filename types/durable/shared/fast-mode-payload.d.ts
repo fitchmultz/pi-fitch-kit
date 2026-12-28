@@ -13,6 +13,11 @@ export declare const ANTHROPIC_FAST_PROVIDERS: string[];
 export declare const anthropicEligible: (model: FastModel) => boolean;
 export declare function mergeAnthropicFastBetas(values: (string | null)[]): string;
 export type ProviderHeaders = Record<string, string | null>;
+/** Whether effective anthropic-beta header resolution ends in a null tombstone. */
+export declare function hasAnthropicBetaTombstone(
+	modelHeaders: ProviderHeaders | undefined,
+	optionsHeaders?: ProviderHeaders,
+): boolean;
 export declare const ULTRAFAST_PROVIDERS: string[];
 export declare const ULTRAFAST_MODEL_IDS: Set<string>;
 export declare function ultrafastEligible(model: FastModel): boolean;

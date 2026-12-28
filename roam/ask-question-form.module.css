@@ -9,4 +9,18 @@
 	.expandButton {
 		min-block-size: var(--semantic-dimension-size-x-large);
 	}
+
+	.actionButton,
+	.writeInInput {
+		min-block-size: var(--semantic-dimension-size-x-large);
+	}
+}
+
+.words {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.historyAnswer + .historyAnswer {
+	margin-block-start: var(--semantic-dimension-space-gap-medium);
 }

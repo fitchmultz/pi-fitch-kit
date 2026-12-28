@@ -23,7 +23,11 @@ type PortablePrepare = <C>(
 	context: C,
 ) => void | Promise<void>;
 /** Install as createBashTool({ prepare }) to check commandPrefix and final host edits too. */
-declare function createTmuxGuardBashPrepare(basePrepare?: PortablePrepare): PortablePrepare;
+declare function createTmuxGuardBashPrepare(
+	basePrepare?: PortablePrepare,
+	backticks?: boolean,
+): PortablePrepare;
 declare function createTmuxGuardBashPrepare<C, Api extends DurableToolApi<C>>(
 	basePrepare: BashPrepare<C, Api>,
+	backticks?: boolean,
 ): BashPrepare<C, Api>;
