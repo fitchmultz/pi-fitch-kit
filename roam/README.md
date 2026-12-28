@@ -1,6 +1,6 @@
 # Fitch Kit
 
-Fitch Kit adds `ask_question`, `name_session`, and `calculator` to Pi Roam. Install the repository root so the worker can load the shared Durable code.
+Install the repository root so the Pi Roam worker can load the shared Durable code. Only the main conversation can call `ask_question` and `name_session`. The calculator is available through code mode: `await tools.calculator({ expression: "0.1 + 0.2" })`.
 
 ## Questions and handoffs
 
@@ -17,4 +17,18 @@ Use `name_session` to set a short, lowercase kebab-case name for the session's o
 
 By default, the calculator and both Bash guards are on. The backtick guard blocks backtick command substitution. The tmux guard checks commands and reads scripts through the session's execution environment to protect the default tmux server.
 
-Workspace admins can add **Fitch Kit settings** to change these defaults, opt into provider service tiers, resize oversized Claude images, include the local date, or log Gemini cache usage. The nearest readable settings apply to the session. Changes take effect without a restart and survive server restarts.
+Roam creates **Fitch Kit settings** in Pi. Admins can edit those settings or set defaults in `pi.json`. For example:
+
+```json
+{
+	"kinds": {
+		"fitchmultz.fitchkit.settings": {
+			"value": { "anthropicImageGuard": true, "localDate": true }
+		}
+	}
+}
+```
+
+Only changed file values are pushed. Workspace admins can add their own settings, and the nearest readable settings apply without a restart. Set `"lock": true` alongside `value` to enforce Pi's settings and withhold editing.
+
+If you created settings in Pi before automatic setup, Roam 1.12 keeps that item and its values. You can still edit it in the app. `pi.json` values and locks only target the automatically created item, which Roam cannot add while your existing item occupies that spot.

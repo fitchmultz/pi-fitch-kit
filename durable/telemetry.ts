@@ -1,3 +1,4 @@
+import { effectiveProvider } from "../extensions/fast-mode-payload.ts";
 import {
 	type GoogleApi,
 	isGeminiTelemetryModel,
@@ -18,6 +19,7 @@ type AssistantResponse = {
 	readonly model: string;
 	readonly api: string;
 	readonly provider: string;
+	readonly underlyingProvider?: string;
 	readonly usage: Usage;
 };
 export type GeminiCacheSample = GenerationApi & {
@@ -48,7 +50,8 @@ function createGeminiCacheTelemetryHooks({
 		task: "pi.generation",
 		handlers: {
 			async beforeProviderRequest({ model }, { conversationId, taskId }) {
-				const { api, id, provider } = model;
+				const { api, id } = model;
+				const provider = effectiveProvider(model);
 				if (
 					isGoogleApi(api) &&
 					id !== undefined &&
@@ -58,7 +61,10 @@ function createGeminiCacheTelemetryHooks({
 					await onSample({ phase: "request", conversationId, taskId, api, provider, model: id });
 				}
 			},
-			async afterResponse({ api, model, provider, usage }, { conversationId, taskId }) {
+			async afterResponse(
+				{ api, model, provider, underlyingProvider, usage },
+				{ conversationId, taskId },
+			) {
 				if (isGoogleApi(api) && isGeminiTelemetryModel(model)) {
 					const { input, output, cacheRead, cacheWrite, totalTokens } = usage;
 					await onSample({
@@ -66,7 +72,7 @@ function createGeminiCacheTelemetryHooks({
 						conversationId,
 						taskId,
 						api,
-						provider,
+						provider: underlyingProvider ?? provider,
 						model,
 						usage: { input, output, cacheRead, cacheWrite, totalTokens },
 					});

@@ -18,13 +18,13 @@ Requires Pi 1.9.0 or later. Apple Silicon macOS and Linux are actively tested, a
 
 ### Roam plugin
 
-Install the repository root from Git. Roam loads the bundled Chord plugin without a prebuild.
+Install the repository root from Git. Roam loads the bundled Chord plugin without a prebuild. Only the main conversation can call `ask_question` and `name_session`. Use `tools.calculator(...)` in code mode for calculations.
 
 - **Questions:** Answer `ask_question` inline or in the Inbox. The custom form supports a single `question`, a batch of `questions`, `multiSelect`, and **Other** for a written answer.
 - **Delivery:** `delivery: "wait"` (default) waits for the answer. `delivery: "steer"` returns a `requestId` immediately and delivers the structured answer to the conversation later. Pass that ID to `ask_question` as `readId` alone to retrieve the status and answer, or as `dismissId` alone to withdraw a pending request.
 - **Manual handoffs:** `handoff: true` requires one instruction in `question`, no choices, and wait delivery. Choose **Done** or **Unable to complete** and optionally add a note.
 - **Session names:** `name_session` uses lowercase kebab-case. Removing `coordinator` or a numbered `subagent-<n>` requires explicit user confirmation before passing `confirmDropReserved: true`.
-- **Workspace settings:** `calculator` and the backtick and tmux guards are on by default. Admins can add the **Fitch Kit settings** configuration thing to change those defaults or enable [Fast modes](#fast-modes), Claude image resizing, local date, or Gemini cache telemetry. The nearest readable settings apply without a restart.
+- **Workspace settings:** Roam creates **Fitch Kit settings** in Pi with the calculator and both Bash guards on. Admins can edit it, set [defaults in `pi.json`](../roam/README.md#workspace-settings), or add settings in a nearer workspace. The nearest readable settings apply without a restart. [Fast modes](#fast-modes), Claude image resizing, local date, and Gemini cache telemetry are opt-in.
 
 ## Command guide
 

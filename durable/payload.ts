@@ -40,7 +40,11 @@ export function createFastModePayloadHook(options: FastModeOptions): PayloadHook
 	return {
 		task: "pi.generation",
 		handlers: {
-			beforeProviderRequest({ payload, model }, api) {
+			beforeProviderRequest({ payload, model: source }, api) {
+				const model =
+					source.underlyingProvider === undefined
+						? source
+						: { ...source, provider: source.underlyingProvider };
 				const tiers =
 					typeof options === "function"
 						? options({ conversationId: String(api.conversationId), model })

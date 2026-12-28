@@ -29,6 +29,13 @@ import {
 	CALCULATOR_EXPRESSION_DESCRIPTION,
 	MAX_EXPRESSION_LENGTH,
 } from "../extensions/calculator-eval.ts";
+import {
+	anthropicEligible,
+	googleEligible,
+	openAIEligible,
+	ultrafastEligible,
+	xaiEligible,
+} from "../extensions/fast-mode-payload.ts";
 import { formatLocalDateMetadata } from "../extensions/local-date-metadata.ts";
 import { makeStoredPng } from "./test-harness.ts";
 
@@ -542,6 +549,68 @@ const gemini = { provider: "google", api: "google-generative-ai", id: "gemini-4-
 const claude = { provider: "anthropic", api: "anthropic-messages", id: "claude-sonnet" };
 const opus = { ...claude, id: "claude-opus-5-5" };
 const beta = "fast-mode-2026-02-01";
+
+const thingId = "019bc6fb-2f77-798f-aa17-c1cc4103ed7c";
+function roamModel(model: typeof gemini) {
+	return { ...model, provider: thingId, underlyingProvider: model.provider };
+}
+
+for (const [label, native, eligible, options, payload, expected] of [
+	[
+		"Anthropic Fast",
+		opus,
+		anthropicEligible,
+		{ anthropicFast: true },
+		{},
+		{ speed: "fast", betas: [beta] },
+	],
+	[
+		"OpenAI priority",
+		gpt,
+		openAIEligible,
+		{ openaiTier: "priority" },
+		{},
+		{ service_tier: "priority" },
+	],
+	[
+		"OpenAI Ultrafast",
+		gpt,
+		ultrafastEligible,
+		{ openaiTier: "ultrafast" },
+		{ model: gpt.id },
+		{ model: gpt.id, service_tier: "ultrafast" },
+	],
+	["xAI priority", grok, xaiEligible, { xaiTier: "priority" }, {}, { service_tier: "priority" }],
+	[
+		"Google GenerateContent",
+		gemini,
+		googleEligible,
+		{ googleTier: "flex" },
+		{},
+		{ config: { serviceTier: "flex" } },
+	],
+	[
+		"Google Interactions",
+		{ ...gemini, api: "google-interactions" },
+		googleEligible,
+		{ googleTier: "flex" },
+		{},
+		{ service_tier: "flex" },
+	],
+] as const) {
+	await test(`Roam resolves the provider behind a Thing ID for ${label}`, async () => {
+		const model = Object.freeze(roamModel(native));
+		assert.ok(eligible(model));
+		assert.ok(!eligible({ ...native, underlyingProvider: "other" }));
+		const hook = createFastModePayloadHook(({ model: resolved }) => {
+			assert.equal(resolved?.provider, native.provider);
+			return options;
+		});
+		assert.deepEqual(await hook.handlers.beforeProviderRequest({ model, payload }, api), {
+			payload: expected,
+		});
+	});
+}
 
 await test("Durable Anthropic Fast preserves pi-ai betas on the wire and respects tombstones", async () => {
 	const provider = getApiProvider("anthropic-messages");
@@ -1159,12 +1228,10 @@ await test("Gemini telemetry stays content-free across interleaved conversations
 		content: "secret",
 		usage: { ...usage, extra: "secret" },
 	};
-	for (const target of [api, other]) {
-		await beforeProviderRequest({ model: gemini, payload: "secret" }, target);
-	}
-	for (const target of [other, api]) {
-		await afterResponse(response, target);
-	}
+	await beforeProviderRequest({ model: roamModel(gemini), payload: "secret" }, api);
+	await beforeProviderRequest({ model: gemini, payload: "secret" }, other);
+	await afterResponse(response, other);
+	await afterResponse({ ...response, provider: thingId, underlyingProvider: gemini.provider }, api);
 	await beforeProviderRequest({ model: { ...gemini, id: "other" }, payload: {} }, api);
 	await afterResponse({ ...response, api: "anthropic-messages" }, api);
 	const meta = { model: gemini.id, api: gemini.api, provider: gemini.provider };
