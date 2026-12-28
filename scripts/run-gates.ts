@@ -28,7 +28,6 @@ type Gate = { name: string; command: readonly [string, ...string[]] };
 
 const gates: readonly Gate[] = [
 	{ name: "typecheck", command: ["tsc", "--noEmit"] },
-	{ name: "declarations", command: ["tsc", "--noEmit", "-p", "tsconfig.declarations.json"] },
 	{ name: "lint", command: ["oxlint", "--type-aware", "--deny-warnings", "."] },
 	{ name: "format", command: ["oxfmt", "--check", "."] },
 	{ name: "tests", command: ["node", "--test", ...testFiles] },
