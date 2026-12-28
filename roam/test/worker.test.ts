@@ -1305,9 +1305,55 @@ await describe("Fitch Kit", async () => {
 		assert.ok(!(await hasCalculator()));
 		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
 
-		// Revoking the inherited read grant must withdraw the previous give, even
-		// if its last edit and the revocation arrive before the next request.
+		// Hiding the inherited setting must withdraw the previous give, even if
+		// its last edit and the hide arrive before the next request.
 		const holding = await harness.host.registry(HeldThings, context);
+		const setShown = (shown: boolean) =>
+			server.host.root(
+				async (ctx) => {
+					const hide = withTicks(await ctx.get(Workspace, { workspace }), "hide");
+					assert.ok(hide);
+					await hide.hideThing({ thing: parent.thing, shown }, ctx);
+				},
+				context,
+				{ principal: by },
+			);
+		await server.host.root(
+			async (ctx) => {
+				const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, parent), "edit");
+				const hide = withTicks(await ctx.get(Workspace, { workspace }), "hide");
+				assert.ok(edit && hide);
+				await edit.configure({ localDate: true }, ctx);
+				await hide.hideThing({ thing: parent.thing, shown: false }, ctx);
+			},
+			context,
+			{ principal: by },
+		);
+		await until(
+			holding,
+			(value) =>
+				value?.things
+					.get(FitchKitSettingsKind.name)
+					?.some(({ thing }) => thing === parent.thing) !== true,
+			within("hidden settings", context),
+		);
+		await call("bash", { command: "echo hidden" });
+		assert.ok(await hasCalculator());
+		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
+		await setShown(true);
+		await harness.held(
+			parent.thing,
+			(held) => held.granted.has("read"),
+			within("shown parent settings", context),
+		);
+		await call("bash", { command: "echo shown" });
+		assert.ok(!(await hasCalculator()));
+		assert.match(
+			harness.sections().get("fitch_kit_local_date") ?? "",
+			/Local date: \d{4}-\d\d-\d\d/,
+		);
+
+		// Revoking the inherited read grant must withdraw the previous give.
 		const setAgentRole = (thing: typeof parent.thing, role: "none" | undefined) =>
 			server.host.root(
 				async (ctx) => {
@@ -1323,15 +1369,6 @@ await describe("Fitch Kit", async () => {
 				context,
 				{ principal: by },
 			);
-		await server.host.root(
-			async (ctx) => {
-				const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, parent), "edit");
-				assert.ok(edit);
-				await edit.configure({ localDate: true }, ctx);
-			},
-			context,
-			{ principal: by },
-		);
 		await setAgentRole(parent.thing, "none");
 		await until(
 			holding,
@@ -1351,40 +1388,6 @@ await describe("Fitch Kit", async () => {
 			within("restored parent settings", context),
 		);
 		await call("bash", { command: "echo restored" });
-		assert.ok(!(await hasCalculator()));
-		assert.match(
-			harness.sections().get("fitch_kit_local_date") ?? "",
-			/Local date: \d{4}-\d\d-\d\d/,
-		);
-		const setShown = (shown: boolean) =>
-			server.host.root(
-				async (ctx) => {
-					const hide = withTicks(await ctx.get(Workspace, { workspace }), "hide");
-					assert.ok(hide);
-					await hide.hideThing({ thing: parent.thing, shown }, ctx);
-				},
-				context,
-				{ principal: by },
-			);
-		await setShown(false);
-		await until(
-			holding,
-			(value) =>
-				value?.things
-					.get(FitchKitSettingsKind.name)
-					?.some((candidate) => candidate.thing === parent.thing) !== true,
-			within("hidden settings", context),
-		);
-		await call("bash", { command: "echo hidden" });
-		assert.ok(await hasCalculator());
-		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
-		await setShown(true);
-		await harness.held(
-			parent.thing,
-			(held) => held.granted.has("read"),
-			within("shown settings", context),
-		);
-		await call("bash", { command: "echo shown" });
 		assert.ok(!(await hasCalculator()));
 		assert.match(
 			harness.sections().get("fitch_kit_local_date") ?? "",
