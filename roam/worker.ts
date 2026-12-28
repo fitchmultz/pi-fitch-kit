@@ -325,7 +325,7 @@ function kit(
 	return {
 		...extension,
 		...(calculator
-			? { namespace: { name: "fitchmultz__fitch_kit", description: "Fitch Kit tools." } }
+			? { namespace: { name: "fitchmultz__fitch_kit", description: "Fitch Kit calculator." } }
 			: {}),
 		// Official Roam replaces model.provider with a Thing ID before Durable sees
 		// the model. Its held provider still exposes the pi-ai id on its public info.
