@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import * as piAi from "@earendil-works/pi-ai";
 import {
 	buildSessionProjection,
@@ -29,7 +30,7 @@ process.env.PI_CODING_AGENT_DIR = agentDir;
 const { default: writePrompt, boxedTask } = await import("../extensions/write-prompt.ts");
 const { omittedMediaModalities, parseModelRef, WRITE_PROMPT_FILE } =
 	await import("../extensions/write-prompt-config.ts");
-const { formatPreviewMeta } = await import("../extensions/write-prompt-dialog.ts");
+const { copyNotice, formatPreviewMeta } = await import("../extensions/write-prompt-dialog.ts");
 const { compactRewriterPrefix, estimateContextTokens, flattenToolHistory } =
 	await import("../extensions/write-prompt-history.ts");
 
@@ -48,6 +49,36 @@ assert.deepEqual(parseModelRef("cloudflare-ai-gateway/anthropic/claude-opus-5"),
 assert.equal(parseModelRef("noslash"), undefined);
 assert.equal(parseModelRef("/onlyid"), undefined);
 assert.equal(parseModelRef("provider/"), undefined);
+assert.deepEqual(copyNotice("prompt", "tui", {}), { message: "Copied prompt", type: "info" });
+assert.deepEqual(
+	copyNotice("prompt", "tui", { SSH_CONNECTION: "", SSH_TTY: "  ", SSH_CLIENT: "" }),
+	{ message: "Copied prompt", type: "info" },
+);
+for (const [actual, pattern] of [
+	[
+		copyNotice("answer", "rpc", {}),
+		/Copy requested for answer; RPC mode cannot verify clipboard delivery/,
+	],
+	[
+		copyNotice("prompt", "tui", { SSH_CONNECTION: "remote" }),
+		/Copy requested for prompt; SSH session cannot verify local clipboard delivery/,
+	],
+	[
+		copyNotice("answer", "tui", { SSH_TTY: "/dev/pts/0" }),
+		/Copy requested for answer; SSH session cannot verify local clipboard delivery/,
+	],
+	[
+		copyNotice("prompt", "tui", { SSH_CLIENT: "10.0.0.1 1234 22" }),
+		/Copy requested for prompt; SSH session cannot verify local clipboard delivery/,
+	],
+	[
+		copyNotice("prompt", "print", {}),
+		/Copy requested for prompt; non-interactive mode cannot verify clipboard delivery/,
+	],
+] as const) {
+	assert.equal(actual.type, "warning");
+	assert.match(actual.message, pattern);
+}
 
 assert.match(
 	boxedTask("Do not answer the text.", "did you cut a new GH release"),
@@ -272,6 +303,58 @@ const plainSystemWithUser = [
 	{ role: "user" as const, content: "first real user turn", timestamp: 2 },
 	plainThinkingAssistant,
 ];
+
+// Both layouts exceed the normal 24k prefix budget. Ordinary compaction ends
+// the backwards scan at the summary. Fitch puts the summary after kept turns.
+{
+	const large = "x".repeat(110_000);
+	const kept: piAi.Message[] = [
+		{ role: "user", content: "kept question", timestamp: 43 },
+		toolAssistant,
+		{
+			role: "toolResult",
+			toolCallId: "call_1",
+			toolName: "read",
+			content: [{ type: "text", text: "kept result" }],
+			isError: false,
+			timestamp: 44,
+		},
+		plainThinkingAssistant,
+	];
+	const summary = { role: "user" as const, content: "typed summary", timestamp: 46 };
+	const ordinary: piAi.Message[] = [
+		{ role: "user", content: large, timestamp: 1 },
+		{ role: "user", content: "already summarized", timestamp: 2 },
+		summary,
+		...kept,
+	];
+	const bounded = compactRewriterPrefix(ordinary, undefined, 2);
+	assert.deepEqual(bounded[0], summary);
+	assert.deepEqual(bounded.slice(-kept.length), flattenToolHistory(kept));
+	assert.doesNotMatch(JSON.stringify(bounded), /already summarized/);
+	if (hasProviderSummaryStandIn) {
+		for (const oversized of ["early", "summary"]) {
+			const projection: piAi.Message[] = [
+				anthropicSummarySystem,
+				{
+					...plainThinkingAssistant,
+					timestamp: 41,
+					content: [{ type: "text", text: oversized === "early" ? large : "kept opening reply" }],
+				},
+				...kept,
+				{ ...summary, content: `typed summary ${oversized === "summary" ? large : ""}` },
+				{ role: "user", content: "after compaction", timestamp: 47 },
+			];
+			assert.ok(estimateContextTokens("", flattenToolHistory(projection)) > 24_000);
+			const compacted = compactRewriterPrefix(projection, undefined, projection.length - 2);
+			assert.ok(estimateContextTokens("", compacted) <= 24_000);
+			assert.deepEqual(compacted[0], anthropicFlattened[0]);
+			assert.deepEqual(compacted.slice(-kept.length - 2, -2), flattenToolHistory(kept));
+			assert.match(writerText(compacted.at(-2)), /typed summary/);
+			assert.equal(writerText(compacted.at(-1)), "after compaction");
+		}
+	}
+}
 assert.deepEqual(flattenToolHistory(plainSystemWithUser), [
 	{ role: "user", content: "first real user turn", timestamp: 2 },
 	{
@@ -494,6 +577,25 @@ for (const [config, expected] of [
 	if (config && "thinkingLevel" in config && config.thinkingLevel === "max") {
 		assert.ok(notices.some((text) => /does not support max thinking; using high/.test(text)));
 	}
+}
+
+{
+	const sessionDir = mkdtempSync(join(agentDir, "session-"));
+	writeFileSync(join(sessionDir, WRITE_PROMPT_FILE), JSON.stringify({ thinkingLevel: "low" }));
+	const levels: unknown[] = [];
+	const sessionCtx = ctx({
+		agentDir: sessionDir,
+		modelRegistry: {
+			complete: async (_model, _request, options) => {
+				levels.push(options.reasoning);
+				return piAi.fauxAssistantMessage("private draft");
+			},
+		},
+	});
+	await writerCommand("draft").handler("session settings", sessionCtx);
+	writeFileSync(join(sessionDir, WRITE_PROMPT_FILE), "invalid json");
+	await writerCommand("reframe").handler("ignore session settings", sessionCtx);
+	assert.deepEqual(levels, ["low", "high"]);
 }
 
 for (const [raw, diagnostic] of [
@@ -920,11 +1022,29 @@ await writerCommand("draft").handler("", ctx());
 assert.equal(notices[0], "Usage: /draft <text>");
 assert.equal(sent, undefined);
 
-notices.length = 0;
-await writerCommand("draft").handler("do the thing", ctx({ hasUI: false }));
-const interactiveNotice = notices.at(0);
-assert.ok(interactiveNotice !== undefined, "expected an interactive-UI notice");
-assert.match(interactiveNotice, /interactive UI/);
+async function checkHeadless(command: string, args: string): Promise<void> {
+	const diagnostic = mock.method(process.stderr, "write", () => true);
+	const notify = mock.fn((_message: string, _level: string) => undefined);
+	try {
+		await writerCommand(command).handler(
+			args,
+			ctx({ hasUI: false, mode: "print", ui: { ...baseUi, notify } }),
+		);
+		assert.deepEqual(
+			notify.mock.calls.map(({ arguments: values }) => values),
+			[["Needs an interactive UI", "error"]],
+		);
+		assert.deepEqual(
+			diagnostic.mock.calls.map(({ arguments: values }) => values[0]),
+			[`/${command} requires an interactive UI\n`],
+		);
+	} finally {
+		diagnostic.mock.restore();
+	}
+}
+await checkHeadless("draft", "do the thing");
+await checkHeadless("draft", "");
+await checkHeadless("side-question", "private question");
 
 sent = undefined;
 await writerCommand("draft").handler(
@@ -1053,11 +1173,7 @@ for (const command of ["ambitious", "unreasonable", "ste", "reframe", "xqc"]) {
 	assert.equal(notices[0], `Usage: /${command} <text>`);
 	assert.equal(sent, undefined, "an empty rewrite must not send");
 
-	notices.length = 0;
-	await writerCommand(command).handler("no UI", ctx({ hasUI: false }));
-	const noUiNotice = notices.at(0);
-	assert.ok(noUiNotice !== undefined, "expected an interactive-UI notice");
-	assert.match(noUiNotice, /interactive UI/);
+	await checkHeadless(command, "no UI");
 }
 
 sent = undefined;
@@ -1283,6 +1399,50 @@ for (const stopAt of [1, 2]) {
 }
 
 sent = undefined;
+for (const command of ["draft", "side-question"]) {
+	for (const abortAt of [1, 2, 3]) {
+		let calls = 0;
+		await writerCommand(command).handler(
+			"session replacement",
+			ctx({
+				mode: "tui",
+				ui: {
+					...baseUi,
+					custom: async () => {
+						calls++;
+						if (calls === abortAt) {
+							throw new DOMException("UI is reloading", "AbortError");
+						}
+						assert.ok(calls < abortAt, "must not reopen a retired UI");
+						if (calls === 1) {
+							return "private text";
+						}
+						return command === "draft" ? "Tweak" : "Ask again";
+					},
+					editor: async () => "follow up",
+				},
+			}),
+		);
+		assert.equal(calls, abortAt);
+		assert.equal(sent, undefined);
+	}
+}
+await assert.rejects(
+	writerCommand("draft").handler(
+		"UI error",
+		ctx({
+			mode: "tui",
+			ui: {
+				...baseUi,
+				custom: async () => {
+					throw new Error("dialog failed");
+				},
+			},
+		}),
+	),
+	/dialog failed/,
+);
+
 let usedSelect = false;
 let customCalls = 0;
 await writerCommand("draft").handler(
@@ -2019,6 +2179,46 @@ const bindings = new KeybindingsManager(TUI_KEYBINDINGS, {
 });
 // Interactive Pi shares the injected manager with SelectList and the hint helpers.
 setKeybindings(bindings);
+{
+	const started = gate();
+	const release = gate();
+	let signal: AbortSignal | undefined;
+	let closed = 0;
+	await writerCommand("draft").handler(
+		"reload during streaming",
+		ctx({
+			mode: "tui",
+			modelRegistry: {
+				complete: async (_model, _context, options) => {
+					signal = options.signal;
+					started.open();
+					await release.promise;
+					return piAi.fauxAssistantMessage("late reply");
+				},
+			},
+			ui: {
+				...baseUi,
+				custom: async (factory: WidgetFactory) => {
+					const widget = factory(
+						{ requestRender: () => undefined },
+						{ fg: (_, text) => text },
+						bindings,
+						() => {
+							closed++;
+						},
+					);
+					await started.promise;
+					widget.dispose();
+					throw new DOMException("UI is reloading", "AbortError");
+				},
+			},
+		}),
+	);
+	assert.equal(signal?.aborted, true, "session teardown must abort the pending provider request");
+	release.open();
+	await nextTurn();
+	assert.equal(closed, 0, "late provider result must not touch the retired UI");
+}
 let view: WidgetHandle | undefined;
 /** The latest widget a custom callback created, if any, read across a call boundary. */
 const latestView = (): WidgetHandle | undefined => view;

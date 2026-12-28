@@ -50,6 +50,12 @@ On macOS, [macuse](https://github.com/fitchmultz/macuse) optionally adds native 
 
 ## Compatibility and costs
 
+The package supports six Pi hosts across three runtime surfaces (see the [compatibility matrix](docs/reference.md#target-compatibility)):
+
+- **Coding-agent hosts (official Pi and Fitch Pi):** install the Pi package (`package.json#pi`) for all 17 individually toggleable extensions, prompts, and the `calm` theme. Setup capability-gates Fitch-only settings (`compactView`, `toolExposure`, and built-in `change_dir`).
+- **Pi Durable hosts (official `@earendil-works/pi-durable` and Fitch Pi `packages/durable`):** import `@fitchmultz/pi-fitch-kit/durable` for `createFitchKitDurableExtension` and granular builders (`calculator`, `backtick-guard`, `ExecutionEnv`-backed `tmux-guard`, opt-in payload-only OpenAI, xAI, and Google tiers, opt-in `anthropic-image-guard`, host-committed `local-date`, and callback `gemini-cache-telemetry`).
+- **Pi Roam hosts (official `@earendil-works/pi-roam` and Fitch Pi `apps/roam`):** installs directly from Git with no prebuild via the bundled Chord plugin under `roam/` (`package.json#chord.plugins: ["roam"]`, plugin id `fitchmultz.fitchkit`), contributing `calculator`, `backtick-guard`, and `ExecutionEnv`-backed `tmux-guard` via `HarnessPlugins`.
+
 Apple Silicon macOS, Linux, and Android/Termux are tested. Windows support is best-effort; please file an issue or PR for Windows bugs. Setup checks each package’s requirements, which can be higher than the kit’s. Extensions run with your operating-system permissions.
 
 [Writing commands](docs/reference.md#writer-provider-model-and-thinking) send your request and session context to the configured writer before review. It may use another provider; `/reframe` uses the active model. [Fast modes](docs/reference.md#fast-modes) depend on the provider, can cost more, and are off by default.

@@ -4,7 +4,7 @@ import { createHook } from "node:async_hooks";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { mock } from "node:test";
+import { mock, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import {
@@ -15,6 +15,8 @@ import {
 	type DrivenHandler,
 } from "./test-harness.ts";
 import { ImageGuardCache, prepareClaudeImages } from "../extensions/anthropic-image-guard.ts";
+import { resizeContextImages } from "../extensions/anthropic-image-resize.ts";
+import { isImagePart } from "../extensions/anthropic-images.ts";
 import type {
 	DefaultResourceLoader,
 	SessionManager,
@@ -543,40 +545,59 @@ assert.notEqual(
 	WIDE_PNG,
 );
 
-// Fitch Pi models declare maxDimension/maxBase64Bytes so native ModelRuntime handles 8000px/10MiB budgeting.
-const nativeBudgetMessages = [
-	{ role: "user", content: [{ type: "image", data: WIDE_PNG, mimeType: "image/png" }] },
-];
-const beforeNativeBudget = decodeCount();
-assert.equal(
-	await context(
-		{ messages: nativeBudgetMessages },
-		{
-			model: {
-				...anthropicModel,
-				inputLimits: {
-					maxRequestBytes: 33_554_432,
-					images: {
-						maxBase64Bytes: 10_485_760,
-						maxDimension: 8000,
-						manyImagesThreshold: 20,
-						manyImagesMaxDimension: 3000,
-						maxPerRequest: 600,
-						resize: { maxWidth: 2000, maxHeight: 2000, maxBytes: 4_718_592, jpegQuality: 80 },
-					},
-				},
-			},
+await test("only a native-budget host with a positive dimension or byte limit defers resizing", async () => {
+	const native = "buildSystemPrompt" in sdkModule;
+	for (const [images, defer] of [
+		[{ maxDimension: 8000, maxBase64Bytes: 10_485_760 }, native],
+		[{ maxDimension: 8000 }, native],
+		[{ maxBase64Bytes: 10_485_760 }, native],
+		[{ maxDimension: Infinity, maxBase64Bytes: 0 }, false],
+		[{ maxDimension: -1, maxBase64Bytes: NaN }, false],
+	] as const) {
+		await runHandlers("session_start");
+		const before = decodeCount();
+		const result = await context(
+			{ messages: officialCatalogMessages },
+			{ model: { ...anthropicModel, inputLimits: { maxRequestBytes: 33_554_432, images } } },
+		);
+		assert.equal(result === undefined, defer);
+		assert.equal(decodeCount() - before, defer ? 0 : 1);
+		assert.equal(officialCatalogMessages[0]?.content[0]?.data, WIDE_PNG);
+	}
+});
+
+await test("malformed image parts are ignored and synchronous decode failures release all slots", async () => {
+	for (const part of [
+		{ type: "image", data: 1, mimeType: "image/png" },
+		{ type: "image", data: "foo" },
+	]) {
+		assert.equal(isImagePart(part), false);
+		assert.equal(
+			await context({ messages: [{ role: "user", content: [part] }] }, { model: anthropicModel }),
+			undefined,
+		);
+	}
+	const cache = new ImageGuardCache();
+	const content = Array.from({ length: 9 }, (_, i) => ({
+		type: "image",
+		mimeType: "image/png",
+		data: Buffer.from([i]).toString("base64"),
+	}));
+	let calls = 0;
+	const result = await resizeContextImages([{ role: "user", content }], cache, {
+		resizeImage: () => {
+			calls++;
+			throw new Error("decoder unavailable");
 		},
-	),
-	undefined,
-	"Claude models with native maxDimension/maxBase64Bytes must skip 2000px extension downscaling",
-);
-assert.equal(
-	decodeCount() - beforeNativeBudget,
-	0,
-	"native image budget skip dispatches zero decodes",
-);
-assert.equal(nativeBudgetMessages[0]?.content[0]?.data, WIDE_PNG);
+		formatDimensionNote: () => undefined,
+	});
+	assert.equal(calls, content.length);
+	assert.equal(
+		result?.[0]?.content.every((part) => part.type === "text"),
+		true,
+	);
+	assert.equal(cache.entries.size, 0);
+});
 
 await runHandlers("session_compact");
 const afterCompaction = [

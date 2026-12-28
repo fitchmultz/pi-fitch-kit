@@ -24,6 +24,8 @@ export type ValidateKitInput = {
 	settingsExample?: Record<string, unknown>;
 	agreement?: string;
 	promptOverrides?: ReadonlyMap<string, string>;
+	roamPlugin?: Record<string, unknown>;
+	roamPackageJson?: Record<string, unknown>;
 };
 
 const PI_PACKAGES = [
@@ -34,6 +36,57 @@ const PI_PACKAGES = [
 
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const UNPINNED_SOURCE = /^(?:npm:(?:@[\w.-]+\/)?[\w.-]+|git:github\.com\/[\w.-]+\/[\w.-]+)$/;
+const SUBPATH_EXPORTS = [
+	{ subpath: "./durable", expectedImport: "./dist/durable/index.js" },
+	{ subpath: "./tts", expectedImport: "./dist/tts/index.js" },
+] as const;
+
+// Package roots for Roam's host-provided imports (apps/roam/src/app.ts).
+const FORBIDDEN_ROAM_HOST_PACKAGES = new Set([
+	"pi-roam",
+	"marked",
+	"react",
+	"react-dom",
+	"@base-ui/react",
+	"@earendil-works/elanor",
+	"@earendil-works/elanor-markdown",
+	"@earendil-works/elanor-react",
+]);
+
+const isForbiddenRoamDependency = (name: string): boolean =>
+	FORBIDDEN_ROAM_HOST_PACKAGES.has(name) ||
+	name.endsWith("/pi-roam") ||
+	/^@(?:earendil-works|mariozechner)\/(?:pi-|chord)/.test(name);
+
+const npmAliasTarget = (spec: unknown): string | undefined => {
+	if (typeof spec !== "string" || !spec.startsWith("npm:")) {
+		return undefined;
+	}
+	const rest = spec.slice(4);
+	const versionAt = rest.startsWith("@") ? rest.indexOf("@", 1) : rest.indexOf("@");
+	return versionAt === -1 ? rest : rest.slice(0, versionAt);
+};
+
+const forbiddenRoamDependency = (name: string, spec: unknown): string | undefined => {
+	if (isForbiddenRoamDependency(name)) {
+		return name;
+	}
+	const aliasTarget = npmAliasTarget(spec);
+	if (aliasTarget !== undefined && isForbiddenRoamDependency(aliasTarget)) {
+		return aliasTarget;
+	}
+	return undefined;
+};
+
+const hasRelativeTraversal = (relPath: string): boolean => {
+	if (!relPath.startsWith("./") || relPath.includes("\\")) {
+		return true;
+	}
+	return relPath
+		.slice(2)
+		.split("/")
+		.some((segment) => segment === "" || segment === "." || segment === "..");
+};
 
 const assert: (condition: boolean, message: string) => asserts condition = (condition, message) => {
 	if (!condition) {
@@ -343,6 +396,101 @@ const validateAgreement = (
 	}
 };
 
+const validateRoamPlugin = (
+	root: string,
+	packageJson: Record<string, unknown>,
+	roamPluginOverride?: Record<string, unknown>,
+	roamPackageJsonOverride?: Record<string, unknown>,
+): void => {
+	const chord = jsonField(packageJson, "chord", "package chord");
+	const plugins = jsonStrings(chord.plugins, "package chord.plugins");
+	assert(plugins.includes("roam"), 'package.json chord.plugins must include "roam"');
+
+	const roamPluginPath = join("roam", "plugin.json");
+	if (roamPluginOverride === undefined) {
+		assert(
+			lstatSync(join(root, roamPluginPath), { throwIfNoEntry: false })?.isFile() === true,
+			"roam/plugin.json must exist",
+		);
+	}
+	const roamPlugin = roamPluginOverride ?? readJsonDocument(root, roamPluginPath);
+	assert(
+		roamPlugin.version === packageJson.version,
+		"roam/plugin.json version must match package.json",
+	);
+
+	const roamPackagePath = join("roam", "package.json");
+	if (roamPackageJsonOverride === undefined) {
+		assert(
+			lstatSync(join(root, roamPackagePath), { throwIfNoEntry: false })?.isFile() === true,
+			"roam/package.json must exist",
+		);
+	}
+	const roamPackageJson = roamPackageJsonOverride ?? readJsonDocument(root, roamPackagePath);
+	assert(
+		roamPackageJson.version === packageJson.version,
+		"roam/package.json version must match package.json",
+	);
+
+	const rootDeps = jsonField(packageJson, "dependencies", "package.json dependencies");
+	const roamDeps = jsonField(roamPackageJson, "dependencies", "roam/package.json dependencies");
+	for (const name of ["decimal.js", "expr-eval-fork", "unbash"]) {
+		assert(typeof rootDeps[name] === "string", `package.json dependencies must include ${name}`);
+		assert(Object.hasOwn(roamDeps, name), `roam/package.json dependencies must include ${name}`);
+	}
+	for (const field of ["dependencies", "optionalDependencies"] as const) {
+		const rawDeps = roamPackageJson[field];
+		if (rawDeps === undefined) {
+			continue;
+		}
+		const deps = requireRecord(rawDeps, `roam/package.json ${field}`);
+		for (const [name, version] of Object.entries(deps)) {
+			const forbidden = forbiddenRoamDependency(name, version);
+			assert(
+				forbidden === undefined,
+				`roam/package.json ${field} must not include ${forbidden ?? name}`,
+			);
+			const rootVersion = rootDeps[name];
+			if (rootVersion !== undefined) {
+				assert(
+					version === rootVersion,
+					`roam/package.json ${field}.${name} must match package.json dependencies.${name}`,
+				);
+			}
+		}
+	}
+};
+
+const validateSubpathExports = (root: string, packageJson: Record<string, unknown>): void => {
+	const exportsMap = jsonField(packageJson, "exports", "package exports");
+	const hasDist = lstatSync(join(root, "dist"), { throwIfNoEntry: false })?.isDirectory() === true;
+	for (const { subpath, expectedImport } of SUBPATH_EXPORTS) {
+		const entry = jsonField(exportsMap, subpath, `package exports ${subpath}`);
+		const typesPath = jsonString(entry.types, `package exports ${subpath}.types`);
+		assert(
+			typesPath.startsWith("./types/") &&
+				typesPath.endsWith(".d.ts") &&
+				!hasRelativeTraversal(typesPath),
+			`package.json exports["${subpath}"].types must point to a ./types/*.d.ts file`,
+		);
+		assert(
+			lstatSync(join(root, typesPath), { throwIfNoEntry: false })?.isFile() === true,
+			`package.json exports["${subpath}"].types target missing: ${typesPath}`,
+		);
+		const importPath = jsonString(entry.import, `package exports ${subpath}.import`);
+		assert(
+			importPath === expectedImport,
+			`package.json exports["${subpath}"].import must be ${expectedImport}`,
+		);
+		if (hasDist) {
+			assert(
+				lstatSync(join(root, importPath), { throwIfNoEntry: false })?.isFile() === true,
+				`built export target missing: ${importPath}`,
+			);
+		}
+	}
+};
+
 /** Validates structural agreement between manifest, package metadata, lockfile, settings, and prompts. */
 export function validateKit(input: ValidateKitInput): { ok: true; manifestChecked: true } {
 	const { root } = input;
@@ -355,6 +503,8 @@ export function validateKit(input: ValidateKitInput): { ok: true; manifestChecke
 	const piFloor = validateRuntimeAndLockfile(manifest, packageJson, packageLock);
 	validatePiCohort(packageJson, piFloor);
 	const kitResources = validateBundledResources(root, manifest, packageJson, input.promptOverrides);
+	validateRoamPlugin(root, packageJson, input.roamPlugin, input.roamPackageJson);
+	validateSubpathExports(root, packageJson);
 	validatePackageSources(manifest);
 	validateModelRoutesAndSettings(manifest, settingsExample);
 	validateAgreement(root, manifest, kitResources, input.agreement);

@@ -1,5 +1,7 @@
 import { tui } from "./host.ts";
 
+export { errnoCode } from "./errno.ts";
+
 export const MAX_STASHED_DRAFTS = 10;
 
 export function isBlankDraft(text: string | undefined): boolean {
@@ -8,14 +10,6 @@ export function isBlankDraft(text: string | undefined): boolean {
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export function errnoCode(error: unknown): string | undefined {
-	if (!(error instanceof Error) || !("code" in error)) {
-		return undefined;
-	}
-	const { code } = error;
-	return typeof code === "string" ? code : undefined;
 }
 
 function isStringArray(value: unknown): value is string[] {

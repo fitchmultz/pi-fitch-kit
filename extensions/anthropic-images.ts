@@ -18,7 +18,16 @@ export class ImageGuardCache {
 	// Request-size results for the latest over-limit request's captures and their resized
 	// forms. Results are smaller than their sources, so this holds under twice that
 	// request's image data without joining the byte budget above.
-	readonly fits = new Map<string, { mediaType: string; pending: Promise<Resized> }>();
+	readonly fits = new Map<
+		string,
+		{
+			mediaType: string;
+			maxBytes: number;
+			maxDimension: number | undefined;
+			/** null: failed capture; undefined: decodable but no encoding fits. */
+			pending: Promise<Resized | undefined>;
+		}
+	>();
 	private bytes = 0;
 	private readonly maxBytes: number;
 
@@ -134,13 +143,44 @@ export const collectImages = (payload: object): ImageCapture[] => {
 	return images;
 };
 
+/** Computes UTF-8 byte length of a UTF-16 string without allocating a byte buffer. */
+export const utf8ByteLength = (text: string): number => {
+	let bytes = 0;
+	for (let index = 0; index < text.length; index += 1) {
+		const code = text.charCodeAt(index);
+		if (code <= 0x7f) {
+			bytes += 1;
+		} else if (code <= 0x7ff) {
+			bytes += 2;
+		} else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+			const next = text.charCodeAt(index + 1);
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				bytes += 4;
+				index += 1;
+			} else {
+				bytes += 3;
+			}
+		} else {
+			bytes += 3;
+		}
+	}
+	return bytes;
+};
+
 /** Native Anthropic streaming restores this field after onPayload replacements. */
 export const payloadBytes = (payload: object): number =>
-	Buffer.byteLength(JSON.stringify({ ...payload, stream: true }));
+	utf8ByteLength(JSON.stringify({ ...payload, stream: true }));
 
 export type ImagePart = { type: "image"; mimeType: string; data: string };
 export const isImagePart = (part: unknown): part is ImagePart =>
-	part !== null && typeof part === "object" && "type" in part && part.type === "image";
+	part !== null &&
+	typeof part === "object" &&
+	"type" in part &&
+	part.type === "image" &&
+	"data" in part &&
+	typeof part.data === "string" &&
+	"mimeType" in part &&
+	typeof part.mimeType === "string";
 
 export type ImageMessage = { content: unknown[] };
 

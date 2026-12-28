@@ -118,13 +118,65 @@ await tool.execute(
 );
 await assert.rejects(
 	tool.execute(
-		"remove-coordinator-without-ui",
+		"remove-coordinator-without-ui-print",
 		{ name: "release-planning" },
 		new AbortController().signal,
 		undefined,
 		toolContext(),
 	),
-	/ask the user to rename it with \/name/,
+	(error: unknown) => {
+		assert.ok(error instanceof Error);
+		assert.match(error.message, /interactive user confirmation/i);
+		assert.match(error.message, /without an interactive UI/i);
+		assert.doesNotMatch(error.message, /\/name/);
+		return true;
+	},
+);
+await assert.rejects(
+	tool.execute(
+		"remove-coordinator-without-ui-json",
+		{ name: "release-planning" },
+		new AbortController().signal,
+		undefined,
+		{ ...toolContext(), mode: "json" },
+	),
+	(error: unknown) => {
+		assert.ok(error instanceof Error);
+		assert.match(error.message, /interactive user confirmation/i);
+		assert.doesNotMatch(error.message, /\/name/);
+		return true;
+	},
+);
+await assert.rejects(
+	tool.execute(
+		"remove-coordinator-without-ui-rpc",
+		{ name: "release-planning" },
+		new AbortController().signal,
+		undefined,
+		{ ...toolContext(), mode: "rpc" },
+	),
+	(error: unknown) => {
+		assert.ok(error instanceof Error);
+		assert.match(error.message, /set_session_name/);
+		assert.doesNotMatch(error.message, /\/name/);
+		return true;
+	},
+);
+await assert.rejects(
+	tool.execute(
+		"remove-coordinator-without-ui-tui",
+		{ name: "release-planning" },
+		new AbortController().signal,
+		undefined,
+		{ ...toolContext(), mode: "tui", hasUI: false },
+	),
+	(error: unknown) => {
+		assert.ok(error instanceof Error);
+		assert.match(error.message, /interactive user confirmation/i);
+		assert.match(error.message, /without an interactive UI/i);
+		assert.doesNotMatch(error.message, /\/name/);
+		return true;
+	},
 );
 assert.equal(currentName, "release-coordinator");
 let confirmations = 0;
@@ -271,6 +323,112 @@ await assert.rejects(
 	tool.execute("blank", { name: "   " }, new AbortController().signal, undefined, toolContext()),
 	/Session name cannot be blank/,
 );
+
+// Stale protected-name re-check after confirmation resolves.
+{
+	const savedName = currentName;
+	try {
+		// Case 1: Name gains a NEW protected token while confirmation dialog is open; second confirm declines.
+		currentName = "release-coordinator";
+		let calls = 0;
+		const staleDeclineCtx = toolContext({
+			confirm: async () => {
+				calls += 1;
+				if (calls === 1) {
+					currentName = "release-coordinator-subagent-7";
+					return true;
+				}
+				return false;
+			},
+		});
+		await assert.rejects(
+			tool.execute(
+				"stale-added-protected-token-decline",
+				{ name: "release-planning" },
+				new AbortController().signal,
+				undefined,
+				staleDeclineCtx,
+			),
+			/Protected name change was not confirmed by the user/,
+		);
+		assert.equal(calls, 2, "must re-confirm when a new unconfirmed protected token appeared");
+		assert.equal(currentName, "release-coordinator-subagent-7");
+
+		// Case 2: Name gains a NEW protected token while dialog is open; second confirm accepts.
+		currentName = "release-coordinator";
+		calls = 0;
+		const staleAcceptCtx = toolContext({
+			confirm: async () => {
+				calls += 1;
+				if (calls === 1) {
+					currentName = "ops-subagent-9";
+				}
+				return true;
+			},
+		});
+		const reconfirmed = await tool.execute(
+			"stale-added-protected-token-accept",
+			{ name: "release-planning" },
+			new AbortController().signal,
+			undefined,
+			staleAcceptCtx,
+		);
+		assert.equal(calls, 2);
+		assert.equal(currentName, "release-planning");
+		assert.deepEqual(reconfirmed.details, {
+			name: "release-planning",
+			previousName: "ops-subagent-9",
+		});
+
+		// Case 3: Name changes during confirm, but only carries the already-confirmed protected token.
+		currentName = "release-coordinator";
+		calls = 0;
+		const sameTokenCtx = toolContext({
+			confirm: async () => {
+				calls += 1;
+				currentName = "ops-coordinator";
+				return true;
+			},
+		});
+		const sameTokenResult = await tool.execute(
+			"stale-same-protected-token",
+			{ name: "release-planning" },
+			new AbortController().signal,
+			undefined,
+			sameTokenCtx,
+		);
+		assert.equal(calls, 1, "already-confirmed protected token does not re-prompt");
+		assert.equal(currentName, "release-planning");
+		assert.deepEqual(sameTokenResult.details, {
+			name: "release-planning",
+			previousName: "ops-coordinator",
+		});
+
+		// Case 4: Name already changed to the requested name during confirmation.
+		currentName = "release-coordinator";
+		const countBefore = names.length;
+		const alreadyTargetCtx = toolContext({
+			confirm: async () => {
+				currentName = "release-planning";
+				return true;
+			},
+		});
+		const alreadyTargetResult = await tool.execute(
+			"stale-already-target",
+			{ name: "release-planning" },
+			new AbortController().signal,
+			undefined,
+			alreadyTargetCtx,
+		);
+		assert.equal(names.length, countBefore, "must not call setSessionName when already at target");
+		assert.deepEqual(alreadyTargetResult.details, {
+			name: "release-planning",
+			previousName: "release-planning",
+		});
+	} finally {
+		currentName = savedName;
+	}
+}
 
 // Observe copies through the loaded turn_end owner with native, synthetic projections.
 const turnEnd = extension.handlers.get("turn_end")?.[0];

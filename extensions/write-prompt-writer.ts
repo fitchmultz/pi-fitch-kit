@@ -1,4 +1,5 @@
-import * as piAi from "@earendil-works/pi-ai";
+import type * as piAi from "@earendil-works/pi-ai";
+import { ai } from "./host-ai.ts";
 import { codingAgent } from "./host.ts";
 import type {
 	BuildSystemPromptOptions,
@@ -158,7 +159,8 @@ function transcriptWriterPrompt(
 	prompt: string,
 	current: string | undefined,
 ): CleanedPrompt | undefined {
-	const system = piAi.getCurrentSystemMessage(getDeferredSystemMessages(ctx.sessionManager));
+	const { getCurrentSystemMessage, getSystemMessageText } = ai();
+	const system = getCurrentSystemMessage(getDeferredSystemMessages(ctx.sessionManager));
 	if (system === undefined) {
 		return undefined;
 	}
@@ -171,7 +173,7 @@ function transcriptWriterPrompt(
 	if (sections.model !== undefined && current !== undefined) {
 		sections.model = current;
 	}
-	if (piAi.getSystemMessageText({ ...system, sections }) !== prompt) {
+	if (getSystemMessageText({ ...system, sections }) !== prompt) {
 		const entries = Object.entries(sections).filter(
 			(entry): entry is PromptSection => entry[1] !== null && entry[1] !== "",
 		);
@@ -182,7 +184,7 @@ function transcriptWriterPrompt(
 		sections = Object.fromEntries(ordered);
 	}
 	delete sections.persistent_mode;
-	return { prompt: piAi.getSystemMessageText({ ...system, sections }), forced: false };
+	return { prompt: getSystemMessageText({ ...system, sections }), forced: false };
 }
 
 function idleWriterPrompt(
@@ -371,7 +373,7 @@ export function writerSystemPrompt(
 
 function writerThinking(ctx: ExtensionCommandContext, route: WriterRoute) {
 	const { model, requestedThinking, announce } = route;
-	const level = piAi.clampThinkingLevel(model, requestedThinking);
+	const level = ai().clampThinkingLevel(model, requestedThinking);
 	const name = `${model.provider}/${model.id}`;
 	if (level !== requestedThinking) {
 		ctx.ui.notify(
@@ -501,7 +503,7 @@ function acceptResponse(
 	signal?: AbortSignal,
 ): string | Error | undefined {
 	const wasCancelled = isAborted(signal) || response.stopReason === "aborted";
-	const text = response.stopReason === "stop" ? piAi.contentText(response.content).trim() : "";
+	const text = response.stopReason === "stop" ? ai().contentText(response.content).trim() : "";
 	const visible = hasVisibleText(text);
 	// Never retry an accounting failure on a second paid provider.
 	if ((!wasCancelled && visible) || hasUsage(response)) {
@@ -632,20 +634,29 @@ export async function runWriter(
 	if (ctx.mode !== "tui") {
 		return await complete(ctx.signal);
 	}
-	return ctx.ui.custom<string | undefined>((tui, theme, _kb, done) => {
-		const { BorderedLoader } = codingAgent();
-		const view = new BorderedLoader(tui, theme, status.loader);
-		// Escape aborts the native signal immediately. Close once, after any final usage is recorded.
-		view.onAbort = () => {
-			view.onAbort = undefined;
-			ctx.ui.notify("Cancelling…", "info");
-		};
-		const settle = async (): Promise<void> => {
-			done(await complete(view.signal));
-		};
-		settle().catch(() => {
-			// A session switch can retire the command UI while the provider settles.
+	const lifetime = new AbortController();
+	try {
+		return await ctx.ui.custom<string | undefined>((tui, theme, _kb, done) => {
+			const { BorderedLoader } = codingAgent();
+			const view = new BorderedLoader(tui, theme, status.loader);
+			// Escape aborts the native signal immediately. Close once, after any final usage is recorded.
+			view.onAbort = () => {
+				view.onAbort = undefined;
+				ctx.ui.notify("Cancelling…", "info");
+			};
+			const settle = async (): Promise<void> => {
+				const text = await complete(AbortSignal.any([view.signal, lifetime.signal]));
+				if (!lifetime.signal.aborted) {
+					done(text);
+				}
+			};
+			settle().catch(() => {
+				// A session switch can retire the command UI while the provider settles.
+			});
+			return view;
 		});
-		return view;
-	});
+	} finally {
+		// Host teardown disposes the loader without triggering its Escape signal.
+		lifetime.abort();
+	}
 }

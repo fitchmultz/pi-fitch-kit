@@ -16,7 +16,15 @@ import {
 	SettingsManager,
 	type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
-import { gate, requireRecord } from "./test-harness.ts";
+import telemetry from "../extensions/gemini-cache-telemetry.ts";
+import {
+	drivenHandlers,
+	gate,
+	handlerFor,
+	loadFactory,
+	requireRecord,
+	soleExtension,
+} from "./test-harness.ts";
 
 const extension = join(import.meta.dirname, "../extensions/gemini-cache-telemetry.ts");
 const override = "PI_GEMINI_CACHE_TELEMETRY_PATH";
@@ -394,6 +402,32 @@ function assistant(
 		},
 	};
 }
+
+await test("telemetry uses the session agent directory unless an explicit path wins", async (t) => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-telemetry-dir-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	setEnv(t, "PI_CODING_AGENT_DIR", cwd);
+	setEnv(t, override);
+	const handlers = drivenHandlers(soleExtension(await loadFactory(cwd, telemetry)));
+	const agentDir = join(cwd, "session");
+	const ctx = { agentDir, sessionManager: SessionManager.inMemory(cwd) };
+	const log = (prompt: number) =>
+		handlerFor(handlers, "message_end")({ message: assistant(prompt) }, ctx);
+	await log(12);
+	const explicit = join(cwd, "override.jsonl");
+	process.env[override] = explicit;
+	await log(23);
+	await handlerFor(handlers, "session_shutdown")({});
+	const rows = await rowsAt(join(agentDir, "telemetry", "gemini-cache-telemetry.jsonl"));
+	assert.deepEqual(
+		rows.map((row) => row.promptTokens),
+		[12],
+	);
+	assert.deepEqual(
+		(await rowsAt(explicit)).map((row) => row.promptTokens),
+		[23],
+	);
+});
 
 await test("telemetry creates missing directories only once and recovers after removal", async (t) => {
 	const { cwd, session, close } = await openSession(t, "google-generative-ai", "gemini-4-carbon");

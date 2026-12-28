@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { hash } from "node:crypto";
 import { on, once } from "node:events";
-import {
+import fs, {
 	closeSync,
 	existsSync,
 	mkdirSync,
@@ -15,6 +15,7 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -37,16 +38,20 @@ import { evaluateExpression } from "../extensions/calculator-eval.ts";
 import calculator from "../extensions/calculator.ts";
 import {
 	collectCopyableMessages,
+	collectProjectedMessages,
 	getMostRecentUserMessage,
+	latestCopyableMessage,
 } from "../extensions/copy-message-content.ts";
 import { CopyMessagePickerState } from "../extensions/copy-message-state.ts";
 import { EXECUTION_CWD_CHANGED_EVENT } from "../extensions/execution-cwd.ts";
+import stash from "../extensions/stash.ts";
 import type { DeferredImageOptions } from "../extensions/session-entries.ts";
 import {
 	commandFor,
 	drivenHandlers,
 	invisibleReplies,
 	loadFactory,
+	offlineToolContext,
 	requireRecord,
 	soleExtension,
 } from "./test-harness.ts";
@@ -502,6 +507,7 @@ await test("copy-message selectors and completions use the requested scope and s
 	const envKeys = [
 		"SSH_CONNECTION",
 		"SSH_CLIENT",
+		"SSH_TTY",
 		"MOSH_CONNECTION",
 		"PI_CLIPBOARD_OSC52",
 		"PATH",
@@ -522,6 +528,7 @@ await test("copy-message selectors and completions use the requested scope and s
 	const clipboard = getNativeClipboard();
 	delete process.env.SSH_CONNECTION;
 	delete process.env.SSH_CLIENT;
+	delete process.env.SSH_TTY;
 	delete process.env.MOSH_CONNECTION;
 	delete process.env.PI_CLIPBOARD_OSC52;
 	let readClipboard: () => string;
@@ -577,6 +584,7 @@ await test("copy-message selectors and completions use the requested scope and s
 	});
 	sessionManager.appendContextEdit(id, { content: "projected active text" });
 	const branch = t.mock.method(sessionManager, "getBranch");
+	const projection = t.mock.method(sessionManager, "buildSessionProjection");
 	const ctx = { cwd, hasUI: false, mode: "tui", sessionManager } as const;
 	for (const handler of drivenHandlers(extension).session_start ?? []) {
 		await handler({}, ctx);
@@ -586,17 +594,15 @@ await test("copy-message selectors and completions use the requested scope and s
 		await copy.handler(selector, ctx);
 		assert.equal(readClipboard(), "projected active text", selector);
 	}
-	assert.equal(branch.mock.callCount(), 0);
+	assert.equal(projection.mock.callCount(), 0);
 	await copy.handler("1", ctx);
 	assert.equal(readClipboard(), "stored branch text");
 	await commandFor(extension.commands, "copy-user").handler("", ctx);
 	assert.equal(readClipboard(), "stored branch text");
+	assert.equal(projection.mock.callCount(), 0);
 	assert.deepEqual(
 		branch.mock.calls.map((call) => call.arguments),
-		[
-			[undefined, { images: "defer" }],
-			[undefined, { images: "defer" }],
-		],
+		Array.from({ length: 5 }, () => [undefined, { images: "defer" }]),
 	);
 	await t.test("Pi applies completions without losing earlier arguments", async () => {
 		const provider = new CombinedAutocompleteProvider([...extension.commands.values()], cwd);
@@ -1181,4 +1187,572 @@ await test("stash falls back to default shortcuts and warns once on corrupt pi-s
 		}
 		rmSync(temp, { recursive: true, force: true });
 	}
+});
+
+await test("copy-message deferred projection matches compaction and context_edit rules", () => {
+	const entries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "old user" } },
+		{ id: "s1", type: "message", message: { role: "system", content: "sys" } },
+		{ id: "u2", type: "message", message: { role: "user", content: "kept user" } },
+		{ id: "c1", type: "compaction", summary: "older summary", firstKeptEntryId: "u1" },
+		{ id: "cm1", type: "custom_message", display: true, content: "old custom" },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "deleted reply" } },
+		{ id: "c2", type: "compaction", summary: "latest summary", firstKeptEntryId: "u2" },
+		{ id: "e1", type: "context_edit", targetId: "cm1", replacement: { content: "edited custom" } },
+		{ id: "e2", type: "context_edit", targetId: "a1", replacement: null },
+		{ id: "a2", type: "message", message: { role: "assistant", content: "final reply" } },
+	];
+	const calls: Array<[string | undefined, DeferredImageOptions | undefined]> = [];
+	const projected = collectProjectedMessages({
+		sessionManager: {
+			getBranch: (fromId?: string, options?: DeferredImageOptions) => {
+				calls.push([fromId, options]);
+				return entries;
+			},
+		},
+	});
+	assert.deepEqual(calls, [[undefined, { images: "defer" }]]);
+	assert.deepEqual(
+		projected.map((message) => [message.role, message.text]),
+		[
+			["compactionSummary", "latest summary"],
+			["user", "kept user"],
+			["custom", "edited custom"],
+			["assistant", "final reply"],
+		],
+	);
+
+	// Fitch Pi summary-block compaction orders kept entries before the compaction summary
+	// only when both providerSummary.block and systemMessage are defined.
+	const providerSummaryEntries = [
+		{ id: "u1", type: "message", message: { role: "user", content: "old user" } },
+		{ id: "s1", type: "message", message: { role: "system", content: "sys" } },
+		{ id: "u2", type: "message", message: { role: "user", content: "kept user" } },
+		{ id: "a1", type: "message", message: { role: "assistant", content: "kept reply" } },
+		{
+			id: "c-provider",
+			type: "compaction",
+			summary: "provider summary",
+			firstKeptEntryId: "u2",
+			systemMessage: { role: "system", content: "sys" },
+			providerSummary: { block: { type: "compaction", content: "opaque" } },
+		},
+	];
+	const providerCalls: Array<[string | undefined, DeferredImageOptions | undefined]> = [];
+	const providerProjected = collectProjectedMessages({
+		sessionManager: {
+			getBranch: (fromId?: string, options?: DeferredImageOptions) => {
+				providerCalls.push([fromId, options]);
+				return providerSummaryEntries;
+			},
+		},
+	});
+	assert.deepEqual(providerCalls, [[undefined, { images: "defer" }]]);
+	assert.deepEqual(
+		providerProjected.map((message) => [message.role, message.text]),
+		[
+			["user", "kept user"],
+			["assistant", "kept reply"],
+			["compactionSummary", "provider summary"],
+		],
+	);
+	assert.equal(latestCopyableMessage(providerProjected, true)?.text, "provider summary");
+	assert.equal(latestCopyableMessage(providerProjected, false)?.text, "kept reply");
+
+	// A no-block providerSummary compaction (or one without systemMessage) keeps the standard
+	// [compaction, ...kept, ...after] ordering so /copy-message latest --all copies the kept reply.
+	for (const compactionEntry of [
+		{
+			id: "c-no-block",
+			type: "compaction",
+			summary: "no-block summary",
+			firstKeptEntryId: "u2",
+			systemMessage: { role: "system", content: "sys" },
+			providerSummary: { provider: "openai", scope: "prefix" },
+		},
+		{
+			id: "c-no-system",
+			type: "compaction",
+			summary: "no-system summary",
+			firstKeptEntryId: "u2",
+			providerSummary: { block: { type: "compaction", content: "opaque" } },
+		},
+	]) {
+		const nonBlockProjected = collectProjectedMessages({
+			sessionManager: {
+				getBranch: () => [
+					{ id: "u1", type: "message", message: { role: "user", content: "old user" } },
+					{ id: "u2", type: "message", message: { role: "user", content: "kept user" } },
+					{ id: "a1", type: "message", message: { role: "assistant", content: "kept reply" } },
+					compactionEntry,
+				],
+			},
+		});
+		assert.deepEqual(
+			nonBlockProjected.map((message) => [message.role, message.text]),
+			[
+				["compactionSummary", compactionEntry.summary],
+				["user", "kept user"],
+				["assistant", "kept reply"],
+			],
+		);
+		assert.equal(latestCopyableMessage(nonBlockProjected, true)?.text, "kept reply");
+	}
+});
+
+await test("copy-message handles AbortError, avoids remote readback, and writes print-mode errors to stderr", async (t) => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-kit-copy-compat-"));
+	const emptyBin = join(cwd, "empty-bin");
+	mkdirSync(emptyBin, { recursive: true });
+	const readbackLog = join(cwd, "readback.log");
+	const envKeys = [
+		"SSH_CONNECTION",
+		"SSH_TTY",
+		"SSH_CLIENT",
+		"MOSH_CONNECTION",
+		"PI_CLIPBOARD_OSC52",
+		"PATH",
+		"TERMUX_VERSION",
+		"WAYLAND_DISPLAY",
+		"DISPLAY",
+	] as const;
+	const savedEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
+	t.after(() => {
+		for (const [key, value] of savedEnv) {
+			if (value === undefined) {
+				delete process.env[key];
+			} else {
+				process.env[key] = value;
+			}
+		}
+		rmSync(cwd, { recursive: true, force: true });
+	});
+	for (const key of envKeys) {
+		delete process.env[key];
+	}
+	process.env.PATH = cwd;
+	const readerStub = `#!/bin/sh\nprintf '%s\\n' "$0" >> ${JSON.stringify(readbackLog)}\nprintf 'wrong'\n`;
+	for (const name of ["pbpaste", "termux-clipboard-get", "wl-paste", "xclip", "xsel"]) {
+		writeFileSync(join(cwd, name), readerStub, { mode: 0o700 });
+	}
+	for (const name of ["pbcopy", "termux-clipboard-set", "wl-copy"]) {
+		writeFileSync(join(cwd, name), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	}
+	if (process.platform === "linux") {
+		process.env.TERMUX_VERSION = "fixture";
+	}
+	const clipboard = getNativeClipboard();
+	let getTextCalls = 0;
+	const readGetTextCalls = (): number => getTextCalls;
+	let failSet = false;
+	if (process.platform !== "linux" && clipboard?.setText !== undefined) {
+		const origSet = clipboard.setText.bind(clipboard);
+		const origGet = clipboard.getText.bind(clipboard);
+		t.after(() => {
+			clipboard.setText = origSet;
+			clipboard.getText = origGet;
+		});
+		clipboard.setText = async () => {
+			if (failSet) {
+				throw new Error("clipboard offline");
+			}
+		};
+		clipboard.getText = async () => {
+			getTextCalls += 1;
+			return "wrong";
+		};
+	}
+	const loader = new DefaultResourceLoader({
+		cwd,
+		agentDir: cwd,
+		settingsManager: SettingsManager.inMemory({}),
+		additionalExtensionPaths: [join(root, "extensions/copy-message.ts")],
+		noExtensions: true,
+		noSkills: true,
+		noContextFiles: true,
+	});
+	await loader.reload();
+	const loaded = loader.getExtensions();
+	assert.deepEqual(loaded.errors, []);
+	const ext = soleExtension(loaded);
+	const copyCmd = commandFor(ext.commands, "copy-message");
+	const manager = SessionManager.inMemory(cwd);
+	manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+	const notices: Array<{ message: string; level: string | undefined }> = [];
+	const baseCtx = {
+		cwd,
+		hasUI: true,
+		mode: "tui",
+		sessionManager: manager,
+		ui: {
+			notify: (message: string, level?: string) => {
+				notices.push({ message, level });
+			},
+			custom: async () => {
+				throw Object.assign(new Error("dialog aborted"), { name: "AbortError" });
+			},
+		},
+	};
+	for (const handler of drivenHandlers(ext).session_start ?? []) {
+		await handler({}, baseCtx);
+	}
+	await copyCmd.handler("", baseCtx);
+	assert.equal(notices.length, 0);
+
+	const checkUnverified = async (
+		ctx: typeof baseCtx,
+		label: string,
+		pattern: RegExp,
+	): Promise<void> => {
+		await copyCmd.handler("latest", ctx);
+		assert.equal(readGetTextCalls(), 0);
+		assert.equal(existsSync(readbackLog), false, `${label} must not invoke clipboard readers`);
+		const notice = notices.at(-1);
+		assert.ok(notice !== undefined, `${label} must emit an unverified notice`);
+		assert.match(notice.message, pattern);
+		assert.equal(notice.level, "warning");
+	};
+
+	await checkUnverified(
+		{ ...baseCtx, mode: "rpc" },
+		"RPC mode",
+		/Copy requested for user message; RPC mode cannot verify clipboard delivery/,
+	);
+
+	process.env.SSH_TTY = "/dev/pts/1";
+	await checkUnverified(
+		baseCtx,
+		"SSH_TTY",
+		/Copy requested for user message; SSH session cannot verify local clipboard delivery/,
+	);
+	delete process.env.SSH_TTY;
+
+	process.env.SSH_CLIENT = "10.0.0.1 54321 22";
+	await checkUnverified(
+		baseCtx,
+		"SSH_CLIENT",
+		/Copy requested for user message; SSH session cannot verify local clipboard delivery/,
+	);
+	delete process.env.SSH_CLIENT;
+
+	await checkUnverified(
+		{ ...baseCtx, hasUI: true, mode: "print" },
+		"non-interactive mode",
+		/Copy requested for user message; non-interactive mode cannot verify clipboard delivery/,
+	);
+
+	const printCtx = { ...baseCtx, hasUI: false, mode: "print" };
+	await copyCmd.handler("latest", printCtx);
+	assert.equal(readGetTextCalls(), 0);
+	assert.equal(existsSync(readbackLog), false, "print mode must not invoke clipboard readers");
+
+	process.env.SSH_CONNECTION = "";
+	process.env.SSH_TTY = "   ";
+	process.env.SSH_CLIENT = "";
+	await copyCmd.handler("latest", baseCtx);
+	delete process.env.SSH_CONNECTION;
+	delete process.env.SSH_TTY;
+	delete process.env.SSH_CLIENT;
+	assert.equal(
+		readGetTextCalls() > 0 || existsSync(readbackLog),
+		true,
+		"local TUI with blank SSH env vars still verifies clipboard readback",
+	);
+
+	failSet = true;
+	process.env.PATH = emptyBin;
+	const stderr: string[] = [];
+	t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => {
+		stderr.push(String(chunk));
+		return true;
+	});
+	await copyCmd.handler("latest", printCtx);
+	assert.equal(stderr.length, 1);
+	assert.match(stderr[0] ?? "", /clipboard unavailable/i);
+});
+
+await test("stash trims shortcuts, uses ctx.agentDir, catches AbortError, rejects corrupt stash JSON, and guards RPC error recovery", async () => {
+	const temp = mkdtempSync(join(tmpdir(), "pi-kit-stash-compat-"));
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const globalAgentDir = join(temp, "global-agent");
+	const sessionAgentDir = join(temp, "session-agent");
+	const cwd = join(temp, "project");
+	mkdirSync(globalAgentDir, { recursive: true });
+	mkdirSync(sessionAgentDir, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+	process.env.PI_CODING_AGENT_DIR = globalAgentDir;
+	try {
+		writeFileSync(
+			join(globalAgentDir, "pi-stash.json"),
+			JSON.stringify({ shortcuts: { stash: " ctrl+s ", restore: " ctrl+r " } }),
+		);
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir: globalAgentDir,
+			settingsManager: SettingsManager.inMemory({}),
+			additionalExtensionPaths: [join(root, "extensions/stash.ts")],
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await loader.reload();
+		const loaded = loader.getExtensions();
+		assert.deepEqual(loaded.errors, []);
+		const stashExt = soleExtension(loaded);
+		assert.deepEqual([...stashExt.shortcuts.keys()].sort(), ["ctrl+r", "ctrl+s"]);
+
+		const notifications: Array<{ message: string; level: string | undefined }> = [];
+		let editorText = "";
+		let setEditorCalls = 0;
+		const manager = SessionManager.inMemory(cwd);
+		const makeCtx = (mode: "tui" | "rpc", customImpl?: () => Promise<unknown>) => ({
+			cwd,
+			agentDir: sessionAgentDir,
+			hasUI: true,
+			mode,
+			sessionManager: manager,
+			ui: {
+				theme: { fg: (_c: string, text: string) => text, bold: (text: string) => text },
+				getEditorText: () => editorText,
+				setEditorText: (text: string) => {
+					setEditorCalls += 1;
+					editorText = text;
+				},
+				pasteToEditor: (text: string) => {
+					editorText += text;
+				},
+				setStatus: () => undefined,
+				notify: (message: string, level?: string) => {
+					notifications.push({ message, level });
+				},
+				confirm: async () => {
+					throw Object.assign(new Error("confirm aborted"), { name: "AbortError" });
+				},
+				custom:
+					customImpl ??
+					(async () => {
+						throw Object.assign(new Error("picker aborted"), { name: "AbortError" });
+					}),
+			},
+		});
+		const stashCmd = commandFor(stashExt.commands, "stash");
+		const stashListCmd = commandFor(stashExt.commands, "stash-list");
+		const sessionFile = join(
+			sessionAgentDir,
+			"pi-stash",
+			`${hash("sha256", cwd, "hex").slice(0, 16)}.json`,
+		);
+		const globalFile = join(
+			globalAgentDir,
+			"pi-stash",
+			`${hash("sha256", cwd, "hex").slice(0, 16)}.json`,
+		);
+
+		for (const handler of drivenHandlers(stashExt).session_start ?? []) {
+			await handler({}, makeCtx("tui"));
+		}
+		await stashCmd.handler("scoped draft", makeCtx("tui"));
+		assert.equal(existsSync(sessionFile), true);
+		assert.equal(existsSync(globalFile), false);
+
+		await stashListCmd.handler("", makeCtx("tui"));
+		await stashListCmd.handler(
+			"",
+			makeCtx("tui", async () => ({ action: "clear" })),
+		);
+		assert.deepEqual(JSON.parse(readFileSync(sessionFile, "utf8")), {
+			cwd,
+			drafts: ["scoped draft"],
+		});
+
+		writeFileSync(sessionFile, "{corrupt");
+		await assert.rejects(stashListCmd.handler("", makeCtx("tui")), (error) => {
+			assert.ok(error instanceof Error);
+			assert.ok(error.message.includes(sessionFile));
+			return true;
+		});
+		editorText = "";
+		setEditorCalls = 0;
+		await assert.rejects(stashCmd.handler("rpc draft", makeCtx("rpc")), (error) => {
+			assert.ok(error instanceof Error);
+			assert.ok(error.message.includes(sessionFile));
+			return true;
+		});
+		assert.equal(setEditorCalls, 0, "RPC failed /stash <text> must not overwrite client editor");
+
+		for (const handler of drivenHandlers(stashExt).session_shutdown ?? []) {
+			await handler({}, makeCtx("tui"));
+		}
+	} finally {
+		if (previousAgentDir === undefined) {
+			delete process.env.PI_CODING_AGENT_DIR;
+		} else {
+			process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		}
+		rmSync(temp, { recursive: true, force: true });
+	}
+});
+
+await test("stash restore is crash-safe across delivery, save, rollback, missing draft, and RPC durability", async (t) => {
+	const temp = mkdtempSync(join(tmpdir(), "pi-kit-stash-restore-"));
+	const agentDir = join(temp, "agent");
+	const cwd = join(temp, "project");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+	const file = join(agentDir, "pi-stash", `${hash("sha256", cwd, "hex").slice(0, 16)}.json`);
+	t.after(() => {
+		rmSync(temp, { recursive: true, force: true });
+	});
+
+	const loaded = await loadFactory(agentDir, stash);
+	const stashExt = soleExtension(loaded);
+	const stashCmd = commandFor(stashExt.commands, "stash");
+	const stashListCmd = commandFor(stashExt.commands, "stash-list");
+	const manager = SessionManager.inMemory(cwd);
+	const baseCtx = await offlineToolContext(cwd, "fixture", manager);
+	const notices: Array<{ message: string; level: string | undefined }> = [];
+	let editorText = "existing unsent text";
+	let failDeliver = false;
+	let failRollback = false;
+	let setCalls = 0;
+	let pasteCalls = 0;
+	const makeCtx = (mode: "tui" | "rpc", onConfirm?: () => Promise<boolean>) => ({
+		...baseCtx,
+		cwd,
+		agentDir,
+		hasUI: true,
+		mode,
+		sessionManager: manager,
+		ui: {
+			...baseCtx.ui,
+			theme: baseCtx.ui.theme,
+			getEditorText: () => editorText,
+			setEditorText: (text: string) => {
+				setCalls += 1;
+				if (failDeliver && text === "keep me") {
+					throw new Error("editor delivery failed");
+				}
+				if (failRollback && text === "existing unsent text") {
+					throw new Error("rollback failed");
+				}
+				editorText = text;
+			},
+			pasteToEditor: (text: string) => {
+				pasteCalls += 1;
+				if (failDeliver) {
+					throw new Error("editor delivery failed");
+				}
+				editorText += text;
+			},
+			setStatus: () => undefined,
+			notify: (message: string, level?: string) => {
+				notices.push({ message, level });
+			},
+			confirm: onConfirm ?? (async () => true),
+		},
+	});
+	const makePickerCtx = (onPick: () => Promise<unknown>) => {
+		const ctx = makeCtx("tui");
+		return { ...ctx, ui: { ...ctx.ui, custom: onPick } };
+	};
+	const defaultPick = async () => ({ action: "restore", index: 0 });
+	for (const handler of drivenHandlers(stashExt).session_start ?? []) {
+		await handler({}, makeCtx("tui"));
+	}
+	t.after(async () => {
+		for (const handler of drivenHandlers(stashExt).session_shutdown ?? []) {
+			await handler({}, makeCtx("tui"));
+		}
+	});
+
+	await stashCmd.handler("keep me", makeCtx("tui"));
+
+	// 1. Editor-delivery failure leaves stash intact and surfaces the error.
+	failDeliver = true;
+	await assert.rejects(
+		stashListCmd.handler("", makePickerCtx(defaultPick)),
+		/editor delivery failed/,
+	);
+	failDeliver = false;
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { cwd, drafts: ["keep me"] });
+	assert.equal(editorText, "existing unsent text");
+
+	// 2. Save failure rolls back TUI editor text and retains the durable stash copy.
+	const origRenameSync = fs.renameSync;
+	const renameDesc = Object.getOwnPropertyDescriptor(fs, "renameSync");
+	assert.ok(renameDesc);
+	const setFailRename = (fail: boolean) => {
+		Object.defineProperty(fs, "renameSync", {
+			configurable: true,
+			enumerable: renameDesc.enumerable ?? true,
+			writable: true,
+			value: (from: string, to: string): void => {
+				if (fail && to === file) {
+					throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+				}
+				origRenameSync(from, to);
+			},
+		});
+		syncBuiltinESMExports();
+	};
+	t.after(() => {
+		Object.defineProperty(fs, "renameSync", renameDesc);
+		syncBuiltinESMExports();
+	});
+	setFailRename(true);
+	await assert.rejects(stashListCmd.handler("", makePickerCtx(defaultPick)), /ENOSPC/);
+	assert.equal(editorText, "existing unsent text");
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { cwd, drafts: ["keep me"] });
+
+	// 3. Save failure plus rollback failure keeps editor draft, retains stash copy, and warns.
+	failRollback = true;
+	notices.length = 0;
+	await assert.rejects(stashListCmd.handler("", makePickerCtx(defaultPick)), /ENOSPC/);
+	failRollback = false;
+	setFailRename(false);
+	assert.equal(editorText, "existing unsent textkeep me");
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { cwd, drafts: ["keep me"] });
+	assert.match(notices.at(-1)?.message ?? "", /kept in stash/);
+	assert.equal(notices.at(-1)?.level, "warning");
+
+	// 4. RPC restore keeps the durable stash copy because RPC delivery is unacknowledged.
+	const restoreShortcut = stashExt.shortcuts.get("ctrl+shift+r");
+	assert.ok(restoreShortcut);
+	editorText = "";
+	notices.length = 0;
+	await restoreShortcut.handler(makeCtx("rpc"));
+	assert.equal(editorText, "keep me");
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { cwd, drafts: ["keep me"] });
+	assert.match(notices.at(-1)?.message ?? "", /kept it in stash.*unacknowledged/i);
+
+	// 5. Missing draft before delivery (TUI and RPC) does not mutate editor or report success.
+	setCalls = 0;
+	pasteCalls = 0;
+	notices.length = 0;
+	await stashListCmd.handler(
+		"",
+		makePickerCtx(async () => {
+			writeFileSync(file, JSON.stringify({ cwd, drafts: [] }));
+			return { action: "restore", index: 0 };
+		}),
+	);
+	assert.equal(setCalls, 0);
+	assert.equal(pasteCalls, 0);
+	assert.equal(notices.at(-1)?.message, "Draft is no longer in stash");
+	assert.equal(notices.at(-1)?.level, "warning");
+
+	await stashCmd.handler("rpc race", makeCtx("tui"));
+	setCalls = 0;
+	notices.length = 0;
+	await restoreShortcut.handler(
+		makeCtx("rpc", async () => {
+			writeFileSync(file, JSON.stringify({ cwd, drafts: [] }));
+			return true;
+		}),
+	);
+	assert.equal(setCalls, 0);
+	assert.equal(notices.at(-1)?.message, "Draft is no longer in stash");
+	assert.equal(notices.at(-1)?.level, "warning");
 });

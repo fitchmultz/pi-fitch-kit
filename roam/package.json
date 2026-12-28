@@ -1,0 +1,21 @@
+{
+  "name": "@fitchmultz/pi-fitch-kit-roam",
+  "version": "0.18.2",
+  "description": "Durable bash guards and calculator tool for Pi Roam.",
+  "keywords": [
+    "pi-roam-plugin"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "decimal.js": "10.6.0",
+    "expr-eval-fork": "3.0.3",
+    "unbash": "6.0.6"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-roam": "1.12.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "^1.12.0"
+  }
+}

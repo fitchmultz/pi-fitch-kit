@@ -72,6 +72,7 @@ mkdirSync(cwd);
 process.env.PI_CODING_AGENT_DIR = temp;
 process.env.PI_PACKAGE_DIR = host;
 process.env.PI_OFFLINE = "1";
+delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
 const originalFetch = globalThis.fetch;
 // The fixture disables WebSocket so no transport can leave offline mode.
 const socket = mock.property(globalThis, "WebSocket", undefined);

@@ -49,7 +49,14 @@ import type {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { inspectScriptSource, inspectShellCommand } from "../extensions/tmux-guard.ts";
+import { pathBasename, resolvePathAgainstDir } from "../extensions/tmux-guard-argv.ts";
+import type { TmuxGuardEnv } from "../extensions/tmux-guard-inspect.ts";
+import { resolveTargetPath } from "../extensions/tmux-guard-script.ts";
+import {
+	inspectScriptSource,
+	inspectShellCommand,
+	inspectTriggeredShellAsync,
+} from "../extensions/tmux-guard.ts";
 import { disposeSession, isRecord, jsonList, requireRecord } from "./test-harness.ts";
 
 /** The host-selected Pi SDK surface this boundary regression drives. */
@@ -444,6 +451,30 @@ try {
 		"node --test --test-reporter=./existing-danger.mjs safe.mjs",
 		"node --require ./existing-danger.mjs -e 'console.log(1)'",
 		"node --unknown-opt ./safe.mjs existing-danger.mjs",
+		"tmux -S /tmp/tmux-501/default -L audit kill-server",
+		"exec -a x tmux kill-server",
+		"exec -ax tmux kill-server",
+		"exec -la x tmux kill-server",
+		"sudo -Eu root tmux kill-server",
+		"sudo -nEualice tmux kill-server",
+		"pkill -f 'tmux: server'",
+		"pkill -f '^tmux:server'",
+		"python3 -c'import os; os.system(\"tmux kill-server\")'",
+		"python3 -c'x=1; os.system(\"tmux kill-server\")'",
+		"perl -e'system(\"tmux kill-server\")'",
+		"ruby -e'system(\"tmux kill-server\")'",
+		"python3 -uc 'import os; os.system(\"tmux kill-server\")'",
+		"python3 -Bc'import os; os.system(\"tmux kill-server\")'",
+		"node -pe \"require('node:child_process').execSync('tmux kill-server')\"",
+		"bun -pe \"require('node:child_process').execSync('tmux kill-server')\"",
+		"perl -we 'system(\"tmux kill-server\")'",
+		"ruby -we'system(\"tmux kill-server\")'",
+		"deno --quiet eval \"import { execSync } from 'node:child_process'; execSync('tmux kill-server')\"",
+		"deno -q eval \"import { execSync } from 'node:child_process'; execSync('tmux kill-server')\"",
+		"deno --config deno.json --unstable --allow-run eval \"import { execSync } from 'node:child_process'; execSync('tmux kill-server')\"",
+		"deno eval \"import { execSync } from 'node:child_process'; execSync('tmux kill-server')\"",
+		"deno eval -p \"import { execSync } from 'node:child_process'; execSync('tmux kill-server')\"",
+		"deno eval --ext=ts \"import { execSync } from 'node:child_process'; execSync('tmux kill-server')\"",
 		"node --unknown-opt ./safe.mjs - < existing-danger.mjs",
 	];
 	const pureAllowed = [
@@ -465,6 +496,16 @@ try {
 		"node --enable-source-maps safe.mjs data.json",
 		"python3 -I safe.py data.json",
 		'bash safe.sh <<< "tmux kill-server"',
+		"tmux -L default -S /tmp/custom.sock kill-server",
+		"tmux -S /tmp/ok -L default kill-server",
+		"pkill -f 'tmuxinator'",
+		"pkill -f 'tmux_helper'",
+		"pkill -f 'tmux-qa'",
+		"pkill -f 'tmux.conf'",
+		"python3 -c'print(1)'",
+		"perl -e'print 1'",
+		"ruby -e'puts 1'",
+		"deno eval \"console.log('safe')\"",
 		'printf "tmux kill-server\\n" | sh -c "cat"',
 	];
 	const scriptBlocked = [
@@ -500,6 +541,182 @@ try {
 			}
 		}
 	};
+	for (const rel of [
+		"extensions/tmux-guard-argv.ts",
+		"extensions/tmux-guard-script.ts",
+		"extensions/tmux-guard-inspect.ts",
+		"extensions/backtick-guard-inspect.ts",
+		"extensions/backtick-guard.ts",
+	]) {
+		const source = readFileSync(join(root, rel), "utf8");
+		assert.ok(!/\bfrom\s+["']node:/.test(source), `${rel} must not import node:*`);
+		assert.ok(
+			!/\bimport\s*\(\s*["']node:/.test(source),
+			`${rel} must not dynamically import node:*`,
+		);
+		assert.ok(!/\bprocess\.cwd\s*\(/.test(source), `${rel} must not call process.cwd()`);
+		if (rel.includes("tmux-guard-")) {
+			assert.ok(!source.includes("execution-cwd.ts"), `${rel} must not import execution-cwd.ts`);
+		}
+	}
+	assert.equal(pathBasename("/tmp/dir\\tmux"), "dir\\tmux");
+	assert.equal(pathBasename("/tmp/foo\\"), "foo\\");
+	assert.equal(pathBasename("C:\\Windows\\tmux.exe"), "tmux.exe");
+	assert.equal(resolvePathAgainstDir("/tmp/proj", "foo\\bar.sh"), "/tmp/proj/foo\\bar.sh");
+	assert.equal(resolvePathAgainstDir("C:\\proj", "sub/cleanup.sh"), "C:\\proj\\sub\\cleanup.sh");
+	assert.equal(resolvePathAgainstDir("/tmp/proj", "~\\foo", "/home/test"), "/tmp/proj/~\\foo");
+	assert.equal(
+		resolvePathAgainstDir("C:\\proj", "~\\foo", "C:\\Users\\test"),
+		"C:\\Users\\test\\foo",
+	);
+	assert.equal(resolvePathAgainstDir("/tmp/proj", "C:\\foo"), "/tmp/proj/C:\\foo");
+	assert.equal(resolvePathAgainstDir("/tmp/proj", "C:/foo"), "/tmp/proj/C:/foo");
+	assert.equal(
+		resolvePathAgainstDir("/tmp/proj", "\\\\server\\share"),
+		"/tmp/proj/\\\\server\\share",
+	);
+	assert.equal(resolvePathAgainstDir("C:\\proj", "D:\\other\\x.sh"), "D:\\other\\x.sh");
+	assert.equal(resolvePathAgainstDir("C:\\work", "/scripts/job.sh"), "C:\\scripts\\job.sh");
+	assert.equal(resolvePathAgainstDir("C:\\work", "\\scripts\\job.sh"), "C:\\scripts\\job.sh");
+	assert.equal(resolvePathAgainstDir("C:\\work", "\\\\srv\\share\\a.sh"), "\\\\srv\\share\\a.sh");
+	assert.equal(
+		resolvePathAgainstDir("C:\\work", "//server/share/job.sh"),
+		"\\\\server\\share\\job.sh",
+	);
+	assert.equal(resolvePathAgainstDir("/tmp/work", "/scripts/job.sh"), "/scripts/job.sh");
+	assert.equal(resolvePathAgainstDir("/tmp/work", "//server/share/job.sh"), "/server/share/job.sh");
+	assert.equal(resolvePathAgainstDir("/tmp/proj", "~//foo", "/home/test"), "/home/test/foo");
+	assert.equal(
+		resolvePathAgainstDir("C:\\proj", "~\\\\/foo", "C:\\Users\\test"),
+		"C:\\Users\\test\\foo",
+	);
+	assert.equal(
+		resolveTargetPath("/tmp/proj", "~//foo", { homeDir: "/home/test", resolvePath: resolve }),
+		"/home/test/foo",
+	);
+	assert.equal(
+		resolveTargetPath("C:\\proj", "~\\\\/foo", { homeDir: "C:\\Users\\test" }),
+		"C:\\Users\\test\\foo",
+	);
+	assert.equal(
+		await inspectShellCommand("'/tmp/dir\\tmux' kill-server", cwd),
+		undefined,
+		"POSIX filename with literal backslash must not be misread as tmux",
+	);
+
+	const virtualDirs = new Set(["/remote/workspace", "/remote/workspace/scripts"]);
+	const virtualFiles = new Map<string, string>([
+		["/remote/workspace/scripts/danger.sh", "tmux kill-server\n"],
+		["/remote/workspace/scripts/danger.mjs", `${makeSpawnLine("['tmux','kill-server']")}\n`],
+		["/remote/workspace/scripts/append.sh", "tmux kill-server\n"],
+		["/remote/workspace/scripts/safe.sh", "echo ok\n"],
+	]);
+	const dirLookups: string[] = [];
+	const scriptReads: string[] = [];
+	const remoteEnv: TmuxGuardEnv = {
+		cwd: "/remote/workspace",
+		isDirectory: async (target) => {
+			dirLookups.push(target);
+			return virtualDirs.has(target);
+		},
+		readScript: async (target) => {
+			scriptReads.push(target);
+			return virtualFiles.get(target);
+		},
+	};
+	let sawRelative = false;
+	const remoteCdHit = await inspectTriggeredShellAsync("cd scripts && bash danger.sh", {
+		env: remoteEnv,
+		onRelativeLookup: () => {
+			sawRelative = true;
+		},
+	});
+	assert.ok(remoteCdHit?.startsWith("Blocked:") === true, remoteCdHit);
+	assert.equal(sawRelative, true);
+	assert.ok(dirLookups.includes("/remote/workspace/scripts"), dirLookups.join(", "));
+	assert.ok(scriptReads.includes("/remote/workspace/scripts/danger.sh"), scriptReads.join(", "));
+	const remoteNodeHit = await inspectTriggeredShellAsync("node scripts/danger.mjs", {
+		env: remoteEnv,
+	});
+	assert.ok(remoteNodeHit?.startsWith("Blocked") === true, remoteNodeHit);
+	const remoteAppendHit = await inspectTriggeredShellAsync(
+		"printf 'echo safe\\n' >> scripts/append.sh && bash scripts/append.sh",
+		{ env: remoteEnv },
+	);
+	assert.ok(remoteAppendHit?.startsWith("Blocked:") === true, remoteAppendHit);
+	assert.equal(
+		await inspectTriggeredShellAsync("bash scripts/safe.sh", { env: remoteEnv }),
+		undefined,
+	);
+	let sawRelativeForAbs = false;
+	assert.equal(
+		await inspectTriggeredShellAsync("bash /remote/workspace/scripts/safe.sh", {
+			env: remoteEnv,
+			onRelativeLookup: () => {
+				sawRelativeForAbs = true;
+			},
+		}),
+		undefined,
+	);
+	assert.equal(sawRelativeForAbs, false);
+	let sawRelativeForDriveUnderPosix = false;
+	assert.equal(
+		await inspectTriggeredShellAsync("bash 'C:\\foo.sh'", {
+			env: remoteEnv,
+			onRelativeLookup: () => {
+				sawRelativeForDriveUnderPosix = true;
+			},
+		}),
+		undefined,
+	);
+	assert.equal(sawRelativeForDriveUnderPosix, true);
+	let sawRelativeForEnvChdirDrive = false;
+	assert.equal(
+		await inspectTriggeredShellAsync("env -C 'C:\\dir' bash /remote/workspace/scripts/safe.sh", {
+			env: remoteEnv,
+			onRelativeLookup: () => {
+				sawRelativeForEnvChdirDrive = true;
+			},
+		}),
+		undefined,
+	);
+	assert.equal(sawRelativeForEnvChdirDrive, true);
+	const readsBeforeTilde = scriptReads.length;
+	assert.equal(
+		(await inspectTriggeredShellAsync("tmux kill-server"))?.startsWith("Blocked:") === true,
+		true,
+	);
+	assert.equal(await inspectTriggeredShellAsync("bash safe.sh"), undefined);
+	assert.equal(
+		await inspectTriggeredShellAsync("cd && bash ~/danger.sh", { env: remoteEnv }),
+		undefined,
+	);
+	assert.equal(scriptReads.length, readsBeforeTilde, "unknown remote homeDir must not leak local");
+	const unbashFailProbe = execFileSync(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			[
+				"import { registerHooks } from 'node:module';",
+				"registerHooks({ resolve(specifier, ctx, next) { if (specifier === 'unbash') { throw new Error('simulated unbash load failure'); } return next(specifier, ctx); } });",
+				`const { inspectTriggeredShellAsync } = await import(${JSON.stringify(pathToFileURL(join(root, "extensions/tmux-guard.ts")).href)});`,
+				"const out = await inspectTriggeredShellAsync('node safe.mjs', { env: { cwd: '/', isDirectory: () => false, readScript: () => undefined } });",
+				"console.log(JSON.stringify(out ?? ''));",
+			].join("\n"),
+		],
+		{ cwd: root, encoding: "utf8" },
+	);
+	const failClosedReason = String(JSON.parse(unbashFailProbe.trim()));
+	assert.ok(
+		failClosedReason.includes("Blocked: bash parser unavailable") &&
+			failClosedReason.includes("Nothing ran."),
+		`unbash load failure must fail closed with ADVICE: ${failClosedReason}`,
+	);
+	console.log(
+		"PASS portable zero-node imports, path helpers, async remote TmuxGuardEnv, and unbash fail-closed",
+	);
+
 	await checkAll(pureBlocked, (c) => inspectShellCommand(c, cwd), true);
 	assert.equal(unbashLoaded, true, "matching commands load unbash on demand");
 	await checkAll(pureAllowed, (c) => inspectShellCommand(c, cwd), false);
@@ -623,26 +840,73 @@ try {
 		} finally {
 			activeExecCwd = undefined;
 		}
-		activeExecError = "Restored working directory is missing";
-		try {
-			const errScript = await modelCalls("bash", {
-				command: "touch err-bash-ran && bash safe.sh",
-			});
-			assert.ok(errScript.includes("Blocked: Restored working directory is missing"), errScript);
-			assert.ok(!existsSync(inProject("err-bash-ran")));
-			const nonRelativeAllowedByGuard = await modelCalls("bash", {
-				command: 'node -e "process.stdout.write(String(1 + 1))"',
-			});
-			assert.ok(
-				!nonRelativeAllowedByGuard.includes("Blocked: Restored working directory is missing"),
-				nonRelativeAllowedByGuard,
-			);
-		} finally {
-			activeExecError = undefined;
-		}
+		const bgStatus = await modelCalls("background_command", {
+			action: "status",
+			command: "tmux kill-server",
+		});
+		assert.ok(!bgStatus.includes("Blocked:"), `background_command status: ${bgStatus}`);
+		const bgCancel = await modelCalls("background_command", {
+			action: "cancel",
+			command: "tmux kill-server",
+		});
+		assert.ok(!bgCancel.includes("Blocked:"), `background_command cancel: ${bgCancel}`);
+	}
+	const guardExt = loader
+		.getExtensions()
+		.extensions.find((ext) => ext.path.endsWith("tmux-guard.ts"));
+	const guardToolCall = guardExt?.handlers.get("tool_call")?.[0];
+	assert.ok(guardToolCall !== undefined, "tmux-guard must register a tool_call handler");
+	const guardCtx = { cwd, sessionManager: active.sessionManager };
+	assert.equal(
+		await guardToolCall(
+			{ toolName: "background_command", input: { action: "status", command: "tmux kill-server" } },
+			guardCtx,
+		),
+		undefined,
+	);
+	assert.equal(
+		await guardToolCall(
+			{ toolName: "background_command", input: { action: "cancel", command: "tmux kill-server" } },
+			guardCtx,
+		),
+		undefined,
+	);
+	for (const input of [
+		{ action: "start", command: "tmux kill-server" },
+		{ command: "tmux kill-server" },
+	]) {
+		const res: unknown = await guardToolCall({ toolName: "background_command", input }, guardCtx);
+		assert.ok(
+			isRecord(res) &&
+				res.block === true &&
+				typeof res.reason === "string" &&
+				res.reason.includes("Nothing ran."),
+			`must block background_command ${JSON.stringify(input)}: ${JSON.stringify(res)}`,
+		);
+	}
+	activeExecError = "Restored working directory is missing";
+	try {
+		const errScript = await modelCalls("bash", {
+			command: "touch err-bash-ran && bash safe.sh",
+		});
+		assert.ok(errScript.includes("Blocked: Restored working directory is missing"), errScript);
+		assert.ok(
+			errScript.includes("Nothing ran."),
+			`unavailable cwd refusal must include ADVICE: ${errScript}`,
+		);
+		assert.ok(!existsSync(inProject("err-bash-ran")));
+		const nonRelativeAllowedByGuard = await modelCalls("bash", {
+			command: 'node -e "process.stdout.write(String(1 + 1))"',
+		});
+		assert.ok(
+			!nonRelativeAllowedByGuard.includes("Blocked: Restored working directory is missing"),
+			nonRelativeAllowedByGuard,
+		);
+	} finally {
+		activeExecError = undefined;
 	}
 	assert.ok(!existsSync(stubLog), "codemode and background_command blocks must not reach stubs");
-	console.log("PASS codemode and background_command are refused");
+	console.log("PASS codemode, background_command actions, and unavailable cwd ADVICE");
 
 	// 5. Safe isolated commands, single-session kills, and prose/mentions pass cleanly (hitting stubs).
 	const safeScript = inProject("safe-check.mjs");
@@ -681,6 +945,7 @@ try {
 		["tmux -S /tmp/audit.sock -S /tmp/tmux-501/default kill-server", "blocked"],
 		["tmux -S /tmp/tmux-501/default -L audit kill-server", "blocked"],
 		["tmux -S /tmp/audit.sock -L default kill-server", "ran"],
+		["tmux -L default -S /tmp/audit.sock kill-server", "ran"],
 		["tmux list-sessions\\; kill-server", "blocked"],
 		["tmux set-environment 'AUDIT_VALUE\\;' kill-server", "ran"],
 		["bash scripts/outer.sh", "blocked"],

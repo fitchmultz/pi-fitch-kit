@@ -1,10 +1,12 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import type { CopyOutput } from "./copy-message-clipboard.ts";
+import type { ClipboardLocality, CopyOutput } from "./copy-message-clipboard.ts";
 import type { CopyableMessage, CopyFormat } from "./copy-message-content.ts";
 import type { CopyMessagePickerState, PickerInputResult } from "./copy-message-state.ts";
 // Keep official Pi's loader in charge of resolving peers in the lazy clipboard and picker chunks.
+import { isAbortError } from "./errno.ts";
 import { codingAgent } from "./host.ts";
+import { isSshSession } from "./ssh-env.ts";
 
 const COPY_METADATA_FLAGS = ["--with-meta", "--with-metadata", "--with-role"];
 const COPY_LATEST_SELECTORS = ["latest", "last", "newest"];
@@ -69,6 +71,19 @@ type PickerHandles =
 		? { tui: Tui; theme: Theme; keybindings: Kb }
 		: never;
 
+function clipboardLocality(ctx: ExtensionCommandContext): ClipboardLocality | undefined {
+	if (ctx.mode === "rpc") {
+		return "rpc";
+	}
+	if (isSshSession()) {
+		return "ssh";
+	}
+	if (ctx.mode !== "tui" || !ctx.hasUI) {
+		return "headless";
+	}
+	return undefined;
+}
+
 class PickerSession {
 	private generation = 0;
 	private activePicker: AbortController | undefined;
@@ -87,11 +102,20 @@ class PickerSession {
 
 	output(ctx: ExtensionCommandContext): CopyOutput {
 		const current = this.generation;
+		const remoteReason = clipboardLocality(ctx);
 		return {
 			copyToClipboard: (text) => codingAgent().copyToClipboard(text),
+			remoteReason,
 			notify: (message, type) => {
-				if (current === this.generation && ctx.hasUI) {
+				if (current !== this.generation) {
+					return;
+				}
+				if (ctx.hasUI) {
 					ctx.ui.notify(message, type);
+					return;
+				}
+				if (type === "error") {
+					process.stderr.write(`${message}\n`);
 				}
 			},
 		};
@@ -183,21 +207,29 @@ async function pickMessage(
 	signal: AbortSignal,
 ): Promise<PickResult> {
 	const { CopyMessagePickerState } = await import("./copy-message-state.ts");
-	if (signal.aborted) {
+	const isCancelled = (): boolean => signal.aborted;
+	if (isCancelled()) {
 		return null;
 	}
-	return ctx.ui.custom<PickResult>((tui, theme, keybindings, done) =>
-		pickerComponent(
-			new CopyMessagePickerState(messages, parsed.format, parsed.includeAll),
-			done,
-			signal,
-			{
-				tui,
-				theme,
-				keybindings,
-			},
-		),
-	);
+	try {
+		return await ctx.ui.custom<PickResult>((tui, theme, keybindings, done) =>
+			pickerComponent(
+				new CopyMessagePickerState(messages, parsed.format, parsed.includeAll),
+				done,
+				signal,
+				{
+					tui,
+					theme,
+					keybindings,
+				},
+			),
+		);
+	} catch (error) {
+		if (isCancelled() || isAbortError(error)) {
+			return null;
+		}
+		throw error;
+	}
 }
 
 async function copyMessageCommand(

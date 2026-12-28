@@ -1,4 +1,3 @@
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { formatTime, roleLabel } from "./copy-message-display.ts";
 import { type DeferredBranchManager, getDeferredBranch } from "./session-entries.ts";
 import { hasVisibleText } from "./visible-text.ts";
@@ -22,6 +21,11 @@ interface SessionRecord {
 	content?: unknown;
 	display?: unknown;
 	message?: unknown;
+	firstKeptEntryId?: unknown;
+	providerSummary?: unknown;
+	systemMessage?: unknown;
+	targetId?: unknown;
+	replacement?: unknown;
 }
 
 interface SessionMessage {
@@ -192,13 +196,98 @@ export function collectCopyableMessages(ctx: {
 	return collectMessages(getDeferredBranch(ctx.sessionManager));
 }
 
-export function collectProjectedMessages(ctx: ExtensionCommandContext): CopyableMessage[] {
-	const entries = ctx.sessionManager
-		.buildSessionProjection()
-		.entries.flatMap(({ sourceEntry, messages }): unknown[] =>
-			messages.map((message) => ({ ...sourceEntry, type: "message", message })),
-		);
-	return collectMessages(entries);
+function isKeptPreCompactionEntry(entry: unknown): boolean {
+	if (!isRecord(entry)) {
+		return true;
+	}
+	if (entry.type === "compaction") {
+		return false;
+	}
+	return !(entry.type === "message" && isMessage(entry.message) && entry.message.role === "system");
+}
+
+function hasSummaryBlock(entry: unknown): boolean {
+	return (
+		isRecord(entry) &&
+		entry.type === "compaction" &&
+		isRecord(entry.providerSummary) &&
+		Reflect.get(entry.providerSummary, "block") !== undefined &&
+		entry.systemMessage !== undefined
+	);
+}
+
+function activeContextEntries(branch: readonly unknown[]): unknown[] {
+	const compactionIdx = branch.findLastIndex(
+		(entry) => isRecord(entry) && entry.type === "compaction",
+	);
+	if (compactionIdx < 0) {
+		return [...branch];
+	}
+	const compaction = branch[compactionIdx];
+	const firstKeptEntryId = isRecord(compaction)
+		? stringField(compaction.firstKeptEntryId)
+		: undefined;
+	const hasProviderSummaryBlock = hasSummaryBlock(compaction);
+	const kept: unknown[] = [];
+	let foundFirstKept = false;
+	for (const entry of branch.slice(0, compactionIdx)) {
+		if (isRecord(entry) && firstKeptEntryId !== undefined && entry.id === firstKeptEntryId) {
+			foundFirstKept = true;
+		}
+		if (foundFirstKept && isKeptPreCompactionEntry(entry)) {
+			kept.push(entry);
+		}
+	}
+	const after = branch.slice(compactionIdx + 1);
+	// Fitch Pi places summary-block compaction entries after kept entries.
+	return hasProviderSummaryBlock
+		? [...kept, compaction, ...after]
+		: [compaction, ...kept, ...after];
+}
+
+const EDITABLE_MESSAGE_ROLES = new Set(["user", "assistant", "toolResult", "custom"]);
+
+function applyContextEdit(entry: unknown, edit: SessionRecord | undefined): unknown {
+	if (edit === undefined) {
+		return entry;
+	}
+	const { replacement } = edit;
+	if (replacement === null) {
+		return undefined;
+	}
+	if (!isRecord(replacement) || !isRecord(entry)) {
+		return entry;
+	}
+	if (entry.type === "message" && isMessage(entry.message)) {
+		const role = stringField(entry.message.role);
+		if (role === undefined || !EDITABLE_MESSAGE_ROLES.has(role)) {
+			return entry;
+		}
+		return { ...entry, message: { ...entry.message, content: replacement.content } };
+	}
+	if (entry.type === "custom_message") {
+		return { ...entry, content: replacement.content };
+	}
+	return entry;
+}
+
+export function collectProjectedMessages(ctx: {
+	sessionManager: CopyBranchManager;
+}): CopyableMessage[] {
+	// Read only deferred entries so Fitch Pi never materializes archived image blobs for text copies.
+	const contextEntries = activeContextEntries(getDeferredBranch(ctx.sessionManager));
+	const edits = new Map<string, SessionRecord>();
+	for (const entry of contextEntries) {
+		if (isRecord(entry) && entry.type === "context_edit" && typeof entry.targetId === "string") {
+			edits.set(entry.targetId, entry);
+		}
+	}
+	const projected = contextEntries.flatMap((entry): unknown[] => {
+		const id = isRecord(entry) ? stringField(entry.id) : undefined;
+		const resolved = applyContextEdit(entry, id === undefined ? undefined : edits.get(id));
+		return resolved === undefined ? [] : [resolved];
+	});
+	return collectMessages(projected);
 }
 
 export type MostRecentUserMessageResult =

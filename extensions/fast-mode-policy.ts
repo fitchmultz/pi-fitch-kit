@@ -10,7 +10,14 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { anthropicMessagesApi } from "@earendil-works/pi-ai/compat";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { getAgentDir, tui } from "./host.ts";
+import { resolveAgentDir, tui } from "./host.ts";
+import {
+	type FastModel,
+	openAIEligible,
+	xaiEligible,
+	ULTRAFAST_MODEL_IDS,
+	ultrafastEligible,
+} from "./fast-mode-payload.ts";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { fitClaudeRequest, sharedImageCache } from "./anthropic-image-guard.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
@@ -37,22 +44,6 @@ const ANTHROPIC_FAST_MODEL_PREFIXES = ["claude-opus-5", "claude-opus-4-8"];
 // github-copilot or opencode also serve Opus over anthropic-messages but are
 // not overridden and stay stock.
 export const ANTHROPIC_FAST_PROVIDERS = ["anthropic", "cloudflare-ai-gateway"];
-const OPENAI = "openai";
-const ROTATE = "chatgpt-rotate";
-export const ULTRAFAST_PROVIDERS = [OPENAI, ROTATE];
-const OPENAI_PROVIDERS = new Set([...ULTRAFAST_PROVIDERS, "openai-codex"]);
-// OpenAI Fast pricing supports these o-series models, not the whole family.
-const OPENAI_PRIORITY_O_MODELS = new Set(["o3", "o3-2025-04-16", "o4-mini", "o4-mini-2025-04-16"]);
-const ULTRAFAST_MODEL_IDS = new Set(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"]);
-const NATIVE_OPENAI_BASE_URLS = new Set([
-	"https://api.openai.com/v1",
-	"https://us.api.openai.com/v1",
-]);
-const NATIVE_CODEX_BASE_URLS = new Set([
-	"https://chatgpt.com/backend-api",
-	"https://chatgpt.com/backend-api/codex",
-	"https://chatgpt.com/backend-api/codex/responses",
-]);
 
 // Pi's provider composer routes both APIs to extension.streamSimple without
 // identifying the caller. Require every native-only option here until it does.
@@ -303,9 +294,6 @@ function resolveCloudflareModel(
 	return baseUrl === model.baseUrl ? model : { ...model, baseUrl };
 }
 
-export type FastModel =
-	| { id?: string; provider?: string; api?: string; baseUrl?: string }
-	| undefined;
 export type FastRates = { input: number; output: number; cacheRead: number; cacheWrite: number };
 export type OpenAIMode = "off" | "priority" | "ultrafast";
 export type SessionOpenAIMode = "off" | "ultrafast";
@@ -328,13 +316,14 @@ export type Toggle = {
 	label: string;
 	description: string;
 	/** Shared per-user state file; other sessions watch it for footer sync. */
-	statePath: string;
+	statePath: (ctx?: ExtensionContext) => string;
 	/** Whether the active model honors this toggle at all. */
 	eligible: (model: FastModel) => boolean;
 };
 
 export const anthropicEligible = (model: FastModel): boolean =>
-	model?.provider !== undefined &&
+	model?.api === "anthropic-messages" &&
+	model.provider !== undefined &&
 	ANTHROPIC_FAST_PROVIDERS.includes(model.provider) &&
 	ANTHROPIC_FAST_MODEL_PREFIXES.some((prefix) => model.id?.startsWith(prefix) === true);
 
@@ -342,9 +331,7 @@ export const ANTHROPIC_TOGGLE: Toggle = {
 	name: "anthropic-fast",
 	label: "Anthropic",
 	description: "Toggle Anthropic Opus fast mode (2x token price)",
-	get statePath(): string {
-		return join(getAgentDir(), "anthropic-fast.json");
-	},
+	statePath: (ctx) => join(resolveAgentDir(ctx), "anthropic-fast.json"),
 	eligible: anthropicEligible,
 };
 
@@ -352,26 +339,16 @@ export const OPENAI_TOGGLE: Toggle = {
 	name: "codex-fast",
 	label: "OpenAI",
 	description: "Select OpenAI priority/fast or Ultrafast mode (up to 6x API/credit price)",
-	get statePath(): string {
-		return join(getAgentDir(), "openai-codex-fast.json");
-	},
-	eligible: (model) =>
-		model?.provider !== undefined &&
-		(OPENAI_PROVIDERS.has(model.provider) ||
-			(model.provider === "cloudflare-ai-gateway" &&
-				(model.id?.startsWith("gpt-") === true || OPENAI_PRIORITY_O_MODELS.has(model.id ?? "")))),
+	statePath: (ctx) => join(resolveAgentDir(ctx), "openai-codex-fast.json"),
+	eligible: openAIEligible,
 };
 
 export const XAI_TOGGLE: Toggle = {
 	name: "xai-fast",
 	label: "xAI",
 	description: "Toggle xAI priority/fast mode",
-	get statePath(): string {
-		return join(getAgentDir(), "xai-fast.json");
-	},
-	eligible: (model) =>
-		model?.provider === "xai" ||
-		(model?.provider === "cloudflare-ai-gateway" && model.id?.startsWith("grok-") === true),
+	statePath: (ctx) => join(resolveAgentDir(ctx), "xai-fast.json"),
+	eligible: xaiEligible,
 };
 
 export const TOGGLES = [ANTHROPIC_TOGGLE, OPENAI_TOGGLE, XAI_TOGGLE];
@@ -391,8 +368,8 @@ export function completeCommandOptions(
 }
 
 export type StateWatcher = {
-	start: (active: boolean) => void;
-	sync: () => void;
+	start: (active: boolean, ctx?: ExtensionContext) => void;
+	sync: (ctx?: ExtensionContext) => void;
 	stop: () => void;
 };
 
@@ -430,8 +407,8 @@ export function invalidateToggleState(statePath?: string): void {
 
 /** Watches shared state files in the agent directory with one non-persistent OS FSWatcher instead of stat() polling. */
 export function createStateWatcher(
-	getStatePaths: () => readonly string[],
-	onChange: () => void,
+	getStatePaths: (ctx?: ExtensionContext) => readonly string[],
+	onChange: (ctx?: ExtensionContext) => void,
 ): StateWatcher {
 	let watcher: FSWatcher | undefined;
 	let watchedKey: string | undefined;
@@ -441,13 +418,13 @@ export function createStateWatcher(
 		watcher = undefined;
 		watchedKey = undefined;
 	};
-	const sync = (): void => {
+	const sync = (ctx?: ExtensionContext): void => {
 		if (!isActive) {
 			return;
 		}
-		const statePaths = getStatePaths();
+		const statePaths = getStatePaths(ctx);
 		const names = new Set(statePaths.map((statePath) => basename(statePath)));
-		const dir = dirname(statePaths[0] ?? getAgentDir());
+		const dir = statePaths[0] === undefined ? resolveAgentDir(ctx) : dirname(statePaths[0]);
 		const key = `${dir}\0${[...names].sort().join("\0")}`;
 		if (watcher !== undefined && watchedKey === key) {
 			return;
@@ -471,17 +448,17 @@ export function createStateWatcher(
 			closeWatcher();
 		}
 		if (changed) {
-			onChange();
+			onChange(ctx);
 		}
 	};
 	return {
-		start(active: boolean): void {
+		start(active: boolean, ctx?: ExtensionContext): void {
 			isActive = active;
 			if (!active) {
 				closeWatcher();
 				return;
 			}
-			sync();
+			sync(ctx);
 		},
 		sync,
 		stop(): void {
@@ -491,37 +468,8 @@ export function createStateWatcher(
 	};
 }
 
-function nativeUltrafastRoute(model: NonNullable<FastModel>): boolean {
-	const baseUrl = (model.baseUrl ?? "").replace(/\/+$/, "");
-	switch (model.provider ?? "") {
-		case OPENAI:
-			return (
-				model.api === "openai-responses" &&
-				(NATIVE_OPENAI_BASE_URLS.has(baseUrl) ||
-					(model.id === "gpt-6.1-sol" && baseUrl === "https://eu.api.openai.com/v1"))
-			);
-		case ROTATE:
-			return model.api === "openai-responses"
-				? baseUrl === "https://api.openai.com/v1"
-				: model.api === "openai-codex-responses" && NATIVE_CODEX_BASE_URLS.has(baseUrl);
-		default:
-			return false;
-	}
-}
-
-export function ultrafastEligible(model: FastModel): boolean {
-	return (
-		model?.id !== undefined && ULTRAFAST_MODEL_IDS.has(model.id) && nativeUltrafastRoute(model)
-	);
-}
-
-/** True when a request's serialized model is the selected Ultrafast-eligible model. */
-export function ultrafastRequest(model: FastModel, payloadModel: unknown): boolean {
-	return ultrafastEligible(model) && payloadModel === model?.id;
-}
-
-export function openAIMode(): OpenAIMode {
-	const parsed = readToggleState(OPENAI_TOGGLE.statePath);
+export function openAIMode(ctx?: ExtensionContext): OpenAIMode {
+	const parsed = readToggleState(OPENAI_TOGGLE.statePath(ctx));
 	if (typeof parsed !== "object" || parsed === null) {
 		return "off";
 	}
@@ -662,12 +610,8 @@ function fastOptions(options: SimpleStreamOptions | undefined): SimpleStreamOpti
 	};
 }
 
-// Fitch Pi also sets thinkingDisplay on simple requests, including when
-// reasoning is explicitly undefined (off). Neither display nor toolChoice sets effort.
 const isFullStream = (options: SimpleStreamOptions | undefined): boolean =>
-	options !== undefined &&
-	(FULL_STREAM_KEYS.some((key) => key in options) ||
-		(!("reasoning" in options) && ("toolChoice" in options || "thinkingDisplay" in options)));
+	options !== undefined && FULL_STREAM_KEYS.some((key) => key in options);
 
 function usesInheritedCache(
 	manager: ExtensionContext["sessionManager"] & { getCacheSessionId?: () => string },
@@ -726,7 +670,7 @@ const anthropicFastEnabled = (
 		(ctx !== undefined &&
 			usesInheritedCache(ctx.sessionManager, options) &&
 			hasFastCache(ctx.sessionManager, model))) &&
-	enabled(ANTHROPIC_TOGGLE.statePath);
+	enabled(ANTHROPIC_TOGGLE.statePath(ctx));
 
 export function fastStream(
 	model: Model<Api>,
@@ -740,6 +684,18 @@ export function fastStream(
 	const signal = snapshot?.signal;
 	const cacheRetention = snapshot?.cacheRetention;
 	const resolved = resolveCloudflareModel(model, snapshot?.env);
+	if (resolved.api !== "anthropic-messages") {
+		// A provider name can also own custom models on a different wire API.
+		return deferredAssistantStream(
+			resolved,
+			async () => {
+				const { streamSimple } = await import("@earendil-works/pi-ai/compat");
+				signal?.throwIfAborted();
+				return streamSimple(resolved, context, snapshot);
+			},
+			signal,
+		);
+	}
 	// One snapshot per request: a mid-request toggle must not split body and header.
 	// A caller-supplied client bypasses options.fetch in pi-ai, so the mandatory beta header
 	// cannot be attached; never send speed without it.
@@ -830,7 +786,7 @@ const fastFooterLabel = (
 	if (
 		isDelegatedSubagent(ctx) ||
 		!toggle.eligible(ctx.model) ||
-		!(selected ?? enabled(toggle.statePath))
+		!(selected ?? enabled(toggle.statePath(ctx)))
 	) {
 		return undefined;
 	}

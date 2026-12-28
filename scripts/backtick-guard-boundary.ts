@@ -36,6 +36,7 @@ import type {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { inspectBacktickCommand } from "../extensions/backtick-guard.ts";
 import { disposeSession, isRecord, jsonList, requireRecord } from "./test-harness.ts";
 
 /** The host-selected Pi SDK surface this boundary regression drives. */
@@ -301,6 +302,36 @@ try {
 		assert.ok(!existsSync(inProject("background-ran")), "the code span must not run");
 		console.log("PASS a background_command start is refused");
 	}
+
+	const backtickSource = readFileSync(join(root, "extensions/backtick-guard.ts"), "utf8");
+	assert.ok(!/\bfrom\s+["']node:/.test(backtickSource), "backtick-guard must not import node:*");
+	assert.ok(
+		!/\bimport\s*\(\s*["']node:/.test(backtickSource),
+		"backtick-guard must not dynamically import node:*",
+	);
+	assert.ok(
+		!/\bimport\s+(?!type\s)[^;]*["']@earendil-works\//.test(backtickSource),
+		"backtick-guard must not have runtime imports from @earendil-works/*",
+	);
+	assert.ok(
+		!/\bprocess\.cwd\s*\(/.test(backtickSource),
+		"backtick-guard must not call process.cwd",
+	);
+	assert.equal(await inspectBacktickCommand("git status"), undefined);
+	assert.equal(await inspectBacktickCommand("echo '`whoami`'"), undefined);
+	const helperRefused = await inspectBacktickCommand("echo `whoami`");
+	assert.ok(
+		helperRefused?.includes("Blocked: backtick command substitution") === true &&
+			helperRefused.includes("Nothing ran."),
+		helperRefused,
+	);
+	const helperUnreadable = await inspectBacktickCommand("echo 'it`s");
+	assert.ok(
+		helperUnreadable?.includes("Blocked: unreadable command with a backtick") === true &&
+			helperUnreadable.includes("Nothing ran."),
+		helperUnreadable,
+	);
+	console.log("PASS portable inspectBacktickCommand helper and zero node:* imports");
 
 	console.log(
 		JSON.stringify({

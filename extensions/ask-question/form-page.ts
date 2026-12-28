@@ -4,7 +4,9 @@ import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
 	CURSOR_MARKER,
 	Editor,
+	replaceControlCharacters,
 	sliceByColumn,
+	stripTerminalSequences,
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
@@ -272,15 +274,24 @@ function addTabRow(page: PageBuilder, view: FormView): void {
 	page.add();
 }
 
+function sanitizeSingleLine(text: string): string {
+	return replaceControlCharacters(stripTerminalSequences(text));
+}
+
+function sanitizeMultiline(text: string): string {
+	return stripTerminalSequences(text).split("\n").map(replaceControlCharacters).join("\n");
+}
+
 function addReviewPage(page: PageBuilder, view: FormView): void {
 	addWrapped(page, view.theme.bold("Review answers"));
 	page.add();
 	page.beginReview();
 	for (const question of view.questions) {
 		const answer = view.answers.get(question.id);
-		addWrapped(page, formatAnswer(answer), {
-			firstPrefix: `${question.id}: `,
-			restPrefix: " ".repeat(visibleWidth(`${question.id}: `)),
+		const id = sanitizeSingleLine(question.id);
+		addWrapped(page, sanitizeMultiline(formatAnswer(answer)), {
+			firstPrefix: `${id}: `,
+			restPrefix: " ".repeat(visibleWidth(`${id}: `)),
 			...(answer ? {} : { style: (text: string) => view.theme.fg("warning", text) }),
 			preserveWhitespace: answer?.selectedOptions !== undefined,
 		});
@@ -304,11 +315,9 @@ function addQuestionPage(page: PageBuilder, view: FormView): void {
 		return;
 	}
 	const answer = view.answers.get(question.id);
+	const prompt = sanitizeMultiline(question.question);
 	page.beginQuestion();
-	addWrapped(
-		page,
-		question.multiSelect ? `${question.question} (select one or more)` : question.question,
-	);
+	addWrapped(page, question.multiSelect ? `${prompt} (select one or more)` : prompt);
 	page.endQuestion();
 	page.add();
 	page.beginOptions();
@@ -339,7 +348,7 @@ function addOptionRows(page: PageBuilder, view: FormView, question: NormalizedQu
 			marker = checked ? "☑" : "☐";
 		}
 		const prefix = `${highlighted ? ">" : " "} ${marker} `;
-		addWrapped(page, choice, {
+		addWrapped(page, sanitizeMultiline(choice), {
 			firstPrefix: prefix,
 			restPrefix: " ".repeat(prefix.length),
 			style: (text) => view.theme.fg(highlighted ? "accent" : "text", text),
@@ -362,7 +371,7 @@ function addAnswerPreview(
 	if (custom !== undefined && selected !== undefined && selected.has(custom)) {
 		summary = `${custom} (${selected.size} selected)`;
 	}
-	const preview = `Current answer: ${summary.replace(/\s+/g, " ")}`;
+	const preview = `Current answer: ${sanitizeSingleLine(summary).replace(/\s+/g, " ")}`;
 	page.add(view.theme.fg("muted", truncateToWidth(preview, page.width, "…")));
 }
 

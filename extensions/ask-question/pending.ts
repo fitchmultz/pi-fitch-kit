@@ -86,6 +86,16 @@ function applyPendingEntry(
 	}
 }
 
+function affectsPending(entry: SessionEntry): boolean {
+	if (entry.type === "context_edit") {
+		return true;
+	}
+	if (entry.type === "custom") {
+		return entry.customType === PENDING || entry.customType === DISMISSAL;
+	}
+	return entry.type === "custom_message" && isReply(entry);
+}
+
 function pendingOnBranch(
 	ctx: ExtensionContext,
 	entries: readonly SessionEntry[],
@@ -187,7 +197,7 @@ export function registerPendingQuestions(
 		let id = leaf;
 		while (id !== null && id !== syncedLeafId) {
 			const entry = getDeferredEntry(manager, id);
-			if (!entry || entry.type === "context_edit") {
+			if (!entry || affectsPending(entry)) {
 				break;
 			}
 			id = entry.parentId;
@@ -205,6 +215,11 @@ export function registerPendingQuestions(
 		if (sending === undefined && syncPendingEdits(ctx)) {
 			if (active !== undefined && !pending.has(active.id)) {
 				active.controller.abort();
+			}
+			for (const id of drafts.keys()) {
+				if (!pending.has(id)) {
+					drafts.delete(id);
+				}
 			}
 			refresh(ctx);
 		}

@@ -1,4 +1,4 @@
-import { Decimal as DecimalBase } from "decimal.js";
+import { Decimal as DecimalBase } from "../roam/math.ts";
 import { DECIMAL_PRECISION } from "./calculator-constants.ts";
 
 export { DECIMAL_PRECISION };

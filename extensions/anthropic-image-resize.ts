@@ -29,45 +29,38 @@ type ImageHost = Pick<typeof Agent, "formatDimensionNote" | "resizeImage">;
 /** Bounded native-resize worker pool. */
 type ResizePool = {
 	idle: () => boolean;
-	run: (
-		data: string,
-		mimeType: string,
-		options?: Parameters<ImageHost["resizeImage"]>[2],
-	) => Promise<Resized>;
+	run: <T>(resize: () => Promise<T>) => Promise<T | null>;
 };
 
 /** Starts native resizes in arrival order, at most RESIZE_CONCURRENCY at a time. */
-function resizePool({ resizeImage }: ImageHost): ResizePool {
+function resizePool(): ResizePool {
 	let active = 0;
 	const waiting: Array<() => void> = [];
-	const release = () => {
-		active--;
-		waiting.shift()?.();
-	};
 	return {
 		// Jobs wait only while every worker slot is busy.
 		idle: () => active < RESIZE_CONCURRENCY,
-		run: (data, mimeType, options) =>
-			new Promise<Resized>((resolve) => {
-				const start = () => {
-					active++;
-					resizeImage(Buffer.from(data, "base64"), mimeType, options)
-						.then((result) => {
-							release();
-							resolve(result);
-						})
-						.catch(() => {
-							// A failed native resize resolves to null so every waiter sees the same outcome.
-							release();
-							resolve(null);
-						});
-				};
+		run: async (resize) => {
+			try {
 				if (active < RESIZE_CONCURRENCY) {
-					start();
+					active++;
 				} else {
-					waiting.push(start);
+					await new Promise<void>((resolve) => {
+						waiting.push(resolve);
+					});
 				}
-			}),
+				return await resize();
+			} catch {
+				return null;
+			} finally {
+				const next = waiting.shift();
+				if (next === undefined) {
+					active--;
+				} else {
+					// Hand the occupied slot directly to the oldest waiter.
+					next();
+				}
+			}
+		},
 	};
 }
 
@@ -84,45 +77,6 @@ function anthropicMimeType(mimeType: string): string | undefined {
 /** A text block that replaces a dropped image, keeping other native markers. */
 type OmittedBlock = { type: string; source?: undefined; text: string };
 
-/** Runs one request-size resize and records it in the fits cache. */
-const startFit = (
-	source: Source,
-	maxBytes: number,
-	pool: ResizePool,
-	cache: ImageGuardCache,
-): Promise<Resized> => {
-	const pending = pool.run(source.data, source.media_type, { maxBytes });
-	cache.fits.set(source.data, { mediaType: source.media_type, pending });
-	return pending;
-};
-
-/** Starts first-encoding prefetches for untouched captures while workers are idle. */
-const prefetchIdle = (
-	smaller: ImageCapture[],
-	captures: Set<string>,
-	pool: ResizePool,
-	cache: ImageGuardCache,
-): void => {
-	// Idle workers start the next largest untouched captures at their first smaller encoding.
-	// Pi's resizer returns the first fixed-order encoding below maxBytes, so that
-	// result is exact for any later budget it still fits.
-	for (const { image } of smaller) {
-		if (!pool.idle()) {
-			break;
-		}
-		const source = image.source;
-		if (
-			captures.has(source.data) &&
-			!cache.fits.has(source.data) &&
-			source.data.length <= MAX_IMAGE_BASE64_CHARS
-		) {
-			startFit(source, source.data.length, pool, cache).catch(() => {
-				// The awaited read in cache.fits owns the prefetch result; it resolves to null on failure.
-			});
-		}
-	}
-};
-
 /** The running request-size reduction for one over-limit payload. */
 export class RequestFit {
 	private readonly payload: object;
@@ -130,6 +84,7 @@ export class RequestFit {
 	private readonly pool: ResizePool;
 	private readonly host: ImageHost;
 	private readonly cache: ImageGuardCache;
+	private readonly maxDimension: number | undefined;
 	private bytes: number;
 	private readonly visited = new Set<string>();
 	private readonly captures: Set<string>;
@@ -140,15 +95,15 @@ export class RequestFit {
 		images: ImageCapture[],
 		cache: ImageGuardCache,
 		host: ImageHost,
+		maxDimension?: number,
 	) {
+		this.maxDimension = maxDimension;
 		this.host = host;
-		this.pool = resizePool(host);
+		this.pool = resizePool();
 		this.payload = payload;
 		this.bytes = bytes;
 		this.images = images;
 		this.cache = cache;
-		// A capture keeps its earlier request-size result while that still fits its share, so
-		// repeated over-limit turns skip native work and resend identical, cacheable image bytes.
 		this.captures = new Set(images.map(({ image }) => image.source.data));
 	}
 
@@ -214,7 +169,7 @@ export class RequestFit {
 		const maxBytes = this.budgetFor(source);
 		const resized = await this.attemptResize(smaller, source, maxBytes);
 		if (resized === null || resized === undefined) {
-			this.dropOldest();
+			this.drop(resized === null ? entry : (this.images[0] ?? entry));
 			return;
 		}
 		image.source = { ...source, data: resized.data, media_type: resized.mimeType };
@@ -241,7 +196,56 @@ export class RequestFit {
 		return Math.floor(source.data.length * (1 - (this.bytes - MAX_REQUEST_BYTES) / imageChars));
 	}
 
-	/** Resizes the largest capture, reusing a still-fitting earlier result. */
+	private startFit(source: Source, maxBytes: number): Promise<Resized | undefined> {
+		const { maxDimension } = this;
+		const options =
+			maxDimension === undefined
+				? { maxBytes }
+				: { maxBytes, maxWidth: maxDimension, maxHeight: maxDimension };
+		const pending = this.pool.run(async () => {
+			const bytes = Buffer.from(source.data, "base64");
+			const result = await this.host.resizeImage(bytes, source.media_type, options);
+			if (result !== null) {
+				return result;
+			}
+			// Pi returns null both for corrupt bytes and when even one pixel exceeds
+			// the budget. Only a successful decode with room for the original
+			// justifies omitting an older image instead. Throws fail this capture.
+			const decoded = await this.host.resizeImage(bytes, source.media_type, {
+				...options,
+				maxBytes: source.data.length + 1,
+			});
+			return decoded === null ? null : undefined;
+		});
+		this.cache.fits.set(source.data, {
+			mediaType: source.media_type,
+			maxBytes,
+			maxDimension,
+			pending,
+		});
+		return pending;
+	}
+
+	private prefetchIdle(smaller: ImageCapture[]): void {
+		for (const {
+			image: { source },
+		} of smaller) {
+			if (!this.pool.idle()) {
+				break;
+			}
+			if (
+				this.captures.has(source.data) &&
+				!this.cache.fits.has(source.data) &&
+				source.data.length <= MAX_IMAGE_BASE64_CHARS
+			) {
+				this.startFit(source, source.data.length).catch(() => {
+					// The foreground resize awaits the same cached promise.
+				});
+			}
+		}
+	}
+
+	/** Pi tries encodings in order. A fit for a tighter budget may have skipped a better one. */
 	private async attemptResize(
 		smaller: ImageCapture[],
 		source: Source,
@@ -252,17 +256,18 @@ export class RequestFit {
 		}
 		this.visited.add(source.data);
 		const known = this.cache.fits.get(source.data);
-		const matched = known !== undefined && known.mediaType === source.media_type;
-		const pending = matched ? undefined : startFit(source, maxBytes, this.pool, this.cache);
-		prefetchIdle(smaller, this.captures, this.pool, this.cache);
-		if (matched) {
-			const cached = await known.pending;
-			if (cached !== null && cached.data.length < maxBytes) {
-				return cached;
-			}
-			return await startFit(source, maxBytes, this.pool, this.cache);
+		const matched =
+			known !== undefined &&
+			known.mediaType === source.media_type &&
+			known.maxDimension === this.maxDimension &&
+			known.maxBytes >= maxBytes;
+		const pending = matched ? known.pending : this.startFit(source, maxBytes);
+		this.prefetchIdle(smaller);
+		const result = await pending;
+		if (matched && (result === null || (result !== undefined && result.data.length >= maxBytes))) {
+			return await this.startFit(source, maxBytes);
 		}
-		return await pending;
+		return result;
 	}
 
 	/** Removes a stale note block and its array comma from the byte total. */
@@ -293,16 +298,12 @@ export class RequestFit {
 		};
 	}
 
-	/** Drops the oldest capture, replacing it with its omission text. */
-	private dropOldest(): void {
-		const oldest = this.images.shift();
-		if (oldest === undefined) {
-			return;
-		}
-		const replacement = this.omitted(oldest.image);
-		this.bytes += this.blockBytes(replacement) - this.blockBytes(oldest.image);
-		oldest.content[oldest.content.indexOf(oldest.image)] = replacement;
-		this.removeNote(oldest.content, oldest.note);
+	private drop(capture: ImageCapture): void {
+		this.images.splice(this.images.indexOf(capture), 1);
+		const replacement = this.omitted(capture.image);
+		this.bytes += this.blockBytes(replacement) - this.blockBytes(capture.image);
+		capture.content[capture.content.indexOf(capture.image)] = replacement;
+		this.removeNote(capture.content, capture.note);
 	}
 }
 
@@ -363,7 +364,9 @@ const admitImagePart = (part: ImagePart, index: number, admission: Admission): P
 		pending = cached.pending;
 		admission.cache.set(part.data, cached);
 	} else {
-		pending = admission.pool.run(part.data, mimeType);
+		pending = admission.pool.run(() =>
+			admission.host.resizeImage(Buffer.from(part.data, "base64"), mimeType),
+		);
 		admission.cache.set(part.data, { mimeType, pending, bytes: 2 * part.data.length + 512 });
 	}
 	return { kind: "job", index, job: { image: part, mimeType, pending } };
@@ -446,7 +449,7 @@ export async function resizeContextImages<T extends { role?: string; content?: u
 		budget: new ContextImageBudget(),
 		cache,
 		host,
-		pool: resizePool(host),
+		pool: resizePool(),
 		reusable: new Map(cache.entries),
 	};
 	// Admission favors the newest captures; only the request copy is transformed.

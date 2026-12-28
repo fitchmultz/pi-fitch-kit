@@ -1,25 +1,25 @@
-import { readFileSync, statSync } from "node:fs";
-import { basename, isAbsolute } from "node:path";
-import type {
-	Command,
-	CommandNode,
-	forEachChild as ForEachChildFn,
-	ParsedScript,
-	Pipeline,
-	RedirectOperator,
-	Redirected,
-	Redirection,
-	SyntaxNode,
-} from "unbash";
-import { resolveAgainstDir } from "./execution-cwd.ts";
+import {
+	type Command,
+	type CommandNode,
+	type ParsedScript,
+	type Pipeline,
+	type RedirectOperator,
+	type Redirected,
+	type Redirection,
+	type SyntaxNode,
+	forEachChild,
+	parse,
+} from "../roam/unbash.ts";
 import {
 	ADVICE,
 	inspectProcessKill,
 	inspectTmuxArgs,
+	isAbsolutePath,
 	parseRunnerArgs,
 	parseShellRunnerArgs,
 	parseTeeArgs,
 	parseXargsArgs,
+	pathBasename,
 	unwrapCommand,
 	unwrapCommandDetail,
 	type XargsParsed,
@@ -30,8 +30,10 @@ import {
 	commandWords,
 	formatShellOutputCall,
 	inspectScriptSourceWithShell,
+	isHomePath,
 	isLiteralWord,
 	resolveStaticCdTarget,
+	resolveTargetPath,
 	shellQuoteToken,
 } from "./tmux-guard-script.ts";
 import { FAST_TRIGGER_RE } from "./tmux-guard-trigger.ts";
@@ -51,59 +53,79 @@ const READ_REDIR_OPS = new Set<RedirectOperator>(["<", "<>"]);
 const FALLBACK_DANGER_RE =
 	/(?:tmux[\s\S]*?(?:kill-ser|kill-ses[\s\S]*?-a)|(?:pkill|killall)[\s\S]*?tmux)/;
 
+export interface TmuxGuardEnv {
+	readonly cwd: string;
+	readonly homeDir?: string | undefined;
+	readonly resolvePath?: ((baseDir: string, target: string) => string) | undefined;
+	readonly isDirectory: (path: string) => boolean | Promise<boolean>;
+	readonly readScript: (
+		path: string,
+		maxBytes: number,
+	) => string | undefined | Promise<string | undefined>;
+}
+
+export interface InspectTriggeredShellOptions {
+	readonly env?: TmuxGuardEnv | undefined;
+	readonly cwds?: readonly string[] | undefined;
+	readonly depth?: number | undefined;
+	readonly onRelativeLookup?: (() => void) | undefined;
+}
+
+const NO_FS_ENV: TmuxGuardEnv = {
+	cwd: "/",
+	isDirectory: () => false,
+	readScript: () => undefined,
+};
+
 type InspectContext = {
 	cwds: readonly string[];
 	depth: number;
 	inlineFiles: ReadonlyMap<string, string>;
+	env: TmuxGuardEnv;
 	onRelativeLookup?: () => void;
 };
 
 const nodeArgv = (node: CommandNode): string[] =>
 	node.type === "Command" ? commandWords(node).map(argText) : [];
 
-const applyChdirs = (baseDir: string, chdirs: readonly string[]): string => {
+const applyChdirs = (baseDir: string, chdirs: readonly string[], env: TmuxGuardEnv): string => {
 	let current = baseDir;
 	for (const dir of chdirs) {
-		if (dir.length > 0 && !dir.includes("\0")) {
-			current = resolveAgainstDir(current, dir);
+		if (
+			dir.length > 0 &&
+			!dir.includes("\0") &&
+			(!isHomePath(dir, env.homeDir ?? env.cwd) || env.homeDir !== undefined)
+		) {
+			current = resolveTargetPath(current, dir, env);
 		}
 	}
 	return current;
 };
 
-/** Reads a regular file (following symlinks) from disk up to MAX_SCRIPT_BYTES. */
-const readDiskScript = (fullPath: string): string | undefined => {
-	try {
-		const stat = statSync(fullPath, { throwIfNoEntry: false });
-		if (stat === undefined || !stat.isFile() || stat.size > MAX_SCRIPT_BYTES) {
-			return undefined;
-		}
-		return readFileSync(fullPath, "utf8");
-	} catch {
-		return undefined;
-	}
-};
-
-/** Reads a script from inline redirects collected earlier in the same command, or from disk across candidate cwds. */
-const loadScriptContent = (
+/** Reads a script from inline redirects collected earlier in the same command, or from `ctx.env` across candidate cwds. */
+const loadScriptContent = async (
 	rawPath: string,
 	ctx: InspectContext,
-): { path: string; text: string } | undefined => {
+): Promise<{ path: string; text: string } | undefined> => {
 	if (rawPath.length === 0 || rawPath.startsWith("-") || rawPath.includes("\0")) {
 		return undefined;
 	}
-	if (!isAbsolute(rawPath) && !rawPath.startsWith("~")) {
+	if (isHomePath(rawPath, ctx.env.homeDir ?? ctx.env.cwd) && ctx.env.homeDir === undefined) {
+		return undefined;
+	}
+	const bases = ctx.cwds.length > 0 ? ctx.cwds : [ctx.env.cwd];
+	if (!rawPath.startsWith("~") && bases.some((base) => !isAbsolutePath(rawPath, base))) {
 		ctx.onRelativeLookup?.();
 	}
 	for (const baseCwd of ctx.cwds) {
-		const fullPath = resolveAgainstDir(baseCwd, rawPath);
+		const fullPath = resolveTargetPath(baseCwd, rawPath, ctx.env);
 		const inlineText = ctx.inlineFiles.get(fullPath);
 		if (inlineText !== undefined) {
 			return { path: fullPath, text: inlineText };
 		}
-		const diskText = readDiskScript(fullPath);
-		if (diskText !== undefined) {
-			return { path: fullPath, text: diskText };
+		const scriptText = await ctx.env.readScript(fullPath, MAX_SCRIPT_BYTES);
+		if (scriptText !== undefined) {
+			return { path: fullPath, text: scriptText };
 		}
 	}
 	return undefined;
@@ -119,12 +141,24 @@ const inspectShellRunner = async (
 	}
 	const { inline, scriptPath } = parseShellRunnerArgs(args);
 	if (inline !== undefined) {
-		return await inspectShellWithCwds(inline, ctx.cwds, ctx.depth + 1, ctx.onRelativeLookup);
+		return await inspectShellWithCwds(
+			inline,
+			ctx.cwds,
+			ctx.depth + 1,
+			ctx.env,
+			ctx.onRelativeLookup,
+		);
 	}
-	const loaded = scriptPath === undefined ? undefined : loadScriptContent(scriptPath, ctx);
+	const loaded = scriptPath === undefined ? undefined : await loadScriptContent(scriptPath, ctx);
 	return loaded === undefined
 		? undefined
-		: await inspectShellWithCwds(loaded.text, ctx.cwds, ctx.depth + 1, ctx.onRelativeLookup);
+		: await inspectShellWithCwds(
+				loaded.text,
+				ctx.cwds,
+				ctx.depth + 1,
+				ctx.env,
+				ctx.onRelativeLookup,
+			);
 };
 
 const inspectScriptRunnerCall = async (
@@ -139,6 +173,7 @@ const inspectScriptRunnerCall = async (
 			`${cmd} inline script`,
 			ctx.cwds,
 			ctx.depth,
+			ctx.env,
 			ctx.onRelativeLookup,
 		);
 		if (hit !== undefined) {
@@ -146,7 +181,7 @@ const inspectScriptRunnerCall = async (
 		}
 	}
 	for (const scriptPath of scriptPaths) {
-		const loaded = loadScriptContent(scriptPath, ctx);
+		const loaded = await loadScriptContent(scriptPath, ctx);
 		if (loaded === undefined) {
 			continue;
 		}
@@ -155,6 +190,7 @@ const inspectScriptRunnerCall = async (
 			scriptPath,
 			ctx.cwds,
 			ctx.depth,
+			ctx.env,
 			ctx.onRelativeLookup,
 		);
 		if (hit !== undefined) {
@@ -178,6 +214,7 @@ const inspectXargsCall = async (
 			directCmd,
 			ctx.cwds,
 			ctx.depth + 1,
+			ctx.env,
 			ctx.onRelativeLookup,
 		);
 		if (directHit !== undefined) {
@@ -187,11 +224,11 @@ const inspectXargsCall = async (
 	if (parsed.argFile === undefined) {
 		return undefined;
 	}
-	const loaded = loadScriptContent(parsed.argFile, ctx);
+	const loaded = await loadScriptContent(parsed.argFile, ctx);
 	const combined = loaded === undefined ? undefined : buildXargsCommand(parsed, loaded.text);
 	return combined === undefined
 		? undefined
-		: await inspectShellWithCwds(combined, ctx.cwds, ctx.depth + 1, ctx.onRelativeLookup);
+		: await inspectShellWithCwds(combined, ctx.cwds, ctx.depth + 1, ctx.env, ctx.onRelativeLookup);
 };
 
 const inspectNestedShell = async (
@@ -203,13 +240,20 @@ const inspectNestedShell = async (
 		return undefined;
 	}
 	if (cmd === "trap" && args[0] !== undefined) {
-		return await inspectShellWithCwds(args[0], ctx.cwds, ctx.depth + 1, ctx.onRelativeLookup);
+		return await inspectShellWithCwds(
+			args[0],
+			ctx.cwds,
+			ctx.depth + 1,
+			ctx.env,
+			ctx.onRelativeLookup,
+		);
 	}
 	if (cmd === "eval" && args.length > 0) {
 		return await inspectShellWithCwds(
 			args.join(" "),
 			ctx.cwds,
 			ctx.depth + 1,
+			ctx.env,
 			ctx.onRelativeLookup,
 		);
 	}
@@ -225,15 +269,19 @@ const inspectNestedShell = async (
 const resolveCallCwds = (
 	baseCwds: readonly string[],
 	chdirs: readonly string[],
+	env: TmuxGuardEnv,
 	onRelativeLookup: (() => void) | undefined,
 ): readonly string[] => {
 	if (chdirs.length === 0) {
 		return baseCwds;
 	}
-	if (chdirs.some((dir) => !isAbsolute(dir) && !dir.startsWith("~"))) {
+	const bases = baseCwds.length > 0 ? baseCwds : [env.cwd];
+	if (
+		chdirs.some((dir) => !dir.startsWith("~") && bases.some((base) => !isAbsolutePath(dir, base)))
+	) {
 		onRelativeLookup?.();
 	}
-	return [...new Set(baseCwds.map((base) => applyChdirs(base, chdirs)))];
+	return [...new Set(baseCwds.map((base) => applyChdirs(base, chdirs, env)))];
 };
 
 /** Inspects a single parsed shell Command. */
@@ -242,7 +290,7 @@ const inspectCall = async (command: Command, ctx: InspectContext): Promise<strin
 	const detail = unwrapCommandDetail(rawItems.map(argText));
 	const callCtx: InspectContext = {
 		...ctx,
-		cwds: resolveCallCwds(ctx.cwds, detail.chdirs, ctx.onRelativeLookup),
+		cwds: resolveCallCwds(ctx.cwds, detail.chdirs, ctx.env, ctx.onRelativeLookup),
 	};
 	if (detail.splitStrings.length > 0 && callCtx.depth < MAX_INSPECT_DEPTH) {
 		const splitCmd = `env ${[...detail.splitStrings, ...detail.argv.map(shellQuoteToken)].join(" ")}`;
@@ -250,6 +298,7 @@ const inspectCall = async (command: Command, ctx: InspectContext): Promise<strin
 			splitCmd,
 			callCtx.cwds,
 			callCtx.depth + 1,
+			callCtx.env,
 			callCtx.onRelativeLookup,
 		);
 		if (splitHit !== undefined) {
@@ -260,7 +309,7 @@ const inspectCall = async (command: Command, ctx: InspectContext): Promise<strin
 	if (rawCmd === undefined) {
 		return undefined;
 	}
-	const cmd = basename(rawCmd);
+	const cmd = pathBasename(rawCmd);
 	const args = detail.argv.slice(1);
 	const argsStart = rawItems.length - args.length;
 	const isLiteral = (index: number): boolean => {
@@ -281,14 +330,14 @@ const inspectCall = async (command: Command, ctx: InspectContext): Promise<strin
 
 const extractXargsConsumer = (node: CommandNode): XargsParsed | undefined => {
 	const unwrapped = unwrapCommand(nodeArgv(node));
-	const head = unwrapped[0] === undefined ? "" : basename(unwrapped[0]);
+	const head = unwrapped[0] === undefined ? "" : pathBasename(unwrapped[0]);
 	return head === "xargs" ? parseXargsArgs(unwrapped.slice(1)) : undefined;
 };
 
 /** Resolves the unwrapped runner command only when it reads its program from stdin (no `-c`/`-e`/file operand). */
 const resolveStdinRunner = (node: CommandNode): string | undefined => {
 	const unwrapped = unwrapCommand(nodeArgv(node));
-	const head = unwrapped[0] === undefined ? "" : basename(unwrapped[0]);
+	const head = unwrapped[0] === undefined ? "" : pathBasename(unwrapped[0]);
 	const args = unwrapped.slice(1);
 	if (SCRIPT_RUNNERS.has(head)) {
 		return parseRunnerArgs(head, args).mayReadStdin ? head : undefined;
@@ -334,7 +383,7 @@ const extractProducedBody = (command: Command): string | undefined => {
 		return fromRedir;
 	}
 	const argv = nodeArgv(command);
-	const head = argv[0] === undefined ? "" : basename(argv[0]);
+	const head = argv[0] === undefined ? "" : pathBasename(argv[0]);
 	if ((head === "printf" || head === "echo") && argv.length >= 2) {
 		return formatShellOutputCall(head, argv.slice(1));
 	}
@@ -343,31 +392,29 @@ const extractProducedBody = (command: Command): string | undefined => {
 
 const extractTeeTargets = (node: CommandNode): { targets: string[]; append: boolean } => {
 	const unwrapped = unwrapCommand(nodeArgv(node));
-	if (unwrapped[0] === undefined || basename(unwrapped[0]) !== "tee") {
+	if (unwrapped[0] === undefined || pathBasename(unwrapped[0]) !== "tee") {
 		return { targets: [], append: false };
 	}
 	return parseTeeArgs(unwrapped.slice(1));
 };
 
-const recordInlineFile = (
+const recordInlineFile = async (
 	files: Map<string, string>,
 	filePath: string,
 	body: string,
 	append: boolean,
-): void => {
+	env: TmuxGuardEnv,
+): Promise<void> => {
 	if (!append) {
 		files.set(filePath, body);
 		return;
 	}
-	const base = files.get(filePath) ?? readDiskScript(filePath);
+	const base = files.get(filePath) ?? (await env.readScript(filePath, MAX_SCRIPT_BYTES));
 	files.set(filePath, base === undefined ? body : `${base}\n${body}`);
 };
 
 /** Collects all heredoc/`printf`/`echo` bodies anywhere inside a pipeline's upstream producer subtree. */
-const collectProducedBodies = (
-	roots: readonly SyntaxNode[],
-	forEachChild: typeof ForEachChildFn,
-): string[] => {
+const collectProducedBodies = (roots: readonly SyntaxNode[]): string[] => {
 	const bodies: string[] = [];
 	const visit = (node: SyntaxNode): void => {
 		if (node.type === "Command") {
@@ -389,12 +436,12 @@ const collectProducedBodies = (
 	return bodies;
 };
 
-const recordTeeInlineFiles = (
+const recordTeeInlineFiles = async (
 	files: Map<string, string>,
 	pipeline: Pipeline,
 	cwds: readonly string[],
-	forEachChild: typeof ForEachChildFn,
-): void => {
+	env: TmuxGuardEnv,
+): Promise<void> => {
 	for (let stageIndex = 1; stageIndex < pipeline.commands.length; stageIndex += 1) {
 		const stage = pipeline.commands[stageIndex];
 		if (stage === undefined) {
@@ -404,14 +451,14 @@ const recordTeeInlineFiles = (
 		if (targets.length === 0) {
 			continue;
 		}
-		const bodies = collectProducedBodies(pipeline.commands.slice(0, stageIndex), forEachChild);
+		const bodies = collectProducedBodies(pipeline.commands.slice(0, stageIndex));
 		if (bodies.length === 0) {
 			continue;
 		}
 		const combined = bodies.join("\n");
 		for (const cwd of cwds) {
 			for (const target of targets) {
-				recordInlineFile(files, resolveAgainstDir(cwd, target), combined, append);
+				await recordInlineFile(files, resolveTargetPath(cwd, target, env), combined, append, env);
 			}
 		}
 	}
@@ -422,35 +469,38 @@ type ScopedRedirected = { readonly owner: RedirectOwner; readonly cwds: readonly
 type ScopedCall = { readonly command: Command; readonly cwds: readonly string[] };
 type ScopedPipeline = { readonly pipeline: Pipeline; readonly cwds: readonly string[] };
 
-const producedBodyForOwner = (
-	owner: RedirectOwner,
-	forEachChild: typeof ForEachChildFn,
-): string | undefined => {
+const producedBodyForOwner = (owner: RedirectOwner): string | undefined => {
 	if (owner.type === "Command") {
 		return extractProducedBody(owner);
 	}
-	const bodies = collectProducedBodies([owner.command], forEachChild);
+	const bodies = collectProducedBodies([owner.command]);
 	return bodies.length > 0 ? bodies.join("\n") : undefined;
 };
 
 /** Collects files created in-command via redirects or `tee` pipelines so later runners inspect them. */
-const collectInlineFiles = (
+const collectInlineFiles = async (
 	redirected: readonly ScopedRedirected[],
 	pipelines: readonly ScopedPipeline[],
-	forEachChild: typeof ForEachChildFn,
-): Map<string, string> => {
+	env: TmuxGuardEnv,
+): Promise<Map<string, string>> => {
 	const files = new Map<string, string>();
 	for (const { owner, cwds } of redirected) {
 		const redir = extractRedirectTarget(owner.redirects);
-		const body = redir === undefined ? undefined : producedBodyForOwner(owner, forEachChild);
+		const body = redir === undefined ? undefined : producedBodyForOwner(owner);
 		if (redir !== undefined && body !== undefined) {
 			for (const cwd of cwds) {
-				recordInlineFile(files, resolveAgainstDir(cwd, redir.target), body, redir.append);
+				await recordInlineFile(
+					files,
+					resolveTargetPath(cwd, redir.target, env),
+					body,
+					redir.append,
+					env,
+				);
 			}
 		}
 	}
 	for (const { pipeline, cwds } of pipelines) {
-		recordTeeInlineFiles(files, pipeline, cwds, forEachChild);
+		await recordTeeInlineFiles(files, pipeline, cwds, env);
 	}
 	return files;
 };
@@ -467,19 +517,20 @@ const inspectRunnerBody = async (
 			`${cmdName} ${label}`,
 			ctx.cwds,
 			ctx.depth,
+			ctx.env,
 			ctx.onRelativeLookup,
 		);
 	}
 	if (SHELL_RUNNERS.has(cmdName) && ctx.depth < MAX_INSPECT_DEPTH) {
-		return await inspectShellWithCwds(body, ctx.cwds, ctx.depth + 1, ctx.onRelativeLookup);
+		return await inspectShellWithCwds(body, ctx.cwds, ctx.depth + 1, ctx.env, ctx.onRelativeLookup);
 	}
 	return undefined;
 };
 
-const resolveRedirInput = (
+const resolveRedirInput = async (
 	redir: Redirection,
 	ctx: InspectContext,
-): { body: string; label: string } | undefined => {
+): Promise<{ body: string; label: string } | undefined> => {
 	if (redir.type === "HereDoc") {
 		return { body: redir.body.text, label: "heredoc" };
 	}
@@ -491,7 +542,7 @@ const resolveRedirInput = (
 		READ_REDIR_OPS.has(redir.operator) &&
 		redir.target !== undefined
 	) {
-		const loaded = loadScriptContent(redir.target.value, ctx);
+		const loaded = await loadScriptContent(redir.target.value, ctx);
 		return loaded === undefined ? undefined : { body: loaded.text, label: `script ${loaded.path}` };
 	}
 	return undefined;
@@ -508,7 +559,7 @@ const inspectXargsBody = async (
 	const combined = buildXargsCommand(xargs, body);
 	return combined === undefined
 		? undefined
-		: await inspectShellWithCwds(combined, ctx.cwds, ctx.depth + 1, ctx.onRelativeLookup);
+		: await inspectShellWithCwds(combined, ctx.cwds, ctx.depth + 1, ctx.env, ctx.onRelativeLookup);
 };
 
 const inspectConsumerBody = async (
@@ -541,7 +592,7 @@ const inspectOwnerInputs = async (
 		return undefined;
 	}
 	for (const redir of owner.redirects) {
-		const input = resolveRedirInput(redir, ctx);
+		const input = await resolveRedirInput(redir, ctx);
 		if (input === undefined) {
 			continue;
 		}
@@ -557,7 +608,6 @@ const inspectOwnerInputs = async (
 const inspectPipeline = async (
 	pipeline: Pipeline,
 	ctx: InspectContext,
-	forEachChild: typeof ForEachChildFn,
 ): Promise<string | undefined> => {
 	for (let stageIndex = 1; stageIndex < pipeline.commands.length; stageIndex += 1) {
 		const stage = pipeline.commands[stageIndex];
@@ -569,10 +619,7 @@ const inspectPipeline = async (
 		if (consumer === undefined && xargs === undefined) {
 			continue;
 		}
-		for (const body of collectProducedBodies(
-			pipeline.commands.slice(0, stageIndex),
-			forEachChild,
-		)) {
+		for (const body of collectProducedBodies(pipeline.commands.slice(0, stageIndex))) {
 			const hit = await inspectConsumerBody(consumer, xargs, body, "piped script", ctx);
 			if (hit !== undefined) {
 				return hit;
@@ -593,23 +640,71 @@ const isBranchNode = (node: SyntaxNode): boolean =>
 	node.type === "Case" ||
 	(node.type === "AndOr" && node.operators.includes("||"));
 
-const nextCwdsForCommand = (
+const nextCwdsForCommand = async (
 	command: Command,
 	cwds: readonly string[],
 	keepFallback: boolean,
-): readonly string[] | undefined => {
-	const primary = cwds[0] ?? process.cwd();
-	const nextCwd = resolveStaticCdTarget(command, primary);
+	env: TmuxGuardEnv,
+): Promise<readonly string[] | undefined> => {
+	const primary = cwds[0] ?? env.cwd;
+	const nextCwd = resolveStaticCdTarget(command, primary, env);
 	if (nextCwd === undefined) {
 		return undefined;
 	}
-	let dirExists: boolean;
-	try {
-		dirExists = statSync(nextCwd, { throwIfNoEntry: false })?.isDirectory() === true;
-	} catch {
-		dirExists = false;
-	}
+	const dirExists = await env.isDirectory(nextCwd);
 	return keepFallback || !dirExists ? [...new Set([nextCwd, ...cwds])] : [nextCwd];
+};
+
+type AstEvent =
+	| { readonly kind: "enterScope" }
+	| { readonly kind: "exitScope" }
+	| { readonly kind: "enterBranch" }
+	| { readonly kind: "exitBranch" }
+	| { readonly kind: "command"; readonly node: Command }
+	| { readonly kind: "redirected"; readonly node: Redirected }
+	| { readonly kind: "pipeline"; readonly node: Pipeline };
+
+const flattenAstEvents = (
+	ast: ParsedScript,
+): { events: AstEvent[]; parseError: string | undefined } => {
+	const events: AstEvent[] = [];
+	let parseError: string | undefined;
+
+	const recordNode = (node: SyntaxNode): void => {
+		if (node.type === "Script" && parseError === undefined) {
+			parseError = node.errors?.[0]?.message;
+			return;
+		}
+		if (node.type === "Command") {
+			events.push({ kind: "command", node });
+		} else if (node.type === "Redirected" && node.redirects.length > 0) {
+			events.push({ kind: "redirected", node });
+		} else if (node.type === "Pipeline") {
+			events.push({ kind: "pipeline", node });
+		}
+	};
+
+	const visit = (node: SyntaxNode): void => {
+		const scoped = isScopedSubshellNode(node);
+		const branched = isBranchNode(node);
+		if (scoped) {
+			events.push({ kind: "enterScope" });
+		}
+		if (branched) {
+			events.push({ kind: "enterBranch" });
+		}
+		recordNode(node);
+		forEachChild(node, visit);
+		if (branched) {
+			events.push({ kind: "exitBranch" });
+		}
+		if (scoped) {
+			events.push({ kind: "exitScope" });
+		}
+	};
+
+	visit(ast);
+	return { events, parseError };
 };
 
 type CollectedAst = {
@@ -619,81 +714,61 @@ type CollectedAst = {
 	parseError: string | undefined;
 };
 
-const collectAstTargets = (
+const collectAstTargets = async (
 	ast: ParsedScript,
 	initialCwds: readonly string[],
-	forEachChild: typeof ForEachChildFn,
-): CollectedAst => {
+	env: TmuxGuardEnv,
+): Promise<CollectedAst> => {
+	const { events, parseError } = flattenAstEvents(ast);
 	const calls: ScopedCall[] = [];
 	const redirected: ScopedRedirected[] = [];
 	const pipelines: ScopedPipeline[] = [];
 	const cwdStack: Array<readonly string[]> = [initialCwds];
-	const currentCwds = (): readonly string[] => cwdStack.at(-1) ?? initialCwds;
 	let branchDepth = 0;
-	let parseError: string | undefined;
 
-	const recordCommand = (node: Command, cwds: readonly string[]): void => {
-		calls.push({ command: node, cwds });
-		if (node.redirects.length > 0) {
-			redirected.push({ owner: node, cwds });
-		}
-		const nextCwds = nextCwdsForCommand(node, cwds, branchDepth > 0);
-		if (nextCwds !== undefined) {
-			cwdStack[cwdStack.length - 1] = nextCwds;
-		}
-	};
-
-	const recordNode = (node: SyntaxNode): void => {
-		if (node.type === "Script" && parseError === undefined) {
-			parseError = node.errors?.[0]?.message;
-			return;
-		}
-		const cwds = currentCwds();
-		if (node.type === "Command") {
-			recordCommand(node, cwds);
-		} else if (node.type === "Redirected" && node.redirects.length > 0) {
-			redirected.push({ owner: node, cwds });
-		} else if (node.type === "Pipeline") {
-			pipelines.push({ pipeline: node, cwds });
-		}
-	};
-
-	const visit = (node: SyntaxNode): void => {
-		const scoped = isScopedSubshellNode(node);
-		const branched = isBranchNode(node);
-		if (scoped) {
-			cwdStack.push(currentCwds());
-		}
-		if (branched) {
-			branchDepth += 1;
-		}
-		recordNode(node);
-		forEachChild(node, visit);
-		if (branched) {
-			branchDepth -= 1;
-		}
-		if (scoped) {
+	for (const event of events) {
+		const cwds = cwdStack.at(-1) ?? initialCwds;
+		if (event.kind === "enterScope") {
+			cwdStack.push(cwds);
+		} else if (event.kind === "exitScope") {
 			cwdStack.pop();
+		} else if (event.kind === "enterBranch") {
+			branchDepth += 1;
+		} else if (event.kind === "exitBranch") {
+			branchDepth -= 1;
+		} else if (event.kind === "redirected") {
+			redirected.push({ owner: event.node, cwds });
+		} else if (event.kind === "pipeline") {
+			pipelines.push({ pipeline: event.node, cwds });
+		} else {
+			calls.push({ command: event.node, cwds });
+			if (event.node.redirects.length > 0) {
+				redirected.push({ owner: event.node, cwds });
+			}
+			const nextCwds = await nextCwdsForCommand(event.node, cwds, branchDepth > 0, env);
+			if (nextCwds !== undefined) {
+				cwdStack[cwdStack.length - 1] = nextCwds;
+			}
 		}
-	};
+	}
 
-	visit(ast);
 	return { calls, redirected, pipelines, parseError };
 };
 
 const inspectParsedAst = async (
 	ast: ParsedScript,
-	forEachChild: typeof ForEachChildFn,
 	cwds: readonly string[],
 	depth: number,
+	env: TmuxGuardEnv,
 	onRelativeLookup?: () => void,
 ): Promise<{ hit: string | undefined; parseError: string | undefined }> => {
-	const { calls, redirected, pipelines, parseError } = collectAstTargets(ast, cwds, forEachChild);
-	const inlineFiles = collectInlineFiles(redirected, pipelines, forEachChild);
+	const { calls, redirected, pipelines, parseError } = await collectAstTargets(ast, cwds, env);
+	const inlineFiles = await collectInlineFiles(redirected, pipelines, env);
 	const makeCtx = (scopedCwds: readonly string[]): InspectContext => ({
 		cwds: scopedCwds,
 		depth,
 		inlineFiles,
+		env,
 		...(onRelativeLookup === undefined ? {} : { onRelativeLookup }),
 	});
 	for (const { command, cwds: callCwds } of calls) {
@@ -709,7 +784,7 @@ const inspectParsedAst = async (
 		}
 	}
 	for (const { pipeline, cwds: pipeCwds } of pipelines) {
-		const hit = await inspectPipeline(pipeline, makeCtx(pipeCwds), forEachChild);
+		const hit = await inspectPipeline(pipeline, makeCtx(pipeCwds));
 		if (hit !== undefined) {
 			return { hit, parseError };
 		}
@@ -722,11 +797,12 @@ export const inspectScriptWithCwds = async (
 	label: string,
 	cwds: readonly string[],
 	depth: number,
+	env: TmuxGuardEnv,
 	onRelativeLookup?: () => void,
 ): Promise<string | undefined> =>
 	await inspectScriptSourceWithShell(source, label, async (shellCmd) =>
 		depth < MAX_INSPECT_DEPTH
-			? await inspectShellWithCwds(shellCmd, cwds, depth + 1, onRelativeLookup)
+			? await inspectShellWithCwds(shellCmd, cwds, depth + 1, env, onRelativeLookup)
 			: undefined,
 	);
 
@@ -734,19 +810,20 @@ const inspectShellWithCwds = async (
 	command: string,
 	cwds: readonly string[],
 	depth: number,
+	env: TmuxGuardEnv,
 	onRelativeLookup?: () => void,
 ): Promise<string | undefined> =>
 	FAST_TRIGGER_RE.test(command)
-		? inspectTriggeredShell(command, cwds, depth, onRelativeLookup)
+		? inspectTriggeredShell(command, cwds, depth, env, onRelativeLookup)
 		: undefined;
 
 export const inspectTriggeredShell = async (
 	command: string,
 	cwds: readonly string[],
 	depth: number,
+	env: TmuxGuardEnv,
 	onRelativeLookup?: () => void,
 ): Promise<string | undefined> => {
-	const { forEachChild, parse } = await import("unbash");
 	let ast: ParsedScript;
 	try {
 		ast = parse(command);
@@ -757,13 +834,7 @@ export const inspectTriggeredShell = async (
 		const message = error instanceof Error ? error.message : String(error);
 		return `Blocked: unreadable command referencing tmux server termination (${message}). ${ADVICE}`;
 	}
-	const { hit, parseError } = await inspectParsedAst(
-		ast,
-		forEachChild,
-		cwds,
-		depth,
-		onRelativeLookup,
-	);
+	const { hit, parseError } = await inspectParsedAst(ast, cwds, depth, env, onRelativeLookup);
 	if (hit !== undefined) {
 		return hit;
 	}
@@ -772,3 +843,21 @@ export const inspectTriggeredShell = async (
 	}
 	return undefined;
 };
+
+/** Async portable entrypoint for Durable/Roam and custom execution environments. */
+export async function inspectTriggeredShellAsync(
+	command: string,
+	options: InspectTriggeredShellOptions = {},
+): Promise<string | undefined> {
+	if (!FAST_TRIGGER_RE.test(command)) {
+		return undefined;
+	}
+	const env = options.env ?? NO_FS_ENV;
+	return await inspectTriggeredShell(
+		command,
+		options.cwds ?? [env.cwd],
+		options.depth ?? 0,
+		env,
+		options.onRelativeLookup,
+	);
+}

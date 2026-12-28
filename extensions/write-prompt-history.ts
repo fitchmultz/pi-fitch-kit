@@ -1,5 +1,6 @@
-import * as piAi from "@earendil-works/pi-ai";
+import type * as piAi from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
+import { ai } from "./host-ai.ts";
 import { MEDIA_MODALITIES, type MediaModality, NO_OMITTED_MEDIA } from "./write-prompt-config.ts";
 
 export const REWRITER_MAX_PREFIX_TOKENS = 24_000;
@@ -31,7 +32,7 @@ const isStandInResolver = (value: unknown): value is StandInResolver => typeof v
  * when the host exports `getProviderSummaryStandIn`.
  */
 function providerSummaryStandIn(messages: readonly piAi.Message[]): piAi.UserMessage | undefined {
-	const resolver: unknown = Reflect.get(piAi, "getProviderSummaryStandIn");
+	const resolver: unknown = Reflect.get(ai(), "getProviderSummaryStandIn");
 	if (!isStandInResolver(resolver)) {
 		return undefined;
 	}
@@ -145,7 +146,7 @@ function toolResultMessage(
 
 type FlattenedHistory = {
 	messages: piAi.Message[];
-	anchorIndex: number;
+	summaryIndex: number;
 	standIn: piAi.UserMessage | undefined;
 };
 
@@ -155,10 +156,9 @@ function flattenMessages(
 	compactionIndex?: number,
 ): FlattenedHistory {
 	const out: piAi.Message[] = [];
-	let anchorIndex = -1;
+	let summaryIndex = -1;
 	const standIn = providerSummaryStandIn(messages);
 	if (standIn !== undefined) {
-		anchorIndex = 0;
 		out.push(userMessage(standIn));
 	}
 	for (const [sourceIndex, message] of messages.entries()) {
@@ -167,7 +167,7 @@ function flattenMessages(
 		// not conversation and must not enable tools in this off-transcript writer.
 		if (message.role === "user") {
 			if (sourceIndex === compactionIndex) {
-				anchorIndex = out.length;
+				summaryIndex = out.length;
 			}
 			// Image preparation replaces only message.content; a shallow copy keeps history intact.
 			out.push(userMessage(message));
@@ -181,7 +181,7 @@ function flattenMessages(
 			out.push(toolResultMessage(message, caps?.toolResultChars));
 		}
 	}
-	return { messages: out, anchorIndex, standIn };
+	return { messages: out, summaryIndex, standIn };
 }
 
 export function flattenToolHistory(messages: readonly piAi.Message[]): piAi.Message[] {
@@ -472,7 +472,7 @@ export function compactRewriterPrefix(
 ): piAi.Message[] {
 	const {
 		messages: flattened,
-		anchorIndex,
+		summaryIndex,
 		standIn,
 	} = flattenMessages(
 		messages,
@@ -494,17 +494,32 @@ export function compactRewriterPrefix(
 		);
 		return assembleCompactedPrefix(undefined, marker, flattened);
 	}
+	// Ordinary compactions stop at the typed summary. Fitch instead puts a
+	// stand-in first and the typed summary *after* the kept conversation.
+	const anchorIndex = standIn === undefined ? summaryIndex : 0;
 	const { anchor, anchorTokens } = selectCompactionAnchor(
 		flattened,
 		anchorIndex,
 		maxTokens,
 		omitted,
 	);
+	// Reserve both summaries independently, scanning only conversation turns.
+	const trailing =
+		standIn === undefined
+			? undefined
+			: selectCompactionAnchor(flattened, summaryIndex, maxTokens, omitted);
+	if (trailing?.anchor !== undefined) {
+		flattened.splice(summaryIndex, 1);
+		costs.splice(summaryIndex, 1);
+	}
 	const tailBudget = Math.max(
 		MIN_CLIPPED_BOUNDARY_TOKENS,
-		maxTokens - anchorTokens - MARKER_RESERVE_TOKENS,
+		maxTokens - anchorTokens - (trailing?.anchorTokens ?? 0) - MARKER_RESERVE_TOKENS,
 	);
 	const { tail, tailStart } = collectRecentTail(flattened, costs, anchorIndex, tailBudget, omitted);
+	if (trailing?.anchor !== undefined) {
+		tail.splice(Math.max(0, summaryIndex - tailStart), 0, trailing.anchor);
+	}
 	const droppedCount = flattened
 		.slice(0, tailStart)
 		.filter((_, index) => index !== anchorIndex).length;

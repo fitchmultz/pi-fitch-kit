@@ -1084,6 +1084,21 @@ try {
 	console.log(
 		`PASS ${api}: native thinking inheritance, full and partial overrides, off, unchanged session`,
 	);
+	const beforeCancel = fresh.getEntries().length;
+	notices.length = 0;
+	actions.push(() => {
+		throw new DOMException("UI is reloading", "AbortError");
+	});
+	await freshActive.prompt("/draft CANCEL_DIALOG");
+	assert.equal(actions.length, 0, "reached the native dialog");
+	assert.equal(notices.at(-1), undefined, "cancelled UI must not report a command error");
+	assert.deepEqual(
+		fresh
+			.getEntries()
+			.slice(beforeCancel)
+			.map((entry) => entry.type),
+		["usage"],
+	);
 	// Real extension dispatch, native steering queues and async error handling.
 	const until = async (predicate: () => boolean): Promise<void> => {
 		const deadline = Date.now() + 5000;

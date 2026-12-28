@@ -2,7 +2,11 @@ import { stripVTControlCharacters } from "node:util";
 
 // Bun's node:util leaves part of OSC titles behind. Use its native ANSI stripper.
 declare const Bun: { stripANSI: (text: string) => string };
-export const stripAnsi = typeof Bun === "undefined" ? stripVTControlCharacters : Bun.stripANSI;
+const stripControls = typeof Bun === "undefined" ? stripVTControlCharacters : Bun.stripANSI;
+// Node leaves the payload of DCS, APC, PM, and SOS strings visible. Like Bun,
+// accept either ST or BEL as the terminator, including across line breaks.
+const controlStrings = /\x1b[P_^X].*?(?:\x1b\\|\x07)/gsu;
+export const stripAnsi = (text: string): string => stripControls(text.replace(controlStrings, ""));
 export const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 // Zero vs positive width without loading pi-tui into headless startup. Terminals

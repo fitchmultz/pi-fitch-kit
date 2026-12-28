@@ -7,6 +7,7 @@ import {
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
+	isKeyRelease,
 	Key,
 	matchesKey,
 	type Component,
@@ -243,7 +244,11 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		this.channel?.release();
 		this.unsubscribeShutdown();
 		this.unsubscribeInput();
-		this.deps.ui.setWidget(this.widgetKey, undefined);
+		try {
+			this.deps.ui.setWidget(this.widgetKey, undefined);
+		} catch {
+			// Teardown after cancelPendingUI() may invalidate the captured UI proxy.
+		}
 	}
 
 	attachOverlay(handle: OverlayHandle): void {
@@ -427,12 +432,29 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		this.moveForwardIfAnswered(question);
 	}
 
+	private isMeaningfulEditingInput(data: string): boolean {
+		if (data === "" || data === "\x1b[I" || data === "\x1b[O" || isKeyRelease(data)) {
+			return false;
+		}
+		if (/^\x1b\[(?:<\d+;\d+;\d+[Mm]|M[\s\S]{3}|\d+;\d+;\d+M|\?[\d;]*c|\d+;\d+R)$/.test(data)) {
+			return false;
+		}
+		return true;
+	}
+
+	private withinBounds(event: TuiMouseEvent): boolean {
+		return event.x >= 0 && event.x < event.width && event.y >= 0 && event.y < event.height;
+	}
+
 	handleInput(data: string): void {
 		if (this.finished) {
 			return;
 		}
-		this.markInteraction();
 		if (this.editing) {
+			if (!this.isMeaningfulEditingInput(data)) {
+				return;
+			}
+			this.markInteraction();
 			this.handleEditingInput(data);
 			return;
 		}
@@ -440,6 +462,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 			return;
 		}
 		if (this.keys.matches(data, "tui.select.cancel")) {
+			this.markInteraction();
 			this.finish(true);
 			return;
 		}
@@ -470,25 +493,35 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 
 	private handleSubmitTabInput(data: string): void {
 		const page = this.pageDirection(data);
-		if (this.scrolls.maxReviewScroll > 0 && page !== 0) {
-			this.scrolls.scrollReview(page, "page");
-			this.refresh();
+		if (page !== 0) {
+			this.markInteraction();
+			if (this.scrolls.maxReviewScroll > 0) {
+				this.scrolls.scrollReview(page, "page");
+				this.refresh();
+			}
 			return;
 		}
-		if (this.keys.matches(data, "tui.select.confirm") && this.allAnswered()) {
-			this.finish(false);
+		if (this.keys.matches(data, "tui.select.confirm")) {
+			this.markInteraction();
+			if (this.allAnswered()) {
+				this.finish(false);
+			}
 		}
 	}
 
 	private handleOptionInput(data: string): void {
 		const page = this.pageDirection(data);
-		if (page !== 0 && (this.scrolls.maxQuestionScroll > 0 || this.scrolls.maxLabelScroll > 0)) {
-			this.scrolls.scrollChoice(page, "page");
-			this.refresh();
+		if (page !== 0) {
+			this.markInteraction();
+			if (this.scrolls.maxQuestionScroll > 0 || this.scrolls.maxLabelScroll > 0) {
+				this.scrolls.scrollChoice(page, "page");
+				this.refresh();
+			}
 			return;
 		}
 		const up = this.keys.matches(data, "tui.select.up");
 		if (up || this.keys.matches(data, "tui.select.down")) {
+			this.markInteraction();
 			this.scrolls.labelScroll = 0;
 			this.moveOption(up ? -1 : 1);
 			this.refresh();
@@ -504,6 +537,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 	private activateOption(data: string, question: NormalizedQuestion): void {
 		const toggle = question.multiSelect && matchesKey(data, Key.space);
 		if (toggle || this.keys.matches(data, "tui.select.confirm")) {
+			this.markInteraction();
 			this.selectOption(toggle, question);
 		}
 	}
@@ -529,10 +563,12 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 			this.showTabs &&
 			(matchesKey(data, Key.right) || this.keys.matches(data, "tui.input.tab"))
 		) {
+			this.markInteraction();
 			this.moveTab(this.tab + 1);
 			return true;
 		}
 		if (this.showTabs && (matchesKey(data, Key.left) || matchesKey(data, Key.shift("tab")))) {
+			this.markInteraction();
 			this.moveTab(this.tab - 1);
 			return true;
 		}
@@ -569,15 +605,26 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		const timeoutChanged = this.markInteraction();
+		if (this.finished || !this.withinBounds(event)) {
+			return;
+		}
 		if (event.type === "wheel" && event.wheelDelta !== undefined && event.wheelDelta !== 0) {
-			return this.context.reading ? undefined : this.handleWheel(event.wheelDelta, timeoutChanged);
+			return this.context.reading ? undefined : this.handleWheel(event.wheelDelta);
 		}
 		if (event.type === "click" && event.button === "left" && this.context.contains(event)) {
+			this.markInteraction();
 			this.toggleContext();
 			return { handled: true };
 		}
-		return this.handleOptionMouse(event);
+		if (
+			!this.context.reading &&
+			(event.type === "press" || event.type === "click") &&
+			event.button !== "none"
+		) {
+			this.markInteraction();
+			return this.handleOptionMouse(event);
+		}
+		return;
 	}
 
 	private handleOptionMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -604,18 +651,17 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		return;
 	}
 
-	private handleWheel(lines: number, timeoutChanged: boolean): TuiMouseEventResult {
+	private handleWheel(lines: number): TuiMouseEventResult {
 		let scrolled = this.tab === this.submitTab && this.scrolls.scrollReview(lines);
 		if (this.tab !== this.submitTab) {
 			scrolled = this.editing
 				? this.scrolls.scrollQuestion(lines)
 				: this.scrolls.scrollChoice(lines) || this.moveOption(Math.sign(lines));
 		}
-		const changed = scrolled || timeoutChanged;
-		if (changed) {
+		if (scrolled) {
 			this.invalidate();
 		}
-		return { handled: true, render: changed };
+		return { handled: true, render: scrolled };
 	}
 
 	private measureLayout(width: number, height: number): string[] {

@@ -4,20 +4,25 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { getAgentDir } from "./host.ts";
+import { resolveAgentDir } from "./host.ts";
+import {
+	applyGoogleTierToPayload,
+	type GoogleTier,
+	googleEligible,
+	isGoogleTier,
+} from "./fast-mode-payload.ts";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import {
 	completeCommandOptions,
-	type FastModel,
 	invalidateToggleState,
 	notify,
 	readToggleState,
 } from "./fast-mode-policy.ts";
 import { writeStateFileAtomic } from "./state-file.ts";
 
-type GoogleTier = "standard" | "flex" | "priority";
-export const googleTierStatePath = (): string => join(getAgentDir(), "google-tier.json");
+export const googleTierStatePath = (ctx?: ExtensionContext): string =>
+	join(resolveAgentDir(ctx), "google-tier.json");
 const STATUS_KEY = "google-tier";
 const USAGE = "Usage: /google-tier [standard|flex|priority|status]";
 const GOOGLE_TIER_OPTIONS: readonly AutocompleteItem[] = [
@@ -35,50 +40,27 @@ const GOOGLE_TIER_OPTIONS: readonly AutocompleteItem[] = [
 	{ value: "status", label: "status", description: "Show current Google request tier" },
 ];
 
-const isGoogleTier = (value: unknown): value is GoogleTier =>
-	value === "standard" || value === "flex" || value === "priority";
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
-
-const eligible = (model: FastModel): boolean =>
-	model?.provider === "google" &&
-	(model.api === "google-generative-ai" || model.api === "google-interactions");
-
-const selectedTier = (): GoogleTier | undefined => {
-	const state = readToggleState(googleTierStatePath());
-	return isRecord(state) && isGoogleTier(state.tier) ? state.tier : undefined;
+const selectedTier = (ctx: ExtensionContext): GoogleTier | undefined => {
+	const state = readToggleState(googleTierStatePath(ctx));
+	return typeof state === "object" && state !== null && "tier" in state && isGoogleTier(state.tier)
+		? state.tier
+		: undefined;
 };
 
-function requestTier(
-	{ payload }: BeforeProviderRequestEvent,
-	ctx: ExtensionContext,
-): Record<string, unknown> | undefined {
+function requestTier({ payload }: BeforeProviderRequestEvent, ctx: ExtensionContext): unknown {
 	const { model } = ctx;
-	if (!eligible(model) || isDelegatedSubagent(ctx) || !isRecord(payload)) {
+	if (!googleEligible(model) || isDelegatedSubagent(ctx)) {
 		return undefined;
 	}
-	const { config } = payload;
-	if (model?.api === "google-interactions") {
-		const tier = selectedTier();
-		return tier === undefined ? undefined : { ...payload, service_tier: tier };
-	}
-	if (config !== undefined && !isRecord(config)) {
-		return undefined;
-	}
-	const tier = selectedTier();
-	if (tier === undefined) {
-		return undefined;
-	}
-	// Pi's Google hook receives SDK parameters; the SDK moves this onto the wire.
-	return { ...payload, config: { ...config, serviceTier: tier } };
+	const result = applyGoogleTierToPayload(payload, model, selectedTier(ctx));
+	return result === payload ? undefined : result;
 }
 
 const updateFooter = (ctx: ExtensionContext, selected?: GoogleTier): void => {
 	if (!ctx.hasUI) {
 		return;
 	}
-	const tier = eligible(ctx.model) ? (selected ?? selectedTier()) : undefined;
+	const tier = googleEligible(ctx.model) ? (selected ?? selectedTier(ctx)) : undefined;
 	ctx.ui.setStatus(
 		STATUS_KEY,
 		tier === undefined || tier === "standard"
@@ -88,7 +70,7 @@ const updateFooter = (ctx: ExtensionContext, selected?: GoogleTier): void => {
 };
 
 const reportTier = (ctx: ExtensionContext, tier: GoogleTier): void => {
-	const inactive = eligible(ctx.model) ? "" : " (inactive on this model)";
+	const inactive = googleEligible(ctx.model) ? "" : " (inactive on this model)";
 	let notice = "";
 	if (tier === "flex") {
 		notice = " Slower, best-effort; no automatic upgrade to Standard.";
@@ -99,9 +81,13 @@ const reportTier = (ctx: ExtensionContext, tier: GoogleTier): void => {
 };
 
 /** Shared Google request policy, using Pi's stock payload hook and lifecycle. */
-export function registerGoogleTier(pi: ExtensionAPI, onStateAccess?: () => void): () => void {
+export function registerGoogleTier(
+	pi: ExtensionAPI,
+	onStateAccess?: (ctx: ExtensionContext) => void,
+): (ctx?: ExtensionContext) => void {
 	let context: ExtensionContext | undefined;
-	const refresh = (): void => {
+	const refresh = (ctx = context): void => {
+		context = ctx;
 		if (context !== undefined) {
 			updateFooter(context);
 		}
@@ -111,17 +97,17 @@ export function registerGoogleTier(pi: ExtensionAPI, onStateAccess?: () => void)
 		getArgumentCompletions: (prefix) => completeCommandOptions(GOOGLE_TIER_OPTIONS, prefix),
 		handler: async (args, ctx) => {
 			context = ctx;
-			onStateAccess?.();
+			onStateAccess?.(ctx);
 			const command = args.trim().toLowerCase();
 			if (isGoogleTier(command)) {
-				const statePath = googleTierStatePath();
+				const statePath = googleTierStatePath(ctx);
 				writeStateFileAtomic(statePath, `${JSON.stringify({ tier: command })}\n`);
 				invalidateToggleState(statePath);
 			} else if (command !== "" && command !== "status") {
 				notify(ctx, USAGE, "warning");
 				return;
 			}
-			const tier = isGoogleTier(command) ? command : (selectedTier() ?? "standard");
+			const tier = isGoogleTier(command) ? command : (selectedTier(ctx) ?? "standard");
 			updateFooter(ctx, tier);
 			reportTier(ctx, tier);
 		},

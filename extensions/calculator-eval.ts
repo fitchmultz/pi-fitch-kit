@@ -1,4 +1,4 @@
-import { Parser } from "expr-eval-fork";
+import { Parser } from "../roam/math.ts";
 import { MAX_EXPRESSION_LENGTH } from "./calculator-constants.ts";
 import {
 	DECIMAL_PRECISION,
@@ -13,6 +13,7 @@ import {
 import { exactSum, mean, standardDeviation } from "./calculator-statistics.ts";
 
 export { MAX_EXPRESSION_LENGTH };
+const utf8Encoder = new TextEncoder();
 const MAX_FACTORIAL_OPERAND = 1000;
 const MAX_FACTORIAL_WORK = MAX_FACTORIAL_OPERAND;
 const MAX_ROUND_DIGITS = 1_000_000_000;
@@ -481,7 +482,7 @@ export function evaluateExpression(expression: string): {
 
 	const value = Array.isArray(result) ? result.map(resultString) : resultString(result);
 	const evaluated = { expression: normalized, value };
-	if (Buffer.byteLength(JSON.stringify(evaluated)) > 50 * 1024) {
+	if (utf8Encoder.encode(JSON.stringify(evaluated)).byteLength > 50 * 1024) {
 		throw new Error("Result exceeds 50 KiB output limit");
 	}
 	return evaluated;

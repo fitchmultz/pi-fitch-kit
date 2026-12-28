@@ -1,4 +1,130 @@
-import { basename, posix } from "node:path";
+const collapsePathSegments = (parts: readonly string[], absolute: boolean): string[] => {
+	const stack: string[] = [];
+	for (const part of parts) {
+		if (part.length === 0 || part === ".") {
+			continue;
+		}
+		if (part === "..") {
+			const prev = stack.at(-1);
+			if (prev !== undefined && prev !== "..") {
+				stack.pop();
+			} else if (!absolute) {
+				stack.push("..");
+			}
+			continue;
+		}
+		stack.push(part);
+	}
+	return stack;
+};
+
+/** True when `value` uses a Windows drive-letter or UNC root (where `\` is a path separator). */
+export const isWindowsPath = (value: string): boolean =>
+	/^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\");
+
+/** Returns the final path segment, treating `\` as a separator only for Windows paths. */
+export const pathBasename = (value: string): string => {
+	const win = isWindowsPath(value);
+	const trimmed = value.replace(win ? /[\\/]+$/ : /\/+$/, "");
+	if (trimmed.length === 0 || (win && /^[A-Za-z]:$/.test(trimmed))) {
+		return "";
+	}
+	const sep = win
+		? Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"))
+		: trimmed.lastIndexOf("/");
+	return sep === -1 ? trimmed : trimmed.slice(sep + 1);
+};
+
+/** Normalizes a POSIX-style path without Node builtins. */
+const normalizePosixPath = (value: string): string => {
+	if (value.length === 0) {
+		return ".";
+	}
+	const absolute = value.startsWith("/");
+	const stack = collapsePathSegments(value.split("/"), absolute);
+	if (absolute) {
+		return `/${stack.join("/")}`;
+	}
+	return stack.length === 0 ? "." : stack.join("/");
+};
+
+type PathRoot = { readonly root: string; readonly rest: string; readonly sep: "/" | "\\" };
+
+const splitPathRoot = (value: string, allowWindows = true): PathRoot | undefined => {
+	if (allowWindows) {
+		const drive = /^([A-Za-z]:)([\\/].*)$/.exec(value);
+		if (drive !== null) {
+			const letter = drive[1] ?? "";
+			const tail = drive[2] ?? "";
+			return { root: `${letter}\\`, rest: tail.slice(1), sep: "\\" };
+		}
+		if (value.startsWith("\\\\") || value.startsWith("//")) {
+			const normalized = value.slice(2).replaceAll("/", "\\");
+			const parts = normalized.split("\\");
+			const server = parts[0] ?? "";
+			const share = parts[1] ?? "";
+			if (server.length > 0 && share.length > 0) {
+				return { root: `\\\\${server}\\${share}\\`, rest: parts.slice(2).join("\\"), sep: "\\" };
+			}
+			return { root: "\\\\", rest: normalized, sep: "\\" };
+		}
+	}
+	if (value.startsWith("/")) {
+		return { root: "/", rest: value.slice(1), sep: "/" };
+	}
+	return undefined;
+};
+
+/** True when `value` is absolute under POSIX or (when `baseDir` is absent or Windows) drive/UNC semantics. */
+export const isAbsolutePath = (value: string, baseDir?: string): boolean =>
+	splitPathRoot(value, baseDir === undefined ? true : isWindowsPath(baseDir)) !== undefined;
+
+const formatRootedPath = (root: PathRoot, tail: string): string => {
+	const parts = root.sep === "\\" ? tail.split(/[\\/]/) : tail.split("/");
+	return `${root.root}${collapsePathSegments(parts, true).join(root.sep)}`;
+};
+
+const isWindowsRootRelative = (rawPath: string): boolean =>
+	(rawPath.startsWith("/") && !rawPath.startsWith("//")) ||
+	(rawPath.startsWith("\\") && !rawPath.startsWith("\\\\"));
+
+const resolveRootedPath = (baseDir: string, rawPath: string): string => {
+	const baseIsWin = isWindowsPath(baseDir);
+	const baseRoot = splitPathRoot(baseDir, baseIsWin);
+	if (baseIsWin && baseRoot !== undefined && isWindowsRootRelative(rawPath)) {
+		return formatRootedPath(baseRoot, rawPath.slice(1));
+	}
+	const targetRoot = splitPathRoot(rawPath, baseIsWin);
+	if (targetRoot !== undefined) {
+		return formatRootedPath(targetRoot, targetRoot.rest);
+	}
+	if (baseRoot !== undefined) {
+		const joined =
+			baseRoot.sep === "\\" ? `${baseRoot.rest}\\${rawPath}` : `${baseRoot.rest}/${rawPath}`;
+		return formatRootedPath(baseRoot, joined);
+	}
+	return normalizePosixPath(`${baseDir}/${rawPath}`);
+};
+
+/** Resolves `rawPath` against `baseDir` (and optional `homeDir` for `~` prefixes) without Node builtins. */
+export const resolvePathAgainstDir = (
+	baseDir: string,
+	rawPath: string,
+	homeDir?: string,
+): string => {
+	if (rawPath === "~") {
+		return homeDir ?? rawPath;
+	}
+	const homeIsWin = isWindowsPath(homeDir ?? baseDir);
+	if (rawPath.startsWith("~/") || (homeIsWin && rawPath.startsWith("~\\"))) {
+		if (homeDir === undefined) {
+			return rawPath;
+		}
+		const rest = rawPath.slice(2).replace(homeIsWin ? /^[\\/]+/ : /^\/+/, "");
+		return resolvePathAgainstDir(homeDir, rest, homeDir);
+	}
+	return resolveRootedPath(baseDir, rawPath);
+};
 
 export const ADVICE =
 	"Nothing ran. Never kill the default tmux server or all sessions: TMUX_TMPDIR is ignored when TMUX is set or when Bun.spawnSync omits env, which wipes live sessions. Pass an explicit non-default socket (-L <unique-name> or -S <temp-socket-path>), or remove only your disposable session with tmux kill-session -t =<name>.";
@@ -6,7 +132,8 @@ export const ADVICE =
 const KILL_SERVER_RE = /^kill-ser(?:v(?:e(?:r)?)?)?$/;
 const KILL_SESSION_RE = /^kill-ses(?:s(?:i(?:o(?:n)?)?)?)?$/;
 
-const SIMPLE_WRAPPERS = new Set(["command", "exec", "builtin", "nohup"]);
+const SIMPLE_WRAPPERS = new Set(["command", "builtin", "nohup"]);
+const EXEC_VALUE_FLAGS = new Set(["-a"]);
 const TMUX_VALUE_FLAG_RE = /[cfLST]/;
 const SUDO_VALUE_FLAGS = new Set("-C -D -R -T -U -c -g -h -p -r -t -u".split(" "));
 const TIMEOUT_VALUE_FLAGS = new Set(["-k", "-s", "--kill-after", "--signal"]);
@@ -34,7 +161,7 @@ export interface XargsParsed {
 
 /** True when a socket name or path explicitly targets an isolated, non-default tmux server. */
 export const isIsolatedSocket = (_flag: "L" | "S", value: string): boolean => {
-	const normalized = posix.normalize(value.trim()).replace(/\/+$/, "");
+	const normalized = normalizePosixPath(value.trim()).replace(/\/+$/, "");
 	return (
 		!INVALID_SOCKET_NAMES.has(normalized) &&
 		!normalized.endsWith("/..") &&
@@ -70,7 +197,8 @@ const parseTmuxClientFlags = (
 	args: readonly string[],
 	isLiteral: (index: number) => boolean,
 ): { isolated: boolean; cmdIndex: number } => {
-	const socketIsolation: { L: boolean; S?: boolean } = { L: false };
+	let isolatedName = false;
+	let isolatedPath: boolean | undefined;
 	let index = 0;
 	while (index < args.length) {
 		const arg = args[index];
@@ -82,13 +210,15 @@ const parseTmuxClientFlags = (
 			break;
 		}
 		const { next, socket } = consumeTmuxClientOption(arg, args, index, isLiteral);
-		if (socket !== undefined) {
-			socketIsolation[socket.flag] = socket.isolated;
+		if (socket?.flag === "S") {
+			isolatedPath = socket.isolated;
+		} else if (socket?.flag === "L") {
+			isolatedName = socket.isolated;
 		}
 		index = next;
 	}
-	// tmux takes the last value for each option; any -S overrides -L.
-	return { isolated: socketIsolation.S ?? socketIsolation.L, cmdIndex: index };
+	// tmux ignores -L whenever -S is given, regardless of order.
+	return { isolated: isolatedPath ?? isolatedName, cmdIndex: index };
 };
 
 /** True when a flag cluster contains `-a` before any attached `-t` or `-f` option value. */
@@ -241,12 +371,26 @@ export const inspectProcessKill = (
 	for (const target of targets) {
 		const trimmed = target.trim();
 		const bareTmux = /(?:^|\/|\\b|\^)tmux(?:\$|\\b)?$/i.test(trimmed);
-		const genericFull = matchFull && /^[\s^]*tmux(?:\s|$)/i.test(trimmed);
+		const genericFull = matchFull && /^[\s^]*tmux(?:$|[\s:;,!?)]|\\b)/i.test(trimmed);
 		if (bareTmux || genericFull) {
 			return `Blocked: ${cmd} targeting tmux server (${target}). ${ADVICE}`;
 		}
 	}
 	return undefined;
+};
+
+const flagStep = (arg: string, valueFlags: ReadonlySet<string>): number => {
+	if (valueFlags.has(arg)) {
+		return 2;
+	}
+	if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 2) {
+		for (let i = 1; i < arg.length; i += 1) {
+			if (valueFlags.has(`-${arg[i] ?? ""}`)) {
+				return i + 1 < arg.length ? 1 : 2;
+			}
+		}
+	}
+	return 1;
 };
 
 /** Skips flags before a wrapped command, consuming option values for flags in `valueFlags`. */
@@ -264,11 +408,11 @@ const skipFlagsWithValues = (
 		if (arg === "--") {
 			return args.slice(index + 1);
 		}
-		if (valueFlags.has(arg)) {
-			index += 2;
+		if (arg.startsWith("-") && arg !== "-") {
+			index += flagStep(arg, valueFlags);
 			continue;
 		}
-		if ((arg.startsWith("-") && arg !== "-") || (allowAssignments && /^[A-Za-z_]\w*=/.test(arg))) {
+		if (allowAssignments && /^[A-Za-z_]\w*=/.test(arg)) {
 			index += 1;
 			continue;
 		}
@@ -359,6 +503,9 @@ const unwrapOneLayer = (
 	if (SIMPLE_WRAPPERS.has(head)) {
 		return skipFlagsWithValues(rest, new Set());
 	}
+	if (head === "exec") {
+		return skipFlagsWithValues(rest, EXEC_VALUE_FLAGS);
+	}
 	if (head === "env") {
 		return unwrapEnvLayer(rest, chdirs, splitStrings);
 	}
@@ -383,7 +530,7 @@ export const unwrapCommandDetail = (argv: readonly string[]): UnwrappedCommand =
 	const chdirs: string[] = [];
 	const splitStrings: string[] = [];
 	while (current.length > 0) {
-		const head = basename(current[0] ?? "");
+		const head = pathBasename(current[0] ?? "");
 		const next = unwrapOneLayer(head, current.slice(1), chdirs, splitStrings);
 		if (next === undefined) {
 			return { argv: current, chdirs, splitStrings };
@@ -473,9 +620,6 @@ export const parseXargsArgs = (args: readonly string[]): XargsParsed => {
 const runnerInlineFlags = (runner: string): Set<string> =>
 	new Set(runner.startsWith("python") ? ["-c"] : ["-e", "--eval", "-p", "--print"]);
 
-const runnerStartIndex = (runner: string, args: readonly string[]): number =>
-	(runner === "bun" || runner === "deno") && (args[0] === "run" || args[0] === "test") ? 1 : 0;
-
 const JS_RUNNER_SCRIPT_FLAGS = new Set(
 	"-r --require --import --loader --experimental-loader --preload --test-reporter".split(" "),
 );
@@ -488,12 +632,22 @@ const EMPTY_FLAGS = new Set<string>();
 const RUNNER_SCRIPT_FLAG_MAP: Readonly<Record<string, ReadonlySet<string>>> = {
 	ruby: new Set(["-r"]),
 };
+const DENO_VALUE_FLAGS = new Set([
+	"-c",
+	"--config",
+	"--import-map",
+	"--cert",
+	"--location",
+	"--ext",
+	"-L",
+	"--log-level",
+]);
 const RUNNER_VALUE_FLAG_MAP: Readonly<Record<string, ReadonlySet<string>>> = {
 	python: new Set(["-W", "-X", "--check-hash-based-pycs"]),
 	python3: new Set(["-W", "-X", "--check-hash-based-pycs"]),
 	perl: new Set(["-I"]),
 	ruby: new Set(["-I", "-C", "-E", "--encoding"]),
-	deno: new Set(["-c", "--config", "--import-map", "--env-file", "--cert", "--location"]),
+	deno: DENO_VALUE_FLAGS,
 };
 const scriptFlagsForRunner = (runner: string): ReadonlySet<string> =>
 	RUNNER_SCRIPT_FLAG_MAP[runner] ??
@@ -553,22 +707,51 @@ const consumeKnownFlag = (
 	return flags.valueFlags.has(arg);
 };
 
-const collectInlineFlagValue = (
-	arg: string,
-	flags: RunnerFlagSets,
-	state: RunnerParseState,
-): void => {
-	const eq = arg.indexOf("=");
-	if (eq <= 0) {
-		return;
+const denoOperandIndex = (args: readonly string[], start: number): number => {
+	let index = start;
+	while (index < args.length) {
+		const arg = args[index];
+		if (arg === undefined || !arg.startsWith("-") || arg === "-" || arg === "--") {
+			break;
+		}
+		index += DENO_VALUE_FLAGS.has(arg) ? 2 : 1;
 	}
-	const flag = arg.slice(0, eq);
-	const value = arg.slice(eq + 1);
-	if (flags.scriptFlags.has(flag)) {
-		state.extraScripts.push(value);
-	} else if (flags.inlineFlags.has(flag)) {
-		state.inlineCodes.push(value);
+	return index;
+};
+
+const runnerStartIndex = (runner: string, args: readonly string[], command: number): number =>
+	(runner === "bun" || runner === "deno") && (args[command] === "run" || args[command] === "test")
+		? command + 1
+		: 0;
+
+const parseDenoEvalArgs = (
+	args: readonly string[],
+	start: number,
+): { inlineCodes: string[]; scriptPaths: string[]; mayReadStdin: boolean } => {
+	const index = denoOperandIndex(args, start);
+	const code = args[index] === "--" ? args[index + 1] : args[index];
+	return code !== undefined && code !== "-"
+		? { inlineCodes: [code], scriptPaths: [], mayReadStdin: false }
+		: { inlineCodes: [], scriptPaths: [], mayReadStdin: true };
+};
+
+const splitRunnerFlag = (arg: string, flags: RunnerFlagSets): [flag: string, attached?: string] => {
+	if (arg.startsWith("--")) {
+		const eq = arg.indexOf("=");
+		return eq < 0 ? [arg] : [arg.slice(0, eq), arg.slice(eq + 1)];
 	}
+	for (let index = 1; index < arg.length; index += 1) {
+		const flag = `-${arg.charAt(index)}`;
+		// -p can precede -e. Stop at the first option whose value owns the rest.
+		if (
+			((flag === "-c" || flag === "-e") && flags.inlineFlags.has(flag)) ||
+			flags.scriptFlags.has(flag) ||
+			flags.valueFlags.has(flag)
+		) {
+			return index + 1 === arg.length ? [flag] : [flag, arg.slice(index + 1)];
+		}
+	}
+	return [arg];
 };
 
 const finishOperand = (
@@ -587,6 +770,10 @@ export const parseRunnerArgs = (
 	runner: string,
 	args: readonly string[],
 ): { inlineCodes: string[]; scriptPaths: string[]; mayReadStdin: boolean } => {
+	const command = runner === "deno" ? denoOperandIndex(args, 0) : 0;
+	if (runner === "deno" && args[command] === "eval") {
+		return parseDenoEvalArgs(args, command + 1);
+	}
 	const state: RunnerParseState = { inlineCodes: [], extraScripts: [], scriptPaths: [] };
 	const flags: RunnerFlagSets = {
 		inlineFlags: runnerInlineFlags(runner),
@@ -595,7 +782,7 @@ export const parseRunnerArgs = (
 	};
 	let afterUnknownFlag = false;
 	let hadScriptCandidate = false;
-	for (let index = runnerStartIndex(runner, args); index < args.length; index += 1) {
+	for (let index = runnerStartIndex(runner, args, command); index < args.length; index += 1) {
 		const arg = args[index] ?? "";
 		if (arg === "--") {
 			return finalizeDoubleDash(state, args[index + 1]);
@@ -603,10 +790,7 @@ export const parseRunnerArgs = (
 		if (arg === "-") {
 			return runnerArgResult(state, true);
 		}
-		if (consumeKnownFlag(arg, args[index + 1], flags, state)) {
-			index += 1;
-			afterUnknownFlag = false;
-		} else if (!arg.startsWith("-")) {
+		if (!arg.startsWith("-")) {
 			if (!afterUnknownFlag) {
 				return finishOperand(state, arg, hadScriptCandidate);
 			}
@@ -614,8 +798,12 @@ export const parseRunnerArgs = (
 			hadScriptCandidate = SCRIPT_EXT_RE.test(arg);
 			afterUnknownFlag = false;
 		} else {
-			collectInlineFlagValue(arg, flags, state);
-			afterUnknownFlag = isUnknownFlag(arg);
+			const [flag, attached] = splitRunnerFlag(arg, flags);
+			const known = consumeKnownFlag(flag, attached ?? args[index + 1], flags, state);
+			if (known && attached === undefined) {
+				index += 1;
+			}
+			afterUnknownFlag = !known && isUnknownFlag(arg);
 		}
 	}
 	return runnerArgResult(state, state.scriptPaths.length === 0);

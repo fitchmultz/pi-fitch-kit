@@ -2,16 +2,9 @@ import { hash } from "node:crypto";
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { getAgentDir } from "./host.ts";
-
-type GoogleApi = "google-interactions" | "google-generative-ai";
-
-const isGoogleApi = (api: unknown): api is GoogleApi =>
-	api === "google-interactions" || api === "google-generative-ai";
-
-const tracksModel = (model: string): boolean =>
-	/(?:^|\/)gemini-(?:helium$|(?:live-)?4(?:$|[.-]))/i.test(model);
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolveAgentDir } from "./host.ts";
+import { type GoogleApi, isGoogleApi, isGeminiTelemetryModel } from "./gemini-telemetry-model.ts";
 
 // Fitch Pi exposes this via pi-ai's cache-warming module; official Pi does not.
 const GOOGLE_IMPLICIT_CACHE_UNCACHED_TAIL_TOKENS = 2_050;
@@ -358,7 +351,11 @@ function hashChanges(request: RequestSample, previous?: PreviousTurn) {
 
 function requestRoute(value: unknown, current: { id: string; api: unknown } | undefined) {
 	const payload = record(value);
-	if (payload !== undefined && typeof payload.model === "string" && tracksModel(payload.model)) {
+	if (
+		payload !== undefined &&
+		typeof payload.model === "string" &&
+		isGeminiTelemetryModel(payload.model)
+	) {
 		// The selected model can be virtual. Identify the physical route from its payload.
 		if (Array.isArray(payload.contents)) {
 			return { api: "google-generative-ai" as const, model: payload.model };
@@ -367,7 +364,7 @@ function requestRoute(value: unknown, current: { id: string; api: unknown } | un
 			return { api: "google-interactions" as const, model: payload.model };
 		}
 	}
-	if (current !== undefined && isGoogleApi(current.api) && tracksModel(current.id)) {
+	if (current !== undefined && isGoogleApi(current.api) && isGeminiTelemetryModel(current.id)) {
 		return { api: current.api, model: current.id };
 	}
 	return;
@@ -422,10 +419,10 @@ async function appendTelemetry(path: string, line: string): Promise<void> {
 	}
 }
 
-function telemetryPath(): string {
+function telemetryPath(ctx: ExtensionContext): string {
 	const override = process.env.PI_GEMINI_CACHE_TELEMETRY_PATH;
 	return override === undefined || override === ""
-		? join(getAgentDir(), "telemetry", "gemini-cache-telemetry.jsonl")
+		? join(resolveAgentDir(ctx), "telemetry", "gemini-cache-telemetry.jsonl")
 		: override;
 }
 
@@ -433,11 +430,11 @@ class TelemetryWrites {
 	private pending = 0;
 	private tail = Promise.resolve();
 
-	enqueue(row: object): void {
+	enqueue(ctx: ExtensionContext, row: object): void {
 		if (this.pending >= MAX_PENDING_WRITES) {
 			return;
 		}
-		const path = telemetryPath();
+		const path = telemetryPath(ctx);
 		const line = `${JSON.stringify(row)}\n`;
 		this.pending++;
 		this.tail = this.tail
@@ -516,7 +513,7 @@ function geminiCacheTelemetry(pi: ExtensionAPI): void {
 	// Physical routes include arbitrary gateway and custom provider names. Filter by API and model only.
 	pi.on("provider_stream_event", (event, ctx) => {
 		const { api, model, provider } = event;
-		if (!isGoogleApi(api) || !tracksModel(model)) {
+		if (!isGoogleApi(api) || !isGeminiTelemetryModel(model)) {
 			return;
 		}
 		selectSession(ctx.sessionManager.getSessionId());
@@ -537,7 +534,7 @@ function geminiCacheTelemetry(pi: ExtensionAPI): void {
 		const rawUsage = streamUsage(stream, message);
 		resetTurn();
 		const { provider, api, model, stopReason, usage } = message;
-		if (!isGoogleApi(api) || !tracksModel(model)) {
+		if (!isGoogleApi(api) || !isGeminiTelemetryModel(model)) {
 			return;
 		}
 		const observations = requestObservations(
@@ -572,7 +569,7 @@ function geminiCacheTelemetry(pi: ExtensionAPI): void {
 				request: observations,
 			};
 		}
-		writes.enqueue(row);
+		writes.enqueue(ctx, row);
 	});
 
 	pi.on("turn_end", resetTurn);

@@ -319,26 +319,40 @@ const turnName = (event: TurnEndEvent, ctx: TurnContext, tracker: BranchTracker)
 	return preferName(pending, saved)?.content;
 };
 
-/** True when the requested name drops a protected role or subagent identifier. */
-const protectedIdentityRemoved = (
+/** Protected coordinator/subagent tokens present in a session name. */
+const protectedTokens = (name: string | undefined): Set<string> => {
+	const tokens = new Set<string>();
+	if (name === undefined) {
+		return tokens;
+	}
+	if (name.toLowerCase().includes("coordinator")) {
+		tokens.add("coordinator");
+	}
+	for (const id of name.match(/\bsubagent-\d+\b/gi) ?? []) {
+		tokens.add(id.toLowerCase());
+	}
+	return tokens;
+};
+
+/** Protected tokens present in the current name that the requested name would drop. */
+const removedProtectedTokens = (
 	previousName: string | undefined,
 	requestedName: string,
-): boolean => {
-	if (previousName === undefined) {
-		return false;
+): Set<string> => {
+	const requested = protectedTokens(requestedName);
+	const removed = new Set<string>();
+	for (const token of protectedTokens(previousName)) {
+		if (!requested.has(token)) {
+			removed.add(token);
+		}
 	}
-	const lowerPrevious = previousName.toLowerCase();
-	const lowerRequested = requestedName.toLowerCase();
-	const requestedSubagentIds = new Set(
-		(requestedName.match(/\bsubagent-\d+\b/gi) ?? []).map((id) => id.toLowerCase()),
-	);
-	return (
-		(lowerPrevious.includes("coordinator") && !lowerRequested.includes("coordinator")) ||
-		(previousName.match(/\bsubagent-\d+\b/gi) ?? []).some(
-			(id) => !requestedSubagentIds.has(id.toLowerCase()),
-		)
-	);
+	return removed;
 };
+
+const protectedRenameRefusal = (mode: ExtensionContext["mode"]): string =>
+	mode === "rpc"
+		? "The current session name contains a protected role or identifier. Keep it in the name, or ask the user to confirm interactively or rename it with set_session_name."
+		: "The current session name contains a protected role or identifier. Keep it in the name; removing a protected identifier requires interactive user confirmation, which is unavailable without an interactive UI.";
 
 /** Confirms a protected-name change with the user, or explains why it cannot be asked. */
 const confirmProtectedRename = async (
@@ -347,9 +361,7 @@ const confirmProtectedRename = async (
 	requestedName: string,
 ): Promise<void> => {
 	if (!ctx.hasUI) {
-		throw new Error(
-			"The current session name contains a protected role or identifier. Keep it in the name, or ask the user to rename it with /name.",
-		);
+		throw new Error(protectedRenameRefusal(ctx.mode));
 	}
 	const confirmed = await ctx.ui.confirm(
 		"Change a protected session name?",
@@ -380,9 +392,19 @@ const applyNaming = async (
 	if (requestedName === "") {
 		throw new Error("Session name cannot be blank");
 	}
-	const previousName = pi.getSessionName();
-	if (protectedIdentityRemoved(previousName, requestedName)) {
+	const confirmedTokens = new Set<string>();
+	let previousName = pi.getSessionName();
+	while (true) {
+		const removed = removedProtectedTokens(previousName, requestedName);
+		const unconfirmed = [...removed].some((token) => !confirmedTokens.has(token));
+		if (!unconfirmed) {
+			break;
+		}
 		await confirmProtectedRename(ctx, signal, requestedName);
+		for (const token of removed) {
+			confirmedTokens.add(token);
+		}
+		previousName = pi.getSessionName();
 	}
 	if (previousName !== requestedName) {
 		pi.setSessionName(requestedName);

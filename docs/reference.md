@@ -8,6 +8,14 @@ The kit runs on official Pi and [Fitch Pi](https://github.com/fitchmultz/pi) thr
 
 Requires Pi 1.9.0 or later. Apple Silicon macOS and Linux are actively tested, as is native Android/Termux. Windows (`win32`) support is best-effort and is not tested in CI. If you encounter a Windows issue, please file an issue or open a PR.
 
+### Target compatibility
+
+| Host pair                                                                                | Integration surface                                                                                           | What it provides                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Coding-agent hosts (official Pi and [Fitch Pi](https://github.com/fitchmultz/pi))        | `package.json#pi`                                                                                             | All 17 individually toggleable extensions, prompt templates, and the `calm` theme. `/fitch-setup` capability-gates Fitch-only settings (`compactView`, `toolExposure`, and retiring standalone working-directory packages where built-in `change_dir` is available).                                                                                                                                                                                                      |
+| Pi Durable hosts (official `@earendil-works/pi-durable` and Fitch Pi `packages/durable`) | `@fitchmultz/pi-fitch-kit/durable`                                                                            | `createFitchKitDurableExtension` and granular builders: `calculator`, `backtick-guard`, `ExecutionEnv`-backed `tmux-guard`, opt-in payload-only OpenAI, xAI, and Google tiers (Anthropic Fast is strictly excluded because Durable's `beforeProviderRequest` hook cannot attach the required `anthropic-beta` HTTP header atomically; see [Fast modes](#fast-modes)), opt-in `anthropic-image-guard`, host-committed `local-date`, and callback `gemini-cache-telemetry`. |
+| Pi Roam hosts (official `@earendil-works/pi-roam` and Fitch Pi `apps/roam`)              | Layout C Chord plugin under `roam/` (`package.json#chord.plugins: ["roam"]`, plugin id `fitchmultz.fitchkit`) | Installs directly from Git without a prebuild. Contributes `calculator`, `backtick-guard`, and `ExecutionEnv`-backed `tmux-guard` via `HarnessPlugins`.                                                                                                                                                                                                                                                                                                                   |
+
 ## Command guide
 
 Use `/fitch-setup` to preview package and settings changes, or `/fitch-setup verify` to check without making changes. See [setup](#setup) for the manifest. The last five entries below are [audit prompt templates](../prompts/audit), not extension commands.
@@ -60,7 +68,7 @@ The first request includes the date. After local midnight, the next request appe
 
 ### Setup model check
 
-[`setup-models`](../extensions/setup-models.ts) provides `fitch_setup_models` for `/fitch-setup` to check requested routes in the running session and whether Pi ships built-in working-directory support. `available` describes this session. `sessionOnly` flags routes using a runtime authentication override such as `--api-key`. The check uses Pi's registry and provider status without reading credentials, making network calls, or starting another Pi process.
+[`setup-models`](../extensions/setup-models.ts) provides `fitch_setup_models` for `/fitch-setup` to check requested routes in the running session and host capabilities: built-in working-directory support (`supportsBuiltinChangeWorkingDir`), tool exposure settings (`supportsToolExposure`), and compact view (`supportsCompactView`). `available` describes this session. `sessionOnly` flags routes using a runtime authentication override such as `--api-key`. The check uses Pi's registry and provider status without reading credentials, making network calls, or starting another Pi process.
 
 ### Calculator
 
@@ -78,13 +86,15 @@ The picker supports keyboard and mouse wheel and click selection, `Ctrl+D` to de
 
 ### Message copy
 
-[`/copy-message`](../extensions/copy-message.ts) opens a picker with only user and assistant messages. Press `Alt+A` or click the title pill in fullscreen to show all copyable messages, including tool results, shell commands, displayed custom messages, and summaries. Repeat to return to chat only. `/copy-message --all` opens directly in that wider view.
+In the TUI, [`/copy-message`](../extensions/copy-message.ts) opens a picker with only user and assistant messages. Outside the TUI, pass a message number or `latest` instead. Press `Alt+A` or click the title pill in fullscreen to show all copyable messages, including tool results, shell commands, displayed custom messages, and summaries. Repeat to return to chat only. `/copy-message --all` opens directly in that wider view.
 
 Type to search. Toggle users (`Ctrl+U`), assistants (`Ctrl+A`), tools and shell commands (`Ctrl+T`), or other messages (`Alt+C`). Press `Tab` to preview, `Alt+M` to toggle metadata, and Enter or click a message to copy it.
 
 `/copy-message N` counts from 1, oldest first, using the same user and assistant list. `/copy-message --all N` counts all copyable messages instead. `/copy-message latest` (also `last` or `newest`) copies the last user or assistant message in Pi's active context, including context edits and compaction. Use `/copy-message --all latest` to copy the last copyable message of any kind. If there is no chat text, `latest` leaves the clipboard alone.
 
-The picker, numbered commands, and `/copy-user` read the stored branch with `{ images: "defer" }` so Fitch Pi does not load archived images. `/copy-user` copies the most recent user text. Both commands check clipboard delivery on macOS and Linux. Pass `--with-meta` to include the role and timestamp.
+The picker, numbered commands, and `/copy-user` read the stored branch with `{ images: "defer" }` so Fitch Pi does not load archived images. `/copy-user` copies the most recent user text. Pass `--with-meta` to include the role and timestamp.
+
+On macOS and Linux, both commands read back the clipboard to verify delivery in a local TUI. They skip readback in RPC, SSH, and headless sessions, where Pi can't verify your clipboard. Paste to confirm.
 
 ### Text-to-speech
 
@@ -108,7 +118,9 @@ Readout sends assistant text to [Google TTS](https://aistudio.google.com/docs/sp
 
 Without `tts.json`, readout uses the defaults. If the file is unreadable, isn't a JSON object, or specifies an invalid `baseUrl`, both manual and automatic readout pause until you fix it. `/tts status` explains why, and `/tts stop` still stops active playback.
 
-In tmux, when the active client is PocketMux, Pi sends playback commands to that client using [tmux passthrough](https://github.com/tmux/tmux/wiki/FAQ#what-is-the-passthrough-escape-sequence-and-how-do-i-use-it) (OSC 7780). `/tts` and the shortcut request playback; use `/tts stop` to stop. Voice and speed changes are saved locally and sent to PocketMux. `/tts auto` controls PocketMux's independent per-window setting. Host auto-readout stays silent while PocketMux is active. If the tmux query or delivery fails, Pi reports the error without starting local audio.
+In tmux, when the active client is PocketMux, Pi sends playback commands to that client using [tmux passthrough](https://github.com/tmux/tmux/wiki/FAQ#what-is-the-passthrough-escape-sequence-and-how-do-i-use-it) (OSC 7780). `/tts` and the shortcut request playback; use `/tts stop` to stop. PocketMux can play replies 1 through 50. Pi rejects higher indices without forwarding them. Pi saves voice and speed changes locally and forwards speed changes and the 30 built-in voices to PocketMux. Extended and custom voices stay local.
+
+`/tts auto` controls PocketMux's independent per-window setting. Host auto-readout stays silent while PocketMux is active. If the tmux query or delivery fails, Pi reports the error without starting local audio.
 
 Otherwise playback runs on the Pi host, including for RPC. Install `mpv`, `ffplay`, or SoX (`play`, except on Windows) to hear audio as it arrives. On Linux and Android/Termux, `paplay`, `pw-play`, and `aplay` can also stream at 1x.
 
@@ -384,14 +396,14 @@ The existing `{ "model": "provider/model-id" }` form remains supported when `pro
 
 `/fitch-setup` is a prompt, not an installer program. The main session follows it: it inspects the host, asks for the choices you have not already given, shows one preview, applies it, and verifies the result. `/fitch-setup verify` makes no changes.
 
-Setup does these things:
+Setup uses the launcher that started the session, such as `pi` or `pi-vanilla`, for version checks and package commands. Use that launcher in place of `<pi-bin>` below.
 
 - Checks that the running Node.js and Pi versions satisfy the manifest's supported version ranges and each selected package's requirements. It stops before any write if a host version is outside those ranges, including an excluded major or vulnerable patch. It does not upgrade Node.js or Pi.
-- Checks routes with `fitch_setup_models`. Start `pi --no-approve` without extra extensions or authentication overrides to verify user-wide availability. Setup excludes session-only routes from the startup pair, `enabledModels`, and context windows. If a trusted project or a one-off extension could supply models, setup skips those settings and continues with other choices.
-- Installs each selected package with `pi install <source> --no-approve`, exactly as the manifest lists it.
+- Checks routes with `fitch_setup_models`. Start `<pi-bin> --no-approve` without extra extensions or authentication overrides to verify user-wide availability. Setup excludes session-only routes from the startup pair, `enabledModels`, and context windows. If a trusted project or a one-off extension could supply models, setup skips those settings and continues with other choices.
+- Installs each selected package with `<pi-bin> install <source> --no-approve`, exactly as the manifest lists it.
 - Keeps a package that is already installed from the other channel. Pi treats npm and Git sources as different packages, and two copies would register the same tools twice.
 - Offers to remove an installed package that the manifest lists as retired, because its replacement registers the same tool or command.
-- Offers the settings example, the context windows, and the working-agreement blocks as separate choices.
+- Offers the settings example, the context windows, and the working-agreement blocks as separate choices. It offers `toolExposure.mcp` only when the host reports support for tool exposure, as Fitch Pi does.
 - Preserves everything else: other packages, resource filters, unrelated settings, and fast-mode state.
 
 Setup never reads credentials, adds MCP servers, or makes provider calls. Provider login, MCP server configuration, and the `agent-browser` command-line tool remain your steps. Start a new Pi process after setup installs or removes a package.
@@ -415,19 +427,19 @@ Setup never reads credentials, adds MCP servers, or makes provider calls. Provid
 
 [`examples/settings.json`](../examples/settings.json) is the public subset of my Pi settings. It has no credentials, paths, package list, or trust setting.
 
-| Key                               | Value                                                | Effect                                                                                                                             |
-| --------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `defaultProvider`, `defaultModel` | [Settings example](../examples/settings.json)        | Setup previews and saves the startup route as a pair or leaves both keys unchanged.                                                |
-| `defaultThinkingLevel`            | [Settings example](../examples/settings.json)        | The initial thinking level, chosen separately from the route.                                                                      |
-| `enabledModels`                   | See the [example](../examples/settings.json)         | The models used for startup selection and model cycling. Each is a key of `modelContextWindows`.                                   |
-| `defaultTools`                    | `+codemode`, `+tool_search`, `+grep`, `+find`, `+ls` | Adds these built-in tools to Pi's default selection                                                                                |
-| `toolExposure.mcp`                | `"deferred"`                                         | Defers `mcp` so Pi's `tool_search` loads it only when needed.                                                                      |
-| `extensions`                      | `-builtin:mcp`                                       | Turns off Pi's built-in MCP support, which `pi-mcp-adapter` replaces. Without it, Pi reports the replacement in a startup warning. |
-| `steeringMode`                    | `all`                                                | Delivers every queued steering message at once                                                                                     |
-| `compactView`                     | `true`                                               | Groups tool activity in the transcript. Fitch Pi documents this setting; official Pi does not.                                     |
-| `images.autoResize`               | `false`                                              | Sends source images at full detail. See [Image guard](#image-guard).                                                               |
-| `terminal.imageWidthCells`        | `120`                                                | Preferred inline image width                                                                                                       |
-| `compaction`                      | Reserve 64,000; keep 30,000 recent                   | Where automatic compaction starts, and how much recent conversation it keeps. Posthorse uses the same values for rollover.         |
+| Key                               | Value                                                | Effect                                                                                                                                        |
+| --------------------------------- | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `defaultProvider`, `defaultModel` | [Settings example](../examples/settings.json)        | Setup previews and saves the startup route as a pair or leaves both keys unchanged.                                                           |
+| `defaultThinkingLevel`            | [Settings example](../examples/settings.json)        | The initial thinking level, chosen separately from the route.                                                                                 |
+| `enabledModels`                   | See the [example](../examples/settings.json)         | The models used for startup selection and model cycling. Each is a key of `modelContextWindows`.                                              |
+| `defaultTools`                    | `+codemode`, `+tool_search`, `+grep`, `+find`, `+ls` | Adds these built-in tools to Pi's default selection                                                                                           |
+| `toolExposure.mcp`                | `"deferred"`                                         | Defers `mcp` so Pi's `tool_search` loads it only when needed. Fitch Pi supports this setting; official Pi does not, and setup skips it there. |
+| `extensions`                      | `-builtin:mcp`                                       | Turns off Pi's built-in MCP support, which `pi-mcp-adapter` replaces. Without it, Pi reports the replacement in a startup warning.            |
+| `steeringMode`                    | `all`                                                | Delivers every queued steering message at once                                                                                                |
+| `compactView`                     | `true`                                               | Groups tool activity in the transcript. Fitch Pi documents this setting; official Pi does not.                                                |
+| `images.autoResize`               | `false`                                              | Sends source images at full detail. See [Image guard](#image-guard).                                                                          |
+| `terminal.imageWidthCells`        | `120`                                                | Preferred inline image width                                                                                                                  |
+| `compaction`                      | Reserve 64,000; keep 30,000 recent                   | Where automatic compaction starts, and how much recent conversation it keeps. Posthorse uses the same values for rollover.                    |
 
 Setup merges each selected [context budget](pi-setup.md#long-tasks-and-context) into `models.json` as `providers.<provider>.modelOverrides.<model-id>.contextWindow`. This preserves native capabilities and pricing. Check the route's long-context price tier before raising its window.
 
@@ -446,9 +458,11 @@ A working agreement is model policy. It is not a technical authorization boundar
 
 The kit uses these Pi features but does not own them.
 
-**Tool discovery.** Pi supplies `tool_search` and `codemode`. An extension can register an optional tool as deferred, which keeps it out of the prompt until `tool_search` loads it or a `codemode` script calls it. Loading a tool does not widen its permissions. Loading a deferred tool for direct use takes a search round. Codemode can call registered deferred tools without loading them first.
+**Tool discovery and exposure.** Pi supplies `tool_search` and `codemode`. An extension can register an optional tool as deferred, which keeps it out of the prompt until `tool_search` loads it or a `codemode` script calls it. Loading a tool does not widen its permissions. Loading a deferred tool for direct use takes a search round. Codemode can call registered deferred tools without loading them first. Fitch Pi additionally exposes `toolExposure` in `settings.json`; setup checks `supportsToolExposure` and skips it on official Pi.
 
-**Compact view.** On Fitch Pi, `/compact-view` switches between grouped tool activity and the normal transcript, and remembers the choice for new sessions. Installing the kit never turns it on. Official Pi has no compact view, and setup skips the setting there.
+**Built-in working directory (`change_dir`).** Fitch Pi ships built-in working-directory switching (`change_dir` and `/cwd`). Setup checks `supportsBuiltinChangeWorkingDir` and retires standalone working-directory packages only when that built-in is available and enabled; official Pi keeps the standalone package.
+
+**Compact view.** On Fitch Pi, `/compact-view` switches between grouped tool activity and the normal transcript, and remembers the choice for new sessions. Installing the kit never turns it on. Official Pi has no compact view, and setup checks `supportsCompactView` and skips the setting there.
 
 **Restart.** Fitch Pi supplies `/restart` and `pi restart`. On official Pi, quit and start Pi again.
 

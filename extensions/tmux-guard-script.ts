@@ -1,8 +1,43 @@
-import { homedir } from "node:os";
-import { basename } from "node:path";
-import type { Command, CommandArgument, Word, WordPart } from "unbash";
-import { resolveAgainstDir } from "./execution-cwd.ts";
-import { inspectProcessKill, inspectTmuxArgs, type XargsParsed } from "./tmux-guard-argv.ts";
+import type { Command, CommandArgument, Word, WordPart } from "../roam/unbash.ts";
+import {
+	inspectProcessKill,
+	inspectTmuxArgs,
+	isWindowsPath,
+	pathBasename,
+	resolvePathAgainstDir,
+	type XargsParsed,
+} from "./tmux-guard-argv.ts";
+
+interface PathResolveOptions {
+	readonly homeDir?: string | undefined;
+	readonly resolvePath?: ((baseDir: string, target: string) => string) | undefined;
+}
+
+/** True when `rawPath` is `~` or home-relative (`~/...`, or `~\\...` on Windows roots). */
+export const isHomePath = (rawPath: string, refDir: string): boolean =>
+	rawPath === "~" ||
+	rawPath.startsWith("~/") ||
+	(isWindowsPath(refDir) && rawPath.startsWith("~\\"));
+
+/** Resolves `rawPath` against `baseDir` using optional host path/home overrides. */
+export const resolveTargetPath = (
+	baseDir: string,
+	rawPath: string,
+	options?: PathResolveOptions,
+): string => {
+	if (rawPath === "~") {
+		return options?.homeDir ?? rawPath;
+	}
+	if (options?.homeDir !== undefined && isHomePath(rawPath, options.homeDir)) {
+		const rest = rawPath.slice(2).replace(isWindowsPath(options.homeDir) ? /^[\\/]+/ : /^\/+/, "");
+		return options.resolvePath === undefined
+			? resolvePathAgainstDir(options.homeDir, rest, options.homeDir)
+			: options.resolvePath(options.homeDir, rest);
+	}
+	return options?.resolvePath === undefined
+		? resolvePathAgainstDir(baseDir, rawPath, options?.homeDir)
+		: options.resolvePath(baseDir, rawPath);
+};
 
 /** Best-effort static string for a parsed command word or assignment argument. */
 export const argText = (arg: CommandArgument): string =>
@@ -77,7 +112,11 @@ const isUsableStaticCdWord = (item: CommandArgument): item is Word =>
 	!item.value.includes("\0");
 
 /** Resolves the target directory of a static `cd` or `pushd` call, or `undefined` when dynamic. */
-export const resolveStaticCdTarget = (command: Command, currentCwd: string): string | undefined => {
+export const resolveStaticCdTarget = (
+	command: Command,
+	currentCwd: string,
+	options?: PathResolveOptions,
+): string | undefined => {
 	const words = commandWords(command);
 	const index = skipCdWrappers(words);
 	const headWord = words[index];
@@ -90,11 +129,16 @@ export const resolveStaticCdTarget = (command: Command, currentCwd: string): str
 	}
 	const targetItem = words[findCdOperandIndex(words, index + 1)];
 	if (targetItem === undefined) {
-		return cmd === "cd" ? homedir() : undefined;
+		return cmd === "cd" ? options?.homeDir : undefined;
 	}
-	return isUsableStaticCdWord(targetItem)
-		? resolveAgainstDir(currentCwd, targetItem.value)
-		: undefined;
+	if (!isUsableStaticCdWord(targetItem)) {
+		return undefined;
+	}
+	const target = targetItem.value;
+	if (isHomePath(target, options?.homeDir ?? currentCwd) && options?.homeDir === undefined) {
+		return undefined;
+	}
+	return resolveTargetPath(currentCwd, target, options);
 };
 
 export const shellQuoteToken = (token: string): string => `'${token.replaceAll("'", "'\\''")}'`;
@@ -166,7 +210,7 @@ const inspectArgvTokens = (tokens: readonly string[], label: string): string | u
 		if (token === undefined) {
 			continue;
 		}
-		const name = basename(token.replace(/^\\+/, ""));
+		const name = pathBasename(token.replace(/^\\+/, ""));
 		const hit = inspectSingleArgvToken(name, tokens.slice(index + 1));
 		if (hit !== undefined) {
 			return hit.replace("Blocked: ", `Blocked in ${label}: `);

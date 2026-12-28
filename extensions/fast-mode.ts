@@ -12,7 +12,6 @@ import {
 	PRIORITY_TOGGLES,
 	SESSION_MODE_ENTRY,
 	TOGGLES,
-	ULTRAFAST_PROVIDERS,
 	ULTRAFAST_UNAVAILABLE,
 	completeCommandOptions,
 	createStateWatcher,
@@ -21,14 +20,18 @@ import {
 	notify,
 	openAIMode,
 	openAIStatus,
-	ultrafastEligible,
 	writeEnabled,
 	type OpenAIMode,
 	type Toggle,
 } from "./fast-mode-policy.ts";
+import {
+	applyOpenAiOrXaiTierToPayload,
+	ULTRAFAST_PROVIDERS,
+	ultrafastEligible,
+} from "./fast-mode-payload.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { onProviderStream } from "./hook-options.ts";
-import { FastModeSession } from "./fast-mode-session.ts";
+import { FastModeSession, isCacheReplay } from "./fast-mode-session.ts";
 import { googleTierStatePath, registerGoogleTier } from "./google-tier.ts";
 
 export { fastRates } from "./fast-mode-policy.ts";
@@ -72,7 +75,7 @@ const applyStartupFlags = (pi: ExtensionAPI, ctx: ExtensionContext): string | un
 	}
 	if (fast || ultrafast) {
 		const tier = ultrafast ? "ultrafast" : undefined;
-		writeEnabled(OPENAI_TOGGLE.statePath, true, tier);
+		writeEnabled(OPENAI_TOGGLE.statePath(ctx), true, tier);
 	}
 	return undefined;
 };
@@ -110,9 +113,9 @@ const applyPriorityTier = (
 	event: BeforeProviderRequestEvent,
 	ctx: ExtensionContext,
 	session: FastModeSession,
-): Record<string, unknown> | undefined => {
+): unknown => {
 	const toggle = PRIORITY_TOGGLES.find((candidate) => candidate.eligible(ctx.model));
-	if (toggle === undefined) {
+	if (toggle === undefined || isCacheReplay(event, event.payload, ctx)) {
 		return undefined;
 	}
 	const payload = event.payload;
@@ -125,7 +128,10 @@ const applyPriorityTier = (
 	if (isDelegatedSubagent(ctx)) {
 		return undefined;
 	}
-	return enabled(toggle.statePath) ? { ...payload, service_tier: "priority" } : undefined;
+	if (!enabled(toggle.statePath(ctx))) {
+		return undefined;
+	}
+	return applyOpenAiOrXaiTierToPayload(payload, ctx.model, "priority");
 };
 
 /** One registered toggle command, with its parsed request shape. */
@@ -189,12 +195,12 @@ const parseToggleCommand = (
 	return { command };
 };
 
-function simpleToggle(command: string, toggle: Toggle): boolean {
+function simpleToggle(command: string, statePath: string): boolean {
 	if (!TOGGLE_VERBS.has(command)) {
-		return enabled(toggle.statePath);
+		return enabled(statePath);
 	}
-	const on = command === "toggle" ? !enabled(toggle.statePath) : command !== "off";
-	writeEnabled(toggle.statePath, on);
+	const on = command === "toggle" ? !enabled(statePath) : command !== "off";
+	writeEnabled(statePath, on);
 	return on;
 }
 function nextOpenAIMode(command: string, previous: OpenAIMode): OpenAIMode {
@@ -209,10 +215,10 @@ function applyOpenAICommand(
 	ctx: ExtensionContext,
 ): void {
 	const changing = TOGGLE_VERBS.has(command);
-	const previous = openAIMode();
+	const previous = openAIMode(ctx);
 	const mode = changing ? nextOpenAIMode(command, previous) : previous;
 	if (changing) {
-		writeSharedMode(mode);
+		writeSharedMode(ctx, mode);
 		session.clearModeErrors(ctx);
 	}
 	const policy = session.policy(ctx, mode);
@@ -245,7 +251,7 @@ const runToggleCommand = async (
 		applyOpenAICommand(command, session, ctx);
 		return;
 	}
-	const on = simpleToggle(command, toggle);
+	const on = simpleToggle(command, toggle.statePath(ctx));
 	session.updateFooter(ctx, undefined, { toggle, on });
 	notify(ctx, `${toggle.label} fast mode ${on ? "ON" : "OFF"}`, "info");
 };
@@ -366,8 +372,12 @@ const nextUltrafastTier = (command: string, current: OpenAIMode): "ultrafast" | 
 	return "ultrafast";
 };
 
-function writeSharedMode(mode: OpenAIMode): void {
-	writeEnabled(OPENAI_TOGGLE.statePath, mode !== "off", mode === "ultrafast" ? mode : undefined);
+function writeSharedMode(ctx: ExtensionContext, mode: OpenAIMode): void {
+	writeEnabled(
+		OPENAI_TOGGLE.statePath(ctx),
+		mode !== "off",
+		mode === "ultrafast" ? mode : undefined,
+	);
 }
 const runUltrafastCommand = async (
 	args: string,
@@ -398,7 +408,7 @@ const runUltrafastCommand = async (
 			session.setLocalMode(next ?? undefined);
 			shared = policy.shared;
 		} else {
-			writeSharedMode(next);
+			writeSharedMode(ctx, next);
 			shared = next;
 		}
 		session.clearModeErrors(ctx);
@@ -448,18 +458,21 @@ function fastMode(pi: ExtensionAPI): void {
 	// service_tier is OpenAI/xAI priority; gate by provider so other
 	// OpenAI-compatible endpoints never receive it.
 	pi.on("before_provider_request", (event, ctx) => {
-		stateWatcher.sync();
+		stateWatcher.sync(ctx);
 		return applyPriorityTier(event, ctx, session);
 	});
 	onProviderStream(pi, ULTRAFAST_PROVIDERS, (event, ctx) => session.observeReply(event, ctx));
 	pi.on("message_end", (event, ctx) => session.observeMessage(event, ctx));
+	pi.on("agent_end", () => session.endRun());
 
-	const refreshListeners: Array<() => void> = [() => session.refreshFooter()];
+	const refreshListeners: Array<(ctx?: ExtensionContext) => void> = [
+		(ctx) => session.refreshFooter(ctx),
+	];
 	const stateWatcher = createStateWatcher(
-		() => [...TOGGLES.map((toggle) => toggle.statePath), googleTierStatePath()],
-		() => {
+		(ctx) => [...TOGGLES.map((toggle) => toggle.statePath(ctx)), googleTierStatePath(ctx)],
+		(ctx) => {
 			for (const refresh of refreshListeners) {
-				refresh();
+				refresh(ctx);
 			}
 		},
 	);
@@ -468,7 +481,7 @@ function fastMode(pi: ExtensionAPI): void {
 	// only redrawing after local toggles.
 	pi.on("session_start", (event, ctx) => {
 		handleSessionStart(pi, session, event, ctx);
-		stateWatcher.start(ctx.hasUI);
+		stateWatcher.start(ctx.hasUI, ctx);
 	});
 	pi.on("session_shutdown", (event, ctx) => {
 		if (event.reason === "reload" && session.startupError !== undefined) {
@@ -478,12 +491,12 @@ function fastMode(pi: ExtensionAPI): void {
 		session.release();
 	});
 	pi.on("session_tree", (_event, ctx) => {
-		stateWatcher.sync();
+		stateWatcher.sync(ctx);
 		session.adoptBranch(ctx);
 		session.updateFooter(ctx);
 	});
 	pi.on("model_select", (_event, ctx) => {
-		stateWatcher.sync();
+		stateWatcher.sync(ctx);
 		session.updateFooter(ctx);
 	});
 
@@ -495,7 +508,7 @@ function fastMode(pi: ExtensionAPI): void {
 				: toggle.description,
 			getArgumentCompletions: (prefix) => completeCommandOptions(options, prefix),
 			handler: (args, ctx) => {
-				stateWatcher.sync();
+				stateWatcher.sync(ctx);
 				return runToggleCommand(args, ctx, session, { name, toggle, emptyMeansToggle });
 			},
 		});
@@ -509,11 +522,11 @@ function fastMode(pi: ExtensionAPI): void {
 			"Toggle OpenAI Ultrafast globally, or use --session for a session-only override (up to 6x API/credit price)",
 		getArgumentCompletions: completeUltrafastArgs,
 		handler: (args, ctx) => {
-			stateWatcher.sync();
+			stateWatcher.sync(ctx);
 			return runUltrafastCommand(args, ctx, session, pi);
 		},
 	});
-	refreshListeners.push(registerGoogleTier(pi, () => stateWatcher.sync()));
+	refreshListeners.push(registerGoogleTier(pi, stateWatcher.sync));
 }
 
 export default Object.assign(fastMode, { supportsLiveSteering: true as const });

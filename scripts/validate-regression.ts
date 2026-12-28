@@ -15,6 +15,8 @@ type ValidatorInput = {
 	settings: Record<string, unknown>;
 	agreement: string;
 	promptOverrides?: ReadonlyMap<string, string>;
+	roamPlugin?: Record<string, unknown>;
+	roamPackageJson?: Record<string, unknown>;
 };
 
 /** Derives one regression case's inputs from the checked-in ones. */
@@ -64,6 +66,8 @@ const validate = (
 		settingsExample: input.settings,
 		agreement: input.agreement,
 		...(input.promptOverrides === undefined ? {} : { promptOverrides: input.promptOverrides }),
+		...(input.roamPlugin === undefined ? {} : { roamPlugin: input.roamPlugin }),
+		...(input.roamPackageJson === undefined ? {} : { roamPackageJson: input.roamPackageJson }),
 	});
 };
 
@@ -403,6 +407,135 @@ suite.push(
 			}
 			return { ...input, packageJson };
 		}, "@earendil-works/pi-coding-agent must pin an exact Pi development baseline");
+	}),
+);
+
+suite.push(
+	test("multi-target Chord plugin and subpath exports must stay aligned", () => {
+		const roamPlugin = requireRecord(
+			JSON.parse(readFileSync(join(root, "roam/plugin.json"), "utf8")),
+			"roam/plugin.json",
+		);
+		const roamPackageJson = requireRecord(
+			JSON.parse(readFileSync(join(root, "roam/package.json"), "utf8")),
+			"roam/package.json",
+		);
+
+		rejects(
+			(input) => ({
+				...input,
+				packageJson: { ...input.packageJson, chord: { plugins: [] } },
+			}),
+			'package.json chord.plugins must include "roam"',
+		);
+		rejects(
+			(input) => ({ ...input, roamPlugin: { ...roamPlugin, version: "0.0.1" } }),
+			"roam/plugin.json version must match package.json",
+		);
+		rejects(
+			(input) => ({ ...input, roamPackageJson: { ...roamPackageJson, version: "0.0.1" } }),
+			"roam/package.json version must match package.json",
+		);
+		const dependencies = jsonField(roamPackageJson, "dependencies", "roam dependencies");
+		const rootDeps = jsonField(base.packageJson, "dependencies", "package dependencies");
+		const required = ["decimal.js", "expr-eval-fork", "unbash"];
+		for (const dep of required) {
+			const remaining = { ...dependencies };
+			delete remaining[dep];
+			rejects(
+				(input) => ({
+					...input,
+					roamPackageJson: { ...roamPackageJson, dependencies: remaining },
+				}),
+				`roam/package.json dependencies must include ${dep}`,
+			);
+			const remainingRoot = { ...rootDeps };
+			delete remainingRoot[dep];
+			rejects(
+				(input) => ({
+					...input,
+					packageJson: { ...input.packageJson, dependencies: remainingRoot },
+				}),
+				`package.json dependencies must include ${dep}`,
+			);
+		}
+		for (const field of ["dependencies", "optionalDependencies"] as const) {
+			const existing = field === "dependencies" ? dependencies : {};
+			for (const dep of [
+				"marked",
+				"react",
+				"react-dom",
+				"@base-ui/react",
+				"@earendil-works/elanor",
+				"@earendil-works/elanor-markdown",
+				"@earendil-works/elanor-react",
+				"@earendil-works/pi-roam",
+				"@earendil-works/pi-durable",
+			]) {
+				rejects(
+					(input) => ({
+						...input,
+						roamPackageJson: { ...roamPackageJson, [field]: { ...existing, [dep]: "1.0.0" } },
+					}),
+					`roam/package.json ${field} must not include ${dep}`,
+				);
+			}
+			for (const [alias, spec, target] of [
+				["markdown", "npm:marked@16", "marked"],
+				["roamHost", "npm:@earendil-works/pi-roam@^1.12.0", "@earendil-works/pi-roam"],
+			] as const) {
+				rejects(
+					(input) => ({
+						...input,
+						roamPackageJson: { ...roamPackageJson, [field]: { ...existing, [alias]: spec } },
+					}),
+					`roam/package.json ${field} must not include ${target}`,
+				);
+			}
+			for (const dep of required) {
+				rejects(
+					(input) => ({
+						...input,
+						roamPackageJson: { ...roamPackageJson, [field]: { ...existing, [dep]: "0.0.1" } },
+					}),
+					`roam/package.json ${field}.${dep} must match package.json dependencies.${dep}`,
+				);
+			}
+		}
+		for (const badTypes of [
+			"./types/../extensions/expr-eval-fork.d.ts",
+			"./types/./durable.d.ts",
+			"./types/..\\extensions\\expr-eval-fork.d.ts",
+		]) {
+			rejects((input) => {
+				const packageJson = structuredClone(input.packageJson);
+				const exportsMap = jsonField(packageJson, "exports", "package exports");
+				const durableExport = jsonField(exportsMap, "./durable", "package exports ./durable");
+				durableExport.types = badTypes;
+				return { ...input, packageJson };
+			}, 'package.json exports["./durable"].types must point to a ./types/*.d.ts file');
+		}
+		rejects((input) => {
+			const packageJson = structuredClone(input.packageJson);
+			const exportsMap = jsonField(packageJson, "exports", "package exports");
+			const durableExport = jsonField(exportsMap, "./durable", "package exports ./durable");
+			durableExport.types = "./types/missing.d.ts";
+			return { ...input, packageJson };
+		}, 'package.json exports["./durable"].types target missing: ./types/missing.d.ts');
+		rejects((input) => {
+			const packageJson = structuredClone(input.packageJson);
+			const exportsMap = jsonField(packageJson, "exports", "package exports");
+			const ttsExport = jsonField(exportsMap, "./tts", "package exports ./tts");
+			ttsExport.types = "./extensions/tts-core.ts";
+			return { ...input, packageJson };
+		}, 'package.json exports["./tts"].types must point to a ./types/*.d.ts file');
+		rejects((input) => {
+			const packageJson = structuredClone(input.packageJson);
+			const exportsMap = jsonField(packageJson, "exports", "package exports");
+			const durableExport = jsonField(exportsMap, "./durable", "package exports ./durable");
+			durableExport.import = "./durable/index.ts";
+			return { ...input, packageJson };
+		}, 'package.json exports["./durable"].import must be ./dist/durable/index.js');
 	}),
 );
 

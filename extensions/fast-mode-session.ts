@@ -8,13 +8,12 @@ import {
 	openAIMode,
 	type Toggle,
 	restoreSessionOpenAIMode,
-	ultrafastEligible,
-	ultrafastRequest,
 	updateFooterStatus,
 	type OpenAIMode,
 	type OpenAIRequestPolicy,
 	type SessionOpenAIMode,
 } from "./fast-mode-policy.ts";
+import { applyOpenAiOrXaiTierToPayload, ultrafastEligible } from "./fast-mode-payload.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 
@@ -47,6 +46,7 @@ function returnedTierStatus(data: unknown): string | undefined {
 
 type OpenAITier = Exclude<OpenAIMode, "off">;
 type TierRequest = { provider: string; model: string; tier: OpenAITier };
+type TierReply = { model: NonNullable<ExtensionContext["model"]>; status: string };
 type PauseAction = { action: "clear" } | ({ action: "pause" } & TierRequest);
 const PAUSE_ENTRY = "openai-tier-pause";
 
@@ -55,6 +55,16 @@ const tierKey = ({ provider, model, tier }: TierRequest): string =>
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
+
+// Pi's cache warmer reuses the request callbacks without emitting message_end.
+// The native hooks omit the stream options (including cacheWarm) on idle replays.
+export function isCacheReplay(event: object, data: unknown, ctx: ExtensionContext): boolean {
+	return (
+		("cacheWarm" in event && event.cacheWarm === true) ||
+		(isRecord(data) && data.cacheWarm === true) ||
+		ctx.isIdle()
+	);
+}
 
 const isCompactionTrigger = (payload: object): boolean => {
 	if (!("input" in payload) || !Array.isArray(payload.input)) {
@@ -138,8 +148,8 @@ export class FastModeSession {
 	private launchError: string | undefined;
 	private localMode: SessionOpenAIMode | undefined;
 	private lastContext: ExtensionContext | undefined;
-	private lastReply: { model: NonNullable<ExtensionContext["model"]>; status: string } | undefined;
-	private pending: TierRequest | undefined;
+	private lastReply: TierReply | undefined;
+	private pending: { request: TierRequest; reply?: TierReply } | undefined;
 	private rejected = new Set<string>();
 
 	constructor(appendEntry: ExtensionAPI["appendEntry"]) {
@@ -162,6 +172,11 @@ export class FastModeSession {
 
 	release(): void {
 		this.lastContext = undefined;
+		this.pending = undefined;
+	}
+
+	endRun(): void {
+		this.pending = undefined;
 	}
 
 	get requestContext(): ExtensionContext | undefined {
@@ -180,7 +195,7 @@ export class FastModeSession {
 		// Only explicit status/notification consumers need shared state when inheritance is disabled.
 		let snapshot = shared;
 		const readShared = (): OpenAIMode => {
-			snapshot ??= openAIMode();
+			snapshot ??= openAIMode(ctx);
 			return snapshot;
 		};
 		const local = this.localMode;
@@ -209,7 +224,7 @@ export class FastModeSession {
 		};
 	}
 
-	applyTier(payload: object, ctx: ExtensionContext): Record<string, unknown> | undefined {
+	applyTier(payload: object, ctx: ExtensionContext): unknown {
 		// Background provider-summary compaction requests never emit message_end
 		// and should stay on standard billing without disturbing pending tracking.
 		if (isCompactionTrigger(payload)) {
@@ -221,27 +236,33 @@ export class FastModeSession {
 		if (model === undefined || mode === "off" || rejected) {
 			return undefined;
 		}
-		const payloadModel = "model" in payload ? payload.model : undefined;
-		if (mode === "ultrafast" && !ultrafastRequest(model, payloadModel)) {
+		const result = applyOpenAiOrXaiTierToPayload(payload, model, mode);
+		if (result === payload) {
 			return undefined;
 		}
-		this.pending = { provider: model.provider, model: model.id, tier: mode };
-		return { ...payload, service_tier: mode };
+		this.pending = { request: { provider: model.provider, model: model.id, tier: mode } };
+		return result;
 	}
 
 	observeMessage({ message }: MessageEndEvent, ctx: ExtensionContext): void {
 		if (message.role !== "assistant") {
 			return;
 		}
-		const sent = this.pending;
+		const pending = this.pending;
 		this.pending = undefined;
 		if (
-			sent === undefined ||
+			pending === undefined ||
 			this.sessionId !== ctx.sessionManager.getSessionId() ||
-			message.provider !== sent.provider ||
-			message.model !== sent.model ||
-			!tierWasRejected(message, sent.tier)
+			message.provider !== pending.request.provider ||
+			message.model !== pending.request.model
 		) {
+			return;
+		}
+		if (pending.reply !== undefined) {
+			this.lastReply = pending.reply;
+		}
+		const sent = pending.request;
+		if (!tierWasRejected(message, sent.tier)) {
 			return;
 		}
 		this.recordPauseAction(ctx, { action: "pause", ...sent });
@@ -255,16 +276,20 @@ export class FastModeSession {
 		}
 	}
 
-	observeReply(
-		{ data, provider, api, model: id }: ProviderStreamEvent,
-		ctx: ExtensionContext,
-	): void {
+	observeReply(event: ProviderStreamEvent, ctx: ExtensionContext): void {
+		const { data, provider, api, model: id } = event;
+		const pending = this.pending;
+		if (pending?.request.tier !== "ultrafast" || isCacheReplay(event, data, ctx)) {
+			return;
+		}
 		const status = returnedTierStatus(data);
 		if (status === undefined) {
 			return;
 		}
 		const model = ctx.model;
 		if (
+			pending.request.model !== id ||
+			pending.request.provider !== provider ||
 			model?.id !== id ||
 			model.provider !== provider ||
 			model.api !== api ||
@@ -272,10 +297,7 @@ export class FastModeSession {
 		) {
 			return;
 		}
-		const { mode, rejected } = this.policy(ctx);
-		if (mode === "ultrafast" && !rejected) {
-			this.lastReply = { model, status };
-		}
+		pending.reply = { model, status };
 	}
 
 	replyStatus(ctx: ExtensionContext, { mode, rejected }: OpenAIRequestPolicy): string {
@@ -319,8 +341,7 @@ export class FastModeSession {
 		updateFooterStatus(ctx, policy, selection);
 	}
 
-	refreshFooter(): void {
-		const ctx = this.lastContext;
+	refreshFooter(ctx = this.lastContext): void {
 		if (ctx !== undefined) {
 			updateFooterStatus(ctx, this.policy(ctx));
 		}
