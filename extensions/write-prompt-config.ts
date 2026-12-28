@@ -306,6 +306,9 @@ export type DeferredPrefixSnapshot = SessionPrefixSnapshot & {
 	hydrate: (messages: Message[], omitted: ReadonlySet<MediaModality>) => Message[];
 };
 
+const isDisabledImagePlaceholder = (block: MessageContentBlock | undefined): boolean =>
+	block?.type === "text" && block.text === DISABLED_IMAGE_PLACEHOLDER;
+
 function replaceBlockedImages(message: Message): Message {
 	if (
 		(message.role !== "user" && message.role !== "toolResult") ||
@@ -317,12 +320,7 @@ function replaceBlockedImages(message: Message): Message {
 	for (const part of message.content) {
 		const next: MessageContentBlock =
 			part.type === "image" ? { type: "text", text: DISABLED_IMAGE_PLACEHOLDER } : part;
-		const previous = filtered.at(-1);
-		if (
-			next.text === DISABLED_IMAGE_PLACEHOLDER &&
-			previous?.type === "text" &&
-			previous.text === DISABLED_IMAGE_PLACEHOLDER
-		) {
+		if (isDisabledImagePlaceholder(next) && isDisabledImagePlaceholder(filtered.at(-1))) {
 			continue;
 		}
 		filtered.push(next);

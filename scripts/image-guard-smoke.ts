@@ -239,6 +239,7 @@ let writerCompletions = 0;
 loaded.runtime.appendUsage = () => {
 	writerCompletions++;
 };
+loaded.runtime.getSettings = () => ({});
 const beforeWriter = decodeCount();
 const draftContext = {
 	hasUI: true,

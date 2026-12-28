@@ -2033,7 +2033,12 @@ for (const command of ["draft", "side-question"]) {
 		reasoningDeadline: deadline,
 		openaiResponsesReplay: {
 			contentLength: 1,
-			timingItems: [{ beforeContentIndex: 0, item: { type: "reasoning_deadline", ...deadline } }],
+			timingItems: [
+				{
+					beforeContentIndex: 0,
+					item: { type: "reasoning_deadline" as const, id: "rd-1", ...deadline },
+				},
+			],
 		},
 	};
 	const history = [earlierQuestion, earlierReply];

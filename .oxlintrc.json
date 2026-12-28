@@ -1,11 +1,6 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "ignorePatterns": [
-    "roam/**",
-    "!roam/ask-question-arguments.ts",
-    "!roam/math.ts",
-    "!roam/unbash.ts"
-  ],
+  "ignorePatterns": ["roam/**"],
   "plugins": ["eslint", "typescript", "unicorn", "oxc", "import", "promise"],
   "categories": {
     "correctness": "error",
