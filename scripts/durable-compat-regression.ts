@@ -213,7 +213,7 @@ function remote(mode: "ok" | "large" | "error" | "throw" = "ok") {
 		cwd: "/workspace",
 		async absolutePath(path, ctx) {
 			assert.equal(ctx, context);
-			return ok(path);
+			return ok(path.replace(/^~(?=\/|$)/, "/home/remote"));
 		},
 		async joinPath(parts, ctx) {
 			assert.equal(ctx, context);
@@ -221,10 +221,12 @@ function remote(mode: "ok" | "large" | "error" | "throw" = "ok") {
 		},
 		async fileInfo(path, ctx) {
 			assert.equal(ctx, context);
-			if (path === "/workspace/sub") {
+			if (path === "/workspace/sub" || path === "/home/remote") {
 				return ok({ kind: "directory", size: 0 });
 			}
-			return path === "/workspace/sub/remote.sh"
+			return path === "/workspace/sub/remote.sh" ||
+				path === "/home/remote/nuke.sh" ||
+				path === "/home/remote/scripts/nuke.sh"
 				? ok({ kind: "file", size: mode === "large" ? 256 * 1024 + 1 : 16 })
 				: missing;
 		},
@@ -296,6 +298,20 @@ await test("bash rechecks changed arguments and reads only the execution host's 
 	assert.deepEqual(executed, []);
 });
 
+await test("bash inspects home-relative scripts and cd on the execution host", async () => {
+	const { base, executed } = bashBase();
+	const wrapped = createTmuxGuardToolWrap().wrap(base);
+	for (const command of ["bash ~/nuke.sh", "cd ~ && bash nuke.sh", "cd && bash nuke.sh"]) {
+		const host = remote();
+		const result = await wrapped.execute({ command }, host, context);
+		assert.ok("isError" in result && result.isError, command);
+		assert.match(result.output[0]?.text ?? "", /tmux/);
+		assert.deepEqual(host.opened, ["/home/remote/nuke.sh"]);
+		assert.deepEqual(host.closed, host.opened);
+	}
+	assert.deepEqual(executed, []);
+});
+
 await test("background launches inspect scripts in the host cwd override and leave job controls untouched", async () => {
 	const host = remote();
 	const args = { command: "bash ./remote.sh", cwd: "sub" };
@@ -312,6 +328,7 @@ await test("background launches inspect scripts in the host cwd override and lea
 	for (const input of [
 		{ ...args, action: "start" },
 		{ ...args, cwd: "/workspace/sub" },
+		{ command: "bash nuke.sh", cwd: "~/scripts", action: "start" },
 	]) {
 		const result = await wrapped.execute(input, host, context);
 		assert.ok("isError" in result && result.isError);
@@ -323,7 +340,11 @@ await test("background launches inspect scripts in the host cwd override and lea
 		assert.equal(await wrapped.execute(input, host, context), input);
 	}
 	assert.equal(executed.length, 2);
-	assert.deepEqual(host.opened, ["/workspace/sub/remote.sh", "/workspace/sub/remote.sh"]);
+	assert.deepEqual(host.opened, [
+		"/workspace/sub/remote.sh",
+		"/workspace/sub/remote.sh",
+		"/home/remote/scripts/nuke.sh",
+	]);
 	assert.deepEqual(host.closed, host.opened);
 });
 

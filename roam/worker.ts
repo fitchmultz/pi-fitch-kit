@@ -215,8 +215,8 @@ function askQuestion(session: SessionId) {
 					note: "The answer will arrive in this conversation. To look it up later, call ask_question with readId set to requestId.",
 				});
 			}
-			// Durable persists the request ID with the sleep. If interrupted before that commit,
-			// Roam keys the raise by this same conversation, task, and tool call on replay.
+			// Park immediately after raising. Durable keeps early signals and hands even an
+			// uncommitted park to cancel on Stop. On close, Roam replays the same raise.
 			let request = api.checkpoint;
 			if (request === undefined) {
 				const receipt = await raiseAsAgents(FitchAskQuestionWaitRequest, payload, context);
@@ -224,11 +224,12 @@ function askQuestion(session: SessionId) {
 				if (receipt.status !== "open" && receipt.status !== "resolved") {
 					return answered({ status: receiptStatus(receipt.status), requestId: request });
 				}
-			}
-			const settled = await api.readSignal(RequestSettled, request, context);
-			if (settled?.kind === "value") {
-				const { status, result } = settled.value;
-				return answered(result ?? { status: receiptStatus(status), requestId: request });
+			} else {
+				const settled = await api.readSignal(RequestSettled, request, context);
+				if (settled?.kind === "value") {
+					const { status, result } = settled.value;
+					return answered(result ?? { status: receiptStatus(status), requestId: request });
+				}
 			}
 			return { kind: "sleep", checkpoint: request, signals: [RequestSettled.key(request)] };
 		},

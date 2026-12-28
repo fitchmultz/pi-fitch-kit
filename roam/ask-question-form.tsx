@@ -22,6 +22,7 @@ import {
 	useNarrowViewport,
 } from "@earendil-works/pi-roam/v1/web";
 import { type CSSProperties, type ReactElement, type ReactNode, useId, useState } from "react";
+import styles from "./ask-question-form.module.css";
 import { messages } from "./messages.ts";
 import type { AskQuestionAnswer, AskQuestionInput, AskQuestionItem } from "./own.ts";
 
@@ -406,6 +407,7 @@ function SingleSelectQuestion({
 				<Stack align="stretch" gap={compact ? "xxSmall" : "xSmall"}>
 					{choices.map((choice) => (
 						<SelectionControlAndLabel
+							className={styles.optionRow}
 							key={choice}
 							control={
 								<Radio.Root data-fitchkit-option={choice} value={choice}>
@@ -417,6 +419,7 @@ function SingleSelectQuestion({
 						</SelectionControlAndLabel>
 					))}
 					<SelectionControlAndLabel
+						className={styles.optionRow}
 						control={
 							<Radio.Root data-fitchkit-other={question.id} value={OTHER_VALUE}>
 								<Radio.Indicator />
@@ -501,7 +504,7 @@ function MultiSelectQuestion({
 	return (
 		<Stack align="stretch" gap={compact ? "xSmall" : "small"}>
 			<Fieldset.Root
-				aria-describedby={invalid ? fieldErrorId : undefined}
+				aria-describedby={invalid ? fieldErrorId : errorId}
 				aria-invalid={invalid || undefined}
 				disabled={disabled}
 				style={hidePrompt ? RELATIVE_CONTAINER_STYLE : undefined}
@@ -518,6 +521,7 @@ function MultiSelectQuestion({
 					</Text>
 					{choices.map((choice) => (
 						<SelectionControlAndLabel
+							className={styles.optionRow}
 							key={choice}
 							control={
 								<Checkbox.Root
@@ -536,6 +540,7 @@ function MultiSelectQuestion({
 						</SelectionControlAndLabel>
 					))}
 					<SelectionControlAndLabel
+						className={styles.optionRow}
 						control={
 							<Checkbox.Root
 								checked={entry.otherSelected}
@@ -717,10 +722,10 @@ function FormActionBar({
 	if (narrow) {
 		return (
 			<Stack align="stretch" data-fitchkit-actions="stacked" gap="xSmall">
+				{leading}
 				{primary}
 				{secondary}
 				{decline}
-				{leading}
 			</Stack>
 		);
 	}
@@ -782,6 +787,7 @@ function QuestionsFormBody({
 	const expand = shouldOfferExpand(input, compact);
 	const expandButton = expand ? (
 		<Button
+			className={styles.expandButton}
 			data-fitchkit-expand=""
 			density="compact"
 			hierarchy="secondary"
@@ -900,6 +906,7 @@ function HandoffFormBody({
 				</Chip.Root>
 				{compact ? (
 					<Button
+						className={styles.expandButton}
 						data-fitchkit-expand=""
 						density="compact"
 						hierarchy="secondary"

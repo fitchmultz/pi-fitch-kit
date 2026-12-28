@@ -1,0 +1,12 @@
+/* Touch devices keep option rows and compact expand buttons at least a finger's size. */
+@media (pointer: coarse) {
+	.optionRow {
+		display: flex;
+		align-items: center;
+		min-block-size: var(--semantic-dimension-size-x-large);
+	}
+
+	.expandButton {
+		min-block-size: var(--semantic-dimension-size-x-large);
+	}
+}
