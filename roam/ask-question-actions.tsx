@@ -50,35 +50,29 @@ function actionDisabled({
 	return refreshing || !canAnswer || (anyPending && !pending);
 }
 
-function ActionButton<Action extends string>({
+function ActionButton({
 	action,
 	activeAction,
 	anyPending,
 	canAnswer,
-	handoff,
 	hierarchy,
-	label,
 	onClick,
-	pendingLabel,
 	refreshing,
 	semantic,
-	submit = false,
 }: {
-	readonly action: Action;
-	readonly activeAction: Action | undefined;
+	readonly action: QuestionsAction | HandoffAction;
+	readonly activeAction: QuestionsAction | HandoffAction | undefined;
 	readonly anyPending: boolean;
 	readonly canAnswer: boolean;
-	readonly handoff?: "done" | "unable";
 	readonly hierarchy: ButtonHierarchy;
-	readonly label: string;
 	readonly onClick?: () => void;
-	readonly pendingLabel: string;
 	readonly refreshing: boolean;
 	readonly semantic?: ButtonSemantic;
-	readonly submit?: boolean;
 }): ReactElement {
+	const { t } = useMessages(messages);
 	const pending = activeAction === action;
 	const actionsDisabled = anyPending || refreshing || !canAnswer;
+	const handoff = action === "done" || action === "unable" ? action : undefined;
 	return (
 		<Button
 			className={styles.actionButton}
@@ -93,9 +87,9 @@ function ActionButton<Action extends string>({
 			}}
 			pending={pending}
 			semantic={semantic}
-			type={submit ? "submit" : "button"}
+			type={action === "send" ? "submit" : "button"}
 		>
-			{pending ? pendingLabel : label}
+			{t(pending ? "sending" : action)}
 		</Button>
 	);
 }
@@ -146,7 +140,6 @@ export function QuestionsActionBar({
 	readonly onDecline: () => void;
 	readonly refreshing: boolean;
 }): ReactElement {
-	const { t } = useMessages(messages);
 	return (
 		<FormActionBar
 			decline={
@@ -156,9 +149,7 @@ export function QuestionsActionBar({
 					anyPending={anyPending}
 					canAnswer={canAnswer}
 					hierarchy="tertiary"
-					label={t("decline")}
 					onClick={onDecline}
-					pendingLabel={t("sending")}
 					refreshing={refreshing}
 				/>
 			}
@@ -170,10 +161,7 @@ export function QuestionsActionBar({
 					anyPending={anyPending}
 					canAnswer={canAnswer}
 					hierarchy="primary"
-					label={t("send")}
-					pendingLabel={t("sending")}
 					refreshing={refreshing}
-					submit
 				/>
 			}
 		/>
@@ -199,7 +187,6 @@ export function HandoffActionBar({
 	readonly onUnable: () => void;
 	readonly refreshing: boolean;
 }): ReactElement {
-	const { t } = useMessages(messages);
 	return (
 		<FormActionBar
 			decline={
@@ -209,9 +196,7 @@ export function HandoffActionBar({
 					anyPending={anyPending}
 					canAnswer={canAnswer}
 					hierarchy="tertiary"
-					label={t("decline")}
 					onClick={onDecline}
-					pendingLabel={t("sending")}
 					refreshing={refreshing}
 				/>
 			}
@@ -222,11 +207,8 @@ export function HandoffActionBar({
 					activeAction={activeAction}
 					anyPending={anyPending}
 					canAnswer={canAnswer}
-					handoff="done"
 					hierarchy="primary"
-					label={t("done")}
 					onClick={onDone}
-					pendingLabel={t("sending")}
 					refreshing={refreshing}
 					semantic="positive"
 				/>
@@ -237,11 +219,8 @@ export function HandoffActionBar({
 					activeAction={activeAction}
 					anyPending={anyPending}
 					canAnswer={canAnswer}
-					handoff="unable"
 					hierarchy="secondary"
-					label={t("unable")}
 					onClick={onUnable}
-					pendingLabel={t("sending")}
 					refreshing={refreshing}
 				/>
 			}
