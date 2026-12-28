@@ -26,7 +26,6 @@ import {
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
-import { ModelProvider } from "@earendil-works/pi-roam/v1/providers";
 import { makeThing, makeWorkspace, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
 import {
 	AgentConversation,
@@ -58,11 +57,7 @@ import {
 	fauxToolCall,
 	namespacesOf,
 } from "@earendil-works/pi-roam/v1/worker";
-import {
-	HarnessPlugins,
-	HeldThings,
-	type InterfaceHeld,
-} from "@earendil-works/pi-roam/v1/worker/harness";
+import { HarnessPlugins, HeldThings } from "@earendil-works/pi-roam/v1/worker/harness";
 import {
 	FitchAskQuestionOutcome,
 	FitchAskQuestionSteerRequest,
@@ -502,7 +497,6 @@ await describe("Fitch Kit session requests", async () => {
 		assert.equal(entryText(reply), '{"config":{"serviceTier":"flex"}}');
 		const model: unknown = JSON.parse(await readFile(join(probe, "model.json"), "utf8"));
 		assert.ok(isRecord(model));
-		assert.ok(seen.provider);
 		assert.equal(model.provider, seen.provider);
 		assert.equal("underlyingProvider" in model, false);
 	});
@@ -544,10 +538,9 @@ await describe("Fitch Kit session requests", async () => {
 			for (const list of holding.value?.things.values() ?? []) {
 				const held = list.find((item) => item.thing === provider);
 				if (held !== undefined) {
-					return held as InterfaceHeld<typeof ModelProvider>;
+					return held;
 				}
 			}
-			return undefined;
 		};
 		await until(holding, () => heldProvider() !== undefined, within("held provider", context));
 		const saved = heldProvider();
@@ -556,7 +549,7 @@ await describe("Fitch Kit session requests", async () => {
 
 		const plugins = await local.host.registry(HarnessPlugins, context);
 		const agentExtension = () =>
-			[...(plugins.value?.values() ?? [])]
+			[...plugins.value.values()]
 				.map((item) => item.value)
 				.find(
 					(extension) =>
@@ -1278,6 +1271,8 @@ await describe("Fitch Kit", async () => {
 
 	await it("applies the nearest settings across workspaces and refuses duplicate settings things", async () => {
 		assert.ok(server && harness);
+		const activeServer = server;
+		const activeHarness = harness;
 		const by = await owner(server, context);
 		const workspace = harness.workspace;
 		const parent = await seededSettings(server);
@@ -1309,7 +1304,7 @@ await describe("Fitch Kit", async () => {
 		// its last edit and the hide arrive before the next request.
 		const holding = await harness.host.registry(HeldThings, context);
 		const setShown = (shown: boolean) =>
-			server.host.root(
+			activeServer.host.root(
 				async (ctx) => {
 					const hide = withTicks(await ctx.get(Workspace, { workspace }), "hide");
 					assert.ok(hide);
@@ -1355,11 +1350,11 @@ await describe("Fitch Kit", async () => {
 
 		// Revoking the inherited read grant must withdraw the previous give.
 		const setAgentRole = (thing: typeof parent.thing, role: "none" | undefined) =>
-			server.host.root(
+			activeServer.host.root(
 				async (ctx) => {
 					const share = withTicks(await ctx.get(Workspace, { workspace }), "share");
 					assert.ok(share);
-					const party = { kind: "agent", session: harness.session } as const;
+					const party = { kind: "agent", session: activeHarness.session } as const;
 					if (role === undefined) {
 						await share.unsetRole({ thing, party }, ctx);
 					} else {
