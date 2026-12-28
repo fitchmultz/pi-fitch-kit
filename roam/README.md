@@ -30,3 +30,5 @@ Roam creates **Fitch Kit settings** in Pi. Admins can edit those settings or set
 ```
 
 Only changed file values are pushed. Workspace admins can add their own settings, and the nearest readable settings apply without a restart. Set `"lock": true` alongside `value` to enforce Pi's settings and withhold editing.
+
+If you created settings in Pi before automatic setup, Roam 1.12 keeps that item and its values. You can still edit it in the app. `pi.json` values and locks only target the automatically created item, which Roam cannot add while your existing item occupies that spot.

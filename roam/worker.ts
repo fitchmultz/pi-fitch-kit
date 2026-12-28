@@ -18,13 +18,13 @@ import {
 	type SessionRequestReceipt,
 	SessionRequests,
 	SessionRequestWrites,
-	sleep,
 	type Static,
 	str,
 	until,
 	withTicks,
 	Workspace,
 } from "@earendil-works/pi-roam/v1";
+import { ModelProvider } from "@earendil-works/pi-roam/v1/providers";
 import {
 	chord,
 	type Extension,
@@ -41,9 +41,15 @@ import {
 	answered,
 	defineTool,
 	HarnessPlugins,
+	type InterfaceHeld,
+	SessionHarness,
 	thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
-import { createFitchKitDurableExtension } from "../durable/index.ts";
+import {
+	createFitchKitDurableExtension,
+	type GenerationApi,
+	type ProviderRequest,
+} from "../durable/index.ts";
 import { normalize } from "../extensions/ask-question/normalize.ts";
 import { formatLocalDate } from "../extensions/local-date-metadata.ts";
 import { NamingQueue } from "../extensions/session-name-policy.ts";
@@ -282,7 +288,11 @@ function nameSession(session: SessionId) {
 	});
 }
 
-function kit(settings: FitchKitSettingsState, runtime: WorkerRuntime): Extension {
+function kit(
+	settings: FitchKitSettingsState,
+	runtime: WorkerRuntime,
+	providerType: (id: string) => string,
+): Extension {
 	const { calculator, backtickGuard, tmuxGuard, openaiTier, xaiFast, googleTier, anthropicFast } =
 		settings;
 	const extension = createFitchKitDurableExtension<PromptInput, Context>({
@@ -304,20 +314,56 @@ function kit(settings: FitchKitSettingsState, runtime: WorkerRuntime): Extension
 				}
 			: {}),
 		...(settings.geminiTelemetry
-			? { geminiCacheTelemetry: { onSample: (sample) => console.info("Gemini cache", sample) } }
+			? {
+					geminiCacheTelemetry: {
+						onSample: (sample) =>
+							console.info("Gemini cache", { ...sample, provider: providerType(sample.provider) }),
+					},
+				}
 			: {}),
 	});
-	return calculator
-		? {
-				...extension,
-				namespace: { name: "fitchmultz__fitch_kit", description: "Fitch Kit tools." },
+	return {
+		...extension,
+		...(calculator
+			? { namespace: { name: "fitchmultz__fitch_kit", description: "Fitch Kit tools." } }
+			: {}),
+		// Official Roam replaces model.provider with a Thing ID before Durable sees
+		// the model. Its held provider still exposes the pi-ai id on its public info.
+		hooks: extension.hooks?.map((registration) => {
+			if (registration.task !== "pi.generation") {
+				return registration;
 			}
-		: extension;
+			const { beforeProviderRequest } = registration.handlers;
+			return {
+				task: registration.task,
+				handlers: {
+					...registration.handlers,
+					beforeProviderRequest(request: ProviderRequest, api: GenerationApi) {
+						const { model } = request;
+						if (model.underlyingProvider !== undefined || model.provider === undefined) {
+							return beforeProviderRequest(request, api);
+						}
+						return beforeProviderRequest(
+							{ ...request, model: { ...model, provider: providerType(model.provider) } },
+							api,
+						);
+					},
+				},
+			};
+		}),
+	};
 }
 
 export default defineFacet((host) => {
 	contribute(host, fitchKitPlugin.id("worker"), (self) => {
 		const runtime = self.registry(WorkerRuntime).value;
+		let providers: readonly InterfaceHeld<typeof ModelProvider>[] = [];
+		thingHarness(self, ModelProvider, (held) => {
+			providers = held;
+			return {};
+		});
+		const providerType = (id: string) =>
+			providers.find(({ thing }) => thing === id)?.ref.info.value.providerType ?? id;
 		const tools = {
 			name: fitchKitPlugin.id("interaction"),
 			tools: [askQuestion(runtime.session), nameSession(runtime.session)],
@@ -325,42 +371,48 @@ export default defineFacet((host) => {
 		};
 		// An always-installed extension can wrap bash as well as provide the default kit
 		// when the session holds no settings. The harness watches the nearest readable thing.
-		const defaults = [tools, kit(DEFAULT_FITCH_KIT_SETTINGS, runtime)];
-		const installed = self.writable<readonly Extension[]>(defaults);
+		const defaults = kit(DEFAULT_FITCH_KIT_SETTINGS, runtime, providerType);
+		const initial = [tools, defaults];
+		const wanted = self.writable<readonly Extension[]>(initial);
+		const installed = self.writable<readonly Extension[]>(initial);
 		self.contribute(HarnessPlugins, installed);
 		const plugins = self.registry(HarnessPlugins);
+		const harness = self.registry(SessionHarness);
+		// Publish from a Chord routine once the harness is open. Changing the
+		// registry inside the first part callback races the harness's own opening.
+		self.on(wanted, async ({ value }, ctx) => {
+			await until(harness, (session) => session !== undefined, ctx);
+			installed.set(value);
+		});
 		thingHarness(self, FitchKitSettingsKind, (held) => {
 			const thing = held.findLast(({ granted }) => granted.has("read"));
 			const read = thing && withTicks(thing.ref, "read");
-			if (read === undefined) {
-				installed.set(defaults);
-				return {};
-			}
-			const configured = kit(
-				{
-					calculator: read.calculator.value,
-					backtickGuard: read.backtickGuard.value,
-					tmuxGuard: read.tmuxGuard.value,
-					openaiTier: read.openaiTier.value,
-					xaiFast: read.xaiFast.value,
-					anthropicFast: read.anthropicFast.value,
-					googleTier: read.googleTier.value,
-					anthropicImageGuard: read.anthropicImageGuard.value,
-					localDate: read.localDate.value,
-					geminiTelemetry: read.geminiTelemetry.value,
-				},
-				runtime,
-			);
-			installed.set([tools, configured]);
+			const configured =
+				read === undefined
+					? defaults
+					: kit(
+							{
+								calculator: read.calculator.value,
+								backtickGuard: read.backtickGuard.value,
+								tmuxGuard: read.tmuxGuard.value,
+								openaiTier: read.openaiTier.value,
+								xaiFast: read.xaiFast.value,
+								anthropicFast: read.anthropicFast.value,
+								googleTier: read.googleTier.value,
+								anthropicImageGuard: read.anthropicImageGuard.value,
+								localDate: read.localDate.value,
+								geminiTelemetry: read.geminiTelemetry.value,
+							},
+							runtime,
+							providerType,
+						);
+			wanted.set(configured === defaults ? initial : [tools, configured]);
 			return {
 				ready: async (ctx) => {
-					// Roam installs HarnessPlugins via self.on. Chord delivers a change that
-					// overlaps its initial callback on the next turn after publication.
 					await until(plugins, (value) => value.get(configured.name)?.value === configured, ctx);
-					await sleep(0, ctx);
 				},
 				again: againWhen<string | boolean, string | boolean>(
-					SETTINGS_READ.map((key) => read[key]),
+					read === undefined ? [] : SETTINGS_READ.map((key) => read[key]),
 					(value) => value,
 				),
 			};

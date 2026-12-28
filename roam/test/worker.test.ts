@@ -51,8 +51,13 @@ import {
 	within,
 } from "@earendil-works/pi-roam/v1/testing";
 import type { ConversationView, EntryRecord, LiveState } from "@earendil-works/pi-roam/v1/web";
-import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-roam/v1/worker";
-import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
+import {
+	fauxAssistantMessage,
+	fauxText,
+	fauxToolCall,
+	namespacesOf,
+} from "@earendil-works/pi-roam/v1/worker";
+import { HarnessPlugins, HeldThings } from "@earendil-works/pi-roam/v1/worker/harness";
 import {
 	FitchAskQuestionOutcome,
 	FitchAskQuestionSteerRequest,
@@ -60,6 +65,7 @@ import {
 	FitchKitSettingsKind,
 } from "../own.ts";
 import { fitchKitPlugin } from "../plugin.ts";
+import { Provider } from "./provider.ts";
 
 const REPO_ROOT = join(import.meta.dirname, "../..");
 const RUNTIME_DEPENDENCIES = ["decimal.js", "expr-eval-fork", "unbash"] as const;
@@ -233,15 +239,54 @@ await describe("Fitch Kit session requests", async () => {
 				description: "Capture model-facing notices.",
 			}),
 		);
+		await cp(join(import.meta.dirname, "provider.ts"), join(probe, "provider.ts"));
+		await writeFile(
+			join(probe, "server.ts"),
+			`
+			import { constant, defineFacet } from "@earendil-works/pi-roam/v1";
+			import { DEFAULT_PROMPT_CACHE } from "@earendil-works/pi-roam/v1/providers";
+			import { thingServer } from "@earendil-works/pi-roam/v1/server";
+			import { ModelDefinitions, ModelRows, modelInfo, modelRows } from "@earendil-works/pi-roam/v1/server/providers";
+			import { probe, Provider } from "./provider.ts";
+			const model = {
+				provider: "google", api: "google-generative-ai", id: "gemini-2.5-pro",
+				name: "Offline", baseUrl: "http://localhost:0", input: ["text"], reasoning: false,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 16384,
+			};
+			const Rows = probe.local("rows", { version: 1, params: {}, members: { rows: ModelRows } });
+			export default defineFacet((host, self) => {
+				host.serve(Rows, (_, object) => ({ rows: modelRows(object, constant([modelInfo(model)])) }));
+				thingServer(host, Provider, { implement: ({ self }) => ({
+					info: constant({ providerType: model.provider, providerName: "Offline", method: "api_key", status: "signedIn", catalog: { kind: "listed" } }),
+					models: self.list("models", self.get(Rows, {}).rows).value,
+					modelsRefreshedAt: constant({ kind: "none" }), promptCache: constant(DEFAULT_PROMPT_CACHE),
+					authorize: async () => ({ auth: { apiKey: "test" } }), refreshModels: async () => null,
+					signInAgain: async () => null, setPromptCache: async () => DEFAULT_PROMPT_CACHE,
+				}) });
+				self.contribute(ModelDefinitions, [{ kind: Provider.name, definition: async () => model, typed: async () => [] }]);
+			});`,
+		);
 		await writeFile(
 			join(probe, "worker.ts"),
 			`
 			import { existsSync } from "node:fs";
 			import { writeFile } from "node:fs/promises";
 			import { bool, defineFacet, obj, untilAborted } from "@earendil-works/pi-roam/v1";
-			import { GenerationTask, hook } from "@earendil-works/pi-roam/v1/worker";
-			import { answered, defineTool, HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
-			export default defineFacet((_host, self) => self.contribute(HarnessPlugins, [{
+			import { fauxAssistantMessage, fauxProvider, GenerationTask, hook } from "@earendil-works/pi-roam/v1/worker";
+			import { answered, defineTool, HarnessPlugins, thingHarness } from "@earendil-works/pi-roam/v1/worker/harness";
+			import { ModelProviderCode } from "@earendil-works/pi-roam/v1/worker/providers";
+			import { Provider } from "./provider.ts";
+			export default defineFacet((_host, self) => {
+			thingHarness(self, Provider);
+			self.contribute(ModelProviderCode, [{ kind: Provider.name, load: async () => {
+				const faux = fauxProvider({ provider: "google", api: "google-generative-ai" });
+				faux.setResponses([async (_, options, state, model) => {
+					const payload = await options.onPayload({}, model);
+					return fauxAssistantMessage(JSON.stringify(payload ?? {}));
+				}]);
+				return faux.provider;
+			} }]);
+			self.contribute(HarnessPlugins, [{
 				name: "test.fitch-kit-probe.notices",
 				// Hold the first attempt after the raise, before Durable can store the park.
 				// An eager signal read would also be interrupted here.
@@ -298,7 +343,8 @@ await describe("Fitch Kit session requests", async () => {
 						},
 					},
 				}],
-			}]));
+			}]);
+			});
 		`,
 		);
 		server = await testServer({ plugins: [PLUGIN_ROOT, TEST_MODEL_PROVIDER, probe] }, context);
@@ -323,21 +369,39 @@ await describe("Fitch Kit session requests", async () => {
 		return server.host.root(fn, context, { principal: { kind: "worker", session } });
 	}
 
-	async function sessionScript(script: readonly string[]) {
+	async function sessionScript(script: readonly string[], offline = false) {
 		const workspace = await server.host.root(
 			async (ctx) => (await ctx.get(Things, {})).pi({}, ctx),
 			context,
 		);
-		const provider = await testModelProvider(
-			server,
-			{
-				workspace,
-				by,
-				name: uuidv7(),
-				script,
-			},
-			context,
-		);
+		const provider = offline
+			? await server.host.root(
+					async (ctx) =>
+						(
+							await makeThing(
+								await ctx.get(Things, {}),
+								Provider,
+								{
+									workspace,
+									name: "Offline",
+									by: { kind: "person", person: by.person },
+									input: {},
+								},
+								ctx,
+							)
+						).thing,
+					context,
+				)
+			: await testModelProvider(
+					server,
+					{
+						workspace,
+						by,
+						name: uuidv7(),
+						script,
+					},
+					context,
+				);
 		const session = await server.host.root(async (ctx) => {
 			const made = await makeWorkspace(
 				await ctx.get(Things, {}),
@@ -346,7 +410,13 @@ await describe("Fitch Kit session requests", async () => {
 					workspace,
 					name: "Questions",
 					by: { kind: "person", person: by.person },
-					input: { model: { provider, model: ids.model("faux-1"), thinking: "off" } },
+					input: {
+						model: {
+							provider,
+							model: ids.model(offline ? "gemini-2.5-pro" : "faux-1"),
+							thinking: "off",
+						},
+					},
 				},
 				ctx,
 			);
@@ -393,6 +463,22 @@ await describe("Fitch Kit session requests", async () => {
 			view.entries.some((entry) => entry.kind === "pi.assistant" && entryText(entry) === text),
 		);
 	}
+
+	await it("applies the Google tier on the first request through a held provider", async () => {
+		const seed = await seededSettings(server);
+		await asOwner(async (ctx) => {
+			const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, seed), "edit");
+			assert.ok(edit);
+			await edit.configure({ googleTier: "flex" }, ctx);
+		});
+		const session = await sessionScript([], true);
+		const view = await transcript(session, (now) =>
+			now.entries.some(({ kind }) => kind === "pi.assistant"),
+		);
+		const reply = view.entries.find(({ kind }) => kind === "pi.assistant");
+		assert.ok(reply);
+		assert.equal(entryText(reply), '{"config":{"serviceTier":"flex"}}');
+	});
 
 	function pending() {
 		return asOwner(async (ctx) => {
@@ -908,7 +994,6 @@ await it("pushes pi.json values to the seeded settings and locks edits at commit
 	}, context);
 	const worker = await guardHarness(server);
 	t.after(() => worker.close(context));
-	await worker.held(seed.thing, (held) => held.granted.has("read"), within("policy seed", context));
 	worker.respond([fauxAssistantMessage([fauxText("Done.")])]);
 	assert.equal((await worker.ask("First request", context)).status, "done");
 
@@ -994,6 +1079,10 @@ await describe("Fitch Kit", async () => {
 			harness.sections().get("codemode") ?? "",
 			/fitchmultz__fitch_kit: Fitch Kit tools\./,
 		);
+		const root = await (await harness.harness(context)).durable.root(context);
+		const agent = await root.agent(context);
+		assert.equal(namespacesOf(agent.extensions).get("calculator")?.name, "fitchmultz__fitch_kit");
+		assert.deepEqual(agent.callable.find(({ name }) => name === "calculator")?.callers, ["tools"]);
 		const direct = await call("calculator", { expression: "1+2" });
 		assert.ok(direct.isError);
 	});
@@ -1084,6 +1173,32 @@ await describe("Fitch Kit", async () => {
 		const hasCalculator = async () =>
 			(await root.agent(context)).callable.some(({ name }) => name === "calculator");
 		assert.ok(!(await hasCalculator()));
+		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
+
+		// Revoking the inherited setting must withdraw the previous give, even
+		// if its last edit and the revocation arrive before the next request.
+		const holding = await harness.host.registry(HeldThings, context);
+		await server.host.root(
+			async (ctx) => {
+				const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, parent), "edit");
+				const hide = withTicks(await ctx.get(Workspace, { workspace }), "hide");
+				assert.ok(edit && hide);
+				await edit.configure({ localDate: true }, ctx);
+				await hide.hideThing({ thing: parent.thing, shown: false }, ctx);
+			},
+			context,
+			{ principal: by },
+		);
+		await until(
+			holding,
+			(value) =>
+				value?.things
+					.get(FitchKitSettingsKind.name)
+					?.some(({ thing }) => thing === parent.thing) !== true,
+			within("hidden settings", context),
+		);
+		await call("bash", { command: "echo hidden" });
+		assert.ok(await hasCalculator());
 		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
 
 		const { thing } = await server.host.root(
