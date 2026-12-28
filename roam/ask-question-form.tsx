@@ -80,18 +80,17 @@ function usePendingAction<Action extends string>() {
 	const [active, setActive] = useState<Action | undefined>(undefined);
 	const track = (action: Action, run: () => Promise<unknown>): void => {
 		setActive(action);
-		let request: Promise<unknown>;
-		try {
-			request = run();
-		} catch {
+		const reset = (): void => {
 			setActive((current) => (current === action ? undefined : current));
-			return;
+		};
+		try {
+			void run()
+				.finally(reset)
+				.catch(() => undefined);
+		} catch (error) {
+			reset();
+			throw error;
 		}
-		void request
-			.finally(() => {
-				setActive((current) => (current === action ? undefined : current));
-			})
-			.catch(() => undefined);
 	};
 	return [active, track] as const;
 }
