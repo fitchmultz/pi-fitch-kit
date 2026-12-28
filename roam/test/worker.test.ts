@@ -1,45 +1,580 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { BACKGROUND_CONTEXT as context, until } from "@earendil-works/pi-roam/v1";
+import {
+	BACKGROUND_CONTEXT as context,
+	type Ctx,
+	idOf,
+	type JsonObject,
+	type JsonValue,
+	type PiRoamPrincipal,
+	Request,
+	type RequestId,
+	RequestInbox,
+	type SessionId,
+	sessionOf,
+	SessionRequests,
+	ThingsList,
+	until,
+	uuidv7,
+	Workspace,
+	withAbortSignal,
+	withTicks,
+} from "@earendil-works/pi-roam/v1";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
-import { OneThing } from "@earendil-works/pi-roam/v1/server";
+import { makeThing, makeWorkspace, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
+import {
+	AgentConversation,
+	AgentKind,
+	SessionWorkspace,
+} from "@earendil-works/pi-roam/v1/sessions";
 import {
 	builtInPlugin,
+	callAnswer,
 	ids,
+	owner,
+	type PagePerson,
+	ROOT_CONVERSATION,
 	TEST_MODEL_PROVIDER,
 	type TestHarness,
 	type TestServer,
 	testHarness,
+	testModelProvider,
 	testServer,
 	within,
 } from "@earendil-works/pi-roam/v1/testing";
+import type { ConversationView, EntryRecord } from "@earendil-works/pi-roam/v1/web";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-roam/v1/worker";
+import {
+	FitchAskQuestionOutcome,
+	FitchAskQuestionSteerRequest,
+	FitchAskQuestionWaitRequest,
+	FitchKitSettingsKind,
+} from "../own.ts";
 
 const REPO_ROOT = join(import.meta.dirname, "../..");
+
+function isView(value: unknown): value is ConversationView {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"entries" in value &&
+		Array.isArray(value.entries)
+	);
+}
+
+function entryText(entry: EntryRecord): string {
+	const message = entry.model?.[0];
+	if (message === undefined) {
+		return "";
+	}
+	if (typeof message.content === "string") {
+		return message.content;
+	}
+	return message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+}
+
+function lastResult(view: ConversationView): unknown {
+	const entry = view.entries.findLast(({ kind }) => kind === "pi.tool-result");
+	assert.ok(entry);
+	const message = entry.model?.[0];
+	assert.ok(message?.role === "toolResult" && !message.isError, entryText(entry));
+	const result: unknown = JSON.parse(entryText(entry));
+	return result;
+}
+
+const choices = { question: "Which fruit?", options: ["Apple", "Pear"] };
+
+function choice(id: string, selectedOptions: string[], customText?: string) {
+	return {
+		id,
+		selectedOptions,
+		wasCustom: customText !== undefined,
+		...(customText === undefined ? {} : { customText }),
+		display: [...selectedOptions, ...(customText === undefined ? [] : [customText])].join(", "),
+	};
+}
+
+const mixed = { mode: "questions", answers: [choice("question_1", ["Apple", "Pear"], "Plum")] };
+
+async function guardHarness(server: TestServer) {
+	const device = await server.host.get(OneThing, { kind: ThisDevice.name }, context);
+	const machine = ids.thing(
+		await until(device.thing, (id) => id !== "", within("This device", context)),
+		ThisDevice,
+	);
+	// The only executable on the test command's PATH is this disposable stub.
+	await writeFile(join(server.home, "tmux"), "#!/bin/sh\necho ran > tmux-ran\n", { mode: 0o755 });
+	return testHarness(
+		server,
+		{
+			plugins: [REPO_ROOT, builtInPlugin("environments"), builtInPlugin("tools")],
+			location: { machine, folder: ids.folder(server.home) },
+		},
+		context,
+	);
+}
+
+async function runTool(harness: TestHarness, tool: string, args: JsonObject) {
+	const count = harness.results().length;
+	harness.respond([
+		fauxAssistantMessage([fauxToolCall(tool, args)], { stopReason: "toolUse" }),
+		fauxAssistantMessage([fauxText("Done.")]),
+	]);
+	assert.equal((await harness.ask(`Call ${tool}`, context)).status, "done");
+	assert.ok(harness.results().length === count + 1);
+	const result = harness.results().at(-1);
+	assert.ok(result);
+	assert.ok(result.tool === tool);
+	return result;
+}
+
+await describe("Fitch Kit session requests", async () => {
+	let server: TestServer;
+	let by: PagePerson;
+	let probe: string;
+
+	before(async () => {
+		// A later generation hook observes what the model receives, not the unmodified
+		// transcript. The real worker runs in another process, including after restart.
+		probe = await mkdtemp(join(tmpdir(), "zzz-fitchkit-probe-"));
+		await writeFile(
+			join(probe, "plugin.json"),
+			JSON.stringify({
+				name: "test.fitch-kit-probe",
+				version: "1.0.0",
+				title: "Request probe",
+				description: "Capture model-facing notices.",
+			}),
+		);
+		await writeFile(
+			join(probe, "worker.ts"),
+			`
+			import { writeFile } from "node:fs/promises";
+			import { defineFacet } from "@earendil-works/pi-roam/v1";
+			import { GenerationTask, hook } from "@earendil-works/pi-roam/v1/worker";
+			import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
+			export default defineFacet((_host, self) => self.contribute(HarnessPlugins, [{
+				name: "test.fitch-kit-probe.notices",
+				hooks: [hook(GenerationTask, { beforeRequest: async ({ messages }) => {
+					const last = messages.findLast((message) => message.role === "user");
+					if (typeof last?.content === "string" && last.content.startsWith("Request status update")) {
+						await writeFile(${JSON.stringify(join(probe, "notice"))}, last.content);
+					}
+				} })],
+			}]));
+		`,
+		);
+		server = await testServer({ plugins: [REPO_ROOT, TEST_MODEL_PROVIDER, probe] }, context);
+		by = await owner(server, context);
+	});
+
+	after(async () => {
+		try {
+			await server.close(context);
+		} finally {
+			await rm(probe, { recursive: true, force: true });
+		}
+	});
+
+	function asOwner<T>(fn: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>) {
+		return server.host.root(fn, withAbortSignal(AbortSignal.timeout(15_000), context), {
+			principal: by,
+		});
+	}
+
+	function asWorker<T>(session: SessionId, fn: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>) {
+		return server.host.root(fn, context, { principal: { kind: "worker", session } });
+	}
+
+	async function sessionAsking(args: JsonObject) {
+		const workspace = await server.host.root(
+			async (ctx) => (await ctx.get(Things, {})).pi({}, ctx),
+			context,
+		);
+		const provider = await testModelProvider(
+			server,
+			{
+				workspace,
+				by,
+				name: uuidv7(),
+				script: [callAnswer("ask_question", args), "Done.", "Steered."],
+			},
+			context,
+		);
+		const session = await server.host.root(async (ctx) => {
+			const made = await makeWorkspace(
+				await ctx.get(Things, {}),
+				SessionWorkspace,
+				{
+					workspace,
+					name: "Questions",
+					by: { kind: "person", person: by.person },
+					input: { model: { provider, model: ids.model("faux-1"), thinking: "off" } },
+				},
+				ctx,
+			);
+			return sessionOf(made.workspace);
+		}, context);
+		await send(session);
+		return session;
+	}
+
+	function send(session: SessionId) {
+		return asOwner(async (ctx) => {
+			const feed = withTicks(
+				await ctx.get(AgentConversation, { session, conversation: ROOT_CONVERSATION }),
+				"send",
+			);
+			assert.ok(feed);
+			await feed.submit({ parts: ["Go."], whenBusy: "steer", requestId: uuidv7() }, ctx);
+		});
+	}
+
+	function transcript(session: SessionId, done: (view: ConversationView) => boolean) {
+		return asOwner(async (ctx) => {
+			const feed = withTicks(
+				await ctx.get(AgentConversation, { session, conversation: ROOT_CONVERSATION }),
+				"read",
+			);
+			assert.ok(feed);
+			const view = await until(
+				feed.view,
+				(value) => isView(value) && done(value),
+				within("the conversation", ctx),
+			);
+			assert.ok(isView(view));
+			return view;
+		});
+	}
+
+	function finished(session: SessionId, text = "Done.") {
+		return transcript(session, (view) =>
+			view.entries.some((entry) => entry.kind === "pi.assistant" && entryText(entry) === text),
+		);
+	}
+
+	function pending() {
+		return asOwner(async (ctx) => {
+			const inbox = await ctx.get(RequestInbox, {});
+			const watching = await inbox.revision.watch(ctx);
+			try {
+				for (;;) {
+					const revision = inbox.revision.value;
+					const { rows } = await inbox.actionablePage({ limit: 10 }, ctx);
+					const row = rows.at(0);
+					if (row !== undefined) {
+						assert.equal(rows.length, 1);
+						return row;
+					}
+					await until(
+						inbox.revision,
+						(next) => next !== revision,
+						within("the pending question", ctx),
+					);
+				}
+			} finally {
+				await watching.stop();
+			}
+		});
+	}
+
+	function answer(request: RequestId, value: JsonValue) {
+		return asOwner(async (ctx) => {
+			const card = withTicks(await ctx.get(Request, { request }), "respond");
+			assert.ok(card);
+			return card.answer({ answer: value }, ctx);
+		});
+	}
+
+	async function settled(session: SessionId, expected: JsonValue) {
+		const view = await finished(session);
+		assert.deepEqual(lastResult(view), expected);
+		assert.equal(view.entries.filter(({ kind }) => kind === "pi.things.request").length, 1);
+		assert.ok(!view.entries.some(({ kind }) => kind === "pi.things.request-status"));
+	}
+
+	for (const [label, args, reply] of [
+		["single choice", choices, { mode: "questions", answers: [choice("question_1", ["Apple"])] }],
+		["written Other", choices, { mode: "questions", answers: [choice("question_1", [], "Plum")] }],
+		["multiple choices with Other", { ...choices, multiSelect: true }, mixed],
+		[
+			"completed handoff with an empty options list",
+			{ handoff: true, question: "Sign in", options: [] },
+			{ mode: "handoff", handoff: "done" },
+		],
+		[
+			"unable handoff with note",
+			{ handoff: true, question: "Sign in" },
+			{ mode: "handoff", handoff: "unable", note: "No access" },
+		],
+	] satisfies [string, JsonObject, JsonValue][]) {
+		await it(`parks and returns the structured reply: ${label}`, async () => {
+			const session = await sessionAsking(args);
+			const row = await pending();
+			assert.ok(row.type === FitchAskQuestionWaitRequest.name);
+			await answer(row.request, reply);
+			await settled(session, reply);
+		});
+	}
+
+	await it("validates every batch answer and resumes one parked call after a server and worker restart", async () => {
+		const session = await sessionAsking({
+			delivery: "wait",
+			questions: [
+				{ ...choices, id: "fruit" },
+				{ ...choices, id: "fruit" },
+				{ question: "Anything else?" },
+			],
+		});
+		const row = await pending();
+		assert.deepEqual(row.input, {
+			mode: "questions",
+			questions: [
+				{ ...choices, id: "fruit", multiSelect: false },
+				{ ...choices, id: "fruit_2", multiSelect: false },
+				{ id: "question_3", question: "Anything else?", options: [], multiSelect: false },
+			],
+		});
+		const view = await transcript(session, (now) =>
+			now.entries.some(({ kind }) => kind === "pi.things.request"),
+		);
+		assert.ok(!view.entries.some(({ kind }) => kind === "pi.tool-result"));
+		server = await server.restart(context);
+		assert.ok((await pending()).request === row.request);
+		const second = choice("fruit_2", ["Pear"]);
+		const third = choice("question_3", [], "Thank you");
+		for (const answers of [
+			[second],
+			[second, second, third],
+			[choice("fruit", ["Kiwi"]), second, third],
+			[choice("fruit", ["Apple", "Pear"]), second, third],
+			[choice("fruit", [], " "), second, third],
+		]) {
+			await assert.rejects(answer(row.request, { mode: "questions", answers }), {
+				code: "invalid",
+			});
+		}
+		const reply = { mode: "questions", answers: [choice("fruit", ["Apple"]), second, third] };
+		await answer(row.request, reply);
+		await settled(session, reply);
+		const closed = await asWorker(session, async (ctx) =>
+			(await ctx.get(SessionRequests, { session })).page({ closed: true, limit: 10 }, ctx),
+		);
+		assert.ok(closed.rows.length === 1 && closed.rows[0]?.request === row.request);
+	});
+
+	await it("returns a decline without failing the tool", async () => {
+		const session = await sessionAsking(choices);
+		const { request } = await pending();
+		await asOwner(async (ctx) => {
+			const card = withTicks(await ctx.get(Request, { request }), "respond");
+			assert.ok(card);
+			await card.decline({}, ctx);
+		});
+		await settled(session, { status: "declined", requestId: request });
+	});
+
+	/** Change the script after the server has assigned the request ID. */
+	async function nextCall(session: SessionId, args: JsonObject) {
+		const provider = await testModelProvider(
+			server,
+			{
+				workspace: session,
+				by,
+				name: uuidv7(),
+				script: ["", "", callAnswer("ask_question", args), "Looked up."],
+			},
+			context,
+		);
+		await asOwner(async (ctx) => {
+			const list = await ctx.get(ThingsList, {
+				workspace: session,
+				kind: AgentKind.name,
+				from: "",
+			});
+			const row = (await until(list.list, (value) => value.rows.length > 0, ctx)).rows.at(0);
+			assert.ok(row);
+			const thing = idOf(AgentKind, row);
+			assert.ok(thing);
+			const agent = withTicks(
+				await ctx.get(AgentKind.contract, { workspace: session, thing }),
+				"configure",
+			);
+			assert.ok(agent);
+			await agent.setModel(
+				{
+					conversation: ROOT_CONVERSATION,
+					model: { provider, model: ids.model("faux-1"), thinking: "off" },
+				},
+				ctx,
+			);
+		});
+	}
+
+	await it("steers after restart, trims readId and dismissId, and isolates session answers", async () => {
+		const session = await sessionAsking({ ...choices, multiSelect: true, delivery: "steer" });
+		const view = await finished(session);
+		const { request, type } = await pending();
+		assert.ok(type === FitchAskQuestionSteerRequest.name);
+		assert.partialDeepStrictEqual(lastResult(view), {
+			status: "pending",
+			requestId: request,
+			delivery: "steer",
+		});
+		const outcome = (caller: SessionId, target: SessionId) =>
+			asWorker(caller, async (ctx) =>
+				(await ctx.get(FitchAskQuestionOutcome, { session: target })).read({ request }, ctx),
+			);
+		assert.deepEqual(await outcome(session, session), { status: "open" });
+		await nextCall(session, { readId: ` ${request} ` });
+		server = await server.restart(context);
+		await answer(request, mixed);
+		const result = await finished(session, "Looked up.");
+		assert.deepEqual(lastResult(result), { status: "resolved", requestId: request, answer: mixed });
+		const status = result.entries.find(({ kind }) => kind === "pi.things.request-status");
+		assert.ok(status);
+		const notice = entryText(status);
+		assert.ok(!notice.includes("Plum"), "Durable keeps the status-only transcript");
+		const modelNotice = await readFile(join(probe, "notice"), "utf8");
+		assert.ok(modelNotice.startsWith(`${notice}\nAnswer (JSON): `), modelNotice);
+		assert.deepEqual(
+			JSON.parse(
+				modelNotice.slice(modelNotice.indexOf("\nAnswer (JSON): ") + "\nAnswer (JSON): ".length),
+			),
+			mixed,
+		);
+		const other = await sessionAsking({ ...choices, delivery: "steer" });
+		await finished(other);
+		await assert.rejects(outcome(other, session));
+		await assert.rejects(outcome(other, other), { code: "forbidden" });
+		const second = await pending();
+		await nextCall(other, { dismissId: ` ${second.request} ` });
+		await send(other);
+		const withdrawn = await finished(other, "Looked up.");
+		assert.deepEqual(lastResult(withdrawn), { status: "withdrawn", requestId: second.request });
+		assert.equal(await asOwner(async (ctx) => (await ctx.get(RequestInbox, {})).count({}, ctx)), 0);
+	});
+
+	await it("leaves person-typed notices unchanged and still delivers the next answer", async (t) => {
+		const harness = await testHarness(server, { plugins: [REPO_ROOT] }, context);
+		t.after(() => harness.close(context));
+		const result = await runTool(harness, "ask_question", { ...choices, delivery: "steer" });
+		assert.equal(result.isError, false, result.text);
+		const { request } = await pending();
+		const reply = { mode: "questions", answers: [choice("question_1", ["Apple"])] };
+		await answer(request, reply);
+
+		// Use plain pi.user text so the hook sees strings without Roam's extra sender block.
+		const root = await (await harness.harness(context)).durable.root(context);
+		const notices = ["", "unknown-request", request].map(
+			(id) =>
+				`Request status update (JSON): ${JSON.stringify({ request: id, status: "resolved" })}`,
+		);
+		const received: unknown[] = [];
+		for (const content of notices) {
+			harness.respond([
+				({ messages }) => {
+					received.push(messages.findLast((message) => message.role === "user")?.content);
+					return fauxAssistantMessage([fauxText("Done.")]);
+				},
+			]);
+			const input = await root.submit({ type: "input", content }, context);
+			assert.equal((await input.wait(context)).status, "done");
+		}
+		assert.deepEqual(received, [
+			notices[0],
+			notices[1],
+			`${notices[2]}\nAnswer (JSON): ${JSON.stringify(reply)}`,
+		]);
+	});
+
+	await it("commits independent configuration edits and keeps the settings across server restart", async () => {
+		const { thing, workspace } = await server.host.root(async (ctx) => {
+			const things = await ctx.get(Things, {});
+			const home = await things.pi({}, ctx);
+			const made = await makeThing(
+				things,
+				FitchKitSettingsKind,
+				{
+					workspace: home,
+					name: "Kit",
+					input: { tmuxGuard: false },
+					by: { kind: "person", person: by.person },
+				},
+				ctx,
+			);
+			return { thing: made.thing, workspace: home };
+		}, context);
+		await asOwner(async (ctx) => {
+			const edit = withTicks(
+				await ctx.get(FitchKitSettingsKind.contract, { thing, workspace }),
+				"edit",
+			);
+			assert.ok(edit);
+			await edit.configure({ openaiTier: "priority", googleTier: "flex" }, ctx);
+			await edit.configure(
+				{ anthropicFast: true, geminiTelemetry: true, backtickGuard: false },
+				ctx,
+			);
+		});
+		server = await server.restart(context);
+		await asOwner(async (ctx) => {
+			const read = withTicks(
+				await ctx.get(FitchKitSettingsKind.contract, { thing, workspace }),
+				"read",
+			);
+			assert.ok(read);
+			assert.equal(read.tmuxGuard.value, false);
+			assert.equal(read.calculator.value, true);
+			assert.equal(read.openaiTier.value, "priority");
+			assert.equal(read.googleTier.value, "flex");
+			assert.equal(read.anthropicFast.value, true);
+			assert.equal(read.geminiTelemetry.value, true);
+		});
+		const worker = await guardHarness(server);
+		try {
+			await worker.held(
+				thing,
+				(held) => held.granted.has("read"),
+				within("inherited settings", context),
+			);
+			const run = (command: string) => runTool(worker, "bash", { command });
+			const substitution = 'echo "`printf ok`"';
+			const stub = 'PATH="$PWD" tmux kill-server';
+			assert.ok((await run("pwd")).text.trim() === server.home);
+			assert.equal((await run(substitution)).text.trim(), "ok");
+			assert.equal((await run(stub)).isError, false);
+			const marker = join(server.home, "tmux-ran");
+			assert.ok(existsSync(marker));
+			await rm(marker);
+			await asOwner(async (ctx) => {
+				const edit = withTicks(
+					await ctx.get(FitchKitSettingsKind.contract, { thing, workspace }),
+					"edit",
+				);
+				assert.ok(edit);
+				await edit.configure({ backtickGuard: true, tmuxGuard: true }, ctx);
+			});
+			assert.match((await run(substitution)).text, /Blocked: backtick/);
+			assert.match((await run(stub)).text, /Blocked: unisolated tmux kill-server/);
+			assert.equal(existsSync(marker), false);
+		} finally {
+			await worker.close(context);
+		}
+	});
+});
+
 await describe("Fitch Kit", async () => {
 	let server: TestServer | undefined;
 	let harness: TestHarness | undefined;
 
 	before(async () => {
 		server = await testServer({ plugins: [REPO_ROOT, TEST_MODEL_PROVIDER] }, context);
-		const device = await server.host.get(OneThing, { kind: ThisDevice.name }, context);
-		const machine = ids.thing(
-			await until(device.thing, (id) => id !== "", within("This device", context)),
-			ThisDevice,
-		);
-		harness = await testHarness(
-			server,
-			{
-				plugins: [REPO_ROOT, builtInPlugin("environments"), builtInPlugin("tools")],
-				location: { machine, folder: ids.folder(server.home) },
-			},
-			context,
-		);
-		// Even without a guard, these commands can only find the disposable fixture.
-		await writeFile(join(server.home, "tmux"), "#!/bin/sh\necho ran > tmux-ran\n", { mode: 0o755 });
+		harness = await guardHarness(server);
 	});
 
 	after(async () => {
@@ -50,19 +585,9 @@ await describe("Fitch Kit", async () => {
 		}
 	});
 
-	async function call(tool: string, args: Record<string, string>) {
+	async function call(tool: string, args: JsonObject) {
 		assert.ok(harness);
-		const count = harness.results().length;
-		harness.respond([
-			fauxAssistantMessage([fauxToolCall(tool, args)], { stopReason: "toolUse" }),
-			fauxAssistantMessage([fauxText("Done.")]),
-		]);
-		assert.equal((await harness.ask(`Call ${tool}`, context)).status, "done");
-		assert.ok(harness.results().length === count + 1);
-		const result = harness.results().at(-1);
-		assert.ok(result);
-		assert.ok(result.tool === tool);
-		return result;
+		return runTool(harness, tool, args);
 	}
 
 	await it("offers calculator directly and preserves decimal precision", async () => {
@@ -99,5 +624,82 @@ await describe("Fitch Kit", async () => {
 		const result = await call("bash", { command: "echo ok" });
 		assert.equal(result.isError, false, result.text);
 		assert.equal(result.text.trim(), "ok");
+	});
+
+	await it("protects coordinator and exact numbered subagent tokens on the real session", async () => {
+		assert.ok(harness);
+		const workspace = harness.workspace;
+		const name = async () => {
+			assert.ok(harness);
+			return harness.host.root(
+				async (ctx) => (await ctx.get(Workspace, { workspace })).info.value.name,
+				context,
+			);
+		};
+		const original = "garden-coordinator-subagent-2";
+		assert.equal((await call("name_session", { name: original })).isError, false);
+		assert.equal(await name(), original);
+		for (const proposed of ["garden-subagent-2", "garden-coordinator-subagent-20"]) {
+			const rejected = await call("name_session", { name: proposed });
+			assert.ok(rejected.isError);
+			assert.match(rejected.text, /confirmDropReserved/);
+			assert.equal(await name(), original);
+		}
+		assert.ok(
+			(await call("name_session", { name: "Not kebab case", confirmDropReserved: true })).isError,
+		);
+		assert.equal(
+			(await call("name_session", { name: "new-goal", confirmDropReserved: true })).isError,
+			false,
+		);
+		assert.equal(await name(), "new-goal");
+	});
+
+	await it("applies the nearest settings and follows edits without restarting the worker", async () => {
+		assert.ok(server && harness);
+		const by = await owner(server, context);
+		const workspace = harness.workspace;
+		const { thing } = await server.host.root(
+			async (ctx) =>
+				makeThing(
+					await ctx.get(Things, {}),
+					FitchKitSettingsKind,
+					{
+						workspace,
+						name: "Kit",
+						input: { backtickGuard: false, localDate: true },
+						by: { kind: "person", person: by.person },
+					},
+					ctx,
+				),
+			context,
+		);
+		await harness.held(
+			thing,
+			(held) => held.granted.has("read"),
+			within("Fitch Kit settings", context),
+		);
+		const result = await call("bash", { command: "echo `echo allowed`" });
+		assert.equal(result.text.trim(), "allowed");
+		assert.match(
+			harness.sections().get("fitch_kit_local_date") ?? "",
+			/Local date: \d{4}-\d\d-\d\d/,
+		);
+		await server.host.root(
+			async (ctx) => {
+				const edit = withTicks(
+					await ctx.get(FitchKitSettingsKind.contract, { workspace, thing }),
+					"edit",
+				);
+				assert.ok(edit);
+				await edit.configure({ backtickGuard: true, calculator: false, localDate: false }, ctx);
+			},
+			context,
+			{ principal: by },
+		);
+		const blocked = await call("bash", { command: "echo `echo blocked`" });
+		assert.match(blocked.text, /Blocked: backtick/);
+		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
+		assert.ok((await call("calculator", { expression: "1+2" })).isError);
 	});
 });

@@ -1,14 +1,22 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Durable from "../durable/index.ts";
 import type * as Tts from "../extensions/tts-core.ts";
 import manifest from "../package.json" with { type: "json" };
-import type * as PublicDurable from "../types/durable.d.ts";
+import type * as PublicDurable from "../types/durable/index.d.ts";
 import type * as PublicTts from "../types/tts.d.ts";
-import { renderTtsDeclaration } from "./emit-tts-types.ts";
+import { emitPublicTypes } from "./emit-public-types.ts";
 
 // Compare both directions so a new implementation export also requires a declaration.
 type Assert<T extends true> = T;
@@ -25,11 +33,26 @@ const flags = ["--strict", "--noEmit", "--module", "NodeNext", "--moduleResoluti
 const options = { cwd: consumer, stdio: "inherit" } as const;
 
 try {
-	assert.equal(
-		readFileSync(join(root, "types/tts.d.ts"), "utf8"),
-		renderTtsDeclaration(),
-		"types/tts.d.ts is out of date; run `npm run types:tts`",
-	);
+	const generated = join(consumer, "generated");
+	emitPublicTypes(generated);
+	const types = join(root, "types");
+	const list = (dir: string) =>
+		readdirSync(dir, { recursive: true, encoding: "utf8" })
+			.filter((file) => file.endsWith(".d.ts"))
+			.sort((a, b) => a.localeCompare(b));
+	const files = list(generated);
+	assert.deepEqual(list(types), files, "Stale declarations; run `npm run types:generate`");
+	for (const file of files) {
+		const expected = readFileSync(join(generated, file));
+		assert.deepEqual(
+			readFileSync(join(types, file)),
+			expected,
+			`${file}: run npm run types:generate`,
+		);
+		if (file !== "tts.d.ts") {
+			assert.doesNotMatch(expected.toString(), /@earendil-works\/|node:|extensions\/|\.\.\//);
+		}
+	}
 	// No links to source files, optional peers, or the project's ambient globals.
 	mkdirSync(installed, { recursive: true });
 	cpSync(join(root, "package.json"), join(installed, "package.json"));
@@ -37,10 +60,16 @@ try {
 	writeFileSync(
 		join(consumer, "durable.mts"),
 		`import { createFitchKitDurableExtension, type FitchKitDurableExtension } from "@fitchmultz/pi-fitch-kit/durable";
-const extension: FitchKitDurableExtension = createFitchKitDurableExtension({ calculator: true });
+const extension: FitchKitDurableExtension = createFitchKitDurableExtension({
+  calculator: true, fastMode: { anthropicFast: true },
+});
 await extension.tools?.[0]?.execute({ expression: "0.1 + 0.2" });`,
 	);
-	execFileSync(process.execPath, [tsc, ...flags, "--lib", "ES2024", "durable.mts"], options);
+	execFileSync(
+		process.execPath,
+		[tsc, ...flags, "--lib", "ES2024", "--types", "", "durable.mts"],
+		options,
+	);
 
 	writeFileSync(
 		join(consumer, "tts.mts"),

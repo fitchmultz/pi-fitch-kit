@@ -37,8 +37,12 @@ const PI_PACKAGES = [
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const UNPINNED_SOURCE = /^(?:npm:(?:@[\w.-]+\/)?[\w.-]+|git:github\.com\/[\w.-]+\/[\w.-]+)$/;
 const SUBPATH_EXPORTS = [
-	{ subpath: "./durable", expectedImport: "./dist/durable/index.js" },
-	{ subpath: "./tts", expectedImport: "./dist/tts/index.js" },
+	{
+		subpath: "./durable",
+		expectedImport: "./dist/durable/index.js",
+		expectedTypes: "./types/durable/index.d.ts",
+	},
+	{ subpath: "./tts", expectedImport: "./dist/tts/index.js", expectedTypes: "./types/tts.d.ts" },
 ] as const;
 
 // Package roots for Roam's host-provided imports (apps/roam/src/app.ts).
@@ -76,16 +80,6 @@ const forbiddenRoamDependency = (name: string, spec: unknown): string | undefine
 		return aliasTarget;
 	}
 	return undefined;
-};
-
-const hasRelativeTraversal = (relPath: string): boolean => {
-	if (!relPath.startsWith("./") || relPath.includes("\\")) {
-		return true;
-	}
-	return relPath
-		.slice(2)
-		.split("/")
-		.some((segment) => segment === "" || segment === "." || segment === "..");
 };
 
 const assert: (condition: boolean, message: string) => asserts condition = (condition, message) => {
@@ -464,14 +458,12 @@ const validateRoamPlugin = (
 const validateSubpathExports = (root: string, packageJson: Record<string, unknown>): void => {
 	const exportsMap = jsonField(packageJson, "exports", "package exports");
 	const hasDist = lstatSync(join(root, "dist"), { throwIfNoEntry: false })?.isDirectory() === true;
-	for (const { subpath, expectedImport } of SUBPATH_EXPORTS) {
+	for (const { subpath, expectedImport, expectedTypes } of SUBPATH_EXPORTS) {
 		const entry = jsonField(exportsMap, subpath, `package exports ${subpath}`);
 		const typesPath = jsonString(entry.types, `package exports ${subpath}.types`);
 		assert(
-			typesPath.startsWith("./types/") &&
-				typesPath.endsWith(".d.ts") &&
-				!hasRelativeTraversal(typesPath),
-			`package.json exports["${subpath}"].types must point to a ./types/*.d.ts file`,
+			typesPath === expectedTypes,
+			`package.json exports["${subpath}"].types must be ${expectedTypes}`,
 		);
 		assert(
 			lstatSync(join(root, typesPath), { throwIfNoEntry: false })?.isFile() === true,

@@ -3,5 +3,5 @@
   "name": "fitchmultz.fitchkit",
   "version": "0.18.2",
   "title": "Fitch Kit",
-  "description": "Durable bash guards and calculator tool for Pi Roam."
+  "description": "Questions, manual handoffs, session naming, calculator, and workspace settings for Pi Roam."
 }

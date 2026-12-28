@@ -12,7 +12,9 @@ import type { anthropicMessagesApi } from "@earendil-works/pi-ai/compat";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { resolveAgentDir, tui } from "./host.ts";
 import {
+	anthropicEligible,
 	type FastModel,
+	mergeAnthropicFastBetas,
 	openAIEligible,
 	xaiEligible,
 	ULTRAFAST_MODEL_IDS,
@@ -30,20 +32,12 @@ import {
 	type StateFileCache,
 } from "./state-file.ts";
 
-// Anthropic's fast-mode research preview bills double and rejects the `speed`
-// field without its beta header, so payload and header must travel together.
-// pi-ai assembles `anthropic-beta` (OAuth identity and feature markers) inside
-// its client, after every extension header hook has run, and merges header
-// sources last-write-wins. The only safe place to append the fast beta is a
-// fetch wrapper on the finished request, which requires owning the provider's
-// stream callback for the exact providers we vouch for.
-export const ANTHROPIC_FAST_BETA = "fast-mode-2026-02-01";
-const ANTHROPIC_FAST_MODEL_PREFIXES = ["claude-opus-5", "claude-opus-4-8"];
-// Only routes known to reach Anthropic's entitlement-gated preview: the direct
-// route and this setup's Cloudflare AI Gateway passthrough. Proxies such as
-// github-copilot or opencode also serve Opus over anthropic-messages but are
-// not overridden and stay stock.
-export const ANTHROPIC_FAST_PROVIDERS = ["anthropic", "cloudflare-ai-gateway"];
+export {
+	ANTHROPIC_FAST_BETA,
+	ANTHROPIC_FAST_PROVIDERS,
+	anthropicEligible,
+	applyAnthropicFastBetaHeader,
+} from "./fast-mode-payload.ts";
 
 // Pi's provider composer routes both APIs to extension.streamSimple without
 // identifying the caller. Require every native-only option here until it does.
@@ -321,12 +315,6 @@ export type Toggle = {
 	eligible: (model: FastModel) => boolean;
 };
 
-export const anthropicEligible = (model: FastModel): boolean =>
-	model?.api === "anthropic-messages" &&
-	model.provider !== undefined &&
-	ANTHROPIC_FAST_PROVIDERS.includes(model.provider) &&
-	ANTHROPIC_FAST_MODEL_PREFIXES.some((prefix) => model.id?.startsWith(prefix) === true);
-
 export const ANTHROPIC_TOGGLE: Toggle = {
 	name: "anthropic-fast",
 	label: "Anthropic",
@@ -588,15 +576,7 @@ function fastOptions(options: SimpleStreamOptions | undefined): SimpleStreamOpti
 		// ponytail: append at fetch time because pi-ai builds anthropic-beta (including OAuth markers) after option headers, so setting it earlier would drop them.
 		fetch: (input, init) => {
 			const headers = new Headers(init?.headers);
-			const betas =
-				headers
-					.get("anthropic-beta")
-					?.split(",")
-					.map((beta) => beta.trim())
-					.filter(Boolean) ?? [];
-			if (!betas.includes(ANTHROPIC_FAST_BETA)) {
-				headers.set("anthropic-beta", [...betas, ANTHROPIC_FAST_BETA].join(","));
-			}
+			headers.set("anthropic-beta", mergeAnthropicFastBetas([headers.get("anthropic-beta")]));
 			return baseFetch(input, { ...init, headers });
 		},
 		onPayload: async (payload, requestModel) => {

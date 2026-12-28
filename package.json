@@ -31,7 +31,7 @@
   "type": "module",
   "exports": {
     "./durable": {
-      "types": "./types/durable.d.ts",
+      "types": "./types/durable/index.d.ts",
       "import": "./dist/durable/index.js"
     },
     "./tts": {
@@ -51,7 +51,7 @@
     "check": "npm run build && node scripts/run-gates.ts",
     "check:compat": "npm run check && npm run smoke",
     "typecheck": "tsc --noEmit",
-    "types:tts": "node scripts/emit-tts-types.ts --write",
+    "types:generate": "node scripts/emit-public-types.ts --write",
     "regression:backtick-guard": "node scripts/backtick-guard-boundary.ts",
     "regression:tmux-guard": "node scripts/tmux-guard-boundary.ts",
     "regression:clean-footer": "node scripts/clean-footer-regression.ts",

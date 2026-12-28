@@ -1,5 +1,7 @@
 import { evaluateExpression, MAX_EXPRESSION_LENGTH } from "../extensions/calculator-eval.ts";
-import { toolFailure, type ToolFailure } from "./types.ts";
+import { type ToolFailure, toolFailure } from "./types.ts";
+
+export { createCalculatorTool };
 
 export type CalculatorOptions = {
 	readonly deferred?: boolean;
@@ -25,7 +27,7 @@ export type CalculatorTool = {
 	>;
 };
 
-export function createCalculatorTool(options: CalculatorOptions = {}): CalculatorTool {
+function createCalculatorTool(options: CalculatorOptions = {}): CalculatorTool {
 	return {
 		name: "calculator",
 		description:

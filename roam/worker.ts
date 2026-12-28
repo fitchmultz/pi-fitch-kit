@@ -1,11 +1,325 @@
-import { defineFacet } from "@earendil-works/pi-roam/v1";
-import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
+import {
+	bool,
+	checkValue,
+	type Context,
+	contribute,
+	defineFacet,
+	described,
+	forbidden,
+	invalid,
+	isChordError,
+	type JsonValue,
+	lit,
+	NAME_MAX,
+	obj,
+	opt,
+	type RequestId,
+	type SessionId,
+	type SessionRequestReceipt,
+	SessionRequests,
+	SessionRequestWrites,
+	type Static,
+	str,
+	until,
+	withTicks,
+	Workspace,
+} from "@earendil-works/pi-roam/v1";
+import {
+	chord,
+	type Extension,
+	GenerationTask,
+	hook,
+	type Message,
+	type PromptInput,
+	raiseAsAgents,
+	RequestSettled,
+	WorkerRuntime,
+} from "@earendil-works/pi-roam/v1/worker";
+import {
+	againWhen,
+	answered,
+	defineTool,
+	HarnessPlugins,
+	thingHarness,
+} from "@earendil-works/pi-roam/v1/worker/harness";
 import { createFitchKitDurableExtension } from "../durable/index.ts";
+import { normalize } from "../extensions/ask-question/normalize.ts";
+import {
+	AskQuestionArgs,
+	AskQuestionResult,
+	DEFAULT_FITCH_KIT_SETTINGS,
+	FitchAskQuestionOutcome,
+	FitchAskQuestionSteerRequest,
+	FitchAskQuestionWaitRequest,
+	FitchKitSettingsKind,
+	type FitchKitSettingsState,
+	normalizeAskQuestionArgs,
+	SETTINGS_READ,
+	validateSessionName,
+} from "./own.ts";
 import { fitchKitPlugin } from "./plugin.ts";
 
-export default defineFacet((_host, self) => {
-	const extension = createFitchKitDurableExtension({ name: fitchKitPlugin.id("agent") });
-	// Roam installs tools behind code mode unless they explicitly opt into direct calls.
-	const tools = extension.tools?.map((tool) => ({ ...tool, direct: true }));
-	self.contribute(HarnessPlugins, [{ ...extension, tools }]);
+function readAnswer(session: SessionId, request: RequestId, context: Context) {
+	return chord(async (ctx) => {
+		const questions = await ctx.get(FitchAskQuestionOutcome, { session });
+		return questions.read({ request }, ctx);
+	}, context);
+}
+
+const NOTICE = "Request status update (JSON): ";
+const Resolved = obj({ request: str<RequestId>({ min: 1 }), status: lit("resolved") });
+
+function isResolved(data: unknown): data is Static<typeof Resolved> {
+	return checkValue(Resolved, data) === undefined;
+}
+
+function resolvedRequest(content: string): RequestId | undefined {
+	if (!content.startsWith(NOTICE)) {
+		return;
+	}
+	try {
+		const data: unknown = JSON.parse(content.slice(NOTICE.length));
+		if (isResolved(data)) {
+			return data.request;
+		}
+	} catch {
+		// A person may also write a message starting with the notice text.
+	}
+}
+
+/** Roam steers with a status-only message. Restore the answer in the model's
+ * copy on each preparation, including after a restart, without editing history. */
+function answerNotices(session: SessionId) {
+	return hook(GenerationTask, {
+		beforeRequest: async ({ messages }, _api, context) => {
+			let hydrated: Message[] | undefined;
+			for (const [index, message] of messages.entries()) {
+				if (message.role !== "user" || typeof message.content !== "string") {
+					continue;
+				}
+				const request = resolvedRequest(message.content);
+				if (request === undefined) {
+					continue;
+				}
+				try {
+					const { answer } = await readAnswer(session, request, context);
+					if (answer !== undefined) {
+						hydrated ??= [...messages];
+						hydrated[index] = {
+							...message,
+							content: `${message.content}\nAnswer (JSON): ${JSON.stringify(answer)}`,
+						};
+					}
+				} catch (error) {
+					// Leave malformed or unowned notices in the conversation as written.
+					if (isChordError(error) && (error.code === "forbidden" || error.code === "invalid")) {
+						continue;
+					}
+					throw error;
+				}
+			}
+			return hydrated === undefined ? undefined : { messages: hydrated };
+		},
+	});
+}
+
+function receiptStatus(status: SessionRequestReceipt["status"]) {
+	if (status === "open") {
+		return "pending";
+	}
+	return status === "closed" ? "withdrawn" : status;
+}
+
+function withdraw(session: SessionId, request: RequestId, context: Context) {
+	return chord(async (ctx) => {
+		const requests = await ctx.get(SessionRequests, { session });
+		const row = await requests.read({ request }, ctx);
+		if (
+			row.type !== FitchAskQuestionWaitRequest.name &&
+			row.type !== FitchAskQuestionSteerRequest.name
+		) {
+			throw invalid("args", "Send the ID of an ask_question request.");
+		}
+		const writes = await ctx.get(SessionRequestWrites, { session });
+		const { status } = await writes.withdraw({ request }, ctx);
+		return answered({ status: receiptStatus(status), requestId: request });
+	}, context);
+}
+
+function askQuestion(session: SessionId) {
+	return defineTool<typeof AskQuestionArgs, JsonValue, RequestId>({
+		name: "ask_question",
+		direct: true,
+		description:
+			"Ask one or more questions with optional choices and written replies, or wait for a manual step. Steer delivers the answer separately. Use readId alone to look up a reply.",
+		parameters: AskQuestionArgs,
+		structuredOutputSchema: AskQuestionResult,
+		replay: "safe",
+		execute: async (args, api, context) => {
+			const ask = normalizeAskQuestionArgs(args, normalize);
+			if ("dismissId" in ask) {
+				return withdraw(session, ask.dismissId, context);
+			}
+			if ("readId" in ask) {
+				return answered({
+					requestId: ask.readId,
+					...(await readAnswer(session, ask.readId, context)),
+				});
+			}
+			const payload = { input: ask.input, why: "" };
+			if (ask.delivery === "steer") {
+				const { request, status } = await raiseAsAgents(
+					FitchAskQuestionSteerRequest,
+					payload,
+					context,
+				);
+				return answered({
+					status: receiptStatus(status),
+					requestId: request,
+					delivery: "steer",
+					note: "The answer will arrive in this conversation. To look it up later, call ask_question with readId set to requestId.",
+				});
+			}
+			// Durable persists the request ID with the sleep. If interrupted before that commit,
+			// Roam keys the raise by this same conversation, task, and tool call on replay.
+			let request = api.checkpoint;
+			if (request === undefined) {
+				const receipt = await raiseAsAgents(FitchAskQuestionWaitRequest, payload, context);
+				request = receipt.request;
+				if (receipt.status !== "open" && receipt.status !== "resolved") {
+					return answered({ status: receiptStatus(receipt.status), requestId: request });
+				}
+			}
+			const settled = await api.readSignal(RequestSettled, request, context);
+			if (settled?.kind === "value") {
+				const { status, result } = settled.value;
+				return answered(result ?? { status: receiptStatus(status), requestId: request });
+			}
+			return { kind: "sleep", checkpoint: request, signals: [RequestSettled.key(request)] };
+		},
+		cancel: async (_args, api, context) => {
+			if (api.checkpoint !== undefined) {
+				await withdraw(session, api.checkpoint, context);
+			}
+		},
+	});
+}
+
+function nameSession(session: SessionId) {
+	return defineTool({
+		name: "name_session",
+		structuredOutputSchema: obj({ name: str() }),
+		direct: true,
+		description:
+			"Name this session for its broad goal in lowercase kebab-case. Preserve coordinator and each exact subagent-<n> identifier.",
+		parameters: obj({
+			name: str({ min: 1, max: NAME_MAX }),
+			confirmDropReserved: opt(
+				described(
+					bool(),
+					"Only after the user explicitly confirms removing the protected identifiers.",
+				),
+			),
+		}),
+		replay: "safe",
+		executionMode: "sequential",
+		execute: async ({ name, confirmDropReserved }, _api, context) =>
+			chord(async (ctx) => {
+				const place = await ctx.get(Workspace, { workspace: session });
+				const rename = withTicks(place, "rename");
+				if (rename === undefined) {
+					throw forbidden("Your role cannot rename this session.");
+				}
+				validateSessionName(place.info.value.name, name, confirmDropReserved);
+				await rename.setName({ name }, ctx);
+				return answered({ name });
+			}, context),
+	});
+}
+
+/** The date of the session's committed activity in the worker's local time zone. */
+function sessionDate(session: SessionId, context: Context) {
+	return chord(async (ctx) => {
+		const place = withTicks(await ctx.get(Workspace, { workspace: session }), "present");
+		if (place === undefined) {
+			return;
+		}
+		const { touchedAt } = await until(place.activity, () => true, ctx);
+		const date = new Date(touchedAt);
+		const month = String(date.getMonth() + 1).padStart(2, "0");
+		const day = String(date.getDate()).padStart(2, "0");
+		return `${date.getFullYear()}-${month}-${day}`;
+	}, context);
+}
+
+function kit(settings: FitchKitSettingsState, runtime: WorkerRuntime): Extension {
+	const { calculator, backtickGuard, tmuxGuard, openaiTier, xaiFast, googleTier, anthropicFast } =
+		settings;
+	const extension = createFitchKitDurableExtension<PromptInput, Context>({
+		name: fitchKitPlugin.id("agent"),
+		calculator,
+		backtickGuard,
+		tmuxGuard,
+		fastMode: {
+			anthropicFast,
+			...(openaiTier === "off" ? {} : { openaiTier }),
+			...(googleTier === "off" ? {} : { googleTier }),
+			...(xaiFast ? { xaiTier: "priority" } : {}),
+		},
+		...(settings.anthropicImageGuard ? { anthropicImageGuard: { processor: runtime.images } } : {}),
+		...(settings.localDate
+			? { localDate: { getDate: (_, ctx) => sessionDate(runtime.session, ctx) } }
+			: {}),
+		...(settings.geminiTelemetry
+			? { geminiCacheTelemetry: { onSample: (sample) => console.info("Gemini cache", sample) } }
+			: {}),
+	});
+	const tools = extension.tools?.map((tool) => Object.assign({}, tool, { direct: true }));
+	return { ...extension, tools };
+}
+
+export default defineFacet((host) => {
+	contribute(host, fitchKitPlugin.id("worker"), (self) => {
+		const runtime = self.registry(WorkerRuntime).value;
+		const tools = {
+			name: fitchKitPlugin.id("interaction"),
+			tools: [askQuestion(runtime.session), nameSession(runtime.session)],
+			hooks: [answerNotices(runtime.session)],
+		};
+		// An always-installed extension can wrap bash as well as provide the default kit
+		// when the session holds no settings. The harness watches the nearest readable thing.
+		const defaults = [tools, kit(DEFAULT_FITCH_KIT_SETTINGS, runtime)];
+		const installed = self.writable<readonly Extension[]>(defaults);
+		self.contribute(HarnessPlugins, installed);
+		thingHarness(self, FitchKitSettingsKind, (held) => {
+			const thing = held.findLast(({ granted }) => granted.has("read"));
+			const read = thing && withTicks(thing.ref, "read");
+			if (read === undefined) {
+				installed.set(defaults);
+				return {};
+			}
+			const configured = kit(
+				{
+					calculator: read.calculator.value,
+					backtickGuard: read.backtickGuard.value,
+					tmuxGuard: read.tmuxGuard.value,
+					openaiTier: read.openaiTier.value,
+					xaiFast: read.xaiFast.value,
+					anthropicFast: read.anthropicFast.value,
+					googleTier: read.googleTier.value,
+					anthropicImageGuard: read.anthropicImageGuard.value,
+					localDate: read.localDate.value,
+					geminiTelemetry: read.geminiTelemetry.value,
+				},
+				runtime,
+			);
+			installed.set([tools, configured]);
+			return {
+				again: againWhen<string | boolean, string | boolean>(
+					SETTINGS_READ.map((key) => read[key]),
+					(value) => value,
+				),
+			};
+		});
+	});
 });

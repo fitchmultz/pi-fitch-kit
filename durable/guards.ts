@@ -2,14 +2,21 @@ import { inspectBacktickCommand } from "../extensions/backtick-guard-inspect.ts"
 import { isAbsolutePath } from "../extensions/tmux-guard-argv.ts";
 import { inspectTriggeredShellAsync, type TmuxGuardEnv } from "../extensions/tmux-guard-inspect.ts";
 import {
-	toolFailure,
 	type BashExecution,
 	type BashPrepare,
 	type BeforeToolHook,
 	type DurableEnv,
 	type DurableToolApi,
 	type ToolWrap,
+	toolFailure,
 } from "./types.ts";
+
+export {
+	createBacktickGuardHook,
+	createTmuxGuardBeforeToolHook,
+	createTmuxGuardToolWrap,
+	createTmuxGuardBashPrepare,
+};
 
 function commandOf(args: unknown): string | undefined {
 	return typeof args === "object" &&
@@ -38,12 +45,12 @@ function beforeBash(
 	};
 }
 
-export function createBacktickGuardHook(): BeforeToolHook {
+function createBacktickGuardHook(): BeforeToolHook {
 	return beforeBash(inspectBacktickCommand);
 }
 
 /** No environment access before Durable records execution intent. */
-export function createTmuxGuardBeforeToolHook(): BeforeToolHook {
+function createTmuxGuardBeforeToolHook(): BeforeToolHook {
 	return beforeBash(inspectTriggeredShellAsync);
 }
 
@@ -104,7 +111,7 @@ async function inspectExecution<C>(
 }
 
 /** Inspect actual arguments after other hooks, including scripts on the execution host. */
-export function createTmuxGuardToolWrap(backticks = true): ToolWrap {
+function createTmuxGuardToolWrap(backticks = true): ToolWrap {
 	return {
 		kind: "tool",
 		tool: "bash",
@@ -133,11 +140,11 @@ type PortablePrepare = <C>(
 ) => void | Promise<void>;
 
 /** Install as createBashTool({ prepare }) to check commandPrefix and final host edits too. */
-export function createTmuxGuardBashPrepare(basePrepare?: PortablePrepare): PortablePrepare;
-export function createTmuxGuardBashPrepare<C, Api extends DurableToolApi<C>>(
+function createTmuxGuardBashPrepare(basePrepare?: PortablePrepare): PortablePrepare;
+function createTmuxGuardBashPrepare<C, Api extends DurableToolApi<C>>(
 	basePrepare: BashPrepare<C, Api>,
 ): BashPrepare<C, Api>;
-export function createTmuxGuardBashPrepare<C, Api extends DurableToolApi<C>>(
+function createTmuxGuardBashPrepare<C, Api extends DurableToolApi<C>>(
 	basePrepare?: BashPrepare<C, Api>,
 ): BashPrepare<C, Api> {
 	return async (execution, api, context) => {

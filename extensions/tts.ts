@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type {
 	AgentEndEvent,
@@ -28,7 +29,7 @@ import {
 } from "./tts-config.ts";
 
 const AUTO_ENTRY = "fitch-kit-tts-auto";
-const SHUTDOWN_CLEANUP_TIMEOUT_MS = 1_500;
+const SHUTDOWN_CLEANUP_TIMEOUT_MS = 2_500;
 const USAGE =
 	"Usage: /tts [play [N]|stop|auto [on|off|status]|on|off|voice [name]|speed [rate]|status]";
 
@@ -196,15 +197,14 @@ class ReadoutSession {
 		if (this.activeTasks.size === 0) {
 			return;
 		}
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const timeout = new Promise<void>((resolve) => {
-			timer = setTimeout(resolve, timeoutMs);
-			timer.unref();
-		});
+		const controller = new AbortController();
 		try {
-			await Promise.race([Promise.allSettled(this.activeTasks.values()), timeout]);
+			await Promise.race([
+				Promise.allSettled(this.activeTasks.values()),
+				delay(timeoutMs, undefined, { ref: false, signal: controller.signal }),
+			]);
 		} finally {
-			clearTimeout(timer);
+			controller.abort();
 		}
 	}
 

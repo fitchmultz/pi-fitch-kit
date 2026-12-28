@@ -546,7 +546,9 @@ assert.notEqual(
 );
 
 await test("only a native-budget host with a positive dimension or byte limit defers resizing", async () => {
-	const native = "buildSystemPrompt" in sdkModule;
+	const native =
+		Reflect.get(sdkModule, "supportsNativeImageBudget") === true ||
+		typeof Reflect.get(sdkModule, "applyRequestImageBudget") === "function";
 	for (const [images, defer] of [
 		[{ maxDimension: 8000, maxBase64Bytes: 10_485_760 }, native],
 		[{ maxDimension: 8000 }, native],

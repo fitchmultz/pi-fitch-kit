@@ -26,7 +26,7 @@ export type BeforeToolHook = {
 };
 
 export type ProviderRequest = { readonly model: NonNullable<FastModel>; readonly payload: unknown };
-export type DurableImagePart = { type: "image"; data: string; mimeType: string };
+export type { ImagePart as DurableImagePart } from "../extensions/anthropic-image-types.ts";
 export type GenerationApi = { readonly conversationId: number; readonly taskId: number };
 export type PayloadChange = { readonly payload: unknown } | undefined;
 export type PayloadHook = {
