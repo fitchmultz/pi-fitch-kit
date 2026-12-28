@@ -6,8 +6,13 @@ import type {
 	ReadonlyFooterDataProvider,
 	Theme,
 } from "@earendil-works/pi-coding-agent";
+import {
+	EXECUTION_CWD_CHANGED_EVENT,
+	resolveAgainstDir,
+	resolveExecutionCwd,
+} from "./execution-cwd.ts";
 import { tui } from "./host.ts";
-import { getDeferredEntries } from "./session-entries.ts";
+import { getDeferredEntries, getDeferredEntry } from "./session-entries.ts";
 
 type SessionManager = ExtensionContext["sessionManager"];
 
@@ -78,8 +83,35 @@ class FooterSnapshot {
 		this.dirty = true;
 	}
 
-	settle(): void {
+	isReadyFor(ctx: ExtensionContext): boolean {
+		const manager = ctx.sessionManager;
+		return (
+			!this.needsFullReconcile &&
+			this.sessionId === manager.getSessionId() &&
+			this.sessionFile === manager.getSessionFile()
+		);
+	}
+
+	reconcileFull(ctx: ExtensionContext): void {
+		const manager = ctx.sessionManager;
+		this.sessionId = manager.getSessionId();
+		this.sessionFile = manager.getSessionFile();
+		this.reconcileFromEntries(manager, manager.getLeafId());
 		this.pendingLeaf = undefined;
+		this.factsDirty = false;
+		this.dirty = true;
+	}
+
+	settle(ctx?: ExtensionContext): void {
+		this.pendingLeaf = undefined;
+		if (ctx !== undefined && ctx.mode === "tui" && this.factsDirty) {
+			const manager = ctx.sessionManager;
+			const leaf = manager.getLeafId();
+			if (!this.applyForwardDelta(manager, leaf)) {
+				this.reconcileFromEntries(manager, leaf);
+			}
+			this.factsDirty = false;
+		}
 		this.dirty = true;
 	}
 
@@ -107,13 +139,17 @@ class FooterSnapshot {
 		const manager = ctx.sessionManager;
 		const sessionId = manager.getSessionId();
 		const sessionFile = manager.getSessionFile();
-		const bootstrap = sessionId !== this.sessionId || sessionFile !== this.sessionFile;
 		const leaf = manager.getLeafId();
-		if (bootstrap) {
+		if (sessionId !== this.sessionId || sessionFile !== this.sessionFile) {
 			this.resetFacts(sessionId, sessionFile);
-		}
-		if (bootstrap || this.factsDue(leaf)) {
-			this.reconcileFacts(manager, leaf);
+			this.applyForwardDelta(manager, leaf);
+		} else if (this.factsDue(leaf)) {
+			this.applyForwardDelta(manager, leaf);
+			if (this.pendingLeaf === undefined) {
+				this.factsDirty = false;
+			} else {
+				this.pendingLeaf = leaf;
+			}
 		}
 		if (this.dirty || leaf !== this.leaf || !this.modelMatches(ctx.model)) {
 			this.usage = ctx.getContextUsage();
@@ -150,7 +186,9 @@ class FooterSnapshot {
 		this.hasCacheActivity = false;
 		this.latestCacheHitRate = undefined;
 		this.knownLeaf = null;
-		this.needsFullReconcile = true;
+		this.needsFullReconcile = false;
+		this.factsDirty = false;
+		this.pendingLeaf = undefined;
 		this.sessionId = sessionId;
 		this.sessionFile = sessionFile;
 		this.dirty = true;
@@ -173,7 +211,7 @@ class FooterSnapshot {
 			if (current === null || current === "") {
 				return undefined;
 			}
-			const entry = manager.getEntry(current);
+			const entry = getDeferredEntry(manager, current);
 			if (entry === undefined) {
 				return undefined;
 			}
@@ -212,22 +250,6 @@ class FooterSnapshot {
 		this.knownLeaf = leaf;
 		this.needsFullReconcile = false;
 	}
-
-	private reconcileFacts(manager: SessionManager, leaf: string | null): void {
-		// message_end is replaceable and precedes append. Walk forward leaf deltas via
-		// O(1) getEntry() lookups on normal turns; only scan getDeferredEntries() on
-		// session bootstrap, compaction, or branch/tree switches.
-		if (!this.applyForwardDelta(manager, leaf)) {
-			this.reconcileFromEntries(manager, leaf);
-		}
-		// Another handler may append before the assistant is persisted. Keep pending
-		// reconciliation until settlement, but never reread an unchanged leaf.
-		if (this.pendingLeaf === undefined) {
-			this.factsDirty = false;
-		} else {
-			this.pendingLeaf = leaf;
-		}
-	}
 }
 
 /** Inputs shared by the footer render helpers. */
@@ -259,9 +281,47 @@ const contextSegment = (frame: FooterFrame, usage: ContextUsage | undefined): st
 	return frame.theme.fg("dim", text);
 };
 
-function statusItems(footerData: ReadonlyFooterDataProvider): string[] {
+type ActiveCwd = {
+	readonly cwd: string;
+	readonly sessionCwd: string;
+	readonly hasExecutionCwd: boolean;
+};
+
+function activeExecutionCwd(pi: ExtensionAPI, ctx: ExtensionContext): ActiveCwd {
+	const sessionCwd = ctx.sessionManager.getCwd();
+	const hostExecutionCwd: unknown = Reflect.get(ctx, "executionCwd");
+	if (typeof hostExecutionCwd === "string" && hostExecutionCwd !== "") {
+		return { cwd: hostExecutionCwd, sessionCwd, hasExecutionCwd: true };
+	}
+	const resolved = resolveExecutionCwd(pi, ctx, sessionCwd);
+	if (resolved.cwd !== undefined) {
+		return { cwd: resolved.cwd, sessionCwd, hasExecutionCwd: resolved.cwd !== sessionCwd };
+	}
+	return { cwd: sessionCwd, sessionCwd, hasExecutionCwd: false };
+}
+
+function parseCwdStatusPath(text: string, baseDir: string): string | undefined {
+	const clean = tui()
+		.stripTerminalSequences(text)
+		.replace(/^cwd:\s*/i, "")
+		.trim();
+	if (clean === "") {
+		return undefined;
+	}
+	return resolveAgainstDir(baseDir, clean);
+}
+
+function shouldHideCwdStatus(text: string, cwd: string): boolean {
+	const statusPath = parseCwdStatusPath(text, cwd);
+	if (statusPath === undefined) {
+		return true;
+	}
+	return statusPath === resolveAgainstDir(cwd, ".");
+}
+
+function statusItems(footerData: ReadonlyFooterDataProvider, cwd: string): string[] {
 	return [...footerData.getExtensionStatuses()]
-		.filter(([key]) => key !== "cwd")
+		.filter(([key, text]) => key !== "cwd" || !shouldHideCwdStatus(text, cwd))
 		.sort(([a], [b]) => a.localeCompare(b))
 		.map(([, text]) => sanitize(text));
 }
@@ -367,12 +427,15 @@ function buildScalarKey(
 	frame: FooterFrame,
 	usage: ContextUsage | undefined,
 	location: string,
+	activeCwd: ActiveCwd,
 ): string {
 	const { ctx, footerData, snapshot } = frame;
 	const manager = ctx.sessionManager;
 	return [
 		manager.getSessionId(),
 		manager.getSessionFile() ?? "",
+		activeCwd.cwd,
+		String(activeCwd.hasExecutionCwd),
 		location,
 		buildModelKey(ctx, footerData),
 		String(usage?.percent ?? ""),
@@ -421,12 +484,13 @@ function renderFooter(
 	width: number,
 	usage: ContextUsage | undefined,
 	location: string,
+	activeCwd: ActiveCwd,
 ): string[] {
 	const { theme, footerData, snapshot } = frame;
 	const context = contextSegment(frame, usage);
 	const { short, full } = modelLabels(frame);
 	const name = snapshot.sessionName ?? "";
-	const items = statusItems(footerData);
+	const items = statusItems(footerData, activeCwd.cwd);
 	const reserved = tui().visibleWidth(context) + 2;
 	const header = tui().visibleWidth(short) + reserved <= width;
 	const nameWidth = name !== "" ? tui().visibleWidth(name) + 2 : 0;
@@ -452,14 +516,22 @@ function renderFooter(
 	return namedRows(lines, name, width, theme, header ? context : undefined);
 }
 
-function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
-	ctx.ui.setFooter((_tui, theme, footerData) => {
+function installFooter(pi: ExtensionAPI, ctx: ExtensionContext, snapshot: FooterSnapshot): void {
+	ctx.ui.setFooter((tuiHandle, theme, footerData) => {
 		const frame: FooterFrame = { ctx, theme, footerData, snapshot };
 		let cached: { key: RenderKey; lines: string[] } | undefined;
 		let locationCache:
 			| { cwd: string; branch: string | null; directory: string; location: string }
 			| undefined;
+		const unsubscribeCwd = pi.events.on(EXECUTION_CWD_CHANGED_EVENT, () => {
+			cached = undefined;
+			locationCache = undefined;
+			tuiHandle.requestRender();
+		});
 		return {
+			dispose() {
+				unsubscribeCwd();
+			},
 			invalidate() {
 				cached = undefined;
 			},
@@ -467,8 +539,9 @@ function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
 				const width = Math.max(1, rawWidth);
 				const usage = snapshot.read(ctx);
 				const statuses = footerData.getExtensionStatuses();
-				const cwd = ctx.sessionManager.getCwd();
-				const branch = footerData.getGitBranch();
+				const activeCwd = activeExecutionCwd(pi, ctx);
+				const { cwd } = activeCwd;
+				const branch = cwd === activeCwd.sessionCwd ? footerData.getGitBranch() : null;
 				const cachedLocation = locationCache;
 				let location: string;
 				if (
@@ -490,14 +563,14 @@ function installFooter(ctx: ExtensionContext, snapshot: FooterSnapshot): void {
 					);
 					locationCache = { cwd, branch, directory, location };
 				}
-				const scalarKey = buildScalarKey(frame, usage, location);
+				const scalarKey = buildScalarKey(frame, usage, location, activeCwd);
 				if (
 					cached !== undefined &&
 					matchesRenderKey(cached.key, frame, width, scalarKey, statuses)
 				) {
 					return cached.lines;
 				}
-				const lines = renderFooter(frame, width, usage, location);
+				const lines = renderFooter(frame, width, usage, location, activeCwd);
 				cached = {
 					key: {
 						width,
@@ -529,10 +602,22 @@ function cleanFooter(pi: ExtensionAPI): void {
 	const dirtyUsage = () => {
 		snapshot.dirty = true;
 	};
-	pi.on("session_tree", () => snapshot.invalidateFacts(undefined, true));
-	pi.on("session_compact", () => snapshot.invalidateFacts(undefined, true));
+	pi.on("session_tree", (_event, ctx) => {
+		if (enabled && ctx.mode === "tui") {
+			snapshot.reconcileFull(ctx);
+		} else {
+			snapshot.invalidateFacts(undefined, true);
+		}
+	});
+	pi.on("session_compact", (_event, ctx) => {
+		if (enabled && ctx.mode === "tui") {
+			snapshot.reconcileFull(ctx);
+		} else {
+			snapshot.invalidateFacts(undefined, true);
+		}
+	});
 	pi.on("model_select", dirtyUsage);
-	pi.on("agent_settled", () => snapshot.settle());
+	pi.on("agent_settled", (_event, ctx) => snapshot.settle(ctx));
 
 	pi.on("session_start", (event, ctx) => {
 		snapshot = new FooterSnapshot();
@@ -540,7 +625,8 @@ function cleanFooter(pi: ExtensionAPI): void {
 			enabled = true;
 		}
 		if (enabled && ctx.mode === "tui") {
-			installFooter(ctx, snapshot);
+			snapshot.reconcileFull(ctx);
+			installFooter(pi, ctx, snapshot);
 		}
 	});
 
@@ -552,7 +638,10 @@ function cleanFooter(pi: ExtensionAPI): void {
 			}
 			enabled = !enabled;
 			if (enabled) {
-				installFooter(ctx, snapshot);
+				if (!snapshot.isReadyFor(ctx)) {
+					snapshot.reconcileFull(ctx);
+				}
+				installFooter(pi, ctx, snapshot);
 			} else {
 				ctx.ui.setFooter(undefined);
 			}

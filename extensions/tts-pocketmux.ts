@@ -1,5 +1,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { isPrebuiltTtsVoice, PREBUILT_TTS_VOICES } from "./tts-core.ts";
+
+const POCKETMUX_MAX_PLAY_INDEX = 50;
 
 export type PocketMuxAction =
 	| { action: "play"; index: number }
@@ -89,6 +92,21 @@ export function pocketMuxTty(output: string): string | undefined {
 		: undefined;
 }
 
+export function pocketMuxActionError(action: PocketMuxAction): string | undefined {
+	if (
+		action.action === "play" &&
+		(!Number.isSafeInteger(action.index) ||
+			action.index < 1 ||
+			action.index > POCKETMUX_MAX_PLAY_INDEX)
+	) {
+		return `TTS: PocketMux supports playing replies 1-${POCKETMUX_MAX_PLAY_INDEX} (requested ${action.index}); command not sent to PocketMux`;
+	}
+	if (action.action === "config" && "voice" in action && !isPrebuiltTtsVoice(action.voice)) {
+		return `TTS: saved voice "${action.voice}" locally, but PocketMux only supports the ${PREBUILT_TTS_VOICES.length} built-in voices so it was not sent to PocketMux`;
+	}
+	return undefined;
+}
+
 type Send = (action: PocketMuxAction) => Promise<void>;
 
 export async function pocketMuxTarget(io?: PocketMuxIO): Promise<Send | undefined> {
@@ -122,6 +140,10 @@ export async function pocketMuxTarget(io?: PocketMuxIO): Promise<Send | undefine
 		return undefined;
 	}
 	return async (action) => {
+		const error = pocketMuxActionError(action);
+		if (error !== undefined) {
+			throw new Error(error);
+		}
 		const payload = JSON.stringify({ v: 1, tty, paneId, ...action });
 		await transport.write(`\x1bPtmux;\x1b\x1b]7780;${payload}\x07\x1b\\`);
 	};

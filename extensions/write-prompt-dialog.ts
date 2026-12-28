@@ -20,6 +20,7 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 
+import { isSshSession } from "./ssh-env.ts";
 import type { WriterPassMeta, WriterRunMeta } from "./write-prompt-writer.ts";
 
 /** Structured preview metadata so narrow terminals shorten model labels before dropping tokens. */
@@ -417,6 +418,32 @@ class DraftDialog implements Component {
 		this.scrollTop = next;
 		return changed;
 	}
+}
+
+export function copyNotice(
+	item: "prompt" | "answer",
+	mode: ExtensionCommandContext["mode"],
+	env: NodeJS.ProcessEnv,
+): { message: string; type: "info" | "warning" } {
+	if (mode === "rpc") {
+		return {
+			message: `Copy requested for ${item}; RPC mode cannot verify clipboard delivery.`,
+			type: "warning",
+		};
+	}
+	if (isSshSession(env)) {
+		return {
+			message: `Copy requested for ${item}; SSH session cannot verify local clipboard delivery.`,
+			type: "warning",
+		};
+	}
+	if (mode !== "tui") {
+		return {
+			message: `Copy requested for ${item}; non-interactive mode cannot verify clipboard delivery.`,
+			type: "warning",
+		};
+	}
+	return { message: `Copied ${item}`, type: "info" };
 }
 
 /** Shows the draft with its action menu, scrollable in the TUI and plain in RPC mode. */

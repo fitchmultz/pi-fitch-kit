@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { codingAgent } from "./host.ts";
+import { codingAgent, isAbortError } from "./host.ts";
 import {
 	omittedMediaModalities,
 	resolveSessionWriterCandidate,
@@ -143,10 +143,6 @@ function prepare(
 	recordRun?: (meta: WriterRunMeta) => void,
 	routePolicy: WriterRoutePolicy = "writer",
 ): WriterRequest | undefined {
-	if (!ctx.hasUI) {
-		ctx.ui.notify("Needs an interactive UI", "error");
-		return undefined;
-	}
 	const sessionThinking = ctx.thinkingLevel ?? pi.getThinkingLevel();
 	const candidates =
 		routePolicy === "session"
@@ -244,11 +240,13 @@ const acceptDraft = (session: RewriteSession, draft: string): MenuOutcome => {
 const copyText = async (
 	ctx: ExtensionCommandContext,
 	text: string,
-	note: string,
+	item: "prompt" | "answer",
 ): Promise<void> => {
 	try {
+		const { copyNotice } = await import("./write-prompt-dialog.ts");
 		await codingAgent().copyToClipboard(text);
-		ctx.ui.notify(note, "info");
+		const notice = copyNotice(item, ctx.mode, process.env);
+		ctx.ui.notify(notice.message, notice.type);
 	} catch (error) {
 		ctx.ui.notify(error instanceof Error ? error.message : "Copy failed", "error");
 	}
@@ -343,7 +341,7 @@ async function draftMenu(session: RewriteSession, draft: string, rewrite: Rewrit
 			return;
 		}
 		if (action === "Copy prompt") {
-			await copyText(ctx, current, "Copied prompt");
+			await copyText(ctx, current, "prompt");
 			continue;
 		}
 		const next = await tweakDraft(session, current, rewrite);
@@ -353,18 +351,35 @@ async function draftMenu(session: RewriteSession, draft: string, rewrite: Rewrit
 	}
 }
 
+type WriterHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+
+function interactiveWriter(command: string, run: WriterHandler): WriterHandler {
+	return async (args, ctx) => {
+		if (!ctx.hasUI) {
+			process.stderr.write(`/${command} requires an interactive UI\n`);
+			ctx.ui.notify("Needs an interactive UI", "error");
+			return;
+		}
+		try {
+			await run(args, ctx);
+		} catch (error) {
+			// Fitch cancels pending UI on reload or replacement. Unwind the entire
+			// command, including Tweak/Ask again, rather than reopening a stale menu.
+			if (!isAbortError(error)) {
+				throw error;
+			}
+		}
+	};
+}
+
 function registerRewriteCommand(pi: ExtensionAPI, command: RewriteCommand): void {
 	pi.registerCommand(command.name, {
 		description: command.description,
-		handler: async (args, ctx) => {
+		handler: interactiveWriter(command.name, async (args, ctx) => {
 			const saved = args.trim() === "" ? savedDraft(ctx, command.savedType) : undefined;
 			const source = saved?.source ?? args;
 			if (source.trim() === "") {
 				ctx.ui.notify(`Usage: ${command.usage}`, "warning");
-				return;
-			}
-			if (saved !== undefined && !ctx.hasUI) {
-				ctx.ui.notify("Needs an interactive UI", "error");
 				return;
 			}
 			let latestRun: WriterRunMeta | undefined;
@@ -385,7 +400,7 @@ function registerRewriteCommand(pi: ExtensionAPI, command: RewriteCommand): void
 				return;
 			}
 			await draftMenu(session, draft, rewrite);
-		},
+		}),
 	});
 }
 
@@ -394,7 +409,7 @@ function registerSideQuestion(pi: ExtensionAPI): void {
 	pi.registerCommand("side-question", {
 		description:
 			"Ask a question off-transcript using the current session, then copy, ask again, or dismiss",
-		handler: async (args, ctx) => {
+		handler: interactiveWriter("side-question", async (args, ctx) => {
 			const source = args.trim();
 			if (source === "") {
 				ctx.ui.notify("Usage: /side-question <text>", "warning");
@@ -418,7 +433,7 @@ function registerSideQuestion(pi: ExtensionAPI): void {
 						return;
 					}
 					if (action === "Copy answer") {
-						await copyText(ctx, current, "Copied answer");
+						await copyText(ctx, current, "answer");
 						continue;
 					}
 					const notes = await ctx.ui.editor("Ask again");
@@ -446,7 +461,7 @@ function registerSideQuestion(pi: ExtensionAPI): void {
 				return;
 			}
 			await answerMenu(answer);
-		},
+		}),
 	});
 }
 

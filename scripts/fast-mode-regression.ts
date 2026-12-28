@@ -161,6 +161,7 @@ const uiCtx = (model: unknown, sessionManager = defaultSession) => {
 	};
 	return {
 		hasUI: true,
+		isIdle: () => false,
 		model,
 		sessionManager,
 		ui: {
@@ -274,6 +275,9 @@ async function fastRequest(
 		if (payload === undefined) {
 			throw new Error("an Anthropic request must be issued");
 		}
+		if (modelOverride?.api === "openai-completions") {
+			assert.match(url ?? "", /\/chat\/completions$/);
+		}
 		if (gateway) {
 			if (url === undefined) {
 				assert.fail("gateway endpoint placeholders must resolve for every request");
@@ -287,7 +291,11 @@ async function fastRequest(
 	return { payload, beta: (headers.get("anthropic-beta") ?? "").split(","), message };
 }
 
-const anthropicOpusCtx = uiCtx({ provider: "anthropic", id: "claude-opus-5" });
+const anthropicOpusCtx = uiCtx({
+	provider: "anthropic",
+	id: "claude-opus-5",
+	api: "anthropic-messages",
+});
 const { result: offOpus, reads: defaultOffReads } = await countToggleReads(() =>
 	fastRequest("anthropic", "claude-opus-5"),
 );
@@ -498,25 +506,36 @@ assert.deepEqual(
 	"no fast beta on models fast mode ignores",
 );
 
-const fullStreamOnly = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
-	toolChoice: "none",
+await test("shared options alone preserve streamSimple defaults; full-only options keep native control", async () => {
+	for (const options of [
+		{ toolChoice: "auto" },
+		{ toolChoice: "none" },
+		{ thinkingDisplay: "omitted" },
+	]) {
+		const simple = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", options);
+		assert.deepEqual(simple.payload?.thinking, { type: "disabled" });
+		if (options.toolChoice !== undefined) {
+			assert.deepEqual(simple.payload.tool_choice, { type: options.toolChoice });
+		}
+		assert.equal(simple.payload.speed, "fast");
+		assert.ok(simple.beta.includes("fast-mode-2026-02-01"));
+	}
+	const full = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+		thinkingEnabled: true,
+		thinkingBudgetTokens: 1024,
+	});
+	assert.equal(requireRecord(full.payload?.thinking, "thinking").type, "enabled");
 });
-const fullChoice = fullStreamOnly.payload?.tool_choice;
-assert.equal(
-	typeof fullChoice === "object" && fullChoice !== null && "type" in fullChoice
-		? fullChoice.type
-		: undefined,
-	"none",
-	"full-only options must survive",
-);
-const fullThinking = fullStreamOnly.payload?.thinking;
-assert.notEqual(
-	typeof fullThinking === "object" && fullThinking !== null && "type" in fullThinking
-		? fullThinking.type
-		: undefined,
-	"disabled",
-	"a full call without thinkingEnabled must not be recomputed by the simple path",
-);
+
+await test("custom Anthropic models on another wire API stay on that API at standard speed", async () => {
+	const model = { ...nativeOpus, api: "openai-completions" };
+	await handlerFor(handlers, "model_select")({}, uiCtx(model));
+	assert.equal(status.get("anthropic-fast"), undefined);
+	const result = await fastRequest(model.provider, model.id, "pi-existing-beta", {}, model);
+	assert.equal(result.payload?.speed, undefined);
+	assert.equal(result.beta.includes("fast-mode-2026-02-01"), false);
+	assert.equal(result.payload?.model, model.id);
+});
 
 // The selected Pi host owns this SDK; it need not be hoisted into the kit.
 const apiRequire = createRequire(import.meta.resolve("@earendil-works/pi-ai/compat"));
@@ -661,7 +680,10 @@ const requestPayload = async (
 	let current = payload;
 	let changed = false;
 	for (const handler of handlers.before_provider_request ?? []) {
-		const next = await handler({ payload: current }, { model, sessionManager, hasUI });
+		const next = await handler(
+			{ payload: current },
+			{ model, sessionManager, hasUI, isIdle: () => false },
+		);
 		if (next !== undefined) {
 			current = next;
 			changed = true;
@@ -738,12 +760,22 @@ for (const enabled of [false, true]) {
 // Preserve the existing direct-provider gate, including models not enabled above.
 for (const provider of ["openai", "openai-codex"]) {
 	for (const id of ["o1", "o1-pro", "o3", "o3-mini", "o3-pro", "o4-mini"]) {
-		const model = { provider, id };
+		const model = {
+			provider,
+			id,
+			api: provider === "openai" ? "openai-responses" : "openai-codex-responses",
+		};
 		const payload = requireRecord(await requestPayload(model), "captured payload");
 		assert.equal(payload.service_tier, "priority", `${provider}/${id} retains direct behavior`);
 		await handlerFor(handlers, "model_select")({}, uiCtx(model));
 		assert.equal(status.get("codex-fast"), "accent:priority enabled");
 	}
+}
+for (const route of [MODELS.openai, MODELS.codex, MODELS.gatewayGpt]) {
+	const model = { ...route, api: "anthropic-messages" };
+	assert.equal(await requestPayload(model), undefined);
+	await handlerFor(handlers, "model_select")({}, uiCtx(model));
+	assert.equal(status.get("codex-fast"), undefined);
 }
 for (const payload of [null, [], "raw"]) {
 	assert.equal(
@@ -770,6 +802,12 @@ assert.equal(xaiFast.service_tier, "priority", "xai must request priority");
 assert.equal(xaiFast.model, "m", "payload fields must survive");
 const gatewayGrokFast = requireRecord(await requestPayload(MODELS.gatewayGrok), "captured payload");
 assert.equal(gatewayGrokFast.service_tier, "priority", "gateway grok must request priority");
+for (const route of [MODELS.xai, MODELS.gatewayGrok]) {
+	const model = { ...route, api: "google-generative-ai" };
+	assert.equal(await requestPayload(model), undefined);
+	await handlerFor(handlers, "model_select")({}, uiCtx(model));
+	assert.equal(status.get("xai-fast"), undefined);
+}
 assert.equal(
 	await requestPayload(MODELS.openai),
 	undefined,
@@ -1007,6 +1045,14 @@ const rotationReply = (type: string, service_tier?: string) =>
 		},
 		uiCtx(rotatingSol),
 	);
+const rotationMessage = {
+	...fauxAssistantMessage("reply"),
+	model: rotatingSol.id,
+	provider: rotatingSol.provider,
+	api: rotatingSol.api,
+};
+const rotationPayload = { model: rotatingSol.id };
+await requestPayload(rotatingSol, rotationPayload);
 await rotationReply("response.created", "ultrafast");
 await rotationStatus();
 assert.match(notices.at(-1) ?? "", /No reply observed/);
@@ -1015,7 +1061,9 @@ for (const [tier, summary] of [
 	["ultrafast", /Last reply: OpenAI confirmed Ultrafast/],
 	[undefined, /Last reply: OpenAI did not confirm Ultrafast/],
 ] as const) {
+	await requestPayload(rotatingSol, rotationPayload);
 	await rotationReply("response.completed", tier);
+	await runHandlers("message_end", { message: rotationMessage }, uiCtx(rotatingSol));
 	await rotationStatus();
 	assert.match(notices.at(-1) ?? "", summary);
 	assert.equal(
@@ -1024,6 +1072,50 @@ for (const [tier, summary] of [
 		"footer only reports the request",
 	);
 }
+await test("cache warming and unmatched terminal events cannot replace the last reply or arm a pause", async () => {
+	const ctx = uiCtx(rotatingSol);
+	const rejected = {
+		...rotationMessage,
+		stopReason: "error",
+		errorMessage: "service_tier_not_allowed",
+	};
+	const terminal = {
+		model: rotatingSol.id,
+		provider: rotatingSol.provider,
+		api: rotatingSol.api,
+		data: { type: "response.completed", response: { service_tier: "default" } },
+	};
+	await requestPayload(rotatingSol, rotationPayload);
+	await rotationReply("response.completed", "ultrafast");
+	for (const kind of ["event", "payload", "idle"]) {
+		const replay = { ...ctx, isIdle: () => kind === "idle" };
+		const marker = kind === "event" ? { cacheWarm: true } : {};
+		const payloadFlags = kind === "payload" ? { cacheWarm: true } : {};
+		await runHandlers(
+			"before_provider_request",
+			{ ...marker, payload: { ...rotationPayload, ...payloadFlags } },
+			replay,
+		);
+		await runHandlers(
+			"provider_stream_event",
+			{ ...terminal, ...marker, data: { ...terminal.data, ...payloadFlags } },
+			replay,
+		);
+	}
+	await runHandlers("message_end", { message: rotationMessage }, ctx);
+	await requestPayload(rotatingSol, rotationPayload);
+	await rotationReply("response.completed", "default");
+	await runHandlers("agent_end", {}, ctx);
+	await runHandlers(
+		"before_provider_request",
+		{ payload: rotationPayload },
+		{ ...ctx, isIdle: () => true },
+	);
+	await rotationReply("response.completed", "default");
+	await runHandlers("message_end", { message: rejected }, ctx);
+	await rotationStatus();
+	assert.match(notices.at(-1) ?? "", /Last reply: OpenAI confirmed Ultrafast/);
+});
 await commandFor(commands, "ultrafast").handler("status", uiCtx(astra));
 assert.match(notices.at(-1) ?? "", /No reply observed/);
 await runHandlers("model_select", {}, uiCtx(MODELS.anthropicOpus));
@@ -2682,13 +2774,13 @@ await test("fast-mode startup defers @earendil-works/pi-ai and compat under Defa
 		rmSync(altDir, { recursive: true, force: true });
 	});
 	process.env.PI_CODING_AGENT_DIR = altDir;
-	assert.equal(ANTHROPIC_TOGGLE.statePath, join(altDir, "anthropic-fast.json"));
-	assert.equal(OPENAI_TOGGLE.statePath, join(altDir, "openai-codex-fast.json"));
-	assert.equal(XAI_TOGGLE.statePath, join(altDir, "xai-fast.json"));
+	assert.equal(ANTHROPIC_TOGGLE.statePath(), join(altDir, "anthropic-fast.json"));
+	assert.equal(OPENAI_TOGGLE.statePath(), join(altDir, "openai-codex-fast.json"));
+	assert.equal(XAI_TOGGLE.statePath(), join(altDir, "xai-fast.json"));
 	assert.equal(googleTierStatePath(), join(altDir, "google-tier.json"));
 
 	stateFileRenames.length = 0;
-	writeEnabled(ANTHROPIC_TOGGLE.statePath, true);
+	writeEnabled(ANTHROPIC_TOGGLE.statePath(), true);
 	await commandFor(commands, "google-tier").handler("priority", uiCtx(gatewayGoogle));
 	assert.equal(
 		stateFileRenames.length,
@@ -2709,7 +2801,7 @@ await test("fast-mode startup defers @earendil-works/pi-ai and compat under Defa
 
 	const prior = readFileSync(join(altDir, "anthropic-fast.json"), "utf8");
 	renameFailure = Object.assign(new Error("simulated rename failure"), { code: "EXDEV" });
-	assert.throws(() => writeEnabled(ANTHROPIC_TOGGLE.statePath, false), { code: "EXDEV" });
+	assert.throws(() => writeEnabled(ANTHROPIC_TOGGLE.statePath(), false), { code: "EXDEV" });
 	assert.equal(readFileSync(join(altDir, "anthropic-fast.json"), "utf8"), prior);
 	assert.deepEqual(readdirSync(altDir).sort(), ["anthropic-fast.json", "google-tier.json"]);
 
@@ -2763,6 +2855,83 @@ await test("fast-mode startup defers @earendil-works/pi-ai and compat under Defa
 	);
 	await runHandlers("session_shutdown", {}, uiCtx(gatewayGoogle));
 	assert.equal(openStateWatchers.size, 0);
+});
+
+await test("session agentDir isolates every command, request, and watcher from the process default", async (t) => {
+	const first = mkdtempSync(join(agentDir, "sdk-a-"));
+	const second = mkdtempSync(join(agentDir, "sdk-b-"));
+	const manager = SessionManager.inMemory(first);
+	const scoped = (model: unknown, dir = first) => ({ ...uiCtx(model, manager), agentDir: dir });
+	const send = async (model: unknown, dir: string) => {
+		for (const handler of handlers.before_provider_request ?? []) {
+			const result = await handler({ payload: { model: astra.id } }, scoped(model, dir));
+			if (result !== undefined) {
+				return requireRecord(result, "tier payload").service_tier;
+			}
+		}
+		return;
+	};
+	t.after(async () => {
+		flags.set("fast", false);
+		await runHandlers("session_shutdown", {}, scoped(astra));
+	});
+	flags.set("fast", true);
+	await runHandlers("session_start", { reason: "startup" }, scoped(astra));
+	flags.set("fast", false);
+	assert.equal(await send(astra, first), "priority");
+	await commandFor(commands, "ultrafast").handler("on", scoped(astra));
+	await commandFor(commands, "xai-fast").handler("on", scoped(MODELS.xai));
+	await commandFor(commands, "google-tier").handler("flex", scoped(googleNeon));
+	await commandFor(commands, "anthropic-fast").handler("on", scoped(nativeOpus));
+	assert.deepEqual(readdirSync(first).sort(), [
+		"anthropic-fast.json",
+		"google-tier.json",
+		"openai-codex-fast.json",
+		"xai-fast.json",
+	]);
+	const fast = await fastRequest(nativeOpus.provider, nativeOpus.id);
+	assert.equal(fast.payload?.speed, "fast");
+	assert.ok(fast.beta.includes("fast-mode-2026-02-01"));
+	for (const [model, tier] of [
+		[astra, "ultrafast"],
+		[MODELS.xai, "priority"],
+		[googleNeon, "flex"],
+	] as const) {
+		assert.equal(await send(model, first), tier);
+		assert.equal(await send(model, second), undefined);
+	}
+	assert.equal(openStateWatchers.size, 1);
+	assert.equal(stateDirWatches.mock.calls.at(-1)?.arguments[0], second);
+	assert.equal(status.get("google-tier"), undefined);
+	await runHandlers("session_start", { reason: "resume" }, scoped(nativeOpus, second));
+	assert.equal((await fastRequest(nativeOpus.provider, nativeOpus.id)).payload?.speed, undefined);
+	assert.equal(status.get("anthropic-fast"), undefined);
+	await runHandlers("session_start", { reason: "resume" }, scoped(googleNeon));
+	assert.equal(status.get("google-tier"), "accent:Google flex");
+	assert.equal(stateDirWatches.mock.calls.at(-1)?.arguments[0], first);
+	assert.deepEqual(readdirSync(second), []);
+});
+
+await test("portable tier transforms preserve untouched inputs and share native wire gates", async () => {
+	const { applyOpenAiOrXaiTierToPayload: apply, applyGoogleTierToPayload: google } =
+		await import("../extensions/fast-mode-payload.ts");
+	const payload = Object.freeze({ model: astra.id, config: Object.freeze({ temperature: 0 }) });
+	assert.deepEqual(apply(payload, astra, "ultrafast"), { ...payload, service_tier: "ultrafast" });
+	assert.deepEqual(apply(payload, MODELS.xai, "priority"), {
+		...payload,
+		service_tier: "priority",
+	});
+	assert.equal(apply(payload, MODELS.anthropicOpus, "priority"), payload);
+	assert.equal(apply(payload, { ...astra, api: "anthropic-messages" }, "priority"), payload);
+	assert.equal(apply(payload, astra, undefined), payload);
+	assert.equal(apply(payload, astra, "fast"), payload);
+	assert.deepEqual(google(payload, googleNeon, "flex"), { ...payload, service_tier: "flex" });
+	assert.deepEqual(google(payload, googleCarbon, "priority"), {
+		...payload,
+		config: { temperature: 0, serviceTier: "priority" },
+	});
+	assert.equal(google(payload, MODELS.openai, "priority"), payload);
+	assert.equal(google(payload, googleCarbon, undefined), payload);
 });
 
 console.log(

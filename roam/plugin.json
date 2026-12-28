@@ -1,0 +1,7 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "fitchmultz.fitchkit",
+  "version": "0.18.2",
+  "title": "Fitch Kit",
+  "description": "Durable bash guards and calculator tool for Pi Roam."
+}

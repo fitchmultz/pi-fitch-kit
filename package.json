@@ -13,10 +13,13 @@
   },
   "files": [
     "dist/",
+    "durable/",
     "extensions/",
     "prompts/",
+    "roam/",
     "templates/",
     "themes/",
+    "types/",
     "examples/settings.json",
     "docs/",
     ".github/readme/kit-overview.png",
@@ -27,9 +30,13 @@
   ],
   "type": "module",
   "exports": {
+    "./durable": {
+      "types": "./types/durable.d.ts",
+      "import": "./dist/durable/index.js"
+    },
     "./tts": {
+      "types": "./types/tts.d.ts",
       "bun": "./extensions/tts-core.ts",
-      "types": "./extensions/tts-core.ts",
       "import": "./dist/tts/index.js"
     },
     "./dist/extensions/*": "./dist/extensions/*",
@@ -44,6 +51,7 @@
     "check": "npm run build && node scripts/run-gates.ts",
     "check:compat": "npm run check && npm run smoke",
     "typecheck": "tsc --noEmit",
+    "types:tts": "node scripts/emit-tts-types.ts --write",
     "regression:backtick-guard": "node scripts/backtick-guard-boundary.ts",
     "regression:tmux-guard": "node scripts/tmux-guard-boundary.ts",
     "regression:clean-footer": "node scripts/clean-footer-regression.ts",
@@ -108,6 +116,11 @@
     "node": ">=24.22.3 <25 || >=26.13.1"
   },
   "packageManager": "npm@12.2.3",
+  "chord": {
+    "plugins": [
+      "roam"
+    ]
+  },
   "pi": {
     "extensions": [
       "./dist/extensions/anthropic-image-guard.js",

@@ -76,5 +76,7 @@ export function previewTools(
 		getNamespace: (name) => byName.get(name)?.namespace,
 		getPromptGuidelines: (name) => byName.get(name)?.promptGuidelines ?? [],
 	});
-	return visible.map((tool) => schema(tool, changes?.descriptions?.[tool.name]));
+	return visible
+		.filter((tool) => changes?.hiddenDeclarations?.includes(tool.name) !== true)
+		.map((tool) => schema(tool, changes?.descriptions?.[tool.name]));
 }

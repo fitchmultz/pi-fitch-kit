@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { errnoCode } from "./stash-state.ts";
+import { errnoCode } from "./errno.ts";
 
 type CacheEntry<T> = { signature: string | null; value: T };
 

@@ -238,6 +238,8 @@ try {
 	const manager = HostSessionManager.open(initialPath);
 	const settingsManager = HostSettingsManager.inMemory({ compaction: { enabled: false } });
 	let observeArmed = false;
+	let virtualExecutionCwd: string | undefined;
+	let emitExecutionCwdChanged: (() => void) | undefined;
 	const resourceOptions: ConstructorParameters<typeof HostLoader>[0] = {
 		cwd,
 		agentDir,
@@ -245,6 +247,20 @@ try {
 		additionalExtensionPaths: [join(root, "extensions/clean-footer.ts")],
 		extensionFactories: [
 			(pi: ExtensionAPI): void => {
+				emitExecutionCwdChanged = () => {
+					pi.events.emit("pi-change-working-dir:execution-cwd-changed", {
+						cwd: virtualExecutionCwd ?? cwd,
+					});
+				};
+				pi.events.on("pi-change-working-dir:resolve-execution-cwd", (payload) => {
+					if (
+						virtualExecutionCwd !== undefined &&
+						typeof payload === "object" &&
+						payload !== null
+					) {
+						Object.assign(payload, { result: { cwd: virtualExecutionCwd } });
+					}
+				});
 				pi.on("message_end", (event) => {
 					if (!observeArmed || event.message.role !== "assistant") {
 						return;
@@ -294,6 +310,12 @@ try {
 	}));
 	const ui = session.extensionRunner.createContext().ui;
 	const tui = new tuiModule.TuiMainScreen(new tuiModule.ProcessTerminal());
+	let requestRenderCalls = 0;
+	const originalRequestRender = tui.requestRender.bind(tui);
+	tui.requestRender = () => {
+		requestRenderCalls += 1;
+		originalRequestRender();
+	};
 	const statuses = new Map<string, string>();
 	let branch: string | null = "feat/orientation";
 	let providerCount = 1;
@@ -311,6 +333,13 @@ try {
 			return value;
 		},
 	});
+	session.getContextUsage();
+	const entries = mock.method(manager, "getEntries");
+	session.getContextUsage();
+	const usageScans = entries.mock.callCount();
+	entries.mock.resetCalls();
+	const reads = mock.method(fs, "readSync");
+	syncBuiltinESMExports();
 	await session.bindExtensions({
 		mode: "tui",
 		uiContext: {
@@ -329,6 +358,15 @@ try {
 			throw new Error(error.error);
 		},
 	});
+	const startupScans = entries.mock.callCount();
+	const startupDeferredScans = entries.mock.calls.filter(
+		(call) => JSON.stringify(call.arguments) === JSON.stringify([{ images: "defer" }]),
+	).length;
+	assert.equal(
+		startupDeferredScans,
+		1,
+		"session_start reconciles footer facts once via getEntries({ images: 'defer' })",
+	);
 	const currentFooter = (): FooterComponent => {
 		if (footer === undefined) {
 			throw new Error("footer not installed");
@@ -342,13 +380,7 @@ try {
 	currentFooter();
 	const render = (width = 120): string =>
 		currentFooter().render(width).map(stripTerminalSequences).join("\n");
-	session.getContextUsage();
-	const entries = mock.method(manager, "getEntries");
-	session.getContextUsage();
-	const usageScans = entries.mock.callCount();
 	entries.mock.resetCalls();
-	const reads = mock.method(fs, "readSync");
-	syncBuiltinESMExports();
 	const initial = render();
 	const initialBodyBytes = reads.mock.calls.reduce(
 		(sum, call) => sum + (typeof call.result === "number" ? call.result : 0),
@@ -356,23 +388,24 @@ try {
 	);
 	reads.mock.restore();
 	syncBuiltinESMExports();
+	assert.equal(
+		initialBodyBytes,
+		0,
+		"Footer startup and first render do not read deferred journal images from disk",
+	);
+	const initialRenderDeferredScans = entries.mock.calls.filter(
+		(call) => JSON.stringify(call.arguments) === JSON.stringify([{ images: "defer" }]),
+	).length;
+	assert.equal(
+		initialRenderDeferredScans,
+		0,
+		"render() must never run a full getDeferredEntries() scan",
+	);
 	assert.match(initial, /Original/);
 	assert.match(initial, /project@feat\/orientation/);
 	assert.match(initial, /CH80\.0%/);
 	assert.doesNotMatch(initial, /\n/);
-	assert.equal(
-		initialBodyBytes,
-		0,
-		"Footer reconciliation does not read deferred journal images from disk",
-	);
-	const initialScans = entries.mock.callCount();
-	assert.equal(
-		entries.mock.calls.filter(
-			(call) => JSON.stringify(call.arguments) === JSON.stringify([{ images: "defer" }]),
-		).length,
-		1,
-		"Footer reconciliation passes { images: 'defer' } to getEntries()",
-	);
+	const initialScans = startupScans;
 	entries.mock.resetCalls();
 	for (let i = 0; i < 100; i++) {
 		currentFooter().invalidate();
@@ -411,12 +444,14 @@ try {
 		const renamedCwd = join(temp, "renamed-project");
 		mkdirSync(renamedCwd);
 		const getCwd = mock.method(manager, "getCwd", () => renamedCwd);
+		virtualExecutionCwd = renamedCwd;
 		try {
 			assert.match(render(), /renamed-project@feature\/cached/);
 			assert.equal(basenameCalls.mock.callCount(), 1, "cwd changes recompute basename once");
 			render();
 			assert.equal(basenameCalls.mock.callCount(), 1, "unchanged cwd stays cached");
 		} finally {
+			virtualExecutionCwd = undefined;
 			getCwd.mock.restore();
 			branch = null;
 		}
@@ -528,7 +563,7 @@ try {
 
 	// Three PocketMux panes on the unfolded phone leave 36 columns per terminal.
 	statuses.clear();
-	statuses.set("cwd", "cwd: ~/Projects/worktrees/demo/long-worktree-name");
+	statuses.set("cwd", "cwd: ~/project");
 	statuses.set("background-command", "BG: 2");
 	statuses.set("mcp", "MCP 0/15");
 	session.agent.state.model = { ...model, id: "claude-fable-5-2" };
@@ -542,11 +577,79 @@ try {
 	assert.match(phone[0] ?? "", /^claude-fable-5-2 • max +[\d.]+%\/200k$/);
 	assert.equal(phone[1], "long-se…  CH80.0% • BG: 2 • MCP 0/15");
 	assert.match(render(), /long-session-already-in-the-tab/);
-	assert.doesNotMatch(render(), /cwd:|worktrees/);
+	assert.doesNotMatch(render(), /cwd:/);
 	assert.match(render().split("\n")[0] ?? "", /project/);
 	assert.equal(render(36), phone.join("\n"), "Resizing restores the compact layout");
 	statuses.delete("background-command");
 	assert.equal(render(36).split("\n")[1], "long-session-al…  CH80.0% • MCP 0/15");
+
+	// A different checkout sharing the same basename must NOT be hidden when location points elsewhere.
+	const otherSameBasename = join(temp, "other-checkout", "project");
+	mkdirSync(otherSameBasename, { recursive: true });
+	statuses.set("cwd", `cwd: ${otherSameBasename}`);
+	assert.match(
+		render(),
+		/other-checkout\/project/,
+		"different checkout with the same basename must not be hidden by basename-only comparison",
+	);
+
+	// Execution cwd updates location and hides matching "cwd" status on both Fitch Pi
+	// (native change_dir / ctx.executionCwd) and official Pi (resolve-execution-cwd event).
+	branch = "feat/launch-only";
+	const switchedCwd = join(temp, "switched-worktree");
+	mkdirSync(switchedCwd);
+	statuses.set("cwd", "cwd: ~/Projects/worktrees/demo/standalone-other");
+	assert.match(
+		render(),
+		/standalone-other/,
+		"standalone cwd status for a different directory must not be blindly hidden",
+	);
+	const changeDirTool = session.extensionRunner.getToolDefinition("change_dir");
+	const rendersBeforeCwdChange = requestRenderCalls;
+	if (changeDirTool !== undefined) {
+		await changeDirTool.execute(
+			"footer-cwd-switch",
+			{ path: switchedCwd },
+			undefined,
+			undefined,
+			session.extensionRunner.createToolContext("footer-cwd-switch", undefined),
+		);
+	} else {
+		virtualExecutionCwd = switchedCwd;
+		emitExecutionCwdChanged?.();
+	}
+	assert.ok(
+		requestRenderCalls > rendersBeforeCwdChange,
+		"execution-cwd-changed must request a footer redraw",
+	);
+	statuses.set("cwd", `cwd: ${switchedCwd}`);
+	const switchedFooter = render();
+	assert.match(switchedFooter.split("\n")[0] ?? "", /switched-worktree/);
+	assert.doesNotMatch(
+		switchedFooter,
+		/feat\/launch-only/,
+		"switched execution cwd must not attach the launch directory's git branch",
+	);
+	assert.doesNotMatch(
+		switchedFooter,
+		/cwd:/,
+		"matching cwd status is hidden when location shows execution cwd",
+	);
+	if (changeDirTool !== undefined) {
+		await changeDirTool.execute(
+			"footer-cwd-restore",
+			{ path: cwd },
+			undefined,
+			undefined,
+			session.extensionRunner.createToolContext("footer-cwd-restore", undefined),
+		);
+	} else {
+		virtualExecutionCwd = undefined;
+		emitExecutionCwdChanged?.();
+	}
+	branch = null;
+	statuses.clear();
+
 	await session.extensionRunner.emit({
 		type: "session_info_changed",
 		name: "動画レビュー-session",
@@ -577,8 +680,57 @@ try {
 	await session.extensionRunner.emitMessageEnd({ type: "message_end", message: assistant(0, 0) });
 	manager.appendMessage(assistant(0, 0));
 	manager.branch(leaf);
+	entries.mock.resetCalls();
 	await session.extensionRunner.emit({ type: "session_tree", oldLeafId: leaf, newLeafId: leaf });
+	assert.equal(
+		entries.mock.calls.filter(
+			(call) => JSON.stringify(call.arguments) === JSON.stringify([{ images: "defer" }]),
+		).length,
+		1,
+		"session_tree reconciles footer facts in the lifecycle handler",
+	);
+	entries.mock.resetCalls();
 	assert.doesNotMatch(render(), /Renamed|Original|CH\d/);
+	assert.equal(
+		entries.mock.calls.filter(
+			(call) => JSON.stringify(call.arguments) === JSON.stringify([{ images: "defer" }]),
+		).length,
+		0,
+		"render() after session_tree must not run getDeferredEntries()",
+	);
+
+	entries.mock.resetCalls();
+	await session.extensionRunner.emit({
+		type: "session_compact",
+		compactionEntry: {
+			type: "compaction",
+			id: "c1",
+			parentId: leaf,
+			timestamp: new Date().toISOString(),
+			summary: "",
+			firstKeptEntryId: leaf,
+			tokensBefore: 0,
+		},
+		fromExtension: false,
+		reason: "manual",
+		willRetry: false,
+	});
+	assert.equal(
+		entries.mock.calls.filter(
+			(call) => JSON.stringify(call.arguments) === JSON.stringify([{ images: "defer" }]),
+		).length,
+		1,
+		"session_compact reconciles footer facts in the lifecycle handler",
+	);
+	entries.mock.resetCalls();
+	render();
+	assert.equal(
+		entries.mock.calls.filter(
+			(call) => JSON.stringify(call.arguments) === JSON.stringify([{ images: "defer" }]),
+		).length,
+		0,
+		"render() after session_compact must not run getDeferredEntries()",
+	);
 
 	manager.createBranchedSession(leaf);
 	assert.match(render(), /Original/);
@@ -628,9 +780,19 @@ try {
 	observeArmed = true;
 	faux.setResponses([assistant(25, 75)]);
 	entries.mock.resetCalls();
+	const getEntryCalls = mock.method(manager, "getEntry");
 	await session.prompt("offline finalized-message footer check");
 	await session.waitForIdle();
 	turnEntryScans = entries.mock.callCount();
+	const deferredEntryCalls = getEntryCalls.mock.calls.filter((call) => {
+		const args: readonly unknown[] = call.arguments;
+		return JSON.stringify(args[1]) === JSON.stringify({ images: "defer" });
+	});
+	assert.ok(
+		deferredEntryCalls.length > 0,
+		"forward-delta reconciliation must call getEntry(id, { images: 'defer' })",
+	);
+	getEntryCalls.mock.restore();
 	if (prePersistFooter === undefined || prePersistReads === undefined) {
 		throw new Error("pre-persist observation missing");
 	}
@@ -709,9 +871,9 @@ try {
 		"Only the offline faux lifecycle turn; no paid provider calls",
 	);
 	assert.equal(
-		initialScans - usageScans,
+		initialScans,
 		1,
-		"File-wide facts bootstrap once through the public host API",
+		"File-wide facts bootstrap once in session_start through the public host API",
 	);
 	assert.equal(
 		redrawScans,

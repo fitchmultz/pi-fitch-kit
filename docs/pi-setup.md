@@ -4,7 +4,7 @@ See the [reference](reference.md#requirements) for the supported Pi version.
 
 A few people have asked about my terminal agent setup. This guide describes it. [`pi-fitch-kit`](https://github.com/fitchmultz/pi-fitch-kit) is the public, installable version.
 
-I run [Fitch Pi](https://github.com/fitchmultz/pi), my maintained fork of [Pi](https://github.com/earendil-works/pi), a small terminal coding agent. Everything in this guide applies to official Pi too: the kit and every package here run on both through public extension APIs. The fork adds two conveniences that this setup can use, compact view and `/restart`, and the [reference](reference.md#host-features) marks them.
+I run [Fitch Pi](https://github.com/fitchmultz/pi), my maintained fork of [Pi](https://github.com/earendil-works/pi), a small terminal coding agent. Everything in this guide applies to official Pi too: the kit and every package here run on both through public extension APIs. The fork adds four conveniences that this setup can use: compact view (`compactView`), tool exposure controls (`toolExposure`), built-in working-directory switching (`change_dir`), and `/restart`. Setup detects host capabilities and skips Fitch-only settings on official Pi; the [reference](reference.md#host-features) marks each one.
 
 The useful part is not the package count. It is the division of responsibility:
 
@@ -82,7 +82,7 @@ Each window is optional. I use `openai` with ChatGPT sign-in. If you use a meter
 
 ## Tools load when needed
 
-A large setup does not need a large prompt. The [example settings](../examples/settings.json) defer `mcp` so Pi's `tool_search` loads it only when needed. `pi-mcp-adapter` does the same for MCP servers, so hundreds of service tools stay out of the prompt until used. Pi's `codemode` runs a script that calls several tools, which suits loops and filtering large output.
+A large setup does not need a large prompt. Setup offers the [example setting](../examples/settings.json) `toolExposure.mcp` only on hosts that report support for tool exposure, such as Fitch Pi. It defers `mcp` so Pi's `tool_search` loads it only when needed. `pi-mcp-adapter` does the same for MCP servers, so hundreds of service tools stay out of the prompt until used. Pi's `codemode` runs a script that calls several tools, which suits loops and filtering large output.
 
 Skills work the same way. Pi shows the model a one-line description of each skill and loads the full procedure only when the task matches.
 
@@ -90,7 +90,7 @@ Skills work the same way. Pi shows the model a one-line description of each skil
 
 My default is `google/gemini-4-neon` at `xhigh` thinking. The [settings example](../examples/settings.json) cycles through Astra, Sol, Carbon, Neon, and Helium on public routes. Setup saves the provider and model together. You choose the thinking level separately.
 
-Official Pi includes `gpt-6.3-astra` on `openai-codex` and `openai`. Other routes can differ between hosts. None is required. Start `pi --no-approve` without `--api-key` or extra extensions to check user-wide routes, including alternatives you name. Setup skips routes that rely on a one-run key or could come from a trusted project.
+Official Pi includes `gpt-6.3-astra` on `openai-codex` and `openai`. Other routes can differ between hosts. None is required. Start your usual launcher with `--no-approve` (for example, `pi --no-approve` or `pi-vanilla --no-approve`) without `--api-key` or extra extensions to check user-wide routes, including alternatives you name. Setup skips routes that rely on a one-run key or could come from a trusted project.
 
 `openai-codex` and `openai` have separate sign-ins. Cycling to `openai` can incur API charges even if you declined the context overrides. For ChatGPT-only use, select the Codex routes and add direct OpenAI routes only if you also signed into `openai` with ChatGPT.
 

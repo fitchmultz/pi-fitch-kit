@@ -5,7 +5,8 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getAgentDir } from "./host.ts";
+import { isAbortError } from "./errno.ts";
+import { getAgentDir, resolveAgentDir } from "./host.ts";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { EXECUTION_CWD_CHANGED_EVENT, resolveExecutionCwd } from "./execution-cwd.ts";
 import {
@@ -49,9 +50,12 @@ function resolveShortcut(
 	if (value === false) {
 		return false;
 	}
-	if (typeof value === "string" && value.trim().length > 0) {
-		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-007: Pi exposes no keybinding-ID parser; forward the configured string to Pi's matcher.
-		return value as KeyId;
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		if (trimmed.length > 0) {
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-007: Pi exposes no keybinding-ID parser; forward the configured string to Pi's matcher.
+			return trimmed as KeyId;
+		}
 	}
 	throw new Error(`Invalid shortcuts.${name} in ${file}: expected a keybinding string or false`);
 }
@@ -107,12 +111,12 @@ function activeStashCwd(pi: ExtensionAPI, ctx: ExtensionContext): string {
 	return resolved.cwd;
 }
 
-function stashFile(cwd: string): string {
+function stashFile(cwd: string, agentDir: string = getAgentDir()): string {
 	const key = hash("sha256", cwd, "hex").slice(0, 16);
-	return join(getAgentDir(), "pi-stash", `${key}.json`);
+	return join(agentDir, "pi-stash", `${key}.json`);
 }
 
-function loadDrafts(cwd: string, file: string = stashFile(cwd)): string[] {
+function loadDrafts(file: string): string[] {
 	let text: string;
 	try {
 		text = readFileSync(file, "utf8");
@@ -123,7 +127,14 @@ function loadDrafts(cwd: string, file: string = stashFile(cwd)): string[] {
 		return [];
 	}
 	// Refuse to overwrite a file we cannot read back; it may hold the user's only copy of a draft.
-	const drafts = readDrafts(JSON.parse(text));
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		throw new Error(`Invalid stash file ${file}: ${message}`, { cause: error });
+	}
+	const drafts = readDrafts(parsed);
 	if (drafts === undefined) {
 		throw new Error(`Invalid stash file: ${file}`);
 	}
@@ -156,12 +167,7 @@ function notify(ctx: ExtensionContext, message: string, type: "info" | "warning"
 	}
 }
 
-async function updateDrafts(
-	cwd: string,
-	signal: AbortSignal,
-	update: (drafts: string[]) => string[],
-): Promise<string[]> {
-	const file = stashFile(cwd);
+async function withStashLock<T>(file: string, signal: AbortSignal, run: () => T): Promise<T> {
 	const lock = `${file}.lock`;
 	await mkdir(dirname(lock), { recursive: true, mode: 0o700 });
 	for (let attempt = 0; ; attempt++) {
@@ -183,15 +189,26 @@ async function updateDrafts(
 			await delay(20, undefined, { signal });
 		}
 	}
-	let drafts: string[];
 	try {
 		signal.throwIfAborted();
-		drafts = update(loadDrafts(cwd, file));
-		saveDrafts(file, cwd, drafts);
+		return run();
 	} finally {
 		await rmdir(lock);
 	}
-	return drafts;
+}
+
+async function updateDrafts(
+	cwd: string,
+	agentDir: string,
+	signal: AbortSignal,
+	update: (drafts: string[]) => string[],
+): Promise<string[]> {
+	const file = stashFile(cwd, agentDir);
+	return await withStashLock(file, signal, () => {
+		const drafts = update(loadDrafts(file));
+		saveDrafts(file, cwd, drafts);
+		return drafts;
+	});
 }
 
 async function stashDraft(
@@ -201,7 +218,7 @@ async function stashDraft(
 	signal: AbortSignal,
 ): Promise<void> {
 	const outcome = { dropped: false };
-	const drafts = await updateDrafts(cwd, signal, (current) => {
+	const drafts = await updateDrafts(cwd, resolveAgentDir(ctx), signal, (current) => {
 		outcome.dropped = current.length >= MAX_STASHED_DRAFTS;
 		return pushDraft(current, draft);
 	});
@@ -233,6 +250,82 @@ type StashSessionEnv = {
 	interaction: AbortController;
 };
 
+function deliverDraftToEditor(
+	ctx: ExtensionContext,
+	previousEditorText: string,
+	draft: string,
+): void {
+	if (isBlankDraft(previousEditorText)) {
+		ctx.ui.setEditorText(draft);
+	} else {
+		ctx.ui.pasteToEditor(draft);
+	}
+}
+
+function rollbackOrWarn(
+	ctx: ExtensionContext,
+	previousEditorText: string,
+	draft: string,
+	saveError: unknown,
+): void {
+	if (ctx.mode === "tui") {
+		try {
+			ctx.ui.setEditorText(previousEditorText);
+			return;
+		} catch {
+			// Rollback failed; keep the durable stash copy and warn below.
+		}
+	}
+	const reason = saveError instanceof Error ? saveError.message : String(saveError);
+	notify(
+		ctx,
+		`Draft delivered to editor, but removing it from stash failed (${reason}); kept in stash: ${previewDraft(draft)}`,
+		"warning",
+	);
+}
+
+async function restoreRpcDraft(
+	cwd: string,
+	ctx: ExtensionContext,
+	draft: string,
+	interaction: AbortController,
+	preferredIndex?: number,
+): Promise<void> {
+	const { signal } = interaction;
+	let confirmed: boolean;
+	try {
+		confirmed = await ctx.ui.confirm(
+			"Replace editor with stashed draft?",
+			"This non-TUI client cannot safely merge stashed drafts with existing editor text. Restoring will replace the current editor contents and keep the draft in stash because RPC delivery is unacknowledged.",
+			{ signal },
+		);
+	} catch (error) {
+		if (signal.aborted || isAbortError(error)) {
+			interaction.abort();
+			return;
+		}
+		throw error;
+	}
+	if (signal.aborted) {
+		return;
+	}
+	if (!confirmed) {
+		notify(ctx, "Restore cancelled", "info");
+		return;
+	}
+	const current = loadDrafts(stashFile(cwd, resolveAgentDir(ctx)));
+	if (withoutDraft(current, draft, preferredIndex).length === current.length) {
+		notify(ctx, "Draft is no longer in stash", "warning");
+		return;
+	}
+	ctx.ui.setEditorText(draft);
+	notify(
+		ctx,
+		`Sent draft to RPC editor and kept it in stash (RPC delivery is unacknowledged): ${previewDraft(draft)}`,
+		"info",
+	);
+}
+
 async function restoreDraft(
 	env: StashSessionEnv,
 	draft: string,
@@ -243,27 +336,31 @@ async function restoreDraft(
 		return;
 	}
 	if (ctx.mode === "rpc") {
-		const confirmed = await ctx.ui.confirm(
-			"Replace editor with stashed draft?",
-			"This non-TUI client cannot safely merge stashed drafts with existing editor text. Restoring will replace the current editor contents.",
-			{ signal: interaction.signal },
-		);
-		if (interaction.signal.aborted) {
-			return;
-		}
-		if (!confirmed) {
-			notify(ctx, "Restore cancelled", "info");
-			return;
-		}
+		await restoreRpcDraft(cwd, ctx, draft, interaction, preferredIndex);
+		return;
 	}
-	await updateDrafts(cwd, interaction.signal, (current) => {
-		if (ctx.mode === "rpc" || isBlankDraft(ctx.ui.getEditorText())) {
-			ctx.ui.setEditorText(draft);
-		} else {
-			ctx.ui.pasteToEditor(draft);
+	const file = stashFile(cwd, resolveAgentDir(ctx));
+	// Keep the durable stash copy intact until editor delivery succeeds; roll back editor on save failure.
+	const missing = await withStashLock(file, interaction.signal, () => {
+		const current = loadDrafts(file);
+		const nextDrafts = withoutDraft(current, draft, preferredIndex);
+		if (nextDrafts.length === current.length) {
+			return true;
 		}
-		return withoutDraft(current, draft, preferredIndex);
+		const previousEditorText = ctx.ui.getEditorText();
+		deliverDraftToEditor(ctx, previousEditorText, draft);
+		try {
+			saveDrafts(file, cwd, nextDrafts);
+		} catch (error) {
+			rollbackOrWarn(ctx, previousEditorText, draft, error);
+			throw error;
+		}
+		return false;
 	});
+	if (missing) {
+		notify(ctx, "Draft is no longer in stash", "warning");
+		return;
+	}
 	notify(ctx, `Restored draft: ${previewDraft(draft)}`, "info");
 }
 
@@ -296,16 +393,25 @@ async function clearStashes(env: StashSessionEnv): Promise<"cleared" | "kept" | 
 	if (!ctx.hasUI) {
 		return "kept";
 	}
-	const confirmed = await ctx.ui.confirm("Clear all stashes?", "Delete all stashed drafts?", {
-		signal: interaction.signal,
-	});
+	let confirmed: boolean;
+	try {
+		confirmed = await ctx.ui.confirm("Clear all stashes?", "Delete all stashed drafts?", {
+			signal: interaction.signal,
+		});
+	} catch (error) {
+		if (interaction.signal.aborted || isAbortError(error)) {
+			interaction.abort();
+			return "aborted";
+		}
+		throw error;
+	}
 	if (interaction.signal.aborted) {
 		return "aborted";
 	}
 	if (!confirmed) {
 		return "kept";
 	}
-	await updateDrafts(cwd, interaction.signal, () => []);
+	await updateDrafts(cwd, resolveAgentDir(ctx), interaction.signal, () => []);
 	notify(ctx, "Cleared stashed drafts", "info");
 	return "cleared";
 }
@@ -344,7 +450,7 @@ async function browseDrafts(
 			await restoreDraft(env, draft, result.index);
 			return;
 		}
-		drafts = await updateDrafts(cwd, interaction.signal, (current) =>
+		drafts = await updateDrafts(cwd, resolveAgentDir(ctx), interaction.signal, (current) =>
 			withoutDraft(current, draft, result.index),
 		);
 		notify(ctx, `Deleted stashed draft: ${previewDraft(draft)}`, "info");
@@ -360,7 +466,7 @@ async function manageDrafts(
 	if (!ctx.hasUI) {
 		return;
 	}
-	const drafts = loadDrafts(cwd);
+	const drafts = loadDrafts(stashFile(cwd, resolveAgentDir(ctx)));
 	if (drafts.length === 0) {
 		notify(ctx, "No stashed drafts", "info");
 		return;
@@ -373,7 +479,7 @@ async function restoreLatestOrPick(env: StashSessionEnv): Promise<void> {
 	if (!ctx.hasUI) {
 		return;
 	}
-	const drafts = loadDrafts(cwd);
+	const drafts = loadDrafts(stashFile(cwd, resolveAgentDir(ctx)));
 	if (drafts.length === 0) {
 		notify(ctx, "No stashed drafts", "warning");
 		return;
@@ -406,7 +512,12 @@ async function runStashCommand(
 	try {
 		await stashDraft(cwd, ctx, args, signal);
 	} catch (error) {
-		if (!signal.aborted && ctx.hasUI && isBlankDraft(ctx.ui.getEditorText())) {
+		if (
+			!signal.aborted &&
+			ctx.hasUI &&
+			ctx.mode !== "rpc" &&
+			isBlankDraft(ctx.ui.getEditorText())
+		) {
 			ctx.ui.setEditorText(args);
 		}
 		throw error;
@@ -427,15 +538,17 @@ export default function stashExtension(pi: ExtensionAPI): void {
 		if (!ctx.hasUI) {
 			return;
 		}
+		const agentDir = resolveAgentDir(ctx);
 		const resolved = resolveExecutionCwd(pi, ctx);
 		const cwd = resolved.ok ? resolved.cwd : undefined;
-		if (!force && cwd === statusCwd) {
+		const key = cwd === undefined ? undefined : `${agentDir}\0${cwd}`;
+		if (!force && key === statusCwd) {
 			return;
 		}
-		statusCwd = cwd;
+		statusCwd = key;
 		let count = 0;
 		try {
-			count = cwd === undefined ? 0 : loadDrafts(cwd).length;
+			count = cwd === undefined ? 0 : loadDrafts(stashFile(cwd, agentDir)).length;
 		} catch {
 			// Commands still report storage errors; status must not display a previous count.
 		}
@@ -471,7 +584,7 @@ export default function stashExtension(pi: ExtensionAPI): void {
 					throw error;
 				}
 			} finally {
-				if (!signal.aborted) {
+				if (!signal.aborted && requestedGeneration === generation) {
 					refreshStatus(ctx, true);
 				}
 			}

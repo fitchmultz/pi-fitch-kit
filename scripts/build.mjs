@@ -17,6 +17,7 @@ export async function buildExtensions(esbuild) {
 	rmSync(join(root, "dist"), { recursive: true, force: true });
 	await esbuild.build({
 		absWorkingDir: root,
+		tsconfig: "tsconfig.json",
 		entryPoints,
 		outdir: "dist",
 		chunkNames: "extensions/chunks/[name]-[hash]",
@@ -28,6 +29,24 @@ export async function buildExtensions(esbuild) {
 		// Pi supplies host peers. Git installs provide the kit's runtime dependencies.
 		packages: "external",
 	});
+	// Durable consumers need neither Node nor any host packages.
+	const durable = await esbuild.build({
+		absWorkingDir: root,
+		tsconfig: "tsconfig.json",
+		entryPoints: ["durable/index.ts"],
+		outfile: "dist/durable/index.js",
+		bundle: true,
+		format: "esm",
+		platform: "neutral",
+		mainFields: ["module", "main"],
+		target: "es2024",
+		metafile: true,
+	});
+	for (const output of Object.values(durable.metafile.outputs)) {
+		if (output.imports.length > 0) {
+			throw new Error(`Unexpected Durable imports: ${JSON.stringify(output.imports)}`);
+		}
+	}
 	const skill = "extensions/skills/xqc/SKILL.md";
 	cpSync(join(root, skill), join(root, "dist", skill));
 }

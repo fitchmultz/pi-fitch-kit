@@ -47,7 +47,7 @@ import {
 	ttsConfigFile,
 } from "../extensions/tts-config.ts";
 import { planPlayback, planStreamPlayback, playWavBuffer } from "../extensions/tts-player.ts";
-import { type PocketMuxIO, pocketMuxTty } from "../extensions/tts-pocketmux.ts";
+import { type PocketMuxIO, pocketMuxTarget, pocketMuxTty } from "../extensions/tts-pocketmux.ts";
 import {
 	buildAtempoFilter,
 	createWavHeader,
@@ -2496,3 +2496,195 @@ await test("Stale phase and completion callbacks from an aborted utterance never
 	});
 	assert.equal(probe.status, 0, probe.stderr);
 });
+
+await test("TTS uses per-session ctx.agentDir for config reads and writes", async (t) => {
+	const globalDir = temp(t);
+	const sessionDir = temp(t);
+	replaceEnv(t, "TMUX", "");
+	replaceEnv(t, "PI_CODING_AGENT_DIR", globalDir);
+	writeFileSync(ttsConfigFile(sessionDir), JSON.stringify({ voice: "Kore", speed: 2 }));
+	const loaded = await loadFactory(globalDir, tts);
+	const extension = soleExtension(loaded);
+	const command = commandFor(extension.commands, "tts");
+	const manager = SessionManager.inMemory(sessionDir);
+	const base = await offlineToolContext(sessionDir, "fixture", manager);
+	const notices: string[] = [];
+	const ctx: ExtensionContext & { agentDir: string } = {
+		...base,
+		agentDir: sessionDir,
+		hasUI: true,
+		ui: { ...base.ui, notify: (message) => notices.push(message) },
+	};
+	await command.handler("status", ctx);
+	assert.match(notices.at(-1) ?? "", /Kore.*2x/);
+	await command.handler("voice Puck", ctx);
+	assert.equal(readTtsConfig(sessionDir).config.voice, "Puck");
+	assert.equal(existsSync(ttsConfigFile(globalDir)), false);
+});
+
+await test("TTS guards async readout completion against a disposed UI context", async (t) => {
+	const f = await fixture(t);
+	f.manager.appendMessage(fauxAssistantMessage("Reply"));
+	const rejected = Promise.withResolvers<null>();
+	t.mock.method(globalThis, "fetch", async () => {
+		queueMicrotask(() => rejected.resolve(null));
+		return Response.json({ error: { message: "boom" } }, { status: 503 });
+	});
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => unhandled.push(reason);
+	process.on("unhandledRejection", onUnhandled);
+	t.after(() => process.off("unhandledRejection", onUnhandled));
+	const disposedCtx: ExtensionContext = {
+		...f.ctx,
+		ui: {
+			...f.ctx.ui,
+			setStatus: () => {
+				throw new Error("session disposed");
+			},
+			notify: () => {
+				throw new Error("session disposed");
+			},
+		},
+	};
+	await f.command.handler("play", disposedCtx);
+	await rejected.promise;
+	await new Promise((resolve) => {
+		setTimeout(resolve, 50);
+	});
+	assert.deepEqual(unhandled, []);
+});
+
+await test("TTS PocketMux auto status, custom voice guard, and play index bound <= 50", async (t) => {
+	const io = tmuxIO();
+	const f = await fixture(t, undefined, io);
+	f.manager.appendMessage(fauxAssistantMessage("Reply"));
+	await f.run("auto status");
+	assert.match(f.notices.at(-1)?.message ?? "", /managed by PocketMux per workspace tab/);
+	assert.deepEqual(io.frames, []);
+
+	// Detached or control-only tmux panes fall back cleanly to reporting local session.auto.
+	io.output = "/dev/ttys002\t/dev/ttys002\n";
+	await f.run("auto status");
+	assert.deepEqual(f.notices.at(-1), { message: "TTS auto-readout: off", level: "info" });
+	io.output = `\t\n${local}`;
+	await f.run("auto on");
+	io.output = `/dev/ttys002\t/dev/ttys002\n${remote.replace("attached", "control-mode")}`;
+	await f.run("auto status");
+	assert.deepEqual(f.notices.at(-1), { message: "TTS auto-readout: on", level: "info" });
+	io.output = `\t\n${local}`;
+	await f.run("auto off");
+	io.output = `\t\n${local}\n${remote}\n`;
+	assert.deepEqual(io.frames, []);
+
+	await f.run("play 50");
+	assert.equal(f.notices.at(-1)?.message, "Sent TTS to PocketMux");
+	assert.equal(io.frames.length, 1);
+
+	const beforeInvalidPlay = io.frames.length;
+	await f.run("play 51");
+	assert.equal(f.notices.at(-1)?.level, "warning");
+	assert.match(f.notices.at(-1)?.message ?? "", /1-50.*51/);
+	assert.equal(io.frames.length, beforeInvalidPlay);
+
+	const send = await pocketMuxTarget(io);
+	assert.ok(send);
+	await assert.rejects(send({ action: "play", index: 51 }), /1-50/);
+	await assert.rejects(send({ action: "config", voice: "voicekey_custom" }), /built-in voices/);
+	assert.equal(io.frames.length, beforeInvalidPlay);
+
+	await f.run("voice voicekey_custom");
+	assert.equal(readTtsConfig(f.dir).config.voice, "voicekey_custom");
+	assert.equal(f.notices.at(-1)?.level, "warning");
+	assert.match(f.notices.at(-1)?.message ?? "", /built-in voices.*not sent to PocketMux/);
+	assert.equal(io.frames.length, beforeInvalidPlay);
+
+	await f.run("voice Sulafat");
+	assert.equal(f.notices.at(-1)?.message, "Saved TTS setting and sent it to PocketMux");
+	assert.equal(io.frames.length, beforeInvalidPlay + 1);
+
+	replaceEnv(t, "TMUX", "");
+	const requests: RequestInit[] = [];
+	t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+		requests.push(init);
+		return pendingResponse(init);
+	});
+	const hostManager = f.manager;
+	for (let i = 0; i < 51; i++) {
+		hostManager.appendMessage(fauxAssistantMessage(`Reply ${i}`));
+	}
+	await f.run("play 51");
+	await t.waitFor(() => assert.equal(requests.length, 1));
+	await f.emit("session_shutdown");
+});
+
+await test(
+	"TTS session_shutdown awaits bounded Termux teardown before returning",
+	{ skip: process.platform === "win32", timeout: 15_000 },
+	async (t) => {
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		assert.ok(originalPlatform);
+		Object.defineProperty(process, "platform", {
+			configurable: true,
+			enumerable: originalPlatform.enumerable ?? true,
+			writable: false,
+			value: "linux",
+		});
+		t.after(() => {
+			Object.defineProperty(process, "platform", originalPlatform);
+		});
+
+		const runTermuxCase = async (st: TestContext, hangStop: boolean) => {
+			const f = await fixture(st, '{"speed":1}');
+			const stateFile = join(f.dir, "state.json");
+			const polledFile = join(f.dir, "polled");
+			const stoppedFile = join(f.dir, "stopped");
+			installPlayer(
+				st,
+				f.dir,
+				"termux-media-player",
+				`const fs = require("node:fs");
+const path = require("node:path");
+const cmd = process.argv[2];
+if (cmd === "play") {
+  const track = path.basename(process.argv[3] || "");
+  fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ track }));
+  process.stdout.write("Now Playing: " + process.argv[3] + "\\n");
+  process.exit(0);
+}
+if (cmd === "info") {
+  const state = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+  fs.writeFileSync(${JSON.stringify(polledFile)}, state.track);
+  process.stdout.write("Track: " + state.track + "\\n");
+  process.exit(0);
+}
+if (cmd === "stop") {
+  if (${JSON.stringify(hangStop)}) {
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+    return;
+  }
+  setTimeout(() => {
+    fs.writeFileSync(${JSON.stringify(stoppedFile)}, "stopped");
+    process.exit(0);
+  }, 150);
+}`,
+			);
+			t.mock.method(globalThis, "fetch", async () => audioResponse("audio/pcm", samples));
+			f.manager.appendMessage(fauxAssistantMessage("Termux shutdown"));
+			await f.run("play");
+			await st.waitFor(() => assert.ok(existsSync(polledFile)));
+			const start = performance.now();
+			await f.emit("session_shutdown");
+			return { elapsed: performance.now() - start, stoppedFile };
+		};
+
+		await t.test("awaits completed stop before returning", async (st) => {
+			const result = await runTermuxCase(st, false);
+			assert.equal(existsSync(result.stoppedFile), true);
+		});
+		await t.test("bounds hung stop teardown", async (st) => {
+			const result = await runTermuxCase(st, true);
+			assert.ok(result.elapsed < 2_200, `session_shutdown took ${result.elapsed.toFixed(0)}ms`);
+		});
+	},
+);

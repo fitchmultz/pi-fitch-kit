@@ -423,14 +423,17 @@ try {
 		},
 		setupContext,
 	);
-	const supportsBuiltinChangeWorkingDir = requireRecord(
-		modelStatus.details,
-		"fitch_setup_models details",
-	).supportsBuiltinChangeWorkingDir;
+	const setupDetails = requireRecord(modelStatus.details, "fitch_setup_models details");
+	const { supportsBuiltinChangeWorkingDir, supportsToolExposure, supportsCompactView } =
+		setupDetails;
 	assert.equal(typeof supportsBuiltinChangeWorkingDir, "boolean");
+	assert.equal(typeof supportsToolExposure, "boolean");
+	assert.equal(typeof supportsCompactView, "boolean");
 	const expectedStatus = {
 		projectTrusted: true,
 		supportsBuiltinChangeWorkingDir,
+		supportsToolExposure,
+		supportsCompactView,
 		routes: [
 			{ route: "openai/gpt-6-astra", known: true, available: true, sessionOnly: false },
 			{ route: "google/gemini-4-neon", known: true, available: true, sessionOnly: true },

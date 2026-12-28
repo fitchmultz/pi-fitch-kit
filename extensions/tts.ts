@@ -6,10 +6,16 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
+import { resolveAgentDir } from "./host.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 import { isRecord } from "./stash-state.ts";
 import { formatTtsRate, normalizeTtsRate, PREBUILT_TTS_VOICES } from "./tts-core.ts";
-import { type PocketMuxAction, type PocketMuxIO, pocketMuxTarget } from "./tts-pocketmux.ts";
+import {
+	type PocketMuxAction,
+	pocketMuxActionError,
+	type PocketMuxIO,
+	pocketMuxTarget,
+} from "./tts-pocketmux.ts";
 import type { Phase, Readout } from "./tts-speech.ts";
 import { hasVisibleText } from "./visible-text.ts";
 import {
@@ -22,6 +28,7 @@ import {
 } from "./tts-config.ts";
 
 const AUTO_ENTRY = "fitch-kit-tts-auto";
+const SHUTDOWN_CLEANUP_TIMEOUT_MS = 1_500;
 const USAGE =
 	"Usage: /tts [play [N]|stop|auto [on|off|status]|on|off|voice [name]|speed [rate]|status]";
 
@@ -150,6 +157,7 @@ class ReadoutSession {
 	private generation = 0;
 	private controller: AbortController | undefined;
 	private state: Phase | "idle" = "idle";
+	private readonly activeTasks = new Map<symbol, Promise<void>>();
 
 	status(ctx: ExtensionContext, { config, blockedReason }: TtsSettings): void {
 		const blocked = blockedReason === undefined ? "" : ` · readout blocked: ${blockedReason}`;
@@ -174,6 +182,30 @@ class ReadoutSession {
 			"tts",
 			state === undefined ? undefined : ctx.ui.theme.fg("dim", `tts: ${state}`),
 		);
+	}
+
+	safeRefresh(ctx: ExtensionContext): void {
+		try {
+			this.refresh(ctx);
+		} catch {
+			// Context may already be disposed during host teardown.
+		}
+	}
+
+	async waitForShutdown(timeoutMs = SHUTDOWN_CLEANUP_TIMEOUT_MS): Promise<void> {
+		if (this.activeTasks.size === 0) {
+			return;
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<void>((resolve) => {
+			timer = setTimeout(resolve, timeoutMs);
+			timer.unref();
+		});
+		try {
+			await Promise.race([Promise.allSettled(this.activeTasks.values()), timeout]);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	reset(): void {
@@ -218,21 +250,30 @@ class ReadoutSession {
 				return;
 			}
 			this.state = state;
-			this.refresh(ctx);
+			this.safeRefresh(ctx);
 		};
 		phase("synthesizing");
-		void speak(source, { ctx, config, signal, phase })
-			.catch((error: unknown) => {
+		const token = Symbol("tts-task");
+		const run = async (): Promise<void> => {
+			try {
+				await speak(source, { ctx, config, signal, phase });
+			} catch (error) {
 				if (!signal.aborted) {
-					report(ctx, error);
+					try {
+						report(ctx, error);
+					} catch {
+						// Context may already be disposed during host teardown.
+					}
 				}
-			})
-			.finally(() => {
+			} finally {
+				this.activeTasks.delete(token);
 				if (this.generation === generation) {
 					this.reset();
-					this.refresh(ctx);
+					this.safeRefresh(ctx);
 				}
-			});
+			}
+		};
+		this.activeTasks.set(token, run());
 		return true;
 	}
 }
@@ -297,6 +338,11 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		if (send === undefined) {
 			return false;
 		}
+		const validationError = pocketMuxActionError(action);
+		if (validationError !== undefined) {
+			notify(ctx, validationError, "warning");
+			return true;
+		}
 		if (action.action === "play") {
 			session.reset();
 			session.refresh(ctx);
@@ -311,7 +357,7 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 	};
 
 	const configFor = (ctx: ExtensionContext): TtsSettings => {
-		const settings = readTtsConfig();
+		const settings = readTtsConfig(resolveAgentDir(ctx));
 		const { config, warning } = settings;
 		if (warning !== undefined && warning !== lastWarning) {
 			notify(ctx, warning, "warning");
@@ -332,11 +378,13 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		configFor(ctx);
 	});
 	pi.on("session_tree", (_event, ctx) => restore(ctx));
-	pi.on("session_shutdown", (_event, ctx) => {
+	pi.on("session_shutdown", async (_event, ctx) => {
 		playback++;
 		picker?.abort();
 		session.reset();
-		session.setAuto(ctx, false);
+		session.auto = false;
+		session.safeRefresh(ctx);
+		await session.waitForShutdown();
 	});
 	pi.on("agent_end", async (event, ctx) => {
 		if (!session.auto || !ctx.hasUI || isDelegatedSubagent(ctx)) {
@@ -365,16 +413,31 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 			notify(ctx, USAGE, "warning");
 			return;
 		}
-		if (arg !== "status") {
-			const value = arg === "" ? "toggle" : arg === "on";
-			if (await forward(ctx, { action: "auto", enabled: value })) {
+		if (arg === "status") {
+			let pocketMuxManaged: boolean;
+			try {
+				pocketMuxManaged = (await pocketMuxTarget(io)) !== undefined;
+			} catch {
+				pocketMuxManaged = false;
+			}
+			if (pocketMuxManaged) {
+				notify(
+					ctx,
+					"TTS auto-readout: managed by PocketMux per workspace tab (not tracked on the Pi host)",
+				);
 				return;
 			}
-			const enabled = value === "toggle" ? !session.auto : value;
-			playback++;
-			pi.appendEntry(AUTO_ENTRY, { sessionId: ctx.sessionManager.getSessionId(), enabled });
-			session.setAuto(ctx, enabled);
+			notify(ctx, `TTS auto-readout: ${session.auto ? "on" : "off"}`);
+			return;
 		}
+		const value = arg === "" ? "toggle" : arg === "on";
+		if (await forward(ctx, { action: "auto", enabled: value })) {
+			return;
+		}
+		const enabled = value === "toggle" ? !session.auto : value;
+		playback++;
+		pi.appendEntry(AUTO_ENTRY, { sessionId: ctx.sessionManager.getSessionId(), enabled });
+		session.setAuto(ctx, enabled);
 		notify(ctx, `TTS auto-readout: ${session.auto ? "on" : "off"}`);
 	};
 	const setting = async (
@@ -395,7 +458,7 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		if (patch === undefined) {
 			return;
 		}
-		saveTtsConfig(patch);
+		saveTtsConfig(patch, resolveAgentDir(ctx));
 		const update = "voice" in patch ? patch : { rate: patch.speed };
 		if (!(await forward(ctx, { action: "config", ...update }))) {
 			notify(ctx, `TTS ${key}: ${"voice" in patch ? patch.voice : formatTtsRate(patch.speed)}`);

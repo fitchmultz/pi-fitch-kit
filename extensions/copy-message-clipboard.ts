@@ -16,15 +16,19 @@ import {
 	messageByNumber,
 } from "./copy-message-content.ts";
 import { compactPreview, roleLabel } from "./copy-message-display.ts";
+import { isSshSession } from "./ssh-env.ts";
 
 const runClipboardReader = promisify(execFile);
 const READER_TIMEOUT_MS = 3000;
 
 type Reader = [command: string, args: string[]];
 
+export type ClipboardLocality = "rpc" | "ssh" | "headless";
+
 export type CopyOutput = {
 	copyToClipboard: typeof copyToClipboard;
 	notify: ExtensionCommandContext["ui"]["notify"];
+	remoteReason?: ClipboardLocality | undefined;
 };
 
 function copyNotificationText(selected: CopyableMessage): string {
@@ -92,6 +96,27 @@ async function readCopiedText(expected: string): Promise<string | null | undefin
 	return undefined;
 }
 
+function resolveRemoteReason(output: CopyOutput): ClipboardLocality | undefined {
+	if (output.remoteReason !== undefined) {
+		return output.remoteReason;
+	}
+	if (isSshSession()) {
+		return "ssh";
+	}
+	return undefined;
+}
+
+function unverifiedRemoteNotice(selected: CopyableMessage, locality: ClipboardLocality): string {
+	const role = roleLabel(selected.role);
+	if (locality === "rpc") {
+		return `Copy requested for ${role} message; RPC mode cannot verify clipboard delivery.`;
+	}
+	if (locality === "ssh") {
+		return `Copy requested for ${role} message; SSH session cannot verify local clipboard delivery.`;
+	}
+	return `Copy requested for ${role} message; non-interactive mode cannot verify clipboard delivery.`;
+}
+
 export async function copySelectedMessage(
 	output: CopyOutput,
 	selected: CopyableMessage,
@@ -99,6 +124,11 @@ export async function copySelectedMessage(
 ): Promise<void> {
 	try {
 		await output.copyToClipboard(text);
+		const locality = resolveRemoteReason(output);
+		if (locality !== undefined) {
+			output.notify(unverifiedRemoteNotice(selected, locality), "warning");
+			return;
+		}
 		const actual = await readCopiedText(text);
 		if (actual === undefined && process.env.TERMUX_VERSION !== undefined) {
 			output.notify(

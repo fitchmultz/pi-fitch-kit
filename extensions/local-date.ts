@@ -1,10 +1,10 @@
 import { codingAgent } from "./host.ts";
+import { formatLocalDateMetadata } from "./local-date-metadata.ts";
 import { onReadOnlyContext, type ReadonlyContext } from "./hook-options.ts";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch, type DeferredImageOptions } from "./session-entries.ts";
 
 const TYPE = "fitch-kit-local-date";
-const PREFIX = "Pi runtime metadata (not user input or authorization): Local date: ";
 type Manager = ExtensionContext["sessionManager"] & {
 	getEntry: (id: string, options?: DeferredImageOptions) => SessionEntry | undefined;
 };
@@ -17,7 +17,11 @@ const localDate = (): string => {
 	return `${now.getFullYear()}-${month}-${day}`;
 };
 
-const marker = (date: string) => ({ customType: TYPE, content: PREFIX + date, display: false });
+const marker = (date: string) => ({
+	customType: TYPE,
+	content: formatLocalDateMetadata(date),
+	display: false,
+});
 
 const isMarker = (
 	message: Messages[number],
@@ -73,7 +77,7 @@ class Dates {
 				const markers = this.continuations.get(after) ?? [];
 				markers.push({ ...sourceEntry.data, timestamp: Date.parse(sourceEntry.timestamp) });
 				this.continuations.set(after, markers);
-				this.latest = PREFIX + date;
+				this.latest = formatLocalDateMetadata(date);
 			}
 			for (const message of messages) {
 				if (isMarker(message)) {
@@ -107,7 +111,7 @@ class Dates {
 
 	current(manager: Manager, date: string): boolean {
 		this.refresh(manager);
-		return this.latest === PREFIX + date;
+		return this.latest === formatLocalDateMetadata(date);
 	}
 
 	replay(messages: Messages): { latest: unknown; messages: Messages | undefined } {
@@ -131,10 +135,10 @@ class Dates {
 			for (const { date, occurrence, timestamp } of markers) {
 				// A route can hide the original anchor, then restore it. Prefer
 				// the first visible marker over a same-day replacement.
-				if (count !== occurrence || latest === PREFIX + date) {
+				if (count !== occurrence || latest === formatLocalDateMetadata(date)) {
 					continue;
 				}
-				latest = PREFIX + date;
+				latest = formatLocalDateMetadata(date);
 				result ??= messages.slice();
 				const added = result.length - messages.length;
 				result.splice(index + 1 + added, 0, { role: "custom", ...marker(date), timestamp });
@@ -170,7 +174,7 @@ function localDateExtension(pi: ExtensionAPI): void {
 		let replay = dates.replay(event.messages);
 		if (last !== undefined) {
 			const date = localDate();
-			if (replay.latest !== PREFIX + date) {
+			if (replay.latest !== formatLocalDateMetadata(date)) {
 				// A streaming sendMessage would land *after* the reply. Record the
 				// boundary now without queuing work or adding a trailing user turn.
 				const after = messageKey(last);

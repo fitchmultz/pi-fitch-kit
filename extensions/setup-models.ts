@@ -1,12 +1,13 @@
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { detectHostCapabilities } from "./host.ts";
 
 export default function setupModels(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "fitch_setup_models",
 		label: "Fitch Setup Models",
 		description:
-			"Check requested model routes and built-in working-directory support without starting another Pi process.",
+			"Check model routes and host support for changing directories, tool exposure, and compact view.",
 		parameters: Type.Object(
 			{
 				routes: Type.Array(
@@ -35,12 +36,9 @@ export default function setupModels(pi: ExtensionAPI): void {
 						ctx.modelRegistry.getProviderAuthStatus(provider).source === "runtime",
 				};
 			});
-			const piHost = await import("@earendil-works/pi-coding-agent");
 			const status = {
 				projectTrusted: ctx.isProjectTrusted(),
-				// Check host capability: a loaded standalone can replace the built-in in tool listings.
-				supportsBuiltinChangeWorkingDir:
-					typeof Reflect.get(piHost, "createChangeWorkingDirExtension") === "function",
+				...detectHostCapabilities(),
 				routes: results,
 			};
 			return {

@@ -5,9 +5,17 @@ import { createHook } from "node:async_hooks";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { test } from "node:test";
 
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/compat";
 import type { Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import {
+	collectImages,
+	ImageGuardCache,
+	MAX_REQUEST_BYTES,
+	payloadBytes,
+	utf8ByteLength,
+} from "../extensions/anthropic-images.ts";
 import {
 	loadFactory,
 	makeStoredPng,
@@ -27,6 +35,7 @@ type AnthropicStreamSimple = ReturnType<typeof anthropicMessagesApi>["streamSimp
 
 const agentDir = mkdtempSync(join(tmpdir(), "pi-image-budget-"));
 process.env.PI_CODING_AGENT_DIR = agentDir;
+delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
 process.on("exit", () => rmSync(agentDir, { recursive: true, force: true }));
 const { prepareClaudeImages, fitClaudeRequest, sharedImageCache } =
 	await import("../extensions/anthropic-image-guard.ts");
@@ -137,6 +146,159 @@ if (selected === undefined || selected === "source") {
 	);
 }
 if (selected === undefined || selected === "wire") {
+	await test("serialized accounting is UTF-8 accurate without Node globals", () => {
+		const payload = { messages: [{ role: "user", content: "🕊️ 世界 café Ω" }] };
+		const expected = Buffer.byteLength(JSON.stringify({ ...payload, stream: true }));
+		const samples = [
+			"",
+			"ascii",
+			"café Ω",
+			"世界",
+			"🕊️🐎",
+			"\ud83d",
+			"\udd4a",
+			"\ud83da",
+			"\ud83d\ud83d\udd4a",
+		];
+		const expectedLengths = samples.map((sample) => Buffer.byteLength(sample, "utf8"));
+		const original = globalThis.Buffer;
+		try {
+			Reflect.deleteProperty(globalThis, "Buffer");
+			assert.equal(payloadBytes(payload), expected);
+			for (let index = 0; index < samples.length; index += 1) {
+				assert.equal(utf8ByteLength(samples[index] ?? ""), expectedLengths[index]);
+			}
+		} finally {
+			globalThis.Buffer = original;
+		}
+	});
+
+	await test("a loose request after a tight branch matches a cold fit at the model's dimensions", async () => {
+		const data = png(2400, 24);
+		const imageModel = {
+			...model,
+			inputLimits: {
+				maxRequestBytes: 33_554_432,
+				images: { maxDimension: 8000, maxPerRequest: 600 },
+			},
+		};
+		const fit = async (
+			cache: ImageGuardCache,
+			allowance: number,
+			target = imageModel,
+		): Promise<string> => {
+			const payload = {
+				system: "x".repeat(MAX_REQUEST_BYTES - allowance),
+				messages: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "image",
+								source: { type: "base64", media_type: "image/png", data },
+							},
+						],
+					},
+				],
+			};
+			assert.ok(payloadBytes(payload) > MAX_REQUEST_BYTES && payloadBytes(payload) < 33_554_432);
+			await fitClaudeRequest(target, payload, cache);
+			assert.ok(payloadBytes(payload) <= MAX_REQUEST_BYTES);
+			const [capture] = collectImages(payload);
+			assert.ok(capture);
+			return capture.image.source.data;
+		};
+		const cache = new ImageGuardCache();
+		const tight = await fit(cache, 10_000);
+		const cold = await fit(new ImageGuardCache(), 250_000);
+		assert.notEqual(tight, cold);
+		assert.equal(await fit(cache, 250_000), cold);
+		const small = await fit(cache, 250_000, {
+			...imageModel,
+			inputLimits: {
+				...imageModel.inputLimits,
+				images: { maxDimension: 1200, maxPerRequest: 600 },
+			},
+		});
+		const native = "buildSystemPrompt" in (await import("@earendil-works/pi-coding-agent"));
+		assert.equal(small !== cold, native);
+		const result = await cache.fits.get(data)?.pending;
+		assert.equal(result?.width, native ? 1200 : 2000);
+		assert.equal(await fit(cache, 250_000), cold);
+		assert.equal((await cache.fits.get(data)?.pending)?.width, native ? 2400 : 2000);
+	});
+
+	await test("an undecodable largest capture cannot evict a healthy older screenshot", async () => {
+		const good = png(10, 10);
+		const payload = {
+			system: "x".repeat(MAX_REQUEST_BYTES - 2000),
+			messages: [
+				{
+					role: "user",
+					content: [good, "A".repeat(4096)].map((data) => ({
+						type: "image",
+						source: { type: "base64", media_type: "image/png", data },
+					})),
+				},
+			],
+		};
+		await fitClaudeRequest(model, payload);
+		assert.deepEqual(
+			collectImages(payload).map(({ image }) => image.source.data),
+			[good],
+		);
+		assert.ok(payloadBytes(payload) <= MAX_REQUEST_BYTES);
+	});
+
+	await test("failure decoding a previously resized capture omits only that capture", async () => {
+		const { RequestFit } = await import("../extensions/anthropic-image-resize.ts");
+		const { resizeImage, formatDimensionNote } = await import("@earendil-works/pi-coding-agent");
+		const older = png(10, 10);
+		const newest = png(20, 20);
+		const payload = {
+			system: "",
+			messages: [
+				{
+					content: [older, newest].map((data) => ({
+						type: "image",
+						source: { type: "base64", media_type: "image/png", data },
+					})),
+				},
+			],
+		};
+		const overhead = payloadBytes(payload) - older.length - newest.length;
+		// Leave room for both healthy images and each host's coordinate notes.
+		payload.system = "x".repeat(MAX_REQUEST_BYTES - overhead - 775);
+		let failedData: string | undefined;
+		let failed = false;
+		const fit = new RequestFit(
+			payload,
+			payloadBytes(payload),
+			collectImages(payload),
+			new ImageGuardCache(),
+			{
+				formatDimensionNote,
+				resizeImage: async (input, mimeType, options) => {
+					const data = Buffer.from(input).toString("base64");
+					if (data === failedData) {
+						failed = true;
+						throw new Error("second pass decoder failure");
+					}
+					const result = await resizeImage(input, mimeType, options);
+					if (data === newest) {
+						failedData = result?.data;
+					}
+					return result;
+				},
+			},
+		);
+		await fit.reduce();
+		assert.ok(failed);
+		assert.equal(collectImages(payload).length, 1);
+		assert.match(JSON.stringify(payload.messages), /original 10x10/);
+		assert.ok(payloadBytes(payload) <= MAX_REQUEST_BYTES);
+	});
+
 	const { runtime } = await loadFactory(agentDir, fastMode);
 	const anthropicFast = runtime.pendingProviderRegistrations.find(
 		({ name }) => name === "anthropic",

@@ -9,7 +9,7 @@ import {
 } from "./anthropic-images.ts";
 
 import { onReadOnlyContext } from "./hook-options.ts";
-import { codingAgent } from "./host.ts";
+import { codingAgent, hasNativeImageBudgetHost } from "./host.ts";
 
 export { ImageGuardCache };
 
@@ -52,21 +52,22 @@ type ImageModel =
 const isPositiveNumber = (value: unknown): value is number =>
 	typeof value === "number" && Number.isFinite(value) && value > 0;
 
-/**
- * True when the model carries Fitch Pi's request-wide image budget fields (`maxDimension` /
- * `maxBase64Bytes`), enforced by `ModelRuntime` (`request-image-budget.ts`). Official Pi
- * catalog entries declare only `maxPerRequest` + ingestion `resize`, so they return false here
- * and keep the kit guard active.
- */
-export function hasNativeImageBudget(model: ImageModel): boolean {
+// Copied catalog metadata alone does not mean the host enforces it.
+function nativeImageBudget(model: ImageModel): { maxDimension: number | undefined } | undefined {
 	const images: unknown = model?.inputLimits?.images;
-	if (typeof images !== "object" || images === null) {
-		return false;
+	if (typeof images !== "object" || images === null || !hasNativeImageBudgetHost()) {
+		return undefined;
 	}
-	return (
-		("maxDimension" in images && isPositiveNumber(images.maxDimension)) ||
-		("maxBase64Bytes" in images && isPositiveNumber(images.maxBase64Bytes))
-	);
+	if ("maxDimension" in images && isPositiveNumber(images.maxDimension)) {
+		return { maxDimension: images.maxDimension };
+	}
+	return "maxBase64Bytes" in images && isPositiveNumber(images.maxBase64Bytes)
+		? { maxDimension: undefined }
+		: undefined;
+}
+
+export function hasNativeImageBudget(model: ImageModel): boolean {
+	return nativeImageBudget(model) !== undefined;
 }
 
 function isClaude(model: ImageModel): boolean {
@@ -96,7 +97,14 @@ export async function fitClaudeRequest(
 		return payload;
 	}
 	const { RequestFit } = await import("./anthropic-image-resize.ts");
-	const fit = new RequestFit(payload, bytes, images, cache, codingAgent());
+	const fit = new RequestFit(
+		payload,
+		bytes,
+		images,
+		cache,
+		codingAgent(),
+		nativeImageBudget(model)?.maxDimension,
+	);
 	if (!fit.withoutImagesFits()) {
 		return payload;
 	}

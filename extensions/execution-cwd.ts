@@ -46,8 +46,15 @@ export const resolveExecutionCwd = (
 	ctx: ExtensionContext,
 	fallbackCwd = ctx.cwd,
 ): ResolvedExecutionCwd => {
-	const request: { sessionManager: unknown; result?: unknown } = {
+	const request: {
+		sessionManager: unknown;
+		cwd: string;
+		allowUnavailable: true;
+		result?: unknown;
+	} = {
 		sessionManager: ctx.sessionManager,
+		cwd: ctx.cwd,
+		allowUnavailable: true,
 	};
 	pi.events.emit(RESOLVE_CWD_EVENT, request);
 	return parseResolvedCwdResult(request.result) ?? { ok: true, cwd: fallbackCwd };

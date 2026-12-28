@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Api, clampThinkingLevel, type Message, type Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { codingAgent, getAgentDir } from "./host.ts";
+import { errnoCode } from "./errno.ts";
+import { codingAgent, resolveAgentDir } from "./host.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 
 export const WRITE_PROMPT_FILE = "write-prompt.json";
@@ -102,14 +103,11 @@ function configuredWriter(raw: string): WriterConfig {
 	};
 }
 
-const isErrnoException = (error: unknown): error is NodeJS.ErrnoException =>
-	typeof error === "object" && error !== null && "code" in error && typeof error.code === "string";
-
-function readWriterConfig(): WriterConfig {
+function readWriterConfig(ctx: ExtensionCommandContext): WriterConfig {
 	try {
-		return configuredWriter(readFileSync(join(getAgentDir(), WRITE_PROMPT_FILE), "utf8"));
+		return configuredWriter(readFileSync(join(resolveAgentDir(ctx), WRITE_PROMPT_FILE), "utf8"));
 	} catch (error) {
-		if (isErrnoException(error) && error.code === "ENOENT") {
+		if (errnoCode(error) === "ENOENT") {
 			return {};
 		}
 		throw error;
@@ -214,7 +212,7 @@ export function resolveWriterCandidates(
 	sessionThinking: ThinkingLevel,
 ): WriterCandidate[] | undefined {
 	try {
-		const config = readWriterConfig();
+		const config = readWriterConfig(ctx);
 		const requestedThinking = config.thinkingLevel ?? sessionThinking;
 		if (config.provider !== undefined || config.model !== undefined) {
 			return [{ model: overrideModel(config, ctx), requestedThinking, announce: true }];

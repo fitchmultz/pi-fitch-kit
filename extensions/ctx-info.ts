@@ -34,6 +34,8 @@ type CtxSessionContext = Pick<ExtensionContext, "sessionManager" | "model" | "ge
 
 interface PreparedPrompt {
 	key: ReturnType<typeof promptKey>;
+	selected: ReturnType<typeof modelKey>;
+	request: ReturnType<typeof modelKey>;
 	text: string;
 	sections: SystemMessage["sections"];
 	tools: NonNullable<SystemMessage["toolsAdded"]>;
@@ -77,10 +79,12 @@ function resolveHostSectionsBuilder(module: unknown): SystemPromptSectionsBuilde
 function promptKey(ctx: CtxSessionContext, pi: ExtensionAPI) {
 	return {
 		sessionId: ctx.sessionManager.getSessionId(),
-		provider: ctx.model?.provider,
-		model: ctx.model?.id,
 		tools: activeTools(pi),
 	};
+}
+
+function modelKey(model: ExtensionContext["model"]) {
+	return model === undefined ? undefined : { provider: model.provider, id: model.id };
 }
 
 function sameContextBoundary(branch: readonly SessionEntry[], prepared: PreparedPrompt): boolean {
@@ -102,6 +106,13 @@ function matchesPreparedPrompt(
 	pi: ExtensionAPI,
 	branch: readonly SessionEntry[],
 ): boolean {
+	const current = modelKey(ctx.model);
+	if (
+		!isDeepStrictEqual(current, prepared.request) &&
+		(prepared.selected === undefined || !isDeepStrictEqual(current, prepared.selected))
+	) {
+		return false;
+	}
 	if (!isDeepStrictEqual(prepared.key, promptKey(ctx, pi))) {
 		return false;
 	}
@@ -280,8 +291,11 @@ function registerCtx(pi: ExtensionAPI): void {
 		return codemodePreviewPromise;
 	};
 	let prepared: PreparedPrompt | undefined;
+	let selected: ReturnType<typeof modelKey>;
 	let pending: ReadonlyContext["messages"] | undefined;
-	onReadOnlyContext(pi, (event) => {
+	onReadOnlyContext(pi, (event, ctx?: ExtensionContext) => {
+		// Context preparation still sees the virtual model, before provider routing.
+		selected ??= modelKey(ctx?.model);
 		pending = event.messages;
 	});
 	pi.on("before_provider_request", (_event, ctx) => {
@@ -299,6 +313,8 @@ function registerCtx(pi: ExtensionAPI): void {
 		if (system !== undefined) {
 			prepared = {
 				key: promptKey(ctx, pi),
+				selected,
+				request: modelKey(ctx.model),
 				text: getSystemMessageText(system),
 				sections: system.sections,
 				tools: system.toolsAdded ?? [],
@@ -320,10 +336,16 @@ function registerCtx(pi: ExtensionAPI): void {
 		pending = undefined;
 		prepared = undefined;
 	};
-	pi.on("session_start", clearPrompt);
+	pi.on("session_start", (_event, ctx) => {
+		clearPrompt();
+		selected = modelKey(ctx.model);
+	});
 	pi.on("session_tree", clearPrompt);
 	pi.on("session_compact", clearPrompt);
-	pi.on("model_select", clearPrompt);
+	pi.on("model_select", (event) => {
+		clearPrompt();
+		selected = modelKey(event.model);
+	});
 
 	pi.registerCommand("ctx", {
 		description: "Visual breakdown of what occupies the session context",
