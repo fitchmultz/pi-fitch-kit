@@ -137,6 +137,17 @@ function generationHandlers(extension: {
 	return result;
 }
 
+function heldProviderType(ref: unknown): string {
+	if (!isRecord(ref)) {
+		throw new Error("Expected a held provider reference.");
+	}
+	const info = ref.info;
+	if (!isRecord(info) || !isRecord(info.value) || typeof info.value.providerType !== "string") {
+		throw new Error("Expected held provider info with a providerType.");
+	}
+	return info.value.providerType;
+}
+
 function isView(value: unknown): value is ConversationView {
 	return (
 		typeof value === "object" &&
@@ -545,7 +556,7 @@ await describe("Fitch Kit session requests", async () => {
 		await until(holding, () => heldProvider() !== undefined, within("held provider", context));
 		const saved = heldProvider();
 		assert.ok(saved);
-		assert.equal(saved.ref.info.value.providerType, "google");
+		assert.equal(heldProviderType(saved.ref), "google");
 
 		const plugins = await local.host.registry(HarnessPlugins, context);
 		const agentExtension = () =>
@@ -596,7 +607,7 @@ await describe("Fitch Kit session requests", async () => {
 		await setAgentRole("none");
 		await until(holding, () => heldProvider() === undefined, within("provider withdrawn", context));
 		assert.notEqual(saved.ref.state.value.kind, "live");
-		assert.equal(saved.ref.info.value.providerType, "google");
+		assert.equal(heldProviderType(saved.ref), "google");
 		assert.deepEqual(await apply(official), { config: {} });
 		await setAgentRole(undefined);
 		await until(holding, () => heldProvider() !== undefined, within("provider restored", context));
