@@ -1,5 +1,6 @@
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Durable from "../durable/index.ts";
@@ -7,6 +8,7 @@ import type * as Tts from "../extensions/tts-core.ts";
 import manifest from "../package.json" with { type: "json" };
 import type * as PublicDurable from "../types/durable.d.ts";
 import type * as PublicTts from "../types/tts.d.ts";
+import { renderTtsDeclaration } from "./emit-tts-types.ts";
 
 // Compare both directions so a new implementation export also requires a declaration.
 type Assert<T extends true> = T;
@@ -23,6 +25,11 @@ const flags = ["--strict", "--noEmit", "--module", "NodeNext", "--moduleResoluti
 const options = { cwd: consumer, stdio: "inherit" } as const;
 
 try {
+	assert.equal(
+		readFileSync(join(root, "types/tts.d.ts"), "utf8"),
+		renderTtsDeclaration(),
+		"types/tts.d.ts is out of date; run `npm run types:tts`",
+	);
 	// No links to source files, optional peers, or the project's ambient globals.
 	mkdirSync(installed, { recursive: true });
 	cpSync(join(root, "package.json"), join(installed, "package.json"));

@@ -1,5 +1,5 @@
+// Generated from extensions/tts-core.ts by `npm run types:tts`.
 import type { Buffer } from "node:buffer";
-
 export declare const DEFAULT_TTS_VOICE = "Sulafat";
 export declare const DEFAULT_TTS_RATE = 1.25;
 export declare const MIN_TTS_RATE = 0.5;
@@ -182,7 +182,10 @@ export interface AudioChunk {
 	format: PcmAudioFormat;
 }
 export declare function parsePcmAudioFormat(mimeType: string): PcmAudioFormat | undefined;
-export declare function createWavHeader(format: PcmAudioFormat, size?: number): Buffer;
+export declare function createWavHeader(
+	{ sampleRate: rate, channels }: PcmAudioFormat,
+	size?: number,
+): Buffer;
 export declare function buildAtempoFilter(speed: number): string;
 export interface SpeechRoute {
 	url: string;

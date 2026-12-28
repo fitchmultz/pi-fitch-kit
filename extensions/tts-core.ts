@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { createRequire } from "node:module";
 import type * as Entities from "entities/decode";
 import type { marked, MarkedToken, Token, Tokens } from "marked";

@@ -1460,6 +1460,10 @@ await test("copy-message handles AbortError, avoids remote readback, and writes 
 	);
 
 	failSet = true;
+	delete process.env.TERMUX_VERSION;
+	if (process.platform === "linux") {
+		process.env.DISPLAY = ":99";
+	}
 	process.env.PATH = emptyBin;
 	const stderr: string[] = [];
 	t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => {
