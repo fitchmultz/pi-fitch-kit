@@ -37,6 +37,26 @@ export type AnthropicImageGuardOptions = {
 	) => Promise<DurableImagePart | undefined>;
 };
 
+const BASE64_WHITESPACE_RE = /[\t\n\f\r ]/;
+const BASE64_CHARS_RE = /^[A-Za-z0-9+/]*$/;
+
+/** Matches WHATWG forgiving-base64 (`atob`) without allocating decoded bytes. */
+function isValidBase64(data: string): boolean {
+	const compact = BASE64_WHITESPACE_RE.test(data) ? data.replace(/[\t\n\f\r ]+/g, "") : data;
+	let end = compact.length;
+	if (end % 4 === 0) {
+		if (compact.endsWith("==")) {
+			end -= 2;
+		} else if (compact.endsWith("=")) {
+			end -= 1;
+		}
+	}
+	if (end % 4 === 1) {
+		return false;
+	}
+	return BASE64_CHARS_RE.test(end === compact.length ? compact : compact.slice(0, end));
+}
+
 function decodeBase64(data: string): Uint8Array {
 	const binary = atob(data);
 	const bytes = new Uint8Array(binary.length);
@@ -62,7 +82,7 @@ async function fit(
 			return image === undefined ? undefined : { image };
 		}
 		if (options.processor === undefined) {
-			return { image: source };
+			return isValidBase64(source.data) ? { image: source } : undefined;
 		}
 		const bytes = decodeBase64(source.data);
 		const prepared = await options.processor.prepare(bytes, source.mimeType, {

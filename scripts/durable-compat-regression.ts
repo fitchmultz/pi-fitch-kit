@@ -822,7 +822,7 @@ await test("processor failures are omitted before healthy earlier captures; no p
 	assert.equal(collectImages(payload).length, 2);
 });
 
-await test("no processor passes images through without decoding base64", async (t) => {
+await test("no processor passes images through without decoding base64 and omits malformed newer images first", async (t) => {
 	const older = makeStoredPng(14, 14);
 	const newer = makeStoredPng(15, 15);
 	const decoder = t.mock.method(globalThis, "atob");
@@ -831,6 +831,16 @@ await test("no processor passes images through without decoding base64", async (
 	assert.deepEqual(
 		collectImages(copy).map(({ image: block }) => block.source.data),
 		[newer],
+	);
+	const malformed = "!".repeat(newer.length);
+	const withMalformed = await fitted(
+		createAnthropicImageGuardHook(),
+		oversized(image(older), image(malformed)),
+	);
+	assert.equal(decoder.mock.callCount(), 0);
+	assert.deepEqual(
+		collectImages(withMalformed).map(({ image: block }) => block.source.data),
+		[older],
 	);
 });
 
