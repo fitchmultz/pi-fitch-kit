@@ -46,7 +46,7 @@ import {
 	testServer,
 	within,
 } from "@earendil-works/pi-roam/v1/testing";
-import type { ConversationView, EntryRecord } from "@earendil-works/pi-roam/v1/web";
+import type { ConversationView, EntryRecord, LiveState } from "@earendil-works/pi-roam/v1/web";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-roam/v1/worker";
 import {
 	FitchAskQuestionOutcome,
@@ -154,11 +154,35 @@ await describe("Fitch Kit session requests", async () => {
 			join(probe, "worker.ts"),
 			`
 			import { writeFile } from "node:fs/promises";
-			import { defineFacet } from "@earendil-works/pi-roam/v1";
+			import { defineFacet, untilAborted } from "@earendil-works/pi-roam/v1";
 			import { GenerationTask, hook } from "@earendil-works/pi-roam/v1/worker";
 			import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
 			export default defineFacet((_host, self) => self.contribute(HarnessPlugins, [{
 				name: "test.fitch-kit-probe.notices",
+				// Hold the first attempt after the raise, before Durable can store the park.
+				// An eager signal read would also be interrupted here.
+				wraps: [{ kind: "tool", tool: "ask_question", wrap: (base) => ({
+					...base,
+					async execute(args, api, ctx) {
+						if (args.question !== "Interrupt before park?" || await api.memo("held", ctx)) {
+							return base.execute(args, api, ctx);
+						}
+						const hold = async () => {
+							await api.memo("held", true, ctx);
+							await api.details("before park", ctx);
+							await untilAborted(ctx);
+						};
+						const result = await base.execute(args, {
+							...api,
+							async readSignal(...params) {
+								await hold();
+								return api.readSignal(...params);
+							},
+						}, ctx);
+						if (result.kind === "sleep") await hold();
+						return result;
+					},
+				}) }],
 				hooks: [hook(GenerationTask, { beforeRequest: async ({ messages }) => {
 					const notices = messages.filter((message) => message.role === "user" &&
 						typeof message.content === "string" && message.content.startsWith("Request status update"));
@@ -321,6 +345,45 @@ await describe("Fitch Kit session requests", async () => {
 			await settled(session, reply);
 		});
 	}
+
+	function live({ docs }: ConversationView): LiveState | undefined {
+		return docs["pi.live"];
+	}
+
+	async function beforePark() {
+		const session = await sessionAsking({ ...choices, question: "Interrupt before park?" });
+		const { request } = await pending();
+		await transcript(session, (view) => live(view)?.tools?.[0]?.details === "before park");
+		return { session, request };
+	}
+
+	await it("withdraws the open question when stopped before the first park commits", async () => {
+		const { session, request } = await beforePark();
+		await asOwner(async (ctx) => {
+			const feed = withTicks(
+				await ctx.get(AgentConversation, { session, conversation: ROOT_CONVERSATION }),
+				"stop",
+			);
+			assert.ok(feed);
+			await feed.abort(ctx);
+		});
+		await transcript(session, (view) => live(view)?.run === undefined);
+		const outcome = await asWorker(session, async (ctx) =>
+			(await ctx.get(FitchAskQuestionOutcome, { session })).read({ request }, ctx),
+		);
+		assert.equal(outcome.status, "withdrawn");
+		assert.equal(await asOwner(async (ctx) => (await ctx.get(RequestInbox, {})).count({}, ctx)), 0);
+	});
+
+	await it("reattaches the same open question after a restart before the first park", async () => {
+		const { session, request } = await beforePark();
+		server = await server.restart(context);
+		await transcript(session, (view) => live(view)?.tools?.[0]?.status === "sleeping");
+		assert.ok((await pending()).request === request);
+		const reply = { mode: "questions", answers: [choice("question_1", ["Pear"])] };
+		await answer(request, reply);
+		await settled(session, reply);
+	});
 
 	await it("validates every batch answer and resumes one parked call after a server and worker restart", async () => {
 		const session = await sessionAsking({

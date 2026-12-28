@@ -245,10 +245,10 @@ export function FitchKitSettings({
 				edit === undefined
 					? undefined
 					: (patch) => {
-							settle(action.overlap((ctx) => edit.configure(patch, ctx)));
+							settle(action.run((ctx) => edit.configure(patch, ctx)));
 						}
 			}
-			pending={false}
+			pending={action.pending}
 			row={SwitchRow}
 			values={values}
 		/>

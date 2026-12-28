@@ -24,6 +24,8 @@ type HarnessProps = {
 	readonly status?: RequestFormProps<AskQuestionInput, AskQuestionAnswer>["status"];
 	readonly canAnswer?: boolean;
 	readonly refreshing?: boolean;
+	readonly failed?: boolean;
+
 	readonly mine?: AskQuestionAnswer | null | undefined;
 	readonly initialDraft?: AskQuestionAnswer | undefined;
 	readonly onAnswer?: (value: AskQuestionAnswer) => void;
@@ -38,6 +40,8 @@ function AskFormHarness({
 	status = "open",
 	canAnswer = true,
 	refreshing = false,
+	failed = false,
+
 	mine,
 	initialDraft,
 	onAnswer,
@@ -58,7 +62,7 @@ function AskFormHarness({
 				onDecline?.();
 			}}
 			draft={draft}
-			failed={false}
+			failed={failed}
 			input={input}
 			mine={mine}
 			openSheet={() => {
@@ -477,6 +481,143 @@ suite("FitchAskQuestionForm", () => {
 		const actions = await waitFor(() => queryElement('[data-fitchkit-actions="stacked"]'));
 		assert.ok(actions.closest("[data-fitchkit-narrow]") !== null);
 	});
+	testCase(
+		"enforces coarse-pointer touch targets and places Expand before Send and Decline on narrow phones",
+		async () => {
+			const page = await componentPage({ viewport: PHONE });
+			assert.equal(window.matchMedia("(pointer: coarse)").matches, true);
+
+			page.render(
+				<AskFormHarness
+					compact
+					input={{
+						mode: "questions",
+						questions: [
+							{
+								id: "deploy",
+								question: "Pick a deployment target",
+								options: ["Canary", "Staging", "US-East", "US-West", "EU-Central"],
+							},
+						],
+					}}
+					page={page}
+				/>,
+			);
+
+			await waitFor(() => queryElement('[data-fitchkit-actions="stacked"]'));
+
+			const radioControls = [
+				queryElement('[data-fitchkit-option="Canary"]'),
+				queryElement('[data-fitchkit-option="EU-Central"]'),
+				queryElement('[data-fitchkit-other="deploy"]'),
+			];
+			for (const control of radioControls) {
+				const row = control.closest("label");
+				assert.ok(row instanceof HTMLLabelElement);
+				assert.ok(
+					row.getBoundingClientRect().height >= 44,
+					`Expected radio row >= 44px, got ${row.getBoundingClientRect().height}`,
+				);
+			}
+
+			const expandButton = queryElement("[data-fitchkit-expand]");
+			const sendButton = page.screen.getByRole("button", { name: "Send answer" });
+			const declineButton = page.screen.getByRole("button", { name: "Decline" });
+
+			const expandRect = expandButton.getBoundingClientRect();
+			const sendRect = sendButton.getBoundingClientRect();
+			const declineRect = declineButton.getBoundingClientRect();
+
+			assert.ok(
+				expandRect.height >= 44,
+				`Expected Expand button >= 44px, got ${expandRect.height}`,
+			);
+			assert.ok(
+				expandRect.top < sendRect.top,
+				`Expected Expand (${expandRect.top}) above Send answer (${sendRect.top})`,
+			);
+			assert.ok(
+				sendRect.top < declineRect.top,
+				`Expected Send answer (${sendRect.top}) above Decline (${declineRect.top})`,
+			);
+
+			page.render(
+				<AskFormHarness
+					compact
+					input={{
+						mode: "questions",
+						questions: [
+							{
+								id: "targets",
+								question: "Which platforms?",
+								options: ["macOS", "Linux", "Termux"],
+								multiSelect: true,
+							},
+						],
+					}}
+					page={page}
+				/>,
+			);
+
+			const checkboxControls = await waitFor(() => [
+				queryElement('[data-fitchkit-option="macOS"]'),
+				queryElement('[data-fitchkit-option="Linux"]'),
+				queryElement('[data-fitchkit-other="targets"]'),
+			]);
+			for (const control of checkboxControls) {
+				const row = control.closest("label");
+				assert.ok(row instanceof HTMLLabelElement);
+				assert.ok(
+					row.getBoundingClientRect().height >= 44,
+					`Expected checkbox row >= 44px, got ${row.getBoundingClientRect().height}`,
+				);
+			}
+
+			page.render(
+				<AskFormHarness
+					compact
+					input={{ mode: "handoff", question: "Approve hardware key" }}
+					page={page}
+				/>,
+			);
+			const handoffExpand = await waitFor(() => queryElement("[data-fitchkit-expand]"));
+			assert.ok(
+				handoffExpand.getBoundingClientRect().height >= 44,
+				`Expected handoff Expand button >= 44px, got ${handoffExpand.getBoundingClientRect().height}`,
+			);
+		},
+	);
+
+	testCase(
+		"links multi-select fieldsets to the form-level failure alert when submission fails",
+		async () => {
+			const page = await componentPage();
+			page.render(
+				<AskFormHarness
+					failed
+					input={{
+						mode: "questions",
+						questions: [
+							{
+								id: "multi",
+								question: "Which regions?",
+								options: ["US", "EU"],
+								multiSelect: true,
+							},
+						],
+					}}
+					page={page}
+				/>,
+			);
+
+			const multiFieldset = await waitFor(() =>
+				queryElement('[data-fitchkit-question="multi"] fieldset'),
+			);
+			const alert = await page.screen.findByRole("alert");
+			assert.ok(alert.id.length > 0);
+			assert.equal(multiFieldset.getAttribute("aria-describedby"), alert.id);
+		},
+	);
 
 	testCase(
 		"labels the write-in option distinctly when an offered choice already says Other",
@@ -811,4 +952,61 @@ suite("FitchKitSettings UI", () => {
 			assert.equal(makeCalls.length, 1);
 		});
 	});
+	testCase(
+		"reflects real pending state on switches and tier pickers while configure is in flight",
+		async () => {
+			const page = await componentPage({ as: "admin" });
+			const settings = await page.make(FitchKitSettingsKind, { name: "Fitch Kit settings" });
+
+			page.render(
+				<ThingPart part="Settings" readOnly={false} thing={settings} workspace={page.team} />,
+			);
+
+			const settingsRoot = await waitFor(() => queryElement("[data-fitchkit-settings]"));
+			const calcSwitch = queryElement('[data-fitchkit-setting="calculator"]');
+			const backtickSwitch = queryElement('[data-fitchkit-setting="backtickGuard"]');
+			const openaiCombo = queryElement('[data-fitchkit-setting="openaiTier"] [role="combobox"]');
+			const googleCombo = queryElement('[data-fitchkit-setting="googleTier"] [role="combobox"]');
+
+			assert.equal(settingsRoot.getAttribute("aria-busy"), "false");
+			assert.equal(calcSwitch.hasAttribute("data-disabled"), false);
+			assert.equal(openaiCombo.hasAttribute("data-readonly"), false);
+
+			const held = page.calls.hold(FitchKitSettingsKind, "configure");
+			await page.user.click(calcSwitch);
+			await held.made;
+
+			await waitFor(() => assert.equal(settingsRoot.getAttribute("aria-busy"), "true"));
+			assert.equal(calcSwitch.hasAttribute("data-disabled"), true);
+			assert.equal(backtickSwitch.hasAttribute("data-disabled"), true);
+			assert.equal(openaiCombo.hasAttribute("data-readonly"), true);
+			assert.equal(googleCombo.hasAttribute("data-readonly"), true);
+
+			// Rapid interaction while pending does not fire an overlapping configure call.
+			await page.user.click(backtickSwitch);
+			await page.user.click(openaiCombo);
+			const inFlightConfigures = page.calls.log.filter(
+				(call) => call.contract === FitchKitSettingsKind.name && call.method === "configure",
+			);
+			assert.equal(inFlightConfigures.length, 1);
+			assert.equal(document.querySelector('[data-open] [data-pick-option="ultrafast"]'), null);
+
+			held.release();
+
+			await waitFor(() => assert.equal(settingsRoot.getAttribute("aria-busy"), "false"));
+			await waitFor(() => assert.equal(calcSwitch.hasAttribute("data-checked"), false));
+			assert.equal(calcSwitch.hasAttribute("data-disabled"), false);
+			assert.equal(backtickSwitch.hasAttribute("data-disabled"), false);
+			assert.equal(openaiCombo.hasAttribute("data-readonly"), false);
+			assert.equal(googleCombo.hasAttribute("data-readonly"), false);
+
+			// Controls work normally again once settled.
+			await page.user.click(openaiCombo);
+			const ultrafastItem = await waitFor(() =>
+				queryElement('[data-open] [data-pick-option="ultrafast"]'),
+			);
+			await page.user.click(ultrafastItem);
+			await waitFor(() => assert.equal(openaiCombo.textContent, "Ultrafast"));
+		},
+	);
 });

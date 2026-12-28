@@ -220,7 +220,7 @@ if (selected === undefined || selected === "wire") {
 				images: { maxDimension: 1200, maxPerRequest: 600 },
 			},
 		});
-		const host = await import("@earendil-works/pi-coding-agent");
+		const host: object = await import("@earendil-works/pi-coding-agent");
 		const native =
 			Reflect.get(host, "supportsNativeImageBudget") === true ||
 			typeof Reflect.get(host, "applyRequestImageBudget") === "function";

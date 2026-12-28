@@ -2,6 +2,7 @@ import { inspectBacktickCommand } from "../extensions/backtick-guard-inspect.ts"
 import { extractShellCall } from "../extensions/shell-call.ts";
 import { isAbsolutePath } from "../extensions/tmux-guard-argv.ts";
 import { inspectTriggeredShellAsync, type TmuxGuardEnv } from "../extensions/tmux-guard-inspect.ts";
+import { isHomePath } from "../extensions/tmux-guard-script.ts";
 import { FAST_TRIGGER_RE } from "../extensions/tmux-guard-trigger.ts";
 import {
 	type BashExecution,
@@ -53,13 +54,17 @@ async function createDurableTmuxGuardEnv<C>(
 	cwd = env.cwd,
 ): Promise<TmuxGuardEnv> {
 	async function resolve(path: string): Promise<string | undefined> {
-		const target = isAbsolutePath(path, env.cwd)
-			? await env.absolutePath(path, context)
-			: await env.joinPath([env.cwd, path], context);
+		const target =
+			isAbsolutePath(path, env.cwd) || isHomePath(path, env.cwd)
+				? await env.absolutePath(path, context)
+				: await env.joinPath([env.cwd, path], context);
 		return target.ok ? target.value : undefined;
 	}
+	const home = await env.absolutePath("~", context);
 	return {
 		cwd: cwd === env.cwd ? cwd : ((await resolve(cwd)) ?? cwd),
+		homeDir:
+			home.ok && home.value !== "~" && isAbsolutePath(home.value, env.cwd) ? home.value : undefined,
 		async isDirectory(path) {
 			const target = await resolve(path);
 			if (target === undefined) {
