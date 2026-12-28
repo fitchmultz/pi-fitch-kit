@@ -1,6 +1,23 @@
 export type FastModel =
-	| { id?: string; provider?: string; api?: string; baseUrl?: string }
+	| { id?: string; provider?: string; api?: string; baseUrl?: string; headers?: ProviderHeaders }
 	| undefined;
+
+export const ANTHROPIC_FAST_BETA = "fast-mode-2026-02-01";
+const ANTHROPIC_FAST_MODEL_PREFIXES = ["claude-opus-5", "claude-opus-4-8"];
+// Only the direct route and Cloudflare passthrough reach the entitlement-gated preview.
+export const ANTHROPIC_FAST_PROVIDERS = ["anthropic", "cloudflare-ai-gateway"];
+export const anthropicEligible = (model: FastModel): boolean =>
+	model?.api === "anthropic-messages" &&
+	model.provider !== undefined &&
+	ANTHROPIC_FAST_PROVIDERS.includes(model.provider) &&
+	ANTHROPIC_FAST_MODEL_PREFIXES.some((prefix) => model.id?.startsWith(prefix) === true);
+
+export function mergeAnthropicFastBetas(values: (string | null)[]): string {
+	const tokens = values.flatMap((value) => value?.split(",").map((beta) => beta.trim()) ?? []);
+	return [...new Set([...tokens.filter(Boolean), ANTHROPIC_FAST_BETA])].join(",");
+}
+
+export type ProviderHeaders = Record<string, string | null>;
 
 const OPENAI = "openai";
 const ROTATE = "chatgpt-rotate";
@@ -50,6 +67,30 @@ export function ultrafastEligible(model: FastModel): boolean {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
+
+// pi-ai computes feature betas before this hook. The SDK moves betas into the header.
+export function applyAnthropicFastToPayload(payload: unknown, model: FastModel): unknown {
+	if (
+		!anthropicEligible(model) ||
+		!isRecord(payload) ||
+		Object.entries(model?.headers ?? {}).some(
+			([name, value]) => name.toLowerCase() === "anthropic-beta" && value === null,
+		)
+	) {
+		return payload;
+	}
+	const existing: unknown[] = Array.isArray(payload.betas) ? payload.betas : [];
+	const betas = new Set(existing);
+	if (
+		payload.speed === "fast" &&
+		betas.has(ANTHROPIC_FAST_BETA) &&
+		betas.size === existing.length
+	) {
+		return payload;
+	}
+	betas.add(ANTHROPIC_FAST_BETA);
+	return { ...payload, speed: "fast", betas: [...betas] };
+}
 
 const openAIWire = (model: FastModel): boolean =>
 	model?.api === "openai-responses" ||

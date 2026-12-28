@@ -1,7 +1,7 @@
 {
   "name": "@fitchmultz/pi-fitch-kit-roam",
   "version": "0.18.2",
-  "description": "Durable bash guards and calculator tool for Pi Roam.",
+  "description": "Questions, manual handoffs, session naming, calculator, and workspace settings for Pi Roam.",
   "keywords": [
     "pi-roam-plugin"
   ],
@@ -13,7 +13,8 @@
     "unbash": "6.0.6"
   },
   "devDependencies": {
-    "@earendil-works/pi-roam": "1.12.0"
+    "@earendil-works/pi-roam": "1.12.0",
+    "@testing-library/dom": "10.4.2"
   },
   "peerDependencies": {
     "@earendil-works/pi-roam": "^1.12.0"

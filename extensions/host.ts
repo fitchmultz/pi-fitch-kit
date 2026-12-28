@@ -94,9 +94,13 @@ export function resolveAgentDir(
 	return typeof candidate === "string" && candidate.trim().length > 0 ? candidate : getAgentDir();
 }
 
-export function hasNativeImageBudgetHost(): boolean {
+export function hasNativeImageBudgetHost(sdk?: object): boolean {
 	try {
-		return typeof Reflect.get(codingAgent(), "buildSystemPrompt") === "function";
+		const host = sdk ?? codingAgent();
+		return (
+			Reflect.get(host, "supportsNativeImageBudget") === true ||
+			typeof Reflect.get(host, "applyRequestImageBudget") === "function"
+		);
 	} catch {
 		return false;
 	}

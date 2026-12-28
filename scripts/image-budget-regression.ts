@@ -220,7 +220,10 @@ if (selected === undefined || selected === "wire") {
 				images: { maxDimension: 1200, maxPerRequest: 600 },
 			},
 		});
-		const native = "buildSystemPrompt" in (await import("@earendil-works/pi-coding-agent"));
+		const host = await import("@earendil-works/pi-coding-agent");
+		const native =
+			Reflect.get(host, "supportsNativeImageBudget") === true ||
+			typeof Reflect.get(host, "applyRequestImageBudget") === "function";
 		assert.equal(small !== cold, native);
 		const result = await cache.fits.get(data)?.pending;
 		assert.equal(result?.width, native ? 1200 : 2000);

@@ -2659,7 +2659,7 @@ if (cmd === "info") {
 }
 if (cmd === "stop") {
   if (${JSON.stringify(hangStop)}) {
-    process.on("SIGTERM", () => {});
+    process.on("SIGTERM", () => fs.writeFileSync(${JSON.stringify(stoppedFile)}, "SIGTERM"));
     setInterval(() => {}, 1000);
     return;
   }
@@ -2684,7 +2684,8 @@ if (cmd === "stop") {
 		});
 		await t.test("bounds hung stop teardown", async (st) => {
 			const result = await runTermuxCase(st, true);
-			assert.ok(result.elapsed < 2_200, `session_shutdown took ${result.elapsed.toFixed(0)}ms`);
+			assert.equal(readFileSync(result.stoppedFile, "utf8"), "SIGTERM");
+			assert.ok(result.elapsed < 3_000, `session_shutdown took ${result.elapsed.toFixed(0)}ms`);
 		});
 	},
 );

@@ -1,53 +1,57 @@
 import { inspectBacktickCommand } from "../extensions/backtick-guard-inspect.ts";
+import { extractShellCall } from "../extensions/shell-call.ts";
 import { isAbsolutePath } from "../extensions/tmux-guard-argv.ts";
 import { inspectTriggeredShellAsync, type TmuxGuardEnv } from "../extensions/tmux-guard-inspect.ts";
+import { FAST_TRIGGER_RE } from "../extensions/tmux-guard-trigger.ts";
 import {
-	toolFailure,
 	type BashExecution,
 	type BashPrepare,
 	type BeforeToolHook,
 	type DurableEnv,
 	type DurableToolApi,
 	type ToolWrap,
+	toolFailure,
 } from "./types.ts";
 
-function commandOf(args: unknown): string | undefined {
-	return typeof args === "object" &&
-		args !== null &&
-		"command" in args &&
-		typeof args.command === "string"
-		? args.command
-		: undefined;
-}
+export {
+	createBacktickGuardHook,
+	createTmuxGuardBeforeToolHook,
+	createTmuxGuardToolWrap,
+	createTmuxGuardBashPrepare,
+};
 
-function beforeBash(
+function beforeShell(
 	inspect: (command: string) => string | undefined | Promise<string | undefined>,
 ): BeforeToolHook {
 	return {
 		task: "pi.tool",
 		handlers: {
 			async beforeTool(call) {
-				const command = call.name === "bash" ? commandOf(call.arguments) : undefined;
-				if (command === undefined) {
+				const shell = extractShellCall(call.name, call.arguments);
+				if (shell === undefined) {
 					return;
 				}
-				const block = await inspect(command);
+				const block = await inspect(shell.command);
 				return block === undefined ? undefined : { block };
 			},
 		},
 	};
 }
 
-export function createBacktickGuardHook(): BeforeToolHook {
-	return beforeBash(inspectBacktickCommand);
+function createBacktickGuardHook(): BeforeToolHook {
+	return beforeShell(inspectBacktickCommand);
 }
 
 /** No environment access before Durable records execution intent. */
-export function createTmuxGuardBeforeToolHook(): BeforeToolHook {
-	return beforeBash(inspectTriggeredShellAsync);
+function createTmuxGuardBeforeToolHook(): BeforeToolHook {
+	return beforeShell(inspectTriggeredShellAsync);
 }
 
-function createDurableTmuxGuardEnv<C>(env: DurableEnv<C>, context: C, cwd = env.cwd): TmuxGuardEnv {
+async function createDurableTmuxGuardEnv<C>(
+	env: DurableEnv<C>,
+	context: C,
+	cwd = env.cwd,
+): Promise<TmuxGuardEnv> {
 	async function resolve(path: string): Promise<string | undefined> {
 		const target = isAbsolutePath(path, env.cwd)
 			? await env.absolutePath(path, context)
@@ -55,7 +59,7 @@ function createDurableTmuxGuardEnv<C>(env: DurableEnv<C>, context: C, cwd = env.
 		return target.ok ? target.value : undefined;
 	}
 	return {
-		cwd,
+		cwd: cwd === env.cwd ? cwd : ((await resolve(cwd)) ?? cwd),
 		async isDirectory(path) {
 			const target = await resolve(path);
 			if (target === undefined) {
@@ -96,27 +100,28 @@ async function inspectExecution<C>(
 	cwd?: string,
 ): Promise<string | undefined> {
 	const reason = backticks ? inspectBacktickCommand(command) : undefined;
-	if (reason !== undefined) {
+	if (reason !== undefined || !FAST_TRIGGER_RE.test(command)) {
 		return reason;
 	}
-	const env = api.env === undefined ? undefined : createDurableTmuxGuardEnv(api.env, context, cwd);
+	const env =
+		api.env === undefined ? undefined : await createDurableTmuxGuardEnv(api.env, context, cwd);
 	return inspectTriggeredShellAsync(command, { env });
 }
 
 /** Inspect actual arguments after other hooks, including scripts on the execution host. */
-export function createTmuxGuardToolWrap(backticks = true): ToolWrap {
+function createTmuxGuardToolWrap(backticks = true, tool: ToolWrap["tool"] = "bash"): ToolWrap {
 	return {
 		kind: "tool",
-		tool: "bash",
+		tool,
 		wrap(base) {
 			return {
 				...base,
 				async execute(args, api, context) {
-					const command = commandOf(args);
+					const shell = extractShellCall(tool, args);
 					const reason =
-						command === undefined
+						shell === undefined
 							? undefined
-							: await inspectExecution(command, api, context, backticks);
+							: await inspectExecution(shell.command, api, context, backticks, shell.cwd);
 					return reason === undefined
 						? base.execute(args, api, context)
 						: toolFailure("blocked", reason);
@@ -133,11 +138,11 @@ type PortablePrepare = <C>(
 ) => void | Promise<void>;
 
 /** Install as createBashTool({ prepare }) to check commandPrefix and final host edits too. */
-export function createTmuxGuardBashPrepare(basePrepare?: PortablePrepare): PortablePrepare;
-export function createTmuxGuardBashPrepare<C, Api extends DurableToolApi<C>>(
+function createTmuxGuardBashPrepare(basePrepare?: PortablePrepare): PortablePrepare;
+function createTmuxGuardBashPrepare<C, Api extends DurableToolApi<C>>(
 	basePrepare: BashPrepare<C, Api>,
 ): BashPrepare<C, Api>;
-export function createTmuxGuardBashPrepare<C, Api extends DurableToolApi<C>>(
+function createTmuxGuardBashPrepare<C, Api extends DurableToolApi<C>>(
 	basePrepare?: BashPrepare<C, Api>,
 ): BashPrepare<C, Api> {
 	return async (execution, api, context) => {

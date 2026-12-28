@@ -5,6 +5,8 @@ import {
 } from "../extensions/gemini-telemetry-model.ts";
 import type { GenerationApi, ProviderRequest } from "./types.ts";
 
+export { createGeminiCacheTelemetryHooks };
+
 type Usage = {
 	readonly input: number;
 	readonly output: number;
@@ -39,7 +41,7 @@ export type GeminiCacheTelemetryHook = {
 
 /** Emit independent, content-free events keyed by conversation and generation task.
  * A retry or interrupted stream need not have a matching response. */
-export function createGeminiCacheTelemetryHooks({
+function createGeminiCacheTelemetryHooks({
 	onSample,
 }: GeminiCacheTelemetryOptions): GeminiCacheTelemetryHook {
 	return {

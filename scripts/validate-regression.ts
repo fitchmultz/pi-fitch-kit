@@ -504,7 +504,9 @@ suite.push(
 		}
 		for (const badTypes of [
 			"./types/../extensions/expr-eval-fork.d.ts",
-			"./types/./durable.d.ts",
+			"./types/./durable/index.d.ts",
+			"./types/tts.d.ts",
+			"./types/missing.d.ts",
 			"./types/..\\extensions\\expr-eval-fork.d.ts",
 		]) {
 			rejects((input) => {
@@ -513,22 +515,15 @@ suite.push(
 				const durableExport = jsonField(exportsMap, "./durable", "package exports ./durable");
 				durableExport.types = badTypes;
 				return { ...input, packageJson };
-			}, 'package.json exports["./durable"].types must point to a ./types/*.d.ts file');
+			}, 'package.json exports["./durable"].types must be ./types/durable/index.d.ts');
 		}
-		rejects((input) => {
-			const packageJson = structuredClone(input.packageJson);
-			const exportsMap = jsonField(packageJson, "exports", "package exports");
-			const durableExport = jsonField(exportsMap, "./durable", "package exports ./durable");
-			durableExport.types = "./types/missing.d.ts";
-			return { ...input, packageJson };
-		}, 'package.json exports["./durable"].types target missing: ./types/missing.d.ts');
 		rejects((input) => {
 			const packageJson = structuredClone(input.packageJson);
 			const exportsMap = jsonField(packageJson, "exports", "package exports");
 			const ttsExport = jsonField(exportsMap, "./tts", "package exports ./tts");
 			ttsExport.types = "./extensions/tts-core.ts";
 			return { ...input, packageJson };
-		}, 'package.json exports["./tts"].types must point to a ./types/*.d.ts file');
+		}, 'package.json exports["./tts"].types must be ./types/tts.d.ts');
 		rejects((input) => {
 			const packageJson = structuredClone(input.packageJson);
 			const exportsMap = jsonField(packageJson, "exports", "package exports");

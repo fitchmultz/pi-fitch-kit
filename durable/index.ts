@@ -6,16 +6,16 @@ import {
 } from "./guards.ts";
 import { type AnthropicImageGuardOptions, createAnthropicImageGuardHook } from "./image-guard.ts";
 import {
-	createLocalDateSection,
 	type LocalDateOptions,
 	type LocalDateSection,
 	type PromptInput,
+	createLocalDateSection,
 } from "./local-date.ts";
-import { createFastModePayloadHook, type FastModeOptions } from "./payload.ts";
+import { type FastModeOptions, createFastModePayloadHook } from "./payload.ts";
 import {
-	createGeminiCacheTelemetryHooks,
 	type GeminiCacheTelemetryHook,
 	type GeminiCacheTelemetryOptions,
+	createGeminiCacheTelemetryHooks,
 } from "./telemetry.ts";
 import type { BeforeToolHook, PayloadHook, ToolWrap } from "./types.ts";
 
@@ -51,6 +51,7 @@ function generationHooks({
 	const hooks: KitHook[] = [];
 	if (
 		typeof fastMode === "function" ||
+		fastMode?.anthropicFast === true ||
 		fastMode?.openaiTier !== undefined ||
 		fastMode?.xaiTier !== undefined ||
 		fastMode?.googleTier !== undefined
@@ -101,7 +102,14 @@ export function createFitchKitDurableExtension<
 			? {}
 			: { tools: [createCalculatorTool(calculator === true ? {} : calculator)] }),
 		...(hooks.length === 0 ? {} : { hooks }),
-		...(tmuxGuard ? { wraps: [createTmuxGuardToolWrap(backtickGuard)] } : {}),
+		...(tmuxGuard
+			? {
+					wraps: [
+						createTmuxGuardToolWrap(backtickGuard),
+						createTmuxGuardToolWrap(backtickGuard, "background_command"),
+					],
+				}
+			: {}),
 		...(localDate === undefined ? {} : { sections: [createLocalDateSection(localDate)] }),
 	};
 }

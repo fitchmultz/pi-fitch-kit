@@ -1,15 +1,5 @@
-import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agent";
-
-/** The command of a call that hands one to the shell. */
-const shellCommand = (event: ToolCallEvent): string | undefined => {
-	if (
-		(event.toolName === "bash" || event.toolName === "background_command") &&
-		typeof event.input.command === "string"
-	) {
-		return event.input.command;
-	}
-	return undefined;
-};
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { extractShellCall } from "./shell-call.ts";
 
 /** Defer the parser until a shell call actually contains a backtick. */
 export async function inspectBacktickCommand(command: string): Promise<string | undefined> {
@@ -34,7 +24,7 @@ export async function inspectBacktickCommand(command: string): Promise<string | 
  */
 export default function backtickGuard(pi: ExtensionAPI): void {
 	pi.on("tool_call", async (event) => {
-		const command = shellCommand(event);
+		const command = extractShellCall(event.toolName, event.input)?.command;
 		if (command === undefined) {
 			return;
 		}

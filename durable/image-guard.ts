@@ -4,7 +4,7 @@ import {
 	isImagePart,
 	MAX_REQUEST_BYTES,
 	payloadBytes,
-} from "../extensions/anthropic-images.ts";
+} from "../extensions/anthropic-image-types.ts";
 import type { DurableImagePart, PayloadHook } from "./types.ts";
 
 /** Compatible with Durable's ImageProcessor. maxBytes is the base64 budget. */

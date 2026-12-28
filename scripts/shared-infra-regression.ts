@@ -121,8 +121,13 @@ await test("setup and the synchronous host helpers use the loading SDK over loca
 	assert.equal(host.resolveAgentDir(), sdk.getAgentDir());
 	assert.equal(
 		host.hasNativeImageBudgetHost(),
-		typeof Reflect.get(sdk, "buildSystemPrompt") === "function",
+		Reflect.get(sdk, "supportsNativeImageBudget") === true ||
+			typeof Reflect.get(sdk, "applyRequestImageBudget") === "function",
 	);
+	assert.equal(host.hasNativeImageBudgetHost({ buildSystemPrompt() {} }), false);
+	assert.equal(host.hasNativeImageBudgetHost({ supportsNativeImageBudget: false }), false);
+	assert.equal(host.hasNativeImageBudgetHost({ supportsNativeImageBudget: true }), true);
+	assert.equal(host.hasNativeImageBudgetHost({ applyRequestImageBudget() {} }), true);
 	const tool = soleExtension(loaded).tools.get("fitch_setup_models")?.definition;
 	assert.ok(tool);
 	const ctx = await offlineToolContext(root, "setup");

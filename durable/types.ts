@@ -26,7 +26,7 @@ export type BeforeToolHook = {
 };
 
 export type ProviderRequest = { readonly model: NonNullable<FastModel>; readonly payload: unknown };
-export type DurableImagePart = { type: "image"; data: string; mimeType: string };
+export type { ImagePart as DurableImagePart } from "../extensions/anthropic-image-types.ts";
 export type GenerationApi = { readonly conversationId: number; readonly taskId: number };
 export type PayloadChange = { readonly payload: unknown } | undefined;
 export type PayloadHook = {
@@ -76,7 +76,7 @@ type Executable<Args, Api, C, R> = {
 /** Preserve the host's exact argument, park, cancellation, and schema types. */
 export type ToolWrap = {
 	readonly kind: "tool";
-	readonly tool: "bash";
+	readonly tool: "bash" | "background_command";
 	readonly wrap: <Args, C, Api extends DurableToolApi<C>, R, Base extends object>(
 		base: Base & Executable<Args, Api, C, R>,
 	) => Omit<Base, "execute"> & Executable<Args, Api, C, R | ToolFailure>;

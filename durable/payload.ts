@@ -1,4 +1,5 @@
 import {
+	applyAnthropicFastToPayload,
 	applyGoogleTierToPayload,
 	applyOpenAiOrXaiTierToPayload,
 	type FastModel,
@@ -7,12 +8,14 @@ import {
 } from "../extensions/fast-mode-payload.ts";
 import type { PayloadHook } from "./types.ts";
 
-export type { FastModel, GoogleTier };
-export type FastModeTiers = {
+export type { FastModel, GoogleTier } from "../extensions/fast-mode-payload.ts";
+export type FitchKitFastModeOptions = {
+	readonly anthropicFast?: boolean;
 	readonly openaiTier?: "priority" | "ultrafast";
 	readonly xaiTier?: "priority";
 	readonly googleTier?: GoogleTier;
 };
+export type FastModeTiers = FitchKitFastModeOptions;
 export type FastModeOptions =
 	| FastModeTiers
 	| ((info: {
@@ -33,8 +36,6 @@ function currentTier(payload: unknown, model: FastModel): unknown {
 	return "service_tier" in payload ? payload.service_tier : undefined;
 }
 
-/** Payload-only tiers are opt-in. Never set Anthropic speed: Durable cannot atomically
- * attach the matching anthropic-beta header from beforeProviderRequest. */
 export function createFastModePayloadHook(options: FastModeOptions): PayloadHook {
 	return {
 		task: "pi.generation",
@@ -46,6 +47,12 @@ export function createFastModePayloadHook(options: FastModeOptions): PayloadHook
 						: options;
 				if (tiers === undefined) {
 					return;
+				}
+				if (tiers.anthropicFast === true) {
+					const fast = applyAnthropicFastToPayload(payload, model);
+					if (fast !== payload) {
+						return { payload: fast };
+					}
 				}
 				const tier = xaiEligible(model) ? tiers.xaiTier : tiers.openaiTier;
 				const updated = applyGoogleTierToPayload(

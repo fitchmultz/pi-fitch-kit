@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
+import { normalizeContext } from "@earendil-works/pi-ai";
+import { getApiProvider } from "@earendil-works/pi-ai/compat";
+import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import { build } from "esbuild";
 import {
 	createAnthropicImageGuardHook,
@@ -63,7 +66,10 @@ await test("only the deferred calculator and both shell guards are enabled by de
 	);
 	assert.deepEqual(
 		defaults.wraps?.map(({ kind, tool }) => [kind, tool]),
-		[["tool", "bash"]],
+		[
+			["tool", "bash"],
+			["tool", "background_command"],
+		],
 	);
 	assert.ok(!("sections" in defaults));
 	assert.deepEqual(
@@ -179,6 +185,22 @@ await test("backticks are inspected only in executable bash syntax", async () =>
 	);
 });
 
+await test("both beforeTool guards inspect only background launches", async () => {
+	for (const [hook, command, reason] of [
+		[createBacktickGuardHook(), "echo `date`", /backtick/],
+		[createTmuxGuardBeforeToolHook(), "tmux kill-server", /tmux/],
+	] as const) {
+		const { beforeTool } = hook.handlers;
+		const name = "background_command";
+		for (const args of [{ command }, { action: "start", command }]) {
+			assert.match((await beforeTool({ name, arguments: args }))?.block ?? "", reason);
+		}
+		for (const action of ["status", "cancel"]) {
+			assert.equal(await beforeTool({ name, arguments: { action, command } }), undefined);
+		}
+	}
+});
+
 const context = { request: 1 };
 type ToolApi = DurableToolApi<typeof context>;
 function remote(mode: "ok" | "large" | "error" | "throw" = "ok") {
@@ -274,6 +296,37 @@ await test("bash rechecks changed arguments and reads only the execution host's 
 	assert.deepEqual(executed, []);
 });
 
+await test("background launches inspect scripts in the host cwd override and leave job controls untouched", async () => {
+	const host = remote();
+	const args = { command: "bash ./remote.sh", cwd: "sub" };
+	type BackgroundArgs = typeof args & { action?: string };
+	const executed: BackgroundArgs[] = [];
+	const wrapped = createTmuxGuardToolWrap(true, "background_command").wrap({
+		async execute(input: BackgroundArgs, api: ToolApi, ctx: typeof context) {
+			assert.equal(api, host);
+			assert.equal(ctx, context);
+			executed.push(input);
+			return input;
+		},
+	});
+	for (const input of [
+		{ ...args, action: "start" },
+		{ ...args, cwd: "/workspace/sub" },
+	]) {
+		const result = await wrapped.execute(input, host, context);
+		assert.ok("isError" in result && result.isError);
+		assert.match(result.output[0]?.text ?? "", /tmux/);
+	}
+	assert.deepEqual(executed, []);
+	for (const action of ["status", "cancel"]) {
+		const input = { ...args, action };
+		assert.equal(await wrapped.execute(input, host, context), input);
+	}
+	assert.equal(executed.length, 2);
+	assert.deepEqual(host.opened, ["/workspace/sub/remote.sh", "/workspace/sub/remote.sh"]);
+	assert.deepEqual(host.closed, host.opened);
+});
+
 await test("remote script size, read errors, and reader lifetime follow Durable's env contract", async () => {
 	const { base, park } = bashBase();
 	const wrapped = createTmuxGuardToolWrap().wrap(base);
@@ -324,8 +377,123 @@ const gpt = {
 const grok = { provider: "xai", api: "openai-completions", id: "grok-4" };
 const gemini = { provider: "google", api: "google-generative-ai", id: "gemini-4-neon" };
 const claude = { provider: "anthropic", api: "anthropic-messages", id: "claude-sonnet" };
+const opus = { ...claude, id: "claude-opus-5-5" };
+const beta = "fast-mode-2026-02-01";
 
-await test("pricing is explicit and provider-specific, idempotent, and never injects Anthropic speed", async () => {
+await test("Durable Anthropic Fast preserves pi-ai betas on the wire and respects tombstones", async () => {
+	const provider = getApiProvider("anthropic-messages");
+	assert.ok(provider);
+	const extension = createFitchKitDurableExtension({ fastMode: { anthropicFast: true } });
+	const hook = extension.hooks?.find(({ task }) => task === "pi.generation");
+	assert.ok(hook && "beforeProviderRequest" in hook.handlers);
+	const { beforeProviderRequest } = hook.handlers;
+	const originalFetch = globalThis.fetch;
+	const requests: Request[] = [];
+	try {
+		globalThis.fetch = async (input, init) => {
+			requests.push(new Request(input, init));
+			return new Response(
+				'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n' +
+					'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		};
+		for (const configured of [undefined, "existing-beta-1", null]) {
+			const model = {
+				...getBuiltinModel("anthropic", "claude-opus-5-5"),
+				baseUrl: "https://example.invalid",
+			};
+			if (configured !== undefined) {
+				// The runtime honors null tombstones even though Model.headers types values as strings.
+				Object.assign(model, { headers: { "anthropic-beta": configured } });
+			}
+			const message = await provider
+				.streamSimple(
+					model,
+					normalizeContext({ messages: [{ role: "user", content: "test", timestamp: 0 }] }),
+					{
+						apiKey: "sk-ant-oat01-test",
+						maxRetries: 0,
+						onPayload: async (payload, requestModel) =>
+							(await beforeProviderRequest({ model: requestModel, payload }, api))?.payload,
+					},
+				)
+				.result();
+			assert.equal(message.errorMessage, undefined);
+			assert.equal(requests.length, 1);
+			const request = requests.pop();
+			assert.ok(request);
+			const betas =
+				request.headers
+					.get("anthropic-beta")
+					?.split(",")
+					.map((value) => value.trim()) ?? [];
+			const body: unknown = await request.json();
+			assert.ok(typeof body === "object" && body !== null && !("betas" in body));
+			if (configured === null) {
+				assert.ok(!betas.includes(beta));
+				assert.ok(!("speed" in body));
+			} else {
+				assert.ok("speed" in body && body.speed === "fast");
+				assert.ok(betas.includes(beta));
+				if (configured === undefined) {
+					assert.ok(betas.includes("claude-code-20250219"));
+					assert.ok(betas.includes("oauth-2025-04-20"));
+				} else {
+					assert.ok(betas.includes(configured));
+				}
+			}
+		}
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+await test("Anthropic Fast merges SDK betas atomically and resolves each request independently", async () => {
+	let enabled = true;
+	const { beforeProviderRequest } = createFastModePayloadHook(() => ({
+		anthropicFast: enabled,
+	})).handlers;
+	const payload = Object.freeze({
+		speed: "standard",
+		betas: Object.freeze(["first", "second", "first"]),
+	});
+	for (const model of [
+		opus,
+		{ ...opus, id: "claude-opus-4-8", provider: "cloudflare-ai-gateway" },
+	]) {
+		assert.deepEqual(await beforeProviderRequest({ model, payload }, api), {
+			payload: { speed: "fast", betas: ["first", "second", beta] },
+		});
+		assert.deepEqual(await beforeProviderRequest({ model, payload: { speed: "fast" } }, api), {
+			payload: { speed: "fast", betas: [beta] },
+		});
+		for (const invalidOrUnchanged of [{ speed: "fast", betas: [beta] }, null, [], "invalid"]) {
+			assert.equal(
+				await beforeProviderRequest({ model, payload: invalidOrUnchanged }, api),
+				undefined,
+			);
+		}
+	}
+	enabled = false;
+	assert.equal(await beforeProviderRequest({ model: opus, payload }, api), undefined);
+});
+
+await test("Anthropic Fast skips ineligible models and case-insensitive beta tombstones", async () => {
+	const hook = createFastModePayloadHook({ anthropicFast: true }).handlers;
+	for (const model of [
+		claude,
+		gpt,
+		{ ...opus, headers: { "Anthropic-Beta": null } },
+		{ ...opus, provider: "github-copilot" },
+		{ ...opus, api: "openai-responses" },
+		{ ...opus, id: "claude-opus-4-7" },
+	]) {
+		assert.equal(await hook.beforeProviderRequest({ model, payload: {} }, api), undefined);
+	}
+});
+
+await test("pricing is explicit, provider-specific, and idempotent", async () => {
 	const { beforeProviderRequest } = createFastModePayloadHook({
 		openaiTier: "priority",
 		googleTier: "flex",
