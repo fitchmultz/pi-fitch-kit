@@ -1,5 +1,6 @@
 import {
 	type Command,
+	type CommandArgument,
 	type CommandNode,
 	type ParsedScript,
 	type Pipeline,
@@ -12,14 +13,18 @@ import {
 } from "../roam/unbash.ts";
 import {
 	ADVICE,
+	inspectProcessLookup,
 	inspectProcessKill,
 	inspectTmuxArgs,
 	isAbsolutePath,
+	isSignalZeroProbe,
 	parseRunnerArgs,
 	parseShellRunnerArgs,
 	parseTeeArgs,
 	parseXargsArgs,
 	pathBasename,
+	SCRIPT_RUNNERS,
+	SHELL_RUNNERS,
 	unwrapCommand,
 	unwrapCommandDetail,
 	type XargsParsed,
@@ -28,12 +33,14 @@ import {
 	argText,
 	buildXargsCommand,
 	commandWords,
-	formatShellOutputCall,
+	commandStdout,
 	inspectScriptSourceWithShell,
 	isHomePath,
 	isLiteralWord,
+	lastStdinRedirectBody,
 	resolveStaticCdTarget,
 	resolveTargetPath,
+	scriptScannerFor,
 	shellQuoteToken,
 } from "./tmux-guard-script.ts";
 import { FAST_TRIGGER_RE } from "./tmux-guard-trigger.ts";
@@ -42,9 +49,6 @@ import { FAST_TRIGGER_RE } from "./tmux-guard-trigger.ts";
 const MAX_INSPECT_DEPTH = 3;
 /** Avoids reading large binary files passed to interpreters (e.g. archives or dumps). */
 const MAX_SCRIPT_BYTES = 256 * 1024;
-
-const SHELL_RUNNERS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
-const SCRIPT_RUNNERS = new Set(["bun", "node", "deno", "tsx", "python", "python3", "ruby", "perl"]);
 
 const WRITE_REDIR_OPS = new Set<RedirectOperator>([">", ">>", ">|", "&>", "&>>"]);
 const APPEND_REDIR_OPS = new Set<RedirectOperator>([">>", "&>>"]);
@@ -129,6 +133,32 @@ const loadScriptContent = async (
 		}
 	}
 	return undefined;
+};
+
+/** Dispatches a loaded local script to the shell or program scanner based on its extension or shebang. */
+const inspectLoadedScript = async (
+	loaded: { path: string; text: string },
+	ctx: InspectContext,
+): Promise<string | undefined> => {
+	if (scriptScannerFor(loaded.path, loaded.text) === "shell") {
+		return ctx.depth >= MAX_INSPECT_DEPTH
+			? undefined
+			: await inspectShellWithCwds(
+					loaded.text,
+					ctx.cwds,
+					ctx.depth + 1,
+					ctx.env,
+					ctx.onRelativeLookup,
+				);
+	}
+	return await inspectScriptWithCwds(
+		loaded.text,
+		loaded.path,
+		ctx.cwds,
+		ctx.depth,
+		ctx.env,
+		ctx.onRelativeLookup,
+	);
 };
 
 /** Inspects a shell runner call (`sh`, `bash`, `zsh`, etc.) including `-c` strings and script files. */
@@ -284,7 +314,106 @@ const resolveCallCwds = (
 	return [...new Set(baseCwds.map((base) => applyChdirs(base, chdirs, env)))];
 };
 
+const inspectKillLookupCommand = (command: Command): string | undefined => {
+	const rawItems = commandWords(command);
+	const detail = unwrapCommandDetail(rawItems.map(argText));
+	const rawCmd = detail.argv[0];
+	if (rawCmd === undefined) {
+		return undefined;
+	}
+	const head = pathBasename(rawCmd);
+	if (head !== "pgrep" && head !== "pidof") {
+		return undefined;
+	}
+	return inspectProcessLookup(head, detail.argv.slice(1));
+};
+
+/** Inspects command substitutions in `kill` arguments for pgrep/pidof targeting tmux. */
+const inspectKillLookupExpansions = (args: readonly CommandArgument[]): string | undefined => {
+	for (const item of args) {
+		if (item.type !== "Word") {
+			continue;
+		}
+		let hit: string | undefined;
+		const visit = (node: SyntaxNode): void => {
+			if (hit !== undefined) {
+				return;
+			}
+			if (node.type === "Command") {
+				hit = inspectKillLookupCommand(node);
+				if (hit !== undefined) {
+					return;
+				}
+			}
+			forEachChild(node, visit);
+		};
+		forEachChild(item, visit);
+		if (hit !== undefined) {
+			return hit;
+		}
+	}
+	return undefined;
+};
+
 /** Inspects a single parsed shell Command. */
+const inspectSourceOperand = async (
+	args: readonly string[],
+	isLiteral: (index: number) => boolean,
+	ctx: InspectContext,
+): Promise<string | undefined> => {
+	const operandIndex = args.findIndex((arg) => arg !== "--" && !arg.startsWith("-"));
+	if (operandIndex < 0 || !isLiteral(operandIndex)) {
+		return undefined;
+	}
+	const loaded = await loadScriptContent(args[operandIndex] ?? "", ctx);
+	if (loaded === undefined || ctx.depth >= MAX_INSPECT_DEPTH) {
+		return undefined;
+	}
+	return await inspectShellWithCwds(
+		loaded.text,
+		ctx.cwds,
+		ctx.depth + 1,
+		ctx.env,
+		ctx.onRelativeLookup,
+	);
+};
+
+const inspectResolvedCall = async (
+	cmd: string,
+	rawCmd: string,
+	args: readonly string[],
+	rawArgs: readonly CommandArgument[],
+	ctx: InspectContext,
+	isLiteral: (index: number) => boolean,
+): Promise<string | undefined> => {
+	if (cmd === "tmux") {
+		return inspectTmuxArgs(args, isLiteral);
+	}
+	if (cmd === "pkill" || cmd === "killall") {
+		return inspectProcessKill(cmd, args, isLiteral);
+	}
+	if (cmd === "kill") {
+		return isSignalZeroProbe(cmd, args, isLiteral)
+			? undefined
+			: inspectKillLookupExpansions(rawArgs);
+	}
+	if (cmd === "source" || cmd === ".") {
+		return await inspectSourceOperand(args, isLiteral, ctx);
+	}
+	if (SCRIPT_RUNNERS.has(cmd)) {
+		return await inspectScriptRunnerCall(cmd, args, ctx);
+	}
+	const nestedHit = await inspectNestedShell(cmd, args, ctx);
+	if (nestedHit !== undefined) {
+		return nestedHit;
+	}
+	if (!rawCmd.includes("/") && !rawCmd.includes("\\")) {
+		return undefined;
+	}
+	const loaded = await loadScriptContent(rawCmd, ctx);
+	return loaded === undefined ? undefined : await inspectLoadedScript(loaded, ctx);
+};
+
 const inspectCall = async (command: Command, ctx: InspectContext): Promise<string | undefined> => {
 	const rawItems = commandWords(command);
 	const detail = unwrapCommandDetail(rawItems.map(argText));
@@ -316,16 +445,14 @@ const inspectCall = async (command: Command, ctx: InspectContext): Promise<strin
 		const item = rawItems[argsStart + index];
 		return item !== undefined && item.type === "Word" && isLiteralWord(item);
 	};
-	if (cmd === "tmux") {
-		return inspectTmuxArgs(args, isLiteral);
-	}
-	if (cmd === "pkill" || cmd === "killall") {
-		return inspectProcessKill(cmd, args, isLiteral);
-	}
-	if (SCRIPT_RUNNERS.has(cmd)) {
-		return await inspectScriptRunnerCall(cmd, args, callCtx);
-	}
-	return await inspectNestedShell(cmd, args, callCtx);
+	return await inspectResolvedCall(
+		cmd,
+		rawCmd,
+		args,
+		rawItems.slice(argsStart),
+		callCtx,
+		isLiteral,
+	);
 };
 
 const extractXargsConsumer = (node: CommandNode): XargsParsed | undefined => {
@@ -376,20 +503,6 @@ const extractRedirBody = (redirects: readonly Redirection[]): string | undefined
 	return undefined;
 };
 
-/** Extracts body text produced by a command via heredoc, here-string, `printf`, or `echo`. */
-const extractProducedBody = (command: Command): string | undefined => {
-	const fromRedir = extractRedirBody(command.redirects);
-	if (fromRedir !== undefined) {
-		return fromRedir;
-	}
-	const argv = nodeArgv(command);
-	const head = argv[0] === undefined ? "" : pathBasename(argv[0]);
-	if ((head === "printf" || head === "echo") && argv.length >= 2) {
-		return formatShellOutputCall(head, argv.slice(1));
-	}
-	return undefined;
-};
-
 const extractTeeTargets = (node: CommandNode): { targets: string[]; append: boolean } => {
 	const unwrapped = unwrapCommand(nodeArgv(node));
 	if (unwrapped[0] === undefined || pathBasename(unwrapped[0]) !== "tee") {
@@ -418,7 +531,7 @@ const collectProducedBodies = (roots: readonly SyntaxNode[]): string[] => {
 	const bodies: string[] = [];
 	const visit = (node: SyntaxNode): void => {
 		if (node.type === "Command") {
-			const body = extractProducedBody(node);
+			const body = commandStdout(node) ?? lastStdinRedirectBody(node.redirects);
 			if (body !== undefined) {
 				bodies.push(body);
 			}
@@ -471,10 +584,10 @@ type ScopedPipeline = { readonly pipeline: Pipeline; readonly cwds: readonly str
 
 const producedBodyForOwner = (owner: RedirectOwner): string | undefined => {
 	if (owner.type === "Command") {
-		return extractProducedBody(owner);
+		return commandStdout(owner) ?? lastStdinRedirectBody(owner.redirects);
 	}
 	const bodies = collectProducedBodies([owner.command]);
-	return bodies.length > 0 ? bodies.join("\n") : undefined;
+	return bodies.length > 0 ? bodies.join("\n") : lastStdinRedirectBody(owner.redirects);
 };
 
 /** Collects files created in-command via redirects or `tee` pipelines so later runners inspect them. */

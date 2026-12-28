@@ -1,12 +1,14 @@
 import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
 import { BuildIcon, ChatBubbleIcon, requestForm, thingPage } from "@earendil-works/pi-roam/v1/web";
 import { type CardCall, toolCard } from "@earendil-works/pi-roam/v1/web/transcript";
+import { isRecord } from "./ask-question-arguments.ts";
 import { FitchAskQuestionDescription, FitchAskQuestionForm } from "./ask-question-form.tsx";
 import { messages } from "./messages.ts";
 import {
 	FitchAskQuestionSteerRequest,
 	FitchAskQuestionWaitRequest,
 	FitchKitSettingsKind,
+	prepareAskQuestionArgs,
 	SETTINGS_READ,
 } from "./own.ts";
 import { FitchKitSettings, FitchKitSettingsMake } from "./settings-ui.tsx";
@@ -19,27 +21,76 @@ function nonBlankString(value: unknown): string | undefined {
 	return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function askQuestionPrompt(call: CardCall): string | undefined {
+type AskQuestionCard =
+	| { readonly kind: "read" }
+	| { readonly kind: "dismiss" }
+	| { readonly kind: "ask" }
+	| { readonly kind: "prompt"; readonly prompt: string }
+	| { readonly kind: "count"; readonly count: number };
+
+function askQuestionCard(call: CardCall): AskQuestionCard {
 	if (call.args.kind !== "object") {
-		return undefined;
+		return { kind: "ask" };
 	}
-	const direct = nonBlankString(call.args.value.question);
-	if (direct !== undefined) {
-		return direct;
+	const args = prepareAskQuestionArgs(call.args.value);
+	if (nonBlankString(args.readId) !== undefined) {
+		return { kind: "read" };
 	}
-	const batch = call.args.value.questions;
-	if (!Array.isArray(batch)) {
-		return undefined;
+	if (nonBlankString(args.dismissId) !== undefined) {
+		return { kind: "dismiss" };
 	}
-	for (const entry of batch) {
-		if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
-			const text = nonBlankString(entry.question);
-			if (text !== undefined) {
-				return text;
+	const batch = args.questions;
+	if (Array.isArray(batch) && batch.length > 0) {
+		const prompts: string[] = [];
+		for (const entry of batch) {
+			if (isRecord(entry)) {
+				const text = nonBlankString(entry.question);
+				if (text !== undefined) {
+					prompts.push(text);
+				}
 			}
 		}
+		if (prompts.length > 1) {
+			return { kind: "count", count: prompts.length };
+		}
+		const only = prompts.at(0);
+		return only === undefined ? { kind: "ask" } : { kind: "prompt", prompt: only };
 	}
-	return undefined;
+	const direct = nonBlankString(args.question);
+	return direct === undefined ? { kind: "ask" } : { kind: "prompt", prompt: direct };
+}
+
+function askQuestionLabel(call: CardCall, running: boolean) {
+	const target = askQuestionCard(call);
+	if (target.kind === "read") {
+		return {
+			kind: "agent" as const,
+			verb: messages.message(running ? "cardReadingQuestion" : "cardReadQuestion"),
+		};
+	}
+	if (target.kind === "dismiss") {
+		return {
+			kind: "agent" as const,
+			verb: messages.message(running ? "cardDismissingQuestion" : "cardDismissedQuestion"),
+		};
+	}
+	if (target.kind === "count") {
+		return {
+			kind: "agent" as const,
+			verb: messages.message(running ? "cardAskingTimes" : "cardAskedTimes", target.count),
+		};
+	}
+	if (target.kind === "prompt") {
+		return {
+			kind: "agent" as const,
+			verb: messages.message(running ? "cardAskingWith" : "cardAskedWith", target.prompt),
+			object: target.prompt,
+		};
+	}
+	return {
+		kind: "agent" as const,
+		verb: messages.message(running ? "cardAsking" : "cardAsked"),
+	};
 }
 
 function sessionNameTarget(call: CardCall): string | undefined {
@@ -75,20 +126,8 @@ export default defineFacet((_host, self) => {
 	});
 
 	toolCard(self, "ask_question", {
-		describe: (call) => {
-			const prompt = askQuestionPrompt(call);
-			if (prompt === undefined) {
-				return { kind: "agent", verb: messages.message("cardAsked") };
-			}
-			return { kind: "agent", verb: messages.message("cardAskedWith", prompt), object: prompt };
-		},
-		running: (call) => {
-			const prompt = askQuestionPrompt(call);
-			if (prompt === undefined) {
-				return { kind: "agent", verb: messages.message("cardAsking") };
-			}
-			return { kind: "agent", verb: messages.message("cardAskingWith", prompt), object: prompt };
-		},
+		describe: (call) => askQuestionLabel(call, false),
+		running: (call) => askQuestionLabel(call, true),
 		summary: (count) => ({ message: messages.message("cardAskedTimes", count), count }),
 	});
 

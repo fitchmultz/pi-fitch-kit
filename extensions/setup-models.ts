@@ -1,6 +1,6 @@
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { detectHostCapabilities } from "./host.ts";
+import { detectHostCapabilities, resolveAgentDir } from "./host.ts";
 
 export default function setupModels(pi: ExtensionAPI): void {
 	pi.registerTool({
@@ -23,21 +23,37 @@ export default function setupModels(pi: ExtensionAPI): void {
 				ctx.modelRegistry.getAll().map((model) => `${model.provider}/${model.id}`),
 			);
 			const available = new Map(
-				ctx.modelRegistry.getAvailable().map(({ provider, id }) => [`${provider}/${id}`, provider]),
+				ctx.modelRegistry.getAvailable().map((model) => [`${model.provider}/${model.id}`, model]),
 			);
 			const results = routes.map((route) => {
-				const provider = available.get(route);
+				const model = available.get(route);
+				let sessionOnly = false;
+				let extensionProvider = false;
+				if (model !== undefined) {
+					const { provider } = model;
+					const { source } = ctx.modelRegistry.getProviderAuthStatus(provider);
+					const config = ctx.modelRegistry.getRegisteredProviderConfig(provider);
+					sessionOnly = source === "runtime";
+					extensionProvider =
+						model.api === "pi-virtual" ||
+						ctx.modelRegistry.getRegisteredNativeProvider(provider) !== undefined ||
+						(config !== undefined &&
+							(config.models !== undefined ||
+								config.apiKey !== undefined ||
+								config.oauth !== undefined ||
+								config.refreshModels !== undefined));
+				}
 				return {
 					route,
 					known: known.has(route),
-					available: provider !== undefined,
-					sessionOnly:
-						provider !== undefined &&
-						ctx.modelRegistry.getProviderAuthStatus(provider).source === "runtime",
+					available: model !== undefined,
+					sessionOnly,
+					extensionProvider,
 				};
 			});
 			const status = {
 				projectTrusted: ctx.isProjectTrusted(),
+				agentDir: resolveAgentDir(ctx),
 				...detectHostCapabilities(),
 				routes: results,
 			};

@@ -1,9 +1,9 @@
 /** Tool parameter schemas for ask_question. */
 
 import { StringEnum } from "@earendil-works/pi-ai";
-import { Type, type Static, type TObject } from "typebox";
+import { Type, type Static } from "typebox";
 import { Check, Convert } from "typebox/value";
-import { isRecord } from "./validate.ts";
+import { repairAskQuestionArguments } from "../../roam/ask-question-arguments.ts";
 
 const questionText = Type.String({ minLength: 1 });
 const choices = {
@@ -52,66 +52,9 @@ export const AskQuestionParams = Type.Object(
 	{ additionalProperties: false },
 );
 
-/** The record with one field read as the list its JSON string holds. Any other value is unchanged. */
-function withListField(
-	value: unknown,
-	field: "options" | "questions",
-	isItem: (item: unknown) => boolean,
-): unknown {
-	if (!isRecord(value)) {
-		return value;
-	}
-	const text = value[field];
-	if (typeof text !== "string") {
-		return value;
-	}
-	let list: unknown;
-	try {
-		list = JSON.parse(text);
-	} catch {
-		return value;
-	}
-	return Array.isArray(list) && list.every(isItem) ? { ...value, [field]: list } : value;
-}
-
-const isText = (item: unknown): boolean => typeof item === "string";
-
-/** Match Pi's coercion of null optional object properties before TypeBox converts their values. */
-function omitNullOptionals(input: unknown, schema: TObject): unknown {
-	if (!isRecord(input)) {
-		return input;
-	}
-	const required = new Set(schema.required);
-	return Object.fromEntries(
-		Object.entries(input).filter(
-			([name, value]) =>
-				value !== null || !Object.hasOwn(schema.properties, name) || required.has(name),
-		),
-	);
-}
-
-/**
- * Read a list that the model sent as one JSON string as that list.
- *
- * Pi calls this with the model's raw arguments, before it converts and validates them. Left alone,
- * Pi turns a string in a list field into a list with that one item: a single option that shows the
- * whole list text, or a `questions` entry it rejects. Only a string that is a JSON list of the
- * right items changes: text for `options`, objects for `questions`. Pi validates the result.
- */
+/** Repair JSON lists before Pi converts a string to a single-item array. */
 export function readAskQuestionArguments(args: unknown): unknown {
-	const input = withListField(omitNullOptionals(args, AskQuestionParams), "questions", isRecord);
-	let prepared: unknown;
-	if (isRecord(input) && Array.isArray(input.questions) && input.questions.length > 0) {
-		const { question: _question, options: _options, multiSelect: _multiSelect, ...rest } = input;
-		prepared = {
-			...rest,
-			questions: input.questions.map((question: unknown) =>
-				withListField(omitNullOptionals(question, QuestionSchema), "options", isText),
-			),
-		};
-	} else {
-		prepared = withListField(input, "options", isText);
-	}
+	const prepared = repairAskQuestionArguments(args, AskQuestionParams.properties);
 	// Pi expects the preparer to return typed parameters. Convert normal scalar
 	// values too, so normalization doesn't remove the host's usual coercion.
 	return Convert(AskQuestionParams, prepared);

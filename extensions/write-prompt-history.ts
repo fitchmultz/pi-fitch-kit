@@ -1,7 +1,12 @@
 import type * as piAi from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import { ai } from "./host-ai.ts";
-import { MEDIA_MODALITIES, type MediaModality, NO_OMITTED_MEDIA } from "./write-prompt-config.ts";
+import {
+	blockMediaModality,
+	type MediaModality,
+	type MessageContentBlock,
+	NO_OMITTED_MEDIA,
+} from "./write-prompt-config.ts";
 
 export const REWRITER_MAX_PREFIX_TOKENS = 24_000;
 export const REWRITER_MAX_ANCHOR_TOKENS = 4_000;
@@ -208,20 +213,11 @@ const MEDIA_OMISSION_PLACEHOLDERS: Readonly<Record<MediaModality, piAi.TextConte
 	document: { type: "text", text: "[document omitted]" },
 };
 
-function blockMediaModality(part: unknown): MediaModality | undefined {
-	if (!isRecord(part)) {
-		return undefined;
-	}
-	return MEDIA_MODALITIES.find((candidate) => candidate === part.type);
-}
-
-type RouteContentBlock = Extract<piAi.UserMessage["content"], readonly unknown[]>[number];
-
 function replaceOmittedMedia(
-	content: readonly RouteContentBlock[],
+	content: readonly MessageContentBlock[],
 	omitted: ReadonlySet<MediaModality>,
-): RouteContentBlock[] | undefined {
-	let routeContent: RouteContentBlock[] | undefined;
+): MessageContentBlock[] | undefined {
+	let routeContent: MessageContentBlock[] | undefined;
 	for (const [index, part] of content.entries()) {
 		const modality = blockMediaModality(part);
 		if (modality !== undefined && omitted.has(modality)) {
@@ -281,7 +277,22 @@ function truncateMessageToTokens(
 	const maxChars = Math.max(200, maxTokens * 4);
 	const text = truncateMiddle(messageText(message), maxChars, label);
 	if (message.role === "user") {
-		return { role: "user", content: [{ type: "text", text }], timestamp: message.timestamp };
+		const content: MessageContentBlock[] = [];
+		if (text !== "") {
+			content.push({ type: "text", text });
+		}
+		if (Array.isArray(message.content)) {
+			for (const part of message.content) {
+				const modality = blockMediaModality(part);
+				if (modality !== undefined) {
+					content.push(MEDIA_OMISSION_PLACEHOLDERS[modality]);
+				}
+			}
+		}
+		if (content.length === 0) {
+			content.push({ type: "text", text: "[empty]" });
+		}
+		return { role: "user", content, timestamp: message.timestamp };
 	}
 	if (message.role === "assistant") {
 		return { ...message, content: [{ type: "text", text }] };

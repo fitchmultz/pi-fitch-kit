@@ -12,7 +12,11 @@ import {
 } from "./calculator-decimal.ts";
 import { exactSum, mean, standardDeviation } from "./calculator-statistics.ts";
 
-export { MAX_EXPRESSION_LENGTH };
+export {
+	CALCULATOR_DESCRIPTION,
+	CALCULATOR_EXPRESSION_DESCRIPTION,
+	MAX_EXPRESSION_LENGTH,
+} from "./calculator-constants.ts";
 const utf8Encoder = new TextEncoder();
 const MAX_FACTORIAL_OPERAND = 1000;
 const MAX_FACTORIAL_WORK = MAX_FACTORIAL_OPERAND;
@@ -433,9 +437,11 @@ function normalizeExpression(expression: string): string {
 
 function resultString(value: unknown): string {
 	const result = typeof value === "number" ? new Decimal(String(value)) : value;
+	if (Array.isArray(result)) {
+		throw new Error("Nested arrays are not supported; return a flat array of numbers");
+	}
 	if (!(result instanceof Decimal)) {
-		const type = Array.isArray(result) ? "array" : typeof result;
-		throw new Error(`Expression did not evaluate to a number (got ${type})`);
+		throw new Error(`Expression did not evaluate to a number (got ${typeof result})`);
 	}
 	if (!result.isFinite()) {
 		if (result.isNaN()) {

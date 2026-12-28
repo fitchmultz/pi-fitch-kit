@@ -2,7 +2,6 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type * as Agent from "@earendil-works/pi-coding-agent";
 import type * as Tui from "@earendil-works/pi-tui";
-export { isAbortError } from "./errno.ts";
 
 function entry(name: string): string | undefined {
 	try {

@@ -329,7 +329,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		this.pressedOption = undefined;
 		const count = this.deps.questions.length + 1;
 		this.tab = (next + count) % count;
-		this.option = 0;
+		this.option = this.savedOption();
 		this.scrolls.resetForWidth();
 		this.scrolls.reviewScroll = undefined;
 		this.editing = false;
@@ -338,8 +338,29 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		this.refresh();
 	}
 
+	private savedOption(): number {
+		const question = this.current();
+		const answer = question === undefined ? undefined : this.sheet.get(question.id);
+		if (question === undefined || answer === undefined || question.multiSelect) {
+			return 0;
+		}
+		if (answer.wasCustom) {
+			return Math.max(0, this.choices().length - 1);
+		}
+		const index = question.options.indexOf(answer.answer);
+		return index >= 0 ? index : 0;
+	}
+
 	private toggleMultiChoice(question: NormalizedQuestion, choice: string): void {
 		this.sheet.toggleMultiChoice(question, choice);
+		this.sheet.syncMultiAnswer(question);
+		this.channel?.stateChanged();
+		this.scrolls.labelScroll = 0;
+		this.refresh();
+	}
+
+	private toggleMultiCustom(question: NormalizedQuestion): void {
+		this.sheet.removeMultiCustom(question);
 		this.sheet.syncMultiAnswer(question);
 		this.channel?.stateChanged();
 		this.scrolls.labelScroll = 0;
@@ -401,6 +422,14 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 				handoffAnswer(question, question.options[this.option] ?? "", value),
 			);
 			this.finish(false);
+			return;
+		}
+		if (
+			question?.multiSelect === true &&
+			answer === undefined &&
+			this.sheet.custom.has(question.id)
+		) {
+			this.toggleMultiCustom(question);
 			return;
 		}
 		if (answer === undefined || question === undefined) {
@@ -515,8 +544,10 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 			this.markInteraction();
 			if (this.scrolls.maxQuestionScroll > 0 || this.scrolls.maxLabelScroll > 0) {
 				this.scrolls.scrollChoice(page, "page");
-				this.refresh();
+			} else if (this.scrolls.optionOverflow) {
+				this.pageOption(page);
 			}
+			this.refresh();
 			return;
 		}
 		const up = this.keys.matches(data, "tui.select.up");
@@ -585,10 +616,29 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 		return true;
 	}
 
+	private pageOption(direction: number): void {
+		const step = Math.max(1, this.scrolls.optionPageStep);
+		const next = Math.max(0, Math.min(this.choices().length - 1, this.option + direction * step));
+		if (next === this.option) {
+			return;
+		}
+		this.option = next;
+		this.scrolls.optionScroll = Math.max(
+			0,
+			Math.min(next, this.scrolls.optionScroll + direction * step),
+		);
+		this.scrolls.labelScroll = 0;
+	}
+
 	private selectOption(toggle: boolean, question: NormalizedQuestion): void {
 		const options = this.choices();
 		const picked = options[this.option];
-		if (this.mode === "handoff" || picked === this.customOption()) {
+		const isCustom = picked === this.customOption();
+		if (this.mode === "handoff" || isCustom) {
+			if (isCustom && toggle && question.multiSelect && this.sheet.custom.has(question.id)) {
+				this.toggleMultiCustom(question);
+				return;
+			}
 			this.startCustomEdit(question);
 			return;
 		}

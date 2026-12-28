@@ -1,6 +1,6 @@
 import { inspectBacktickCommand } from "../extensions/backtick-guard-inspect.ts";
 import { extractShellCall } from "../extensions/shell-call.ts";
-import { isAbsolutePath } from "../extensions/tmux-guard-argv.ts";
+import { isAbsolutePath, isWindowsPath } from "../extensions/tmux-guard-argv.ts";
 import { inspectTriggeredShellAsync, type TmuxGuardEnv } from "../extensions/tmux-guard-inspect.ts";
 import { isHomePath } from "../extensions/tmux-guard-script.ts";
 import { FAST_TRIGGER_RE } from "../extensions/tmux-guard-trigger.ts";
@@ -54,8 +54,10 @@ async function createDurableTmuxGuardEnv<C>(
 	cwd = env.cwd,
 ): Promise<TmuxGuardEnv> {
 	async function resolve(path: string): Promise<string | undefined> {
+		const windowsRootRelative =
+			isWindowsPath(env.cwd) && path.startsWith("\\") && !path.startsWith("\\\\");
 		const target =
-			isAbsolutePath(path, env.cwd) || isHomePath(path, env.cwd)
+			isAbsolutePath(path, env.cwd) || isHomePath(path, env.cwd) || windowsRootRelative
 				? await env.absolutePath(path, context)
 				: await env.joinPath([env.cwd, path], context);
 		return target.ok ? target.value : undefined;
@@ -79,7 +81,11 @@ async function createDurableTmuxGuardEnv<C>(
 				return;
 			}
 			const info = await env.fileInfo(target, context);
-			if (!info.ok || info.value.kind !== "file" || info.value.size > maxBytes) {
+			if (
+				!info.ok ||
+				(info.value.kind !== "file" && info.value.kind !== "symlink") ||
+				(info.value.kind === "file" && info.value.size > maxBytes)
+			) {
 				return;
 			}
 			const opened = await env.openBinaryReader(target, undefined, context);
@@ -88,8 +94,10 @@ async function createDurableTmuxGuardEnv<C>(
 			}
 			const reader = opened.value;
 			try {
-				const read = await reader.read(0, maxBytes, context);
-				return read.ok ? new TextDecoder().decode(read.value) : undefined;
+				const read = await reader.read(0, maxBytes + 1, context);
+				return read.ok && read.value.byteLength <= maxBytes
+					? new TextDecoder().decode(read.value)
+					: undefined;
 			} finally {
 				await reader.close(context);
 			}
@@ -143,16 +151,27 @@ type PortablePrepare = <C>(
 ) => void | Promise<void>;
 
 /** Install as createBashTool({ prepare }) to check commandPrefix and final host edits too. */
-function createTmuxGuardBashPrepare(basePrepare?: PortablePrepare): PortablePrepare;
+function createTmuxGuardBashPrepare(
+	basePrepare?: PortablePrepare,
+	backticks?: boolean,
+): PortablePrepare;
 function createTmuxGuardBashPrepare<C, Api extends DurableToolApi<C>>(
 	basePrepare: BashPrepare<C, Api>,
+	backticks?: boolean,
 ): BashPrepare<C, Api>;
 function createTmuxGuardBashPrepare<C, Api extends DurableToolApi<C>>(
 	basePrepare?: BashPrepare<C, Api>,
+	backticks = true,
 ): BashPrepare<C, Api> {
 	return async (execution, api, context) => {
 		await basePrepare?.(execution, api, context);
-		const reason = await inspectExecution(execution.command, api, context, true, execution.cwd);
+		const reason = await inspectExecution(
+			execution.command,
+			api,
+			context,
+			backticks,
+			execution.cwd,
+		);
 		if (reason !== undefined) {
 			throw new Error(reason);
 		}

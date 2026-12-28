@@ -218,11 +218,13 @@ type DialogOptions = {
 
 /** The writer's draft dialog: full draft text in a scrolling viewport plus the action list. */
 class DraftDialog implements Component {
+	readonly capturesViewportInput = true;
 	private readonly topBorder: DynamicBorder;
 	private readonly draftText: Text;
 	private readonly scrollHint: Text;
 	private readonly previewMeta: PreviewMeta | undefined;
 	private readonly metaText: Text | undefined;
+	private readonly warningText: Text | undefined;
 	private readonly spacer: Spacer;
 	private readonly list: SelectList;
 	private readonly hints: Text;
@@ -260,6 +262,11 @@ class DraftDialog implements Component {
 		this.previewMeta =
 			options.meta !== undefined && options.meta.run.passes.length > 0 ? options.meta : undefined;
 		this.metaText = this.previewMeta !== undefined ? new Text("", 1, 0) : undefined;
+		const warning = options.meta?.run.warning;
+		this.warningText =
+			warning !== undefined && warning !== ""
+				? new Text(theme.fg("warning", warning), 1, 0)
+				: undefined;
 		this.spacer = new Spacer(1);
 		this.list = new SelectList(
 			options.actions.map((value) => ({ value, label: value })),
@@ -300,6 +307,7 @@ class DraftDialog implements Component {
 		);
 		this.children = [
 			this.topBorder,
+			...(this.warningText === undefined ? [] : [this.warningText]),
 			this.draftText,
 			this.scrollHint,
 			...(this.metaText === undefined ? [] : [this.metaText]),
@@ -315,17 +323,34 @@ class DraftDialog implements Component {
 			? this.tui.terminal.rows
 			: Number.POSITIVE_INFINITY;
 		const top = this.topBorder.render(width);
+		const warning = this.warningText?.render(width) ?? [];
 		const meta = this.renderMeta(width);
 		const spacer = this.spacer.render(width);
 		const actions = this.list.render(width);
 		const hints = this.hints.render(width);
 		const bottom = this.bottomBorder.render(width);
 		const chromeHeight =
-			top.length + meta.length + 2 * spacer.length + actions.length + hints.length + bottom.length;
+			top.length +
+			warning.length +
+			meta.length +
+			2 * spacer.length +
+			actions.length +
+			hints.length +
+			bottom.length;
 		const draft = this.renderDraft(width, rows - chromeHeight - DraftDialog.DOCK_RESERVE);
-		this.listTop = top.length + draft.length + meta.length + spacer.length;
+		this.listTop = top.length + warning.length + draft.length + meta.length + spacer.length;
 		this.listHeight = actions.length;
-		return [...top, ...draft, ...meta, ...spacer, ...actions, ...spacer, ...hints, ...bottom];
+		return [
+			...top,
+			...warning,
+			...draft,
+			...meta,
+			...spacer,
+			...actions,
+			...spacer,
+			...hints,
+			...bottom,
+		];
 	}
 
 	private renderMeta(width: number): readonly string[] {
@@ -427,19 +452,19 @@ export function copyNotice(
 ): { message: string; type: "info" | "warning" } {
 	if (mode === "rpc") {
 		return {
-			message: `Copy requested for ${item}; RPC mode cannot verify clipboard delivery.`,
+			message: `Copy requested for ${item}; RPC mode cannot verify clipboard delivery. Paste to verify.`,
 			type: "warning",
 		};
 	}
 	if (isSshSession(env)) {
 		return {
-			message: `Copy requested for ${item}; SSH session cannot verify local clipboard delivery.`,
+			message: `Copy requested for ${item}; SSH session cannot verify local clipboard delivery. Paste to verify.`,
 			type: "warning",
 		};
 	}
 	if (mode !== "tui") {
 		return {
-			message: `Copy requested for ${item}; non-interactive mode cannot verify clipboard delivery.`,
+			message: `Copy requested for ${item}; non-interactive mode cannot verify clipboard delivery. Paste to verify.`,
 			type: "warning",
 		};
 	}

@@ -10,7 +10,7 @@ export type ToolFailure = {
 export function toolFailure(code: string, message: string): ToolFailure {
 	return {
 		isError: true,
-		output: [{ type: "text", text: message }],
+		output: [],
 		diagnostics: [{ severity: "error", code, message }],
 	};
 }

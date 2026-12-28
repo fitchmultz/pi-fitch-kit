@@ -135,9 +135,13 @@ const KILL_SESSION_RE = /^kill-ses(?:s(?:i(?:o(?:n)?)?)?)?$/;
 const SIMPLE_WRAPPERS = new Set(["command", "builtin", "nohup"]);
 const EXEC_VALUE_FLAGS = new Set(["-a"]);
 const TMUX_VALUE_FLAG_RE = /[cfLST]/;
-const SUDO_VALUE_FLAGS = new Set("-C -D -R -T -U -c -g -h -p -r -t -u".split(" "));
+const SUDO_VALUE_FLAGS = new Set(
+	"-C --close-from -D --chdir -R --chroot -T --command-timeout -U --other-user -c --login-class -g --group -h --host -p --prompt -r --role -t --type -u --user".split(
+		" ",
+	),
+);
 const TIMEOUT_VALUE_FLAGS = new Set(["-k", "-s", "--kill-after", "--signal"]);
-const ENV_OTHER_VALUE_FLAGS = new Set(["-P", "-u", "--unset"]);
+const NICE_VALUE_FLAGS = new Set(["-n", "--adjustment"]);
 const SANDBOX_VALUE_FLAGS = new Set(["-D", "-f", "-p"]);
 const XARGS_VALUE_FLAGS = new Set(
 	"-I -J -L -n -P -s -d -a -E -R -S --arg-file --delimiter --eof --max-args --max-lines --max-procs --max-chars --process-slot-var".split(
@@ -146,6 +150,18 @@ const XARGS_VALUE_FLAGS = new Set(
 );
 
 const INVALID_SOCKET_NAMES = new Set(["", ".", "..", "default"]);
+
+export const SHELL_RUNNERS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+export const SCRIPT_RUNNERS: ReadonlySet<string> = new Set([
+	"bun",
+	"node",
+	"deno",
+	"tsx",
+	"python",
+	"python3",
+	"ruby",
+	"perl",
+]);
 
 export interface UnwrappedCommand {
 	readonly argv: readonly string[];
@@ -316,46 +332,122 @@ const collectProcessKillTargets = (
 	return { matchFull, targets };
 };
 
-const signalZeroOptionLength = (
+const PROCESS_KILL_VALUE_FLAGS = new Set(
+	"-d -g -G -P -s -t -u -U --delimiter --pgroup --group --parent --session --terminal --euid --uid --user".split(
+		" ",
+	),
+);
+const KILLALL_VALUE_FLAGS = new Set(
+	"-u -y -o -n -Z --user --younger-than --older-than --ns --context".split(" "),
+);
+
+const takesSignalValue = (cmd: string, arg: string): boolean =>
+	arg === "--signal" ||
+	((cmd === "killall" || cmd === "kill") && arg === "-s") ||
+	(cmd === "kill" && arg === "-n");
+
+const isAttachedSignalOption = (cmd: string, arg: string): boolean =>
+	arg.startsWith("--signal=") ||
+	(cmd === "killall" && arg.startsWith("-s")) ||
+	(cmd === "kill" && (arg.startsWith("-s") || arg.startsWith("-n")));
+
+const signalZeroAt = (
+	cmd: string,
+	args: readonly string[],
+	index: number,
+	isLiteral: (index: number) => boolean,
+): number | null | undefined => {
+	const arg = args[index] ?? "";
+	if (arg === "-0" || arg === "--signal=0") {
+		return index + 1;
+	}
+	if (takesSignalValue(cmd, arg)) {
+		return args[index + 1] === "0" && isLiteral(index + 1) ? index + 2 : null;
+	}
+	return isAttachedSignalOption(cmd, arg) ? null : undefined;
+};
+
+const signalZeroEndIndex = (
 	cmd: string,
 	args: readonly string[],
 	isLiteral: (index: number) => boolean,
 ): number | undefined => {
-	const [first, second] = args;
-	if (!isLiteral(0)) {
-		return undefined;
+	const valueFlags = cmd === "killall" ? KILLALL_VALUE_FLAGS : PROCESS_KILL_VALUE_FLAGS;
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index];
+		if (arg === undefined || !isLiteral(index)) {
+			return undefined;
+		}
+		if (!arg.startsWith("-") || arg === "-" || arg === "--") {
+			return undefined;
+		}
+		const zeroEnd = signalZeroAt(cmd, args, index, isLiteral);
+		if (zeroEnd === null) {
+			return undefined;
+		}
+		if (zeroEnd !== undefined) {
+			return zeroEnd;
+		}
+		index += flagStep(arg, valueFlags) - 1;
 	}
-	if (first === "-0" || first === "--signal=0") {
-		return 1;
-	}
-	// Linux pkill uses -s to select a session, not a signal.
-	const takesSignal = first === "--signal" || (cmd === "killall" && first === "-s");
-	return takesSignal && second === "0" && isLiteral(1) ? 2 : undefined;
+	return undefined;
 };
 
-const isSignalZeroProbe = (
+export const isSignalZeroProbe = (
 	cmd: string,
 	args: readonly string[],
 	isLiteral: (index: number) => boolean,
 ): boolean => {
-	const optionLength = signalZeroOptionLength(cmd, args, isLiteral);
-	if (optionLength === undefined) {
+	const endIndex = signalZeroEndIndex(cmd, args, isLiteral);
+	if (endIndex === undefined) {
 		return false;
 	}
-	// A later option can override signal zero, including one supplied by a shell expansion.
-	for (let index = optionLength; index < args.length; index += 1) {
+	// Dynamic PID operands are normal for kill. Still check for explicit signal overrides.
+	for (let index = endIndex; index < args.length; index += 1) {
 		const arg = args[index] ?? "";
-		if (!isLiteral(index)) {
+		if (cmd !== "kill" && !isLiteral(index)) {
 			return false;
 		}
 		if (arg === "--") {
 			break;
 		}
-		if (arg.startsWith("-")) {
+		if (isSignalOverride(cmd, arg)) {
 			return false;
 		}
 	}
 	return true;
+};
+
+// POSIX/BSD/Linux signal names; numeric and SIG-prefixed selectors set a signal too.
+const SIGNAL_NAMES = new Set(
+	"HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS INFO".split(
+		" ",
+	),
+);
+
+const isSignalSelector = (value: string): boolean => {
+	const name = value.toUpperCase().replace(/^SIG/, "");
+	return /^\d+$/.test(name) || SIGNAL_NAMES.has(name) || /^RT(?:MIN|MAX)(?:[+-]\d+)?$/.test(name);
+};
+
+const isSignalOverride = (cmd: string, arg: string): boolean => {
+	if (arg === "--signal" || arg.startsWith("--signal=")) {
+		return true;
+	}
+	if (cmd === "killall" && arg.startsWith("-s")) {
+		return true;
+	}
+	if (cmd === "kill" && (arg.startsWith("-s") || arg.startsWith("-n"))) {
+		return true;
+	}
+	return arg.startsWith("-") && !arg.startsWith("--") && isSignalSelector(arg.slice(1));
+};
+
+const isTmuxTarget = (target: string, matchFull: boolean): boolean => {
+	const trimmed = target.trim();
+	const bareTmux = /(?:^|\/|\\b|\^)tmux(?:\$|\\b)?$/i.test(trimmed);
+	const genericFull = matchFull && /^[\s^]*tmux(?:$|[\s:;,!?)]|\\b)/i.test(trimmed);
+	return bareTmux || genericFull;
 };
 
 /** Blocks `pkill` or `killall` invocations that would terminate the live tmux server. */
@@ -369,11 +461,19 @@ export const inspectProcessKill = (
 	}
 	const { matchFull, targets } = collectProcessKillTargets(args);
 	for (const target of targets) {
-		const trimmed = target.trim();
-		const bareTmux = /(?:^|\/|\\b|\^)tmux(?:\$|\\b)?$/i.test(trimmed);
-		const genericFull = matchFull && /^[\s^]*tmux(?:$|[\s:;,!?)]|\\b)/i.test(trimmed);
-		if (bareTmux || genericFull) {
+		if (isTmuxTarget(target, matchFull)) {
 			return `Blocked: ${cmd} targeting tmux server (${target}). ${ADVICE}`;
+		}
+	}
+	return undefined;
+};
+
+/** Blocks `kill` command substitutions that resolve tmux server PIDs through `pgrep` or `pidof`. */
+export const inspectProcessLookup = (cmd: string, args: readonly string[]): string | undefined => {
+	const { matchFull, targets } = collectProcessKillTargets(args);
+	for (const target of targets) {
+		if (isTmuxTarget(target, matchFull)) {
+			return `Blocked: kill via ${cmd} targeting tmux server (${target}). ${ADVICE}`;
 		}
 	}
 	return undefined;
@@ -435,35 +535,69 @@ const parseInlineOptionValue = (
 	return undefined;
 };
 
+const consumeEnvShortCluster = (
+	arg: string,
+	next: string | undefined,
+	chdirs: string[],
+	splitStrings: string[],
+): number => {
+	for (let index = 1; index < arg.length; index += 1) {
+		const option = arg[index];
+		const rest = arg.slice(index + 1);
+		if (option === "C" || option === "S") {
+			const value = rest.length > 0 ? rest : next;
+			if (value !== undefined) {
+				if (option === "C") {
+					chdirs.push(value);
+				} else {
+					splitStrings.push(value);
+				}
+			}
+			return rest.length > 0 ? 1 : 2;
+		}
+		if (option === "u" || option === "P") {
+			return rest.length > 0 ? 1 : 2;
+		}
+	}
+	return 1;
+};
+
 const consumeEnvFlag = (
 	arg: string,
 	next: string | undefined,
 	chdirs: string[],
 	splitStrings: string[],
 ): number | undefined => {
-	if (arg === "-C" || arg === "--chdir") {
-		if (next !== undefined) {
-			chdirs.push(next);
+	if (arg.startsWith("--")) {
+		if (arg === "--chdir") {
+			if (next !== undefined) {
+				chdirs.push(next);
+			}
+			return 2;
 		}
-		return 2;
-	}
-	if (arg === "-S" || arg === "--split-string") {
-		if (next !== undefined) {
-			splitStrings.push(next);
+		if (arg === "--split-string") {
+			if (next !== undefined) {
+				splitStrings.push(next);
+			}
+			return 2;
 		}
-		return 2;
+		if (arg.startsWith("--chdir=")) {
+			chdirs.push(arg.slice("--chdir=".length));
+			return 1;
+		}
+		if (arg.startsWith("--split-string=")) {
+			splitStrings.push(arg.slice("--split-string=".length));
+			return 1;
+		}
+		if (arg === "--unset") {
+			return 2;
+		}
+		return arg.startsWith("--unset=") ? 1 : undefined;
 	}
-	const inlineChdir = parseInlineOptionValue(arg, "-C", "--chdir=");
-	if (inlineChdir !== undefined) {
-		chdirs.push(inlineChdir);
-		return 1;
+	if (arg.startsWith("-") && arg !== "-") {
+		return consumeEnvShortCluster(arg, next, chdirs, splitStrings);
 	}
-	const inlineSplit = parseInlineOptionValue(arg, "-S", "--split-string=");
-	if (inlineSplit !== undefined) {
-		splitStrings.push(inlineSplit);
-		return 1;
-	}
-	return ENV_OTHER_VALUE_FLAGS.has(arg) ? 2 : undefined;
+	return undefined;
 };
 
 const unwrapEnvLayer = (
@@ -494,6 +628,58 @@ const unwrapEnvLayer = (
 	return args.slice(index);
 };
 
+const sudoFlagStep = (arg: string, next: string | undefined, chdirs: string[]): number => {
+	if (arg === "--chdir") {
+		if (next !== undefined) {
+			chdirs.push(next);
+		}
+		return 2;
+	}
+	if (arg.startsWith("--chdir=")) {
+		chdirs.push(arg.slice("--chdir=".length));
+		return 1;
+	}
+	if (arg.startsWith("-") && !arg.startsWith("--") && arg !== "-") {
+		for (let index = 1; index < arg.length; index += 1) {
+			const option = arg.charAt(index);
+			if (!SUDO_VALUE_FLAGS.has(`-${option}`)) {
+				continue;
+			}
+			const rest = arg.slice(index + 1);
+			const value = rest.length > 0 ? rest : next;
+			if (option === "D" && value !== undefined) {
+				chdirs.push(value);
+			}
+			return rest.length > 0 ? 1 : 2;
+		}
+		return 1;
+	}
+	return flagStep(arg, SUDO_VALUE_FLAGS);
+};
+
+const unwrapSudoLayer = (args: readonly string[], chdirs: string[]): readonly string[] => {
+	let index = 0;
+	while (index < args.length) {
+		const arg = args[index];
+		if (arg === undefined) {
+			break;
+		}
+		if (arg === "--") {
+			return args.slice(index + 1);
+		}
+		if (arg.startsWith("-") && arg !== "-") {
+			index += sudoFlagStep(arg, args[index + 1], chdirs);
+			continue;
+		}
+		if (/^[A-Za-z_]\w*=/.test(arg)) {
+			index += 1;
+			continue;
+		}
+		break;
+	}
+	return args.slice(index);
+};
+
 const unwrapOneLayer = (
 	head: string,
 	rest: readonly string[],
@@ -510,13 +696,13 @@ const unwrapOneLayer = (
 		return unwrapEnvLayer(rest, chdirs, splitStrings);
 	}
 	if (head === "sudo") {
-		return skipFlagsWithValues(rest, SUDO_VALUE_FLAGS, true);
+		return unwrapSudoLayer(rest, chdirs);
 	}
 	if (head === "timeout") {
 		return skipFlagsWithValues(rest, TIMEOUT_VALUE_FLAGS).slice(1);
 	}
 	if (head === "nice") {
-		return skipFlagsWithValues(rest, new Set(["-n"]));
+		return skipFlagsWithValues(rest, NICE_VALUE_FLAGS);
 	}
 	if (head === "sandbox-exec") {
 		return skipFlagsWithValues(rest, SANDBOX_VALUE_FLAGS);
@@ -524,7 +710,7 @@ const unwrapOneLayer = (
 	return undefined;
 };
 
-/** Unwraps command wrappers while preserving `env -C`/`--chdir` and `env -S`/`--split-string`. */
+/** Unwraps command wrappers while preserving `env`/`sudo` chdir and `env -S` split-string options. */
 export const unwrapCommandDetail = (argv: readonly string[]): UnwrappedCommand => {
 	let current = argv;
 	const chdirs: string[] = [];

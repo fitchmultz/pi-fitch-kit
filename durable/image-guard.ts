@@ -1,11 +1,21 @@
 import {
+	blockBytes,
 	collectImages,
+	formatResizeNote,
 	type ImageCapture,
 	isImagePart,
 	MAX_REQUEST_BYTES,
+	omittedImageBlock,
 	payloadBytes,
 } from "../extensions/anthropic-image-types.ts";
 import type { DurableImagePart, PayloadHook } from "./types.ts";
+
+export { createAnthropicImageGuardHook };
+
+type ResizeDimensions = {
+	readonly from: { readonly width: number; readonly height: number };
+	readonly to: { readonly width: number; readonly height: number };
+};
 
 /** Compatible with Durable's ImageProcessor. maxBytes is the base64 budget. */
 export type ImageProcessor = {
@@ -13,7 +23,10 @@ export type ImageProcessor = {
 		bytes: Uint8Array,
 		mimeType: string,
 		limits: { maxBytes: number; maxWidth: number; maxHeight: number },
-	) => Promise<{ data: string; mimeType: string } | undefined>;
+	) => Promise<
+		| { readonly data: string; readonly mimeType: string; readonly resized?: ResizeDimensions }
+		| undefined
+	>;
 };
 export type AnthropicImageGuardOptions = {
 	readonly processor?: ImageProcessor;
@@ -24,23 +37,34 @@ export type AnthropicImageGuardOptions = {
 	) => Promise<DurableImagePart | undefined>;
 };
 
+function decodeBase64(data: string): Uint8Array {
+	const binary = atob(data);
+	const bytes = new Uint8Array(binary.length);
+	for (let index = 0; index < binary.length; index++) {
+		bytes[index] = binary.charCodeAt(index);
+	}
+	return bytes;
+}
+
+type FitResult = {
+	readonly image: DurableImagePart;
+	readonly resized?: ResizeDimensions;
+};
+
 async function fit(
 	source: DurableImagePart,
 	maxBytes: number,
 	options: AnthropicImageGuardOptions,
-): Promise<DurableImagePart | undefined> {
+): Promise<FitResult | undefined> {
 	try {
 		if (options.fitImage !== undefined) {
-			return await options.fitImage(source, maxBytes);
+			const image = await options.fitImage(source, maxBytes);
+			return image === undefined ? undefined : { image };
 		}
-		const binary = atob(source.data);
 		if (options.processor === undefined) {
-			return source;
+			return { image: source };
 		}
-		const bytes = new Uint8Array(binary.length);
-		for (let index = 0; index < binary.length; index++) {
-			bytes[index] = binary.charCodeAt(index);
-		}
+		const bytes = decodeBase64(source.data);
 		const prepared = await options.processor.prepare(bytes, source.mimeType, {
 			maxBytes,
 			maxWidth: 2000,
@@ -48,43 +72,79 @@ async function fit(
 		});
 		return prepared === undefined
 			? undefined
-			: { type: "image", data: prepared.data, mimeType: prepared.mimeType };
+			: {
+					image: { type: "image", data: prepared.data, mimeType: prepared.mimeType },
+					...(prepared.resized === undefined ? {} : { resized: prepared.resized }),
+				};
 	} catch {
 		return;
 	}
 }
 
-const utf8 = new TextEncoder();
-const blockBytes = (block: object): number => utf8.encode(JSON.stringify(block)).byteLength;
-const note = { type: "text", text: "[Image omitted: Anthropic request size limit.]" };
-const noteBytes = blockBytes(note);
+const carriesMarkers = (image: object): boolean =>
+	Object.keys(image).some((key) => key !== "type" && key !== "source" && key !== "text");
 
 function withoutImagesFits(images: ImageCapture[], bytes: number): boolean {
 	const lengths = new Map<unknown[], number>();
 	let remaining = bytes;
 	for (const { image, content } of images) {
-		const length = lengths.get(content) ?? content.length;
 		const size = blockBytes(image);
+		if (carriesMarkers(image)) {
+			remaining -= size - blockBytes(omittedImageBlock(image));
+			continue;
+		}
+		const length = lengths.get(content) ?? content.length;
 		if (length > 1) {
 			remaining -= size + 1;
 			lengths.set(content, length - 1);
 		} else {
-			remaining -= size - noteBytes;
+			remaining -= size - blockBytes(omittedImageBlock(image));
 		}
 	}
 	return remaining <= MAX_REQUEST_BYTES;
 }
 
-function omit({ content, image }: ImageCapture, remaining: number): number {
+type Omission = {
+	readonly content: unknown[];
+	readonly block: object;
+	readonly marked: boolean;
+};
+
+function omit({ content, image, note }: ImageCapture, omissions: Omission[]): number {
 	const index = content.indexOf(image);
 	const bytes = blockBytes(image);
-	const saved = bytes - noteBytes;
-	if (content.length > 1 && remaining - saved > MAX_REQUEST_BYTES) {
-		content.splice(index, 1);
-		return bytes + 1; // Includes the array comma.
+	const replacement = omittedImageBlock(image);
+	const replacementBytes = blockBytes(replacement);
+	let noteBytes = 0;
+	if (note !== undefined) {
+		const noteIndex = content.indexOf(note);
+		if (noteIndex !== -1) {
+			content.splice(noteIndex, 1);
+			noteBytes = blockBytes(note) + 1;
+		}
 	}
-	content[index] = { ...note };
-	return saved;
+	content[index] = replacement;
+	omissions.push({ content, block: replacement, marked: carriesMarkers(image) });
+	return bytes - replacementBytes + noteBytes;
+}
+
+function trimUnmarkedOmissions(omissions: Omission[], remaining: number): number {
+	let bytes = remaining;
+	for (const { content, block, marked } of omissions) {
+		if (bytes <= MAX_REQUEST_BYTES) {
+			break;
+		}
+		if (marked || content.length <= 1) {
+			continue;
+		}
+		const index = content.indexOf(block);
+		if (index === -1) {
+			continue;
+		}
+		content.splice(index, 1);
+		bytes -= blockBytes(block) + 1; // The block and its array comma.
+	}
+	return bytes;
 }
 
 async function reduceImages(
@@ -95,6 +155,7 @@ async function reduceImages(
 	let chars = images.reduce((total, { image }) => total + image.source.data.length, 0);
 	let remaining = bytes;
 	const healthy: ImageCapture[] = [];
+	const omissions: Omission[] = [];
 	for (const capture of images) {
 		if (remaining <= MAX_REQUEST_BYTES) {
 			break;
@@ -103,13 +164,14 @@ async function reduceImages(
 		const ratio = chars === 0 ? 0 : 1 - (remaining - MAX_REQUEST_BYTES) / chars;
 		const maxBytes = Math.max(1, Math.floor(source.data.length * ratio));
 		chars -= source.data.length;
-		const resized = await fit(
+		const fitted = await fit(
 			{ type: "image", data: source.data, mimeType: source.media_type },
 			maxBytes,
 			options,
 		);
-		if (!isImagePart(resized) || resized.data === "") {
-			remaining -= omit(capture, remaining);
+		const resized = fitted?.image;
+		if (fitted === undefined || !isImagePart(resized) || resized.data === "") {
+			remaining -= omit(capture, omissions);
 			continue;
 		}
 		healthy.push(capture);
@@ -117,23 +179,36 @@ async function reduceImages(
 			const updated = { ...source, data: resized.data, media_type: resized.mimeType };
 			remaining -= blockBytes(source) - blockBytes(updated);
 			capture.image.source = updated;
+			const note =
+				fitted.resized === undefined
+					? undefined
+					: formatResizeNote(fitted.resized.from, fitted.resized.to);
+			if (note !== undefined) {
+				capture.note = note;
+				capture.content.splice(capture.content.indexOf(capture.image) + 1, 0, note);
+				remaining += blockBytes(note) + 1;
+			}
 		}
+	}
+	if (remaining > MAX_REQUEST_BYTES) {
+		remaining = trimUnmarkedOmissions(omissions, remaining);
 	}
 	// A failed decode is never a reason to sacrifice a healthy earlier capture.
 	for (const capture of healthy) {
 		if (remaining <= MAX_REQUEST_BYTES) {
 			break;
 		}
-		remaining -= omit(capture, remaining);
+		remaining -= omit(capture, omissions);
+		if (remaining > MAX_REQUEST_BYTES) {
+			remaining = trimUnmarkedOmissions(omissions, remaining);
+		}
 	}
 }
 
 /** Only change the outgoing request, never a committed message or its image blocks.
  * Durable cannot reject a request here. When text alone exceeds 32 MB, skip
  * processing and let the provider report its limit without changing session state. */
-export function createAnthropicImageGuardHook(
-	options: AnthropicImageGuardOptions = {},
-): PayloadHook {
+function createAnthropicImageGuardHook(options: AnthropicImageGuardOptions = {}): PayloadHook {
 	return {
 		task: "pi.generation",
 		handlers: {

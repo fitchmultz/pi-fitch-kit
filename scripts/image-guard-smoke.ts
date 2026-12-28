@@ -591,7 +591,6 @@ await test("malformed image parts are ignored and synchronous decode failures re
 			calls++;
 			throw new Error("decoder unavailable");
 		},
-		formatDimensionNote: () => undefined,
 	});
 	assert.equal(calls, content.length);
 	assert.equal(

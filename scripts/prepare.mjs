@@ -12,6 +12,8 @@ if (existsSync(new URL("../node_modules/esbuild/package.json", import.meta.url))
 	await buildExtensions(await import("esbuild"));
 } else {
 	const prefix = mkdtempSync(join(tmpdir(), "pi-fitch-kit-build-"));
+	/** @type {typeof import("esbuild") | undefined} */
+	let esbuild;
 	try {
 		const args = [
 			"install",
@@ -31,8 +33,12 @@ if (existsSync(new URL("../node_modules/esbuild/package.json", import.meta.url))
 		}
 		/** @type {(name: "esbuild") => typeof import("esbuild")} */
 		const require = createRequire(join(prefix, "package.json"));
-		await buildExtensions(require("esbuild"));
+		esbuild = require("esbuild");
+		await buildExtensions(esbuild);
 	} finally {
+		if (esbuild !== undefined) {
+			await esbuild.stop();
+		}
 		rmSync(prefix, { recursive: true, force: true });
 	}
 }

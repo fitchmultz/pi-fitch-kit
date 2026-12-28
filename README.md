@@ -58,7 +58,7 @@ The package supports six Pi hosts across three runtime surfaces (see the [compat
 
 Apple Silicon macOS, Linux, and Android/Termux are tested. Windows support is best-effort; please file an issue or PR for Windows bugs. Setup checks each package’s requirements, which can be higher than the kit’s. Extensions run with your operating-system permissions.
 
-[Writing commands](docs/reference.md#writer-provider-model-and-thinking) send your request and session context to the configured writer before review. It may use another provider; `/reframe` uses the active model. [Fast modes](docs/reference.md#fast-modes) depend on the provider, can cost more, and are off by default. In Durable and Roam on official Pi 1.12.0 and Fitch Pi, Anthropic Fast sets `speed: "fast"` and the required beta together without replacing Pi’s other betas.
+[Writing commands](docs/reference.md#writer-provider-model-and-thinking) send your request and session context to the configured writer before review. It may use another provider; `/reframe` uses the active model. [Fast modes](docs/reference.md#fast-modes) depend on the provider, can cost more, and are off by default.
 
 ## More docs
 

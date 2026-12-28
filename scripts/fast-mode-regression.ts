@@ -84,7 +84,7 @@ process.on("exit", () => {
 	syncBuiltinESMExports();
 });
 
-const { fastRates } = await import("../extensions/fast-mode.ts");
+const { fastRates } = await import("../extensions/fast-mode-policy.ts");
 import {
 	commandFor,
 	drivenHandlers,
@@ -145,6 +145,14 @@ assert.deepEqual([...commands.keys()].sort(), [
 ]);
 assert.equal(flags.get("fast"), false, "--fast must default off");
 assert.equal(flags.get("ultrafast"), false, "--ultrafast must default off");
+assert.match(
+	extension.flags.get("fast")?.description ?? "",
+	/shared OpenAI priority\/fast mode.*persists across sessions/,
+);
+assert.match(
+	extension.flags.get("ultrafast")?.description ?? "",
+	/shared Ultrafast requests.*persists across sessions/,
+);
 
 assert.deepEqual(
 	fastRates({ input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 }),
@@ -444,6 +452,57 @@ assert.equal(
 	true,
 );
 assert.equal(notices.at(-1), "Anthropic fast mode ON");
+{
+	const tombstoneModel = { ...nativeOpus };
+	// Pi model headers may carry null tombstones at runtime even though the catalog type is string-only.
+	Reflect.set(tombstoneModel, "headers", { "Anthropic-Beta": null });
+	const tombstoned = await fastRequest(
+		"anthropic",
+		"claude-opus-5",
+		"pi-existing-beta",
+		{},
+		tombstoneModel,
+	);
+	assert.equal(
+		tombstoned.payload?.speed,
+		undefined,
+		"an explicit case-insensitive anthropic-beta tombstone disables fast mode",
+	);
+	assert.equal(
+		tombstoned.beta.includes("fast-mode-2026-02-01"),
+		false,
+		"a tombstoned beta header must not receive the fast beta marker",
+	);
+	const optionTombstoned = await fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+		headers: { "anthropic-beta": null },
+	});
+	assert.equal(
+		optionTombstoned.payload?.speed,
+		undefined,
+		"an options tombstone overrides a model anthropic-beta string and suppresses fast mode",
+	);
+	assert.equal(
+		optionTombstoned.beta.includes("fast-mode-2026-02-01"),
+		false,
+		"an options tombstone must not receive the fast beta marker",
+	);
+	const optionOverridden = await fastRequest(
+		"anthropic",
+		"claude-opus-5",
+		"pi-existing-beta",
+		{ headers: { "Anthropic-Beta": "pi-existing-beta" } },
+		tombstoneModel,
+	);
+	assert.equal(
+		optionOverridden.payload?.speed,
+		"fast",
+		"a later options anthropic-beta string overrides a model null tombstone",
+	);
+	assert.ok(
+		optionOverridden.beta.includes("fast-mode-2026-02-01"),
+		"an overridden model tombstone must allow the fast beta marker",
+	);
+}
 const fastReasoned = await fastRequest(
 	"anthropic",
 	nativeOpus.id,
@@ -1484,7 +1543,28 @@ const gatewayOpus = {
 	api: "anthropic-messages",
 };
 flags.set("fast", true);
+const fastStartupNotices = notices.length;
 await runHandlers("session_start", { reason: "startup" }, uiCtx(gatewayOpus));
+assert.equal(
+	notices.length,
+	fastStartupNotices + 1,
+	"--fast cold startup must confirm shared priority mode",
+);
+assert.match(
+	notices.at(-1) ?? "",
+	/shared: priority; session: (?:inherit|off|ultrafast); effective: priority \(unavailable on this route\)/,
+);
+await runHandlers("session_start", { reason: "reload" }, uiCtx(gatewayOpus));
+assert.equal(
+	notices.length,
+	fastStartupNotices + 1,
+	"reload must not repeat the --fast startup notice",
+);
+await commandFor(commands, "codex-fast").handler("status", uiCtx(gatewayOpus));
+assert.match(
+	notices.at(-1) ?? "",
+	/shared: priority; session: (?:inherit|off|ultrafast); effective: priority \(unavailable on this route\)/,
+);
 assert.equal(
 	requireRecord(
 		JSON.parse(readFileSync(join(agentDir, "openai-codex-fast.json"), "utf8")),
@@ -2932,6 +3012,83 @@ await test("portable tier transforms preserve untouched inputs and share native 
 	});
 	assert.equal(google(payload, MODELS.openai, "priority"), payload);
 	assert.equal(google(payload, googleCarbon, undefined), payload);
+});
+
+await test("inactive route notices explain why simple toggles do not apply", async (t) => {
+	const dir = mkdtempSync(join(agentDir, "inactive-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const scoped = (model: unknown) => ({
+		...uiCtx(model, SessionManager.inMemory(dir)),
+		agentDir: dir,
+	});
+	await commandFor(commands, "anthropic-fast").handler("on", scoped(MODELS.copilotOpus));
+	assert.equal(notices.at(-1), "Anthropic fast mode ON (inactive on this model)");
+	await commandFor(commands, "xai-fast").handler("on", scoped(MODELS.openai));
+	assert.equal(notices.at(-1), "xAI fast mode ON (inactive on this model)");
+	await commandFor(commands, "codex-fast").handler("on", scoped(MODELS.anthropicOpus));
+	assert.equal(notices.at(-1), "OpenAI priority requests ON (inactive on this model)");
+	await commandFor(commands, "codex-fast").handler("status", scoped(MODELS.anthropicOpus));
+	assert.match(
+		notices.at(-1) ?? "",
+		/shared: priority; session: inherit; effective: priority \(unavailable on this route\)/,
+	);
+	await commandFor(commands, "anthropic-fast").handler("off", scoped(MODELS.copilotOpus));
+	assert.equal(notices.at(-1), "Anthropic fast mode OFF");
+	await commandFor(commands, "xai-fast").handler("off", scoped(MODELS.openai));
+	assert.equal(notices.at(-1), "xAI fast mode OFF");
+	await commandFor(commands, "codex-fast").handler("off", scoped(MODELS.anthropicOpus));
+	assert.equal(notices.at(-1), "OpenAI priority requests OFF");
+	await commandFor(commands, "anthropic-fast").handler("off", scoped(nativeOpus));
+	assert.equal(notices.at(-1), "Anthropic fast mode OFF");
+	await commandFor(commands, "xai-fast").handler("off", scoped(MODELS.xai));
+	assert.equal(notices.at(-1), "xAI fast mode OFF");
+	await commandFor(commands, "codex-fast").handler("off", scoped(MODELS.openai));
+	assert.equal(notices.at(-1), "OpenAI priority requests OFF");
+});
+
+await test("invalid headless startup flags block input on non-OpenAI routes", async () => {
+	const fresh = await discoverAndLoadExtensions(
+		[join(import.meta.dirname, "../extensions/fast-mode.ts")],
+		agentDir,
+		agentDir,
+	);
+	assert.deepEqual(fresh.errors, []);
+	const freshHandlers = drivenHandlers(soleExtension(fresh));
+	fresh.runtime.flagValues.set("ultrafast", true);
+	let shutdowns = 0;
+	const ctx = {
+		...uiCtx(gatewayOpus, SessionManager.inMemory(agentDir)),
+		hasUI: false,
+		shutdown: () => {
+			shutdowns += 1;
+		},
+	};
+	const errors: string[] = [];
+	const originalError = console.error;
+	const initialExitCode = process.exitCode;
+	console.error = (...args: unknown[]) => {
+		errors.push(args.join(" "));
+	};
+	try {
+		await handlerFor(freshHandlers, "session_start")({ reason: "startup" }, ctx);
+		assert.equal(shutdowns, 1);
+		assert.equal(process.exitCode, 1);
+		assert.deepEqual(
+			await handlerFor(freshHandlers, "input")({}, ctx),
+			{ action: "handled" },
+			"headless startup errors must block non-OpenAI routes too",
+		);
+		assert.match(errors.join("\n"), /Ultrafast requires/);
+		assert.equal(
+			await handlerFor(freshHandlers, "input")({ source: "extension" }, ctx),
+			undefined,
+			"extension-sourced input stays untouched",
+		);
+	} finally {
+		console.error = originalError;
+		process.exitCode = initialExitCode;
+		await handlerFor(freshHandlers, "session_shutdown")({ reason: "quit" }, ctx);
+	}
 });
 
 console.log(

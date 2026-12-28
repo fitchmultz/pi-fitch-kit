@@ -286,12 +286,15 @@ function addReviewPage(page: PageBuilder, view: FormView): void {
 	addWrapped(page, view.theme.bold("Review answers"));
 	page.add();
 	page.beginReview();
-	for (const question of view.questions) {
+	for (const [index, question] of view.questions.entries()) {
+		if (index > 0) {
+			page.add();
+		}
 		const answer = view.answers.get(question.id);
-		const id = sanitizeSingleLine(question.id);
+		addWrapped(page, sanitizeMultiline(question.question));
 		addWrapped(page, sanitizeMultiline(formatAnswer(answer)), {
-			firstPrefix: `${id}: `,
-			restPrefix: " ".repeat(visibleWidth(`${id}: `)),
+			firstPrefix: "  Answer: ",
+			restPrefix: "          ",
 			...(answer ? {} : { style: (text: string) => view.theme.fg("warning", text) }),
 			preserveWhitespace: answer?.selectedOptions !== undefined,
 		});
@@ -332,23 +335,21 @@ function addQuestionPage(page: PageBuilder, view: FormView): void {
 }
 
 function addOptionRows(page: PageBuilder, view: FormView, question: NormalizedQuestion): void {
+	const answer = question.multiSelect ? undefined : view.answers.get(question.id);
+	const customOption = view.customOption();
 	for (const [index, choice] of view.choices().entries()) {
 		if (view.editing && index !== view.option) {
 			continue;
 		}
 		const start = page.length - page.optionStart;
 		const highlighted = index === view.option;
-		const checked = question.multiSelect ? view.selectedSet(question).has(choice) : false;
-		let marker: string;
-		if (!question.multiSelect) {
-			marker = `${index + 1}.`;
-		} else if (choice === view.customOption()) {
-			marker = "✎";
-		} else {
-			marker = checked ? "☑" : "☐";
-		}
+		const isCustom = choice === customOption;
+		const customValue = isCustom ? view.customAnswers.get(question.id) : undefined;
+		const checked = isOptionChecked(view, question, answer, choice, isCustom, customValue);
+		const marker = optionMarker(question.multiSelect, index, checked, isCustom);
+		const label = optionLabel(question.multiSelect, choice, isCustom, checked, customValue);
 		const prefix = `${highlighted ? ">" : " "} ${marker} `;
-		addWrapped(page, sanitizeMultiline(choice), {
+		addWrapped(page, sanitizeMultiline(label), {
 			firstPrefix: prefix,
 			restPrefix: " ".repeat(prefix.length),
 			style: (text) => view.theme.fg(highlighted ? "accent" : "text", text),
@@ -357,6 +358,51 @@ function addOptionRows(page: PageBuilder, view: FormView, question: NormalizedQu
 		});
 		page.pushOptionRow(start);
 	}
+}
+
+function isOptionChecked(
+	view: FormView,
+	question: NormalizedQuestion,
+	answer: Answer | undefined,
+	choice: string,
+	isCustom: boolean,
+	customValue: string | undefined,
+): boolean {
+	if (question.multiSelect) {
+		return view.selectedSet(question).has(customValue ?? choice);
+	}
+	if (answer === undefined) {
+		return false;
+	}
+	return isCustom ? answer.wasCustom : !answer.wasCustom && answer.answer === choice;
+}
+
+function optionMarker(
+	multiSelect: boolean,
+	index: number,
+	checked: boolean,
+	isCustom: boolean,
+): string {
+	if (!multiSelect) {
+		return `${index + 1}.${checked ? "✓" : " "}`;
+	}
+	if (isCustom) {
+		return checked ? "☑" : "✎";
+	}
+	return checked ? "☑" : "☐";
+}
+
+function optionLabel(
+	multiSelect: boolean,
+	choice: string,
+	isCustom: boolean,
+	checked: boolean,
+	customValue: string | undefined,
+): string {
+	if (multiSelect && isCustom && checked && customValue !== undefined) {
+		return `${choice}: ${customValue}`;
+	}
+	return choice;
 }
 
 function addAnswerPreview(
@@ -397,10 +443,15 @@ function footerHints(view: FormView): string {
 	if (view.editing) {
 		return `${view.keyText("tui.input.submit")} save answer • ${view.keyText("tui.select.cancel")} cancel edit`;
 	}
-	if (view.showTabs) {
-		return `←/→ or ${view.keyText("tui.input.tab")} questions • ${view.keyText("tui.select.up")}/${view.keyText("tui.select.down")} options • Space toggle multi-select • ${view.keyText("tui.select.confirm")} next/submit • ${view.keyText("tui.select.cancel")} cancel`;
+	const tabs = view.showTabs ? `←/→ or ${view.keyText("tui.input.tab")} questions • ` : "";
+	if (view.tab === view.submitTab) {
+		return `${tabs}${view.keyText("tui.select.confirm")} submit • ${view.keyText("tui.select.cancel")} cancel`;
 	}
-	return `${view.keyText("tui.select.up")}/${view.keyText("tui.select.down")} options • ${view.keyText("tui.select.confirm")} select • ${view.keyText("tui.select.cancel")} cancel`;
+	const options = `${view.keyText("tui.select.up")}/${view.keyText("tui.select.down")} options`;
+	const toggle = view.current()?.multiSelect === true ? " • Space toggle multi-select" : "";
+	return view.showTabs
+		? `${tabs}${options}${toggle} • ${view.keyText("tui.select.confirm")} next/submit • ${view.keyText("tui.select.cancel")} cancel`
+		: `${options}${toggle} • ${view.keyText("tui.select.confirm")} select • ${view.keyText("tui.select.cancel")} cancel`;
 }
 
 function formStatus(view: FormView): string {

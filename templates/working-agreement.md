@@ -1,6 +1,6 @@
 # Fitch Pi working-agreement template
 
-Merge only the user-approved managed blocks into `<Pi agent dir>/AGENTS.md`, using the active directory resolved by `/fitch-setup`. Update an existing complete block in place. Never replace unrelated content. If markers are partial, duplicated, nested, or otherwise malformed, stop and ask the user how to proceed.
+Merge only the user-approved managed blocks into the active agent-dir context file resolved by `/fitch-setup`. Update an existing complete block in place. Never replace unrelated content. If markers are partial, duplicated, nested, or otherwise malformed, stop and ask the user how to proceed.
 
 <!-- fitch-pi-kit:baseline:start -->
 
@@ -19,9 +19,9 @@ Merge only the user-approved managed blocks into `<Pi agent dir>/AGENTS.md`, usi
 
 <!-- fitch-pi-kit:process:start -->
 
-## Optional process
+## Process
 
-- Use the team's issue tracker where the team or task uses one. Keep status and the PR link current, and record legitimate deferred findings there. This template adds no tracker requirement to personal repositories.
+- Use the team's issue tracker where the team or task uses one. Keep status and the PR link current, and record legitimate deferred findings there. This block adds no tracker requirement to personal repositories.
 - For shared-repository code changes, use a dedicated git worktree and branch per task; preserve unrelated and in-progress work in existing worktrees.
 - Continue the same child on related work so it can reuse its findings. For an independent review, start fresh with the requirements, diff, and validation output. Use a second model family when the risk warrants it.
 - Preserve every explicit reviewer, model-family, human-review, and repository-protection requirement from the user or repository. If a required independent review is unavailable, report what is missing and keep the review gate unsatisfied; self-review does not satisfy it. Refresh affected analysis after substantive fixes and resolve actionable findings with fixes or evidence-backed rebuttals.

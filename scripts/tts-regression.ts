@@ -149,6 +149,18 @@ await test("TTS config defaults, validation and atomic patching preserve other s
 	}
 });
 
+await test("TTS config saves create private directories and atomic files", (t) => {
+	const dir = temp(t);
+	const agentDir = join(dir, "agent");
+	const file = ttsConfigFile(agentDir);
+	saveTtsConfig({ speed: 1.5 }, agentDir);
+	assert.equal(readTtsConfig(agentDir).config.speed, 1.5);
+	if (process.platform !== "win32") {
+		assert.equal(statSync(agentDir).mode & 0o777, 0o700);
+		assert.equal(statSync(file).mode & 0o777, 0o600);
+	}
+});
+
 await test("Only unreadable configuration or an invalid explicit destination blocks TTS", (t) => {
 	const dir = temp(t);
 	const file = ttsConfigFile(dir);
@@ -162,7 +174,9 @@ await test("Only unreadable configuration or an invalid explicit destination blo
 		'{"baseUrl":"not a URL"}',
 	]) {
 		writeFileSync(file, raw);
-		assert.match(readTtsConfig(dir).blockedReason ?? "", /tts\.json/);
+		const reason = readTtsConfig(dir).blockedReason ?? "";
+		assert.match(reason, /tts\.json/);
+		assert.ok(reason.includes(file), `blocked reason must include ${file}: ${reason}`);
 	}
 	writeFileSync(file, '{"baseUrl":"https://custom.example","speed":10}');
 	const settings = readTtsConfig(dir);
@@ -170,7 +184,9 @@ await test("Only unreadable configuration or an invalid explicit destination blo
 	assert.match(settings.warning ?? "", /speed/);
 	rmSync(file);
 	mkdirSync(file);
-	assert.match(readTtsConfig(dir).blockedReason ?? "", /tts\.json/);
+	const directoryReason = readTtsConfig(dir).blockedReason ?? "";
+	assert.match(directoryReason, /tts\.json/);
+	assert.ok(directoryReason.includes(file));
 });
 
 await test("Pi shortcut grammar includes punctuation, aliases and distinct modifiers in any order", () => {
@@ -409,6 +425,34 @@ await test("Speech skips HTML and comments and decodes text and inline code enti
 	assert.equal(prepareSpeechText("&copycat &copy; `&copycat`"), "&copycat © &copycat");
 });
 
+await test("Speech shortens www autolinks, keeps URL parentheses balanced, formats image alt and breaks at br", () => {
+	assert.equal(
+		prepareSpeechText("Visit www.example.com/path?key=SECRET."),
+		"Visit www.example.com.",
+	);
+	assert.equal(
+		prepareSpeechText("https://en.wikipedia.org/wiki/Pi_(number)."),
+		"en.wikipedia.org.",
+	);
+	assert.equal(
+		prepareSpeechText("[www.example.com/docs is the documentation](https://www.example.com/docs)"),
+		"www.example.com/docs is the documentation",
+	);
+	assert.equal(prepareSpeechText("![**bold** *alt*](img)"), "bold alt");
+	assert.equal(prepareSpeechText("one<br>two three<br />four"), "one\ntwo three\nfour");
+});
+
+await test("Speech chunking is grapheme-safe and breaks on CJK sentence punctuation", () => {
+	assert.deepEqual(splitSpeechChunks("👩‍💻👩‍💻", 5), ["👩‍💻", "👩‍💻"]);
+	assert.deepEqual(splitSpeechChunks("a👩‍💻b", 2), ["a", "👩‍💻", "b"]);
+	assert.deepEqual(splitSpeechChunks("你好。世界。再见。", 5), ["你好。", "世界。", "再见。"]);
+	assert.deepEqual(splitSpeechChunks("第一句；第二句！第三句？", 5), [
+		"第一句；",
+		"第二句！",
+		"第三句？",
+	]);
+});
+
 await test("Speech omits long fences closed by longer markers or truncated at EOF", () => {
 	assert.equal(
 		prepareSpeechText("Before\n  ```js\none\ntwo\nthree\n   ```` \t\nAfter"),
@@ -601,9 +645,26 @@ await test("Gateway BYOK fallback requires valid auth; explicit route overrides 
 		}));
 		assert.deepEqual(await resolveGoogleTtsRoute(missing, { model: "m" }), {
 			ok: false,
-			error: "No Google or Cloudflare AI Gateway credentials configured",
+			error:
+				"No Google or Cloudflare AI Gateway credentials configured. Configure Google or Cloudflare AI Gateway credentials in Pi.",
 		});
 	}
+});
+
+await test("Unresolved Cloudflare gateway placeholders return a distinct actionable error", async () => {
+	const placeholder = {
+		...viaGoogle,
+		baseUrl:
+			"https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/google-ai-studio",
+	};
+	const ctx = registry([placeholder], async () => ({ ok: true, apiKey: "unresolved" }));
+	const route = await resolveGoogleTtsRoute(ctx, { model: "speech" });
+	if (route.ok) {
+		assert.fail("expected unresolved gateway error");
+	}
+	assert.match(route.error, /\{CLOUDFLARE_ACCOUNT_ID\}/);
+	assert.match(route.error, /\{CLOUDFLARE_GATEWAY_ID\}/);
+	assert.doesNotMatch(route.error, /No Google or Cloudflare AI Gateway credentials/);
 });
 
 function audioPart(mimeType: string, data: Buffer) {
@@ -860,6 +921,16 @@ await test("Streaming honors cancellation before fetch and redacts transport fai
 	await assert.rejects(collectAudio(streamSpeech({ ...request, fetchImpl })), {
 		message: "Denied [redacted] with Bearer [redacted]",
 	});
+	const offline = async (): Promise<Response> => {
+		throw new TypeError("fetch failed", {
+			cause: Object.assign(new Error("getaddrinfo ENOTFOUND fixture-key"), {
+				code: "ENOTFOUND",
+			}),
+		});
+	};
+	await assert.rejects(collectAudio(streamSpeech({ ...request, fetchImpl: offline })), {
+		message: "fetch failed (ENOTFOUND)",
+	});
 });
 
 await test("Synthesis rejects missing audio and reports service errors without keys or raw non-JSON bodies", async () => {
@@ -1073,6 +1144,12 @@ await test("Detached and control-only tmux sessions refuse manual and automatic 
 	assert.equal(catalog.mock.callCount(), 0);
 	assert.equal(f.statuses.includes("tts: synthesizing"), false);
 	assert.deepEqual(io.frames, []);
+	await f.run("speed 1.5");
+	assert.equal(readTtsConfig(f.dir).config.speed, 1.5);
+	assert.deepEqual(f.notices.at(-1), {
+		message: "TTS: setting saved locally, but PocketMux tmux lookup failed",
+		level: "error",
+	});
 });
 
 await test("Piped RPC stdout bypasses tmux and emits no terminal frames despite inherited tmux variables", async (t) => {
@@ -1160,16 +1237,70 @@ await test("A failed PocketMux write or tmux lookup never falls back to host aud
 		throw new Error("broken pipe");
 	};
 	await f.run("play");
-	assert.match(f.notices.at(-1)?.message ?? "", /could not send to PocketMux/);
+	assert.match(f.notices.at(-1)?.message ?? "", /could not send to PocketMux: broken pipe/);
 	await f.run("speed 2");
 	assert.equal(readTtsConfig(f.dir).config.speed, 2);
+	assert.match(
+		f.notices.at(-1)?.message ?? "",
+		/setting saved locally, but could not send to PocketMux: broken pipe/,
+	);
 	io.query = async () => {
 		throw new Error("timeout");
 	};
-	await f.run("");
-	assert.match(f.notices.at(-1)?.message ?? "", /active tmux client/);
+	const framesBeforeLookup = io.frames.length;
+	await f.run("speed 2.5");
+	assert.equal(readTtsConfig(f.dir).config.speed, 2.5);
+	assert.deepEqual(f.notices.at(-1), {
+		message: "TTS: setting saved locally, but PocketMux tmux lookup failed",
+		level: "error",
+	});
+	assert.equal(io.frames.length, framesBeforeLookup);
+	for (const command of ["", "auto status"]) {
+		await f.run(command);
+		assert.deepEqual(f.notices.at(-1), {
+			message: "TTS: PocketMux tmux lookup failed",
+			level: "error",
+		});
+	}
 	assert.equal(catalog.mock.callCount(), 0);
 	assert.equal(f.statuses.includes("tts: synthesizing"), false);
+	const lookupCases: Array<[Error, string]> = [
+		[new Error("timeout"), "TTS: PocketMux tmux lookup failed"],
+		[
+			new SyntaxError('Unexpected token "{" in JSON at position 0: {"token":"SECRET"}'),
+			"TTS: PocketMux tmux lookup failed",
+		],
+		[
+			Object.assign(new Error("Command failed: tmux raw log\nSECRET CONFIG"), {
+				code: null,
+				killed: true,
+				signal: "SIGTERM",
+			}),
+			"TTS: PocketMux tmux lookup failed: timed out",
+		],
+		[
+			Object.assign(new Error("Command failed: tmux raw log\nSECRET CONFIG"), { code: "ENOENT" }),
+			"TTS: PocketMux tmux lookup failed: ENOENT",
+		],
+		[
+			Object.assign(new Error("Command failed: tmux raw log\nSECRET CONFIG"), { code: 2 }),
+			"TTS: PocketMux tmux lookup failed: exit code 2",
+		],
+	];
+	for (const [error, expected] of lookupCases) {
+		io.query = async () => {
+			throw error;
+		};
+		const before = f.notices.length;
+		await f.run("status");
+		const added = f.notices.slice(before);
+		assert.equal(added.length, 2);
+		assert.deepEqual(added.at(0), { message: expected, level: "error" });
+		const status = added.at(1);
+		assert.ok(status !== undefined);
+		assert.equal(status.level, "info");
+		assert.match(status.message, /^TTS: idle · voice: .* · speed: 2\.5x · /);
+	}
 });
 
 await test("Ghostty plays locally, but a PocketMux switch suppresses host auto without forwarding", async (t) => {
@@ -1219,6 +1350,10 @@ await test("Real factory: config warning once, shortcut, help, settings, RPC sel
 	await f.emit("session_start");
 	assert.equal(f.notices.filter((item) => item.level === "warning").length, 1);
 	assert.deepEqual([...f.extension.shortcuts.keys()], ["alt+f2"]);
+	assert.equal(
+		f.extension.shortcuts.get("alt+f2")?.description,
+		"Speak the latest assistant message, or stop active host playback",
+	);
 	assert.deepEqual(
 		(await f.command.getArgumentCompletions?.("voice sul"))?.map((item) => item.value),
 		["voice Sulafat"],
@@ -1228,19 +1363,16 @@ await test("Real factory: config warning once, shortcut, help, settings, RPC sel
 		f.notices.at(-1)?.message ?? "",
 		/idle.*Sulafat.*1\.25x.*gemini-3.8-flash-tts.*off.*alt\+f2/,
 	);
-	for (const arg of [
-		"play 0",
-		"play -2",
-		"speed 3.01",
-		"auto once",
-		"off now",
-		"status 2",
-		"unknown",
-	]) {
+	for (const arg of ["play 0", "play -2", "auto once", "off now", "status 2", "unknown"]) {
 		await f.run(arg);
 		assert.equal(f.notices.at(-1)?.level, "warning");
 		assert.match(f.notices.at(-1)?.message ?? "", /^Usage: \/tts/);
 	}
+	await f.run("speed 3.01");
+	assert.deepEqual(f.notices.at(-1), {
+		message: "TTS speed must be between 0.5x and 3x.",
+		level: "warning",
+	});
 	await f.run("voice puck");
 	await f.run("speed 1.25x");
 	assert.deepEqual(
@@ -1327,6 +1459,20 @@ await test("TUI picker preselects, scrolls from the header, accepts row taps and
 	const open = async (
 		setting: string,
 		interact: (component: Component) => Promise<unknown>,
+		getKeys: (action: string) => string[] = (action) => {
+			switch (action) {
+				case "tui.select.up":
+					return ["up"];
+				case "tui.select.down":
+					return ["down"];
+				case "tui.select.confirm":
+					return ["f5"];
+				case "tui.select.cancel":
+					return ["f6"];
+				default:
+					return [];
+			}
+		},
 	): Promise<void> => {
 		type Factory = (
 			tui: { requestRender: () => void },
@@ -1339,7 +1485,7 @@ await test("TUI picker preselects, scrolls from the header, accepts row taps and
 			const component = factory(
 				{ requestRender: () => undefined },
 				f.ctx.ui.theme,
-				{ getKeys: (action) => (action === "tui.select.confirm" ? ["f5"] : ["f6"]) },
+				{ getKeys },
 				resolve,
 			);
 			assert.equal(component.capturesViewportInput, true);
@@ -1354,7 +1500,7 @@ await test("TUI picker preselects, scrolls from the header, accepts row taps and
 		const render = () => component.render(85).map((line) => stripTerminalSequences(line));
 		const lines = render();
 		assert.match(lines.join("\n"), /→ Sulafat · Warm, Female/);
-		assert.match(lines.join("\n"), /navigate · f5 select · f6 cancel/i);
+		assert.match(lines.join("\n"), /up\/down navigate · f5 select · f6 cancel/i);
 		assert.equal(component.handleMouse?.(mouse("wheel", 0, lines.length))?.handled, true);
 		assert.match(render().join("\n"), /→ Umbriel/);
 		const y = render().findIndex((line) => line.includes("Zephyr"));
@@ -1370,6 +1516,25 @@ await test("TUI picker preselects, scrolls from the header, accepts row taps and
 	});
 	assert.equal(readTtsConfig(f.dir).config.speed, 1.5);
 	await open("voice", async (component) => component.handleInput?.("\x1b"));
+	await open(
+		"voice",
+		async (component) => {
+			const text = stripTerminalSequences(component.render(85).join("\n"));
+			assert.doesNotMatch(text, /unbound/);
+			assert.doesNotMatch(text, /navigate/);
+			assert.match(text, /f5 select · f6 cancel/i);
+			component.handleInput?.("\x1b");
+		},
+		(action) => {
+			if (action === "tui.select.confirm") {
+				return ["f5"];
+			}
+			if (action === "tui.select.cancel") {
+				return ["f6"];
+			}
+			return [];
+		},
+	);
 	await open("speed", () => f.emit("session_shutdown"));
 	assert.equal(f.notices.length, 2);
 });
@@ -1525,7 +1690,9 @@ await test("TTS config retries transient reads and observes EACCES to ENOENT rec
 	writeFileSync(emfilePath, JSON.stringify({ speed: 1.5 }));
 	watched.add(emfilePath);
 	mode = "EMFILE";
-	assert.match(readTtsConfig(emfileDir).blockedReason ?? "", /tts\.json/);
+	const emfileReason = readTtsConfig(emfileDir).blockedReason ?? "";
+	assert.match(emfileReason, /tts\.json/);
+	assert.ok(emfileReason.includes(emfilePath) && emfileReason.includes("EMFILE"));
 	mode = "ok";
 	const recovered = readTtsConfig(emfileDir);
 	assert.equal(recovered.blockedReason, undefined);
@@ -1535,7 +1702,9 @@ await test("TTS config retries transient reads and observes EACCES to ENOENT rec
 	writeFileSync(eaccesPath, JSON.stringify({ speed: 2 }));
 	watched.add(eaccesPath);
 	mode = "EACCES";
-	assert.match(readTtsConfig(eaccesDir).blockedReason ?? "", /tts\.json/);
+	const eaccesReason = readTtsConfig(eaccesDir).blockedReason ?? "";
+	assert.match(eaccesReason, /tts\.json/);
+	assert.ok(eaccesReason.includes(eaccesPath) && eaccesReason.includes("EACCES"));
 	mode = "ENOENT";
 	const missing = readTtsConfig(eaccesDir);
 	assert.equal(missing.blockedReason, undefined);
@@ -1567,11 +1736,9 @@ await test("TTS config reports stat access failures instead of cached missing de
 		Object.defineProperty(fs, "statSync", originalDescriptor);
 		syncBuiltinESMExports();
 	});
-	assert.match(
-		readTtsConfig(dir).blockedReason ?? "",
-		/tts\.json/,
-		"stat EACCES must not hit the cached missing defaults",
-	);
+	const statReason = readTtsConfig(dir).blockedReason ?? "";
+	assert.match(statReason, /tts\.json/, "stat EACCES must not hit the cached missing defaults");
+	assert.ok(statReason.includes(file) && statReason.includes("EACCES"));
 	failStat = false;
 	assert.equal(readTtsConfig(dir).blockedReason, undefined, "stat recovery returns defaults");
 });
@@ -1588,6 +1755,10 @@ await test("An invalid setting warns again only after the warning changes or cle
 	assert.match(warnings[0]?.message ?? "", /speed/);
 	assert.match(warnings[1]?.message ?? "", /model/);
 	assert.deepEqual(warnings[1], warnings[2]);
+	const statuses = f.notices.filter((item) => item.level === "info").map((item) => item.message);
+	assert.match(statuses[0] ?? "", /warning: Invalid tts\.json settings: speed/);
+	assert.match(statuses[2] ?? "", /warning: Invalid tts\.json settings: model/);
+	assert.doesNotMatch(statuses[3] ?? "", /warning:/);
 });
 
 await test("Manual playback uses deferred history, de-duplicates response snapshots and aborts stale synthesis", async (t) => {
@@ -1641,6 +1812,25 @@ await test("Manual playback uses deferred history, de-duplicates response snapsh
 	assert.equal(
 		f.notices.some((item) => item.level === "error"),
 		false,
+	);
+});
+
+await test("Missing reply warning omits index for default /tts and names requested N > 1", async (t) => {
+	const f = await fixture(t);
+	await f.run("");
+	await t.waitFor(() =>
+		assert.deepEqual(f.notices.at(-1), {
+			message: "TTS: no assistant reply to speak",
+			level: "warning",
+		}),
+	);
+	f.manager.appendMessage(fauxAssistantMessage("Only reply"));
+	await f.run("play 3");
+	await t.waitFor(() =>
+		assert.deepEqual(f.notices.at(-1), {
+			message: "TTS: no assistant reply 3 to speak",
+			level: "warning",
+		}),
 	);
 });
 
@@ -1730,7 +1920,10 @@ await test(
 				lookup.reject(new Error("timeout"));
 				await stop;
 			}
-			assert.match(f.notices.at(-1)?.message ?? "", /active tmux client/);
+			assert.deepEqual(f.notices.at(-1), {
+				message: "TTS: PocketMux tmux lookup failed",
+				level: "error",
+			});
 			assert.deepEqual(io.frames, []);
 		} finally {
 			await f.emit("session_shutdown");
@@ -1934,7 +2127,7 @@ await test(
 
 await test(
 	"Termux playback cleans up on abort and bounds hung info/stop service calls",
-	{ skip: process.platform === "win32", timeout: 15_000 },
+	{ skip: process.platform === "win32", timeout: 25_000 },
 	async (t) => {
 		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 		assert.ok(originalPlatform);
@@ -1951,7 +2144,14 @@ await test(
 		const wav = Buffer.concat([createWavHeader({ sampleRate: 24000, channels: 1 }, 4), samples]);
 		const runSubcase = async (
 			st: TestContext,
-			mode: "normal" | "stop-ok" | "stop-hang" | "info-hang" | "poll-hang" | "group-kill",
+			mode:
+				| "normal"
+				| "stop-ok"
+				| "stop-hang"
+				| "info-hang"
+				| "poll-hang"
+				| "group-kill"
+				| "slow-info-stop-ok",
 			abortAfterMs?: number,
 		) => {
 			const dir = temp(st);
@@ -2000,6 +2200,13 @@ if (cmd === "info") {
     setInterval(() => {}, 1000);
     return;
   }
+  if (mode === "slow-info-stop-ok") {
+    setTimeout(() => {
+      process.stdout.write("Track: " + state.track + "\\n");
+      process.exit(0);
+    }, 1600);
+    return;
+  }
   process.stdout.write("Track: " + state.track + "\\n");
   fs.writeFileSync(startedFile, "polled:" + state.polls);
   process.exit(0);
@@ -2018,6 +2225,13 @@ if (cmd === "stop") {
     fs.writeFileSync(cleanupStartedFile, "stop");
     process.on("SIGTERM", () => {});
     setInterval(() => {}, 1000);
+    return;
+  }
+  if (mode === "slow-info-stop-ok") {
+    setTimeout(() => {
+      fs.writeFileSync(stoppedFile, "stopped");
+      process.exit(0);
+    }, 800);
     return;
   }
   fs.writeFileSync(stoppedFile, "stopped");
@@ -2047,6 +2261,11 @@ if (cmd === "stop") {
 			const stopOk = await runSubcase(st, "stop-ok", 300);
 			await assert.rejects(stopOk.playback, { name: "AbortError" });
 			assert.equal(existsSync(stopOk.stoppedFile), true);
+		});
+		await t.test("cleanup stop keeps its own deadline after slow info", async (st) => {
+			const slow = await runSubcase(st, "slow-info-stop-ok", 300);
+			await assert.rejects(slow.playback, { name: "AbortError" });
+			assert.equal(existsSync(slow.stoppedFile), true);
 		});
 		await t.test("hung stop is bounded", async (st) => {
 			const stopHang = await runSubcase(st, "stop-hang", 300);
@@ -2090,9 +2309,12 @@ if (cmd === "stop") {
 			await assert.rejects(groupKill.playback, { name: "AbortError" });
 			const helperPid = Number(readFileSync(groupKill.helperPidFile, "utf8"));
 			assert.ok(Number.isInteger(helperPid) && helperPid > 0);
-			await new Promise((resolve) => {
-				setTimeout(resolve, 900);
-			});
+			await st.waitFor(
+				() => {
+					assert.throws(() => process.kill(helperPid, 0), { code: "ESRCH" });
+				},
+				{ timeout: 5_000 },
+			);
 			assert.equal(
 				existsSync(helperFiredFile),
 				false,
@@ -2558,6 +2780,13 @@ await test("TTS PocketMux auto status, custom voice guard, and play index bound 
 	const io = tmuxIO();
 	const f = await fixture(t, undefined, io);
 	f.manager.appendMessage(fauxAssistantMessage("Reply"));
+	await f.run("status");
+	const pocketMuxStatus = f.notices.at(-1)?.message ?? "";
+	assert.match(
+		pocketMuxStatus,
+		/^TTS: PocketMux · voice: Sulafat · speed: 1\.25x · model: gemini-3\.8-flash-tts · auto-readout: managed by PocketMux · shortcut: ctrl\+shift\+a$/,
+	);
+	assert.doesNotMatch(pocketMuxStatus, /idle|auto-readout: off/);
 	await f.run("auto status");
 	assert.match(f.notices.at(-1)?.message ?? "", /managed by PocketMux per workspace tab/);
 	assert.deepEqual(io.frames, []);
@@ -2599,8 +2828,17 @@ await test("TTS PocketMux auto status, custom voice guard, and play index bound 
 	assert.equal(io.frames.length, beforeInvalidPlay);
 
 	await f.run("voice Sulafat");
-	assert.equal(f.notices.at(-1)?.message, "Saved TTS setting and sent it to PocketMux");
+	assert.equal(f.notices.at(-1)?.message, "Saved TTS voice Sulafat and sent it to PocketMux");
 	assert.equal(io.frames.length, beforeInvalidPlay + 1);
+	await f.run("auto");
+	assert.equal(f.notices.at(-1)?.message, "Sent TTS auto-readout toggle to PocketMux");
+	await f.run("auto on");
+	assert.equal(f.notices.at(-1)?.message, "Sent TTS auto-readout on to PocketMux");
+	await f.run("auto off");
+	assert.equal(f.notices.at(-1)?.message, "Sent TTS auto-readout off to PocketMux");
+	await f.run("speed 1.75x");
+	assert.equal(f.notices.at(-1)?.message, "Saved TTS speed 1.75x and sent it to PocketMux");
+	assert.equal(io.frames.length, beforeInvalidPlay + 5);
 
 	replaceEnv(t, "TMUX", "");
 	const requests: RequestInit[] = [];

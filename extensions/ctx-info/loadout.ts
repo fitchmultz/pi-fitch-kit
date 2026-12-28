@@ -1,6 +1,13 @@
 import { codingAgent } from "../host.ts";
 import type {
+	BeforeAgentStartEvent,
+	BeforeAgentStartEventResult,
+	BuildSystemPromptOptions,
 	ExtensionAPI,
+	ExtensionContext,
+	ExtensionEvent,
+	ExtensionHandler,
+	NormalizedBuildSystemPromptOptions,
 	ToolDefinition,
 	ToolInfo,
 	ToolLoadout,
@@ -13,26 +20,87 @@ function schema(tool: Schema, description = tool.description): Schema {
 	return { name: tool.name, description, parameters: tool.parameters };
 }
 
+export type CodemodePreview = {
+	readonly prepareLoadout: ToolDefinition["prepareLoadout"];
+	populateSections: (
+		sections: Record<string, string>,
+		options: BuildSystemPromptOptions,
+		ctx: ExtensionContext,
+	) => void;
+};
+
+type BeforeAgentStartHandler = ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>;
+type OtherEvent = Exclude<ExtensionEvent["type"], "before_agent_start">;
+type UnrelatedHandler = (...args: never[]) => unknown;
+
 export function activeTools(pi: ExtensionAPI): ToolInfo[] {
 	const active = new Set(pi.getActiveTools());
 	return pi.getAllTools().filter((tool) => active.has(tool.name) && tool.exposure !== "hidden");
 }
 
 /** Use the host's builtin description builder before the first prepared request exists. */
-export async function prepareCodemodePreview(
-	pi: ExtensionAPI,
-): Promise<ToolDefinition["prepareLoadout"]> {
+export async function prepareCodemodePreview(pi: ExtensionAPI): Promise<CodemodePreview> {
 	let prepare: ToolDefinition["prepareLoadout"];
-	await codingAgent().createCodemodeExtension()({
+	let beforeAgentStart: BeforeAgentStartHandler | undefined;
+	function captureOn(event: "before_agent_start", handler: BeforeAgentStartHandler): () => void;
+	function captureOn(event: OtherEvent, handler: UnrelatedHandler): () => void;
+	function captureOn(
+		...args: ["before_agent_start", BeforeAgentStartHandler] | [OtherEvent, UnrelatedHandler]
+	): () => void {
+		if (args[0] === "before_agent_start") {
+			beforeAgentStart = args[1];
+		}
+		return () => undefined;
+	}
+	const preview: ExtensionAPI = {
 		...pi,
-		// Capture the declaration without installing a second Codemode lifecycle hook or renderer.
-		on: () => () => undefined,
+		// Capture the declaration and prompt hook without installing a second Codemode lifecycle.
+		on: captureOn,
 		registerMessageRenderer: () => undefined,
 		registerTool: (tool) => {
 			prepare = tool.prepareLoadout;
 		},
-	});
-	return prepare;
+	};
+	await codingAgent().createCodemodeExtension()(preview);
+	return {
+		prepareLoadout: prepare,
+		populateSections: (sections, options, ctx) => {
+			if (beforeAgentStart === undefined || !pi.getActiveTools().includes("codemode")) {
+				return;
+			}
+			const result = beforeAgentStart(
+				{
+					type: "before_agent_start",
+					systemPrompt: "",
+					messageType: "user",
+					prompt: "",
+					systemPromptOptions: normalizedOptions(options, sections),
+				},
+				ctx,
+			);
+			if (result instanceof Promise) {
+				result.catch(() => undefined);
+			}
+		},
+	};
+}
+
+function normalizedOptions(
+	options: BuildSystemPromptOptions,
+	sections: Record<string, string>,
+): NormalizedBuildSystemPromptOptions {
+	return {
+		...options,
+		selectedTools: options.selectedTools ?? [],
+		hiddenTools: options.hiddenTools ?? [],
+		toolSnippets: options.toolSnippets ?? {},
+		toolGuidelines: options.toolGuidelines ?? {},
+		promptGuidelines: [...(options.promptGuidelines ?? [])],
+		appendSystemPrompt: options.appendSystemPrompt ?? "",
+		sections,
+		contextFiles: options.contextFiles ?? [],
+		skills: options.skills ?? [],
+	};
 }
 
 function callable(tool: ToolInfo, active: ReadonlySet<string>): boolean {

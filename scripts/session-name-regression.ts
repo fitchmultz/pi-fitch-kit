@@ -128,6 +128,8 @@ await assert.rejects(
 		assert.ok(error instanceof Error);
 		assert.match(error.message, /interactive user confirmation/i);
 		assert.match(error.message, /without an interactive UI/i);
+		assert.match(error.message, /protected role or identifier: coordinator\./);
+		assert.doesNotMatch(error.message, /release-coordinator/);
 		assert.doesNotMatch(error.message, /\/name/);
 		return true;
 	},
@@ -185,6 +187,7 @@ const removalContext = (confirmed: boolean) =>
 		confirm: async (_title: string, message: string) => {
 			confirmations++;
 			assert.doesNotMatch(message, /release-coordinator/);
+			assert.match(message, /protected token/);
 			return confirmed;
 		},
 	});
@@ -427,6 +430,48 @@ await assert.rejects(
 		});
 	} finally {
 		currentName = savedName;
+	}
+}
+
+{
+	const previousName = currentName;
+	try {
+		currentName = "release-coordinator-subagent-7";
+		await assert.rejects(
+			tool.execute(
+				"refuse-multiple-protected-tokens",
+				{ name: "release-planning" },
+				new AbortController().signal,
+				undefined,
+				toolContext(),
+			),
+			(error: unknown) => {
+				assert.ok(error instanceof Error);
+				assert.match(error.message, /protected role or identifier: coordinator, subagent-7\./);
+				assert.doesNotMatch(error.message, /release-coordinator/);
+				return true;
+			},
+		);
+		let confirmMessage = "";
+		await tool.execute(
+			"confirm-multiple-protected-tokens",
+			{ name: "release-planning" },
+			new AbortController().signal,
+			undefined,
+			toolContext({
+				confirm: async (_title: string, message: string) => {
+					confirmMessage = message;
+					return true;
+				},
+			}),
+		);
+		assert.equal(
+			confirmMessage,
+			'Use the new name "release-planning"? This removes the protected tokens coordinator, subagent-7.',
+		);
+		assert.doesNotMatch(confirmMessage, /release-coordinator/);
+	} finally {
+		currentName = previousName;
 	}
 }
 
@@ -711,6 +756,53 @@ assert.ok(contextHook);
 		messages: [system, recovery, assistant],
 	});
 }
+{
+	const sessionManager = SessionManager.inMemory(process.cwd());
+	const recoveryCompactionId = sessionManager.appendCompaction("", null, 0);
+	const keptEntryId = sessionManager.appendMessage({
+		role: "user",
+		content: "kept",
+		timestamp: 1,
+	});
+	sessionManager.appendCompaction("later normal summary", keptEntryId, 10);
+	const system = Object.freeze({ role: "system", content: "prompt" });
+	const assistant = Object.freeze({ role: "assistant", content: Object.freeze([]) });
+	const ordinary = Object.freeze({
+		role: "custom",
+		customType: "pi-session-name",
+		content: metadataContent("ordinary-b"),
+		display: false,
+	});
+	const recovery = Object.freeze({
+		role: "custom",
+		customType: "pi-session-name",
+		content: metadataContent("recovery-a"),
+		display: false,
+		details: Object.freeze({ recoveryCompactionId }),
+	});
+	const messages = Object.freeze([system, assistant, ordinary, recovery]);
+	assert.deepEqual(await contextHook({ messages }, { sessionManager }), {
+		messages: [system, recovery, assistant, ordinary],
+	});
+	const previousSendMessage = runtime.sendMessage;
+	const sent: unknown[] = [];
+	runtime.sendMessage = (message: unknown) => {
+		sent.push(message);
+	};
+	try {
+		assert.equal(
+			await contextHook({ messages: Object.freeze([system]) }, { sessionManager }),
+			undefined,
+		);
+		assert.deepEqual(
+			sent,
+			[],
+			"normal compaction without an assistant message must not create recovery metadata",
+		);
+	} finally {
+		runtime.sendMessage = previousSendMessage;
+	}
+}
 for (const count of [781, 43_000]) {
 	const boundaryManager = SessionManager.inMemory(process.cwd());
 	for (let i = 0; i < count; i++) {
@@ -756,6 +848,47 @@ for (const count of [781, 43_000]) {
 			newBoundaryVisits: 2,
 		}),
 	);
+}
+
+{
+	const agentStart = extension.handlers.get("agent_start")?.[0];
+	const agentEnd = extension.handlers.get("agent_end")?.[0];
+	const agentSettled = extension.handlers.get("agent_settled")?.[0];
+	const sessionCompact = extension.handlers.get("session_compact")?.[0];
+	assert.ok(agentStart && agentEnd && agentSettled && sessionCompact);
+	const previousSendMessage = runtime.sendMessage;
+	const previousName = currentName;
+	const sent: Array<{ triggerTurn: unknown }> = [];
+	runtime.sendMessage = (_message: unknown, options?: { triggerTurn?: unknown }) => {
+		sent.push({ triggerTurn: options?.triggerTurn });
+	};
+	try {
+		currentName = "threshold-steer-name";
+		const compactManager = SessionManager.inMemory(process.cwd());
+		const compactionId = compactManager.appendCompaction("", null, 0);
+		const compactionEntry = compactManager.getEntry(compactionId);
+		assert.ok(compactionEntry !== undefined);
+		const ctx = { sessionManager: compactManager };
+		await sessionCompact({ compactionEntry, reason: "threshold", willRetry: false }, ctx);
+		assert.deepEqual(sent, [], "pre-prompt threshold compaction waits for before_agent_start");
+		await agentStart({}, {});
+		await sessionCompact({ compactionEntry, reason: "threshold", willRetry: false }, ctx);
+		await agentEnd({ messages: [] }, {});
+		await sessionCompact({ compactionEntry, reason: "threshold", willRetry: false }, ctx);
+		await sessionCompact({ compactionEntry, reason: "overflow", willRetry: true }, ctx);
+		await agentStart({}, {});
+		await sessionCompact({ compactionEntry, reason: "threshold", willRetry: false }, ctx);
+		assert.deepEqual(
+			sent,
+			[{ triggerTurn: true }, { triggerTurn: false }, { triggerTurn: true }, { triggerTurn: true }],
+			"mid-run threshold steers, post-agent_end appends, and willRetry still triggers",
+		);
+	} finally {
+		runtime.sendMessage = previousSendMessage;
+		currentName = previousName;
+		await agentEnd({ messages: [] }, {});
+		await agentSettled({ aborted: false }, {});
+	}
 }
 
 // before_agent_start and session_compact must walk the deferred branch backwards

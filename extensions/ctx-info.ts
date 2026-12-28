@@ -8,7 +8,13 @@ import {
 	type SystemMessage,
 } from "@earendil-works/pi-ai";
 import type * as Breakdown from "./ctx-info/breakdown.ts";
-import { activeTools, prepareCodemodePreview, previewTools } from "./ctx-info/loadout.ts";
+import {
+	activeTools,
+	prepareCodemodePreview,
+	previewTools,
+	type CodemodePreview,
+} from "./ctx-info/loadout.ts";
+import { resolveExecutionCwd } from "./execution-cwd.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 import { PREVIEW_SECTIONS_EVENT, type PreviewSectionsRequest } from "./system-prompt-preview.ts";
 import type {
@@ -28,6 +34,11 @@ type Skill = codingAgent.Skill;
 type SessionEntry = codingAgent.SessionEntry;
 type SystemPromptOptions = ReturnType<CtxCommandContext["getSystemPromptOptions"]>;
 type SystemPromptSectionsBuilder = (input: SystemPromptOptions) => Record<string, string>;
+type EstimateTokensWithModel = (
+	message: Parameters<ReturnType<typeof sdk>["estimateTokens"]>[0],
+	hiddenDeclarations?: ReadonlySet<string>,
+	model?: ExtensionContext["model"],
+) => number;
 
 type CtxCommandContext = ExtensionCommandContext;
 type CtxSessionContext = Pick<ExtensionContext, "sessionManager" | "model" | "getSystemPrompt">;
@@ -201,39 +212,58 @@ function fallbackSectionsOnOfficialHost(options: SystemPromptOptions): SystemSec
 	});
 }
 
-function fallbackSectionsInput(options: SystemPromptOptions): SystemSectionsInput {
+function fallbackSectionsInput(
+	options: SystemPromptOptions,
+	hostBuildSystemPromptSections = resolveHostSectionsBuilder(sdk()),
+): SystemSectionsInput {
 	if (options.forceSystemPrompt !== undefined) {
 		return { contextFiles: [], skills: [], projectContextSection: "", skillsSection: "" };
 	}
-	const hostBuildSystemPromptSections = resolveHostSectionsBuilder(sdk());
 	if (hostBuildSystemPromptSections !== undefined) {
 		return preparedSectionsInput(options, hostBuildSystemPromptSections(options));
 	}
 	return fallbackSectionsOnOfficialHost(options);
 }
 
-function previewPrompt(ctx: CtxCommandContext, pi: ExtensionAPI, base: SystemPromptOptions) {
+function previewPrompt(
+	ctx: CtxCommandContext,
+	pi: ExtensionAPI,
+	base: SystemPromptOptions,
+	codemodePreview: CodemodePreview,
+) {
+	const cwd = resolveExecutionCwd(pi, ctx, base.cwd).cwd ?? base.cwd;
 	const sections = { ...base.sections };
 	if (base.forceSystemPrompt === undefined) {
 		const request: PreviewSectionsRequest = { ctx, sections };
 		pi.events.emit(PREVIEW_SECTIONS_EVENT, request);
+		codemodePreview.populateSections(sections, { ...base, cwd }, ctx);
 	}
-	const areas = fallbackSectionsInput({ ...base, sections });
+	const hostSectionsBuilder = resolveHostSectionsBuilder(sdk());
+	const areas = fallbackSectionsInput({ ...base, cwd, sections }, hostSectionsBuilder);
 	const additions = Object.fromEntries(
 		Object.entries(areas.sections ?? {}).filter(
 			([name]) => sections[name] !== undefined && base.sections?.[name] === undefined,
 		),
 	);
-	const systemPrompt = getSystemMessageText({
-		role: "system",
-		content: ctx.getSystemPrompt(),
-		sections: additions,
-		timestamp: 0,
-	});
+	const rebuiltSections =
+		cwd !== base.cwd && hostSectionsBuilder !== undefined ? areas.sections : undefined;
+	const systemPrompt = getSystemMessageText(
+		rebuiltSections !== undefined && Object.keys(rebuiltSections).length > 0
+			? {
+					role: "system",
+					content: "",
+					sections: rebuiltSections,
+					timestamp: 0,
+				}
+			: {
+					role: "system",
+					content: ctx.getSystemPrompt(),
+					sections: additions,
+					timestamp: 0,
+				},
+	);
 	return { ...areas, systemPrompt };
 }
-
-type CodemodePreview = Awaited<ReturnType<typeof prepareCodemodePreview>>;
 
 function takeSnapshot(
 	ctx: CtxCommandContext,
@@ -245,17 +275,22 @@ function takeSnapshot(
 	const base = ctx.getSystemPromptOptions();
 	const branch = getDeferredBranch(ctx.sessionManager);
 	const { buildSessionProjection, estimateTokens } = sdk();
+	const estimateWithModel: EstimateTokensWithModel = estimateTokens;
 	const projection = buildSessionProjection(branch, ctx.sessionManager.getLeafId());
 	const observed =
 		prepared !== undefined && matchesPreparedPrompt(ctx, prepared, pi, branch)
 			? prepared
 			: undefined;
 	const input: Breakdown.BreakdownInput = {
-		...(observed === undefined ? previewPrompt(ctx, pi, base) : observedPrompt(base, observed)),
+		...(observed === undefined
+			? previewPrompt(ctx, pi, base, codemodePreview)
+			: observedPrompt(base, observed)),
 		tools: snapshotTools(pi, base, codemodePreview, observed),
 		// The projection counts the active branch and compaction window without hydrating archived images.
 		messages: projection.messages.map((message) =>
-			Object.assign({}, message, { tokens: estimateTokens(message) }),
+			Object.assign({}, message, {
+				tokens: estimateWithModel(message, undefined, ctx.model),
+			}),
 		),
 	};
 	const usage = ctx.getContextUsage();
@@ -280,7 +315,7 @@ function snapshotTools(
 ) {
 	const hidden = base.hiddenTools ?? [];
 	return observed === undefined
-		? previewTools(pi, hidden, preview)
+		? previewTools(pi, hidden, preview.prepareLoadout)
 		: observed.tools.filter((tool) => !hidden.includes(tool.name));
 }
 

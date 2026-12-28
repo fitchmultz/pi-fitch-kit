@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { errnoCode } from "./errno.ts";
 import { isPrebuiltTtsVoice, PREBUILT_TTS_VOICES } from "./tts-core.ts";
 
 const POCKETMUX_MAX_PLAY_INDEX = 50;
@@ -18,6 +19,30 @@ export interface PocketMuxIO {
 }
 
 const NO_ACTIVE_CLIENT = "Could not identify the active tmux client";
+export const POCKETMUX_LOOKUP_FAILED = "PocketMux tmux lookup failed";
+
+function pocketMuxQuerySuffix(cause: unknown): string {
+	if (!(cause instanceof Error)) {
+		return "";
+	}
+	if (
+		"killed" in cause &&
+		cause.killed === true &&
+		"signal" in cause &&
+		typeof cause.signal === "string"
+	) {
+		return ": timed out";
+	}
+	const code = errnoCode(cause);
+	if (code !== undefined) {
+		return `: ${code}`;
+	}
+	if ("code" in cause && typeof cause.code === "number") {
+		return `: exit code ${cause.code}`;
+	}
+	return "";
+}
+
 const run = promisify(execFile);
 const terminal: PocketMuxIO = {
 	async query(args) {
@@ -116,8 +141,9 @@ export async function pocketMuxTarget(io?: PocketMuxIO): Promise<Send | undefine
 		return undefined;
 	}
 	const transport = io ?? terminal;
-	const output = await transport
-		.query([
+	let output: string;
+	try {
+		output = await transport.query([
 			"display-message",
 			"-p",
 			"-t",
@@ -131,10 +157,10 @@ export async function pocketMuxTarget(io?: PocketMuxIO): Promise<Send | undefine
 			"activity",
 			"-F",
 			"#{client_tty}\t#{client_flags}\t#{client_termtype}\t#{client_activity}",
-		])
-		.catch(() => {
-			throw new Error(NO_ACTIVE_CLIENT);
-		});
+		]);
+	} catch (error) {
+		throw new Error(`${POCKETMUX_LOOKUP_FAILED}${pocketMuxQuerySuffix(error)}`, { cause: error });
+	}
 	const tty = pocketMuxTty(output);
 	if (tty === undefined) {
 		return undefined;

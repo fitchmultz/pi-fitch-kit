@@ -24,6 +24,9 @@ export type WriterRoute = WriterCandidate & {
 	prefix: piAi.Message[];
 	omittedMedia: ReadonlySet<MediaModality>;
 	prefixCompactionIndex?: number | undefined;
+	hydratePrefix?:
+		| ((messages: piAi.Message[], omitted: ReadonlySet<MediaModality>) => piAi.Message[])
+		| undefined;
 };
 
 /** One completed writer pass (model + provider-reported or estimated input tokens). */
@@ -35,7 +38,11 @@ export type WriterPassMeta = {
 /** Metadata captured from the completed writer run for draft preview display. */
 export type WriterRunMeta = {
 	passes: readonly WriterPassMeta[];
+	warning?: string | undefined;
 };
+
+export const WRITER_TRUNCATION_WARNING =
+	"Writer hit the output limit; this draft may be incomplete. Shorten the text or choose a writer model with more output room.";
 
 /** The session snapshot and private follow-up history for one command invocation. */
 export type WriterRequest = {
@@ -43,6 +50,7 @@ export type WriterRequest = {
 	history: piAi.Message[];
 	sessionId: string;
 	boundPrefix: boolean;
+	notified: Set<string>;
 	recordUsage: (response: piAi.AssistantMessage) => void;
 	recordRun?: (meta: WriterRunMeta) => void;
 };
@@ -371,18 +379,33 @@ export function writerSystemPrompt(
 	return prompt === "" ? contextTag : `${prompt}\n\n${contextTag}`;
 }
 
-function writerThinking(ctx: ExtensionCommandContext, route: WriterRoute) {
+function notifyOnce(
+	ctx: ExtensionCommandContext,
+	request: WriterRequest,
+	message: string,
+	level: "info" | "warning",
+): void {
+	if (request.notified.has(message)) {
+		return;
+	}
+	request.notified.add(message);
+	ctx.ui.notify(message, level);
+}
+
+function writerThinking(ctx: ExtensionCommandContext, request: WriterRequest, route: WriterRoute) {
 	const { model, requestedThinking, announce } = route;
 	const level = ai().clampThinkingLevel(model, requestedThinking);
 	const name = `${model.provider}/${model.id}`;
 	if (level !== requestedThinking) {
-		ctx.ui.notify(
+		notifyOnce(
+			ctx,
+			request,
 			`${name} does not support ${requestedThinking} thinking; using ${level}`,
 			"warning",
 		);
 	}
 	if (announce) {
-		ctx.ui.notify(`Using ${name} (${level} thinking)`, "info");
+		notifyOnce(ctx, request, `Using ${name} (${level} thinking)`, "info");
 	}
 	return level;
 }
@@ -412,7 +435,7 @@ async function completeCandidate(
 	pending: piAi.UserMessage,
 	signal?: AbortSignal,
 ): Promise<CandidateCompletion | undefined> {
-	const thinkingLevel = writerThinking(ctx, route);
+	const thinkingLevel = writerThinking(ctx, request, route);
 	// Keep the command snapshot and cancellable loader synchronous. History work starts here.
 	const {
 		compactRewriterPrefix,
@@ -431,7 +454,9 @@ async function completeCandidate(
 				route.omittedMedia,
 			)
 		: flattenToolHistory(route.prefix);
-	const outgoing = [...prefixMessages, ...flattenToolHistory([...request.history, pending])];
+	const hydratedPrefix =
+		route.hydratePrefix?.(prefixMessages, route.omittedMedia) ?? prefixMessages;
+	const outgoing = [...hydratedPrefix, ...flattenToolHistory([...request.history, pending])];
 	const estimatedInputTokens = estimateContextTokens(
 		route.systemPrompt,
 		outgoing,
@@ -471,7 +496,17 @@ function hasUsage(response: piAi.AssistantMessage): boolean {
 	);
 }
 
-type CandidateOutcome = { text: string; estimatedInputTokens: number };
+type CandidateOutcome = {
+	text: string;
+	response: piAi.AssistantMessage;
+	estimatedInputTokens: number;
+	truncated: boolean;
+};
+
+type AcceptedResponse = {
+	text: string;
+	truncated: boolean;
+};
 
 async function runCandidate(
 	ctx: ExtensionCommandContext,
@@ -489,21 +524,49 @@ async function runCandidate(
 	if (completion === undefined) {
 		return undefined;
 	}
-	const accepted = acceptResponse(request, pending, completion.response, signal);
+	const accepted = acceptResponse(request, completion.response, signal);
 	if (accepted === undefined || accepted instanceof Error) {
 		return accepted;
 	}
-	return { text: accepted, estimatedInputTokens: completion.estimatedInputTokens };
+	return {
+		text: accepted.text,
+		response: completion.response,
+		estimatedInputTokens: completion.estimatedInputTokens,
+		truncated: accepted.truncated,
+	};
+}
+
+function stopFailureMessage(response: piAi.AssistantMessage): string {
+	switch (response.stopReason) {
+		case "length":
+			return "Writer hit the output limit before returning text; shorten the text or choose a writer model with more output room.";
+		case "error":
+			return (
+				response.errorMessage ??
+				"Writer failed before returning text; try again or choose a writer model."
+			);
+		case "toolUse":
+			return "Writer tried to call a tool instead of returning text; try again or choose a writer model.";
+		case "pending":
+			return "Writer response is still pending and did not return text; try again or choose a writer model.";
+		case "deferred":
+			return "Writer deferred its response without returning text; try again or choose a writer model.";
+		case "stop":
+			return "Writer returned no text.";
+		case "aborted":
+			return "Writer was aborted.";
+	}
 }
 
 function acceptResponse(
 	request: WriterRequest,
-	pending: piAi.UserMessage,
 	response: piAi.AssistantMessage,
 	signal?: AbortSignal,
-): string | Error | undefined {
+): AcceptedResponse | Error | undefined {
 	const wasCancelled = isAborted(signal) || response.stopReason === "aborted";
-	const text = response.stopReason === "stop" ? ai().contentText(response.content).trim() : "";
+	const isStop = response.stopReason === "stop";
+	const isLength = response.stopReason === "length";
+	const text = isStop || isLength ? ai().contentText(response.content).trim() : "";
 	const visible = hasVisibleText(text);
 	// Never retry an accounting failure on a second paid provider.
 	if ((!wasCancelled && visible) || hasUsage(response)) {
@@ -513,14 +576,9 @@ function acceptResponse(
 		return undefined;
 	}
 	if (!visible) {
-		return new Error(
-			response.stopReason === "stop"
-				? "Writer returned no text"
-				: (response.errorMessage ?? `Writer stopped (${response.stopReason})`),
-		);
+		return new Error(stopFailureMessage(response));
 	}
-	request.history.push(pending, response);
-	return text;
+	return { text, truncated: isLength };
 }
 
 /** Loader and failure labels for one writer run. */
@@ -530,6 +588,7 @@ type CompletedWriter = {
 	text: string;
 	route: WriterRoute;
 	estimatedInputTokens: number;
+	warning?: string | undefined;
 };
 
 async function completeWriter(
@@ -543,6 +602,7 @@ async function completeWriter(
 		content: [{ type: "text", text: userText }],
 		timestamp: Date.now(),
 	};
+	let provisional: { route: WriterRoute; result: CandidateOutcome } | undefined;
 	for (const [index, route] of request.routes.entries()) {
 		if (isAborted(signal)) {
 			return undefined;
@@ -552,16 +612,44 @@ async function completeWriter(
 			return undefined;
 		}
 		if (!(result instanceof Error)) {
-			return { text: result.text, route, estimatedInputTokens: result.estimatedInputTokens };
+			if (!result.truncated) {
+				request.history.push(pending, result.response);
+				return {
+					text: result.text,
+					route,
+					estimatedInputTokens: result.estimatedInputTokens,
+				};
+			}
+			provisional ??= { route, result };
+			const next = request.routes[index + 1];
+			if (next !== undefined) {
+				ctx.ui.notify(
+					`Writer hit the output limit on ${route.model.provider}/${route.model.id}; trying ${next.model.provider}/${next.model.id}`,
+					"warning",
+				);
+			}
+			continue;
 		}
 		const next = request.routes[index + 1];
 		if (next === undefined) {
+			if (provisional !== undefined) {
+				break;
+			}
 			throw result;
 		}
 		ctx.ui.notify(
 			`Writer failed on ${route.model.provider}/${route.model.id}; trying ${next.model.provider}/${next.model.id}`,
 			"warning",
 		);
+	}
+	if (provisional !== undefined) {
+		request.history.push(pending, provisional.result.response);
+		return {
+			text: provisional.result.text,
+			route: provisional.route,
+			estimatedInputTokens: provisional.result.estimatedInputTokens,
+			warning: WRITER_TRUNCATION_WARNING,
+		};
 	}
 	return undefined;
 }
@@ -592,6 +680,20 @@ export async function runWriter(
 	composeFromBrief?: (brief: string) => string,
 ): Promise<string | undefined> {
 	const complete = async (signal: AbortSignal | undefined): Promise<string | undefined> => {
+		const finish = (
+			text: string,
+			passes: readonly WriterPassMeta[],
+			warning: string | undefined,
+		): string => {
+			request.recordRun?.({
+				passes,
+				...(warning === undefined ? {} : { warning }),
+			});
+			if (warning !== undefined) {
+				ctx.ui.notify(warning, "warning");
+			}
+			return text;
+		};
 		try {
 			if (composeFromBrief) {
 				// Only extraction sees the conversation. Compose from the brief, even on Tweak.
@@ -599,6 +701,10 @@ export async function runWriter(
 				if (brief === undefined || isAborted(signal)) {
 					return undefined;
 				}
+				const briefPass = {
+					writer: brief.route.model,
+					inputTokens: brief.estimatedInputTokens,
+				};
 				const composition = compositionRequest(request, brief.route);
 				const composed = await completeWriter(
 					ctx,
@@ -609,22 +715,22 @@ export async function runWriter(
 				if (composed === undefined) {
 					return undefined;
 				}
-				request.recordRun?.({
-					passes: [
-						{ writer: brief.route.model, inputTokens: brief.estimatedInputTokens },
-						{ writer: composed.route.model, inputTokens: composed.estimatedInputTokens },
-					],
-				});
-				return composed.text;
+				const warning = composed.warning ?? brief.warning;
+				return finish(
+					composed.text,
+					[briefPass, { writer: composed.route.model, inputTokens: composed.estimatedInputTokens }],
+					warning,
+				);
 			}
 			const completed = await completeWriter(ctx, request, userText, signal);
 			if (completed === undefined) {
 				return undefined;
 			}
-			request.recordRun?.({
-				passes: [{ writer: completed.route.model, inputTokens: completed.estimatedInputTokens }],
-			});
-			return completed.text;
+			return finish(
+				completed.text,
+				[{ writer: completed.route.model, inputTokens: completed.estimatedInputTokens }],
+				completed.warning,
+			);
 		} catch (error) {
 			// completeWriter already suppresses cancelled provider errors. A usage write can still fail.
 			ctx.ui.notify(error instanceof Error ? error.message : status.failure, "error");

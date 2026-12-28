@@ -237,6 +237,10 @@ export function registerPendingQuestions(
 		refresh(ctx);
 		try {
 			const { questions } = request;
+			const draft = drafts.get(request.id);
+			const saveDraft = (next: QuestionDraft): void => {
+				drafts.set(request.id, next);
+			};
 			const result =
 				ctx.mode === "tui"
 					? await (
@@ -248,10 +252,8 @@ export function registerPendingQuestions(
 							observer,
 							presentation: {
 								mode: "steer",
-								draft: drafts.get(request.id),
-								saveDraft: (draft) => {
-									drafts.set(request.id, draft);
-								},
+								draft,
+								saveDraft,
 								isIdle: () => ctx.isIdle(),
 								laterKey: shortcut,
 								later: () => controller.abort(),
@@ -261,7 +263,10 @@ export function registerPendingQuestions(
 						})
 					: await (
 							await import("./ask-dialogs.ts")
-						).askWithDialogs(questions, ctx.ui, noTimeout, controller.signal);
+						).askWithDialogs(questions, ctx.ui, noTimeout, controller.signal, false, {
+							draft,
+							saveDraft,
+						});
 			if (
 				controller.signal.aborted ||
 				request.sessionId !== ctx.sessionManager.getSessionId() ||
@@ -356,6 +361,8 @@ export function registerPendingQuestions(
 				ctx.ui.notify("Usage: /answer", "warning");
 			} else if (pending.size === 0) {
 				ctx.ui.notify("No pending question.", "info");
+			} else if (sending !== undefined) {
+				ctx.ui.notify("The previous answer is waiting for delivery.", "info");
 			} else if (!available()) {
 				ctx.ui.notify("Finish the current question first.", "info");
 			} else {

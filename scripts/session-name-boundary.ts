@@ -67,109 +67,111 @@ if (aiRoot === undefined) {
 	throw new Error("could not locate the host pi-ai package");
 }
 const temp = mkdtempSync(join(tmpdir(), "pi-name-boundary-"));
-const cwd = join(temp, "project");
-mkdirSync(cwd);
-process.env.PI_CODING_AGENT_DIR = temp;
-process.env.PI_PACKAGE_DIR = host;
-process.env.PI_OFFLINE = "1";
-delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
+process.once("exit", () => rmSync(temp, { recursive: true, force: true }));
 const originalFetch = globalThis.fetch;
 // The fixture disables WebSocket so no transport can leave offline mode.
 const socket = mock.property(globalThis, "WebSocket", undefined);
 assert.equal(globalThis.WebSocket, undefined);
-const requests: Array<Record<string, unknown>> = [];
-let requestedName: string | undefined;
-let boundaryInput: Record<string, unknown> | undefined;
-let renameAfterBoundary: string | undefined;
-let batchCalls: Array<[string, Record<string, unknown>]> | undefined;
-let retainNoneNextTurn = false;
-let overflowNextRequest = false;
-let inputTokens = 10;
-globalThis.fetch = async (
-	url: Parameters<typeof fetch>[0],
-	init: Parameters<typeof fetch>[1],
-): Promise<Response> => {
-	if (typeof url !== "string") {
-		throw new Error("fixture expected a string request URL");
-	}
-	assert.equal(url, "https://naming.invalid/v1/responses", "no network may leave the fixture");
-	if (init === undefined || typeof init.body !== "string") {
-		throw new Error("fixture capture lost its request body");
-	}
-	requests.push(requireRecord(JSON.parse(init.body), "captured request"));
-	if (overflowNextRequest) {
-		overflowNextRequest = false;
-		return new Response(
-			JSON.stringify({
-				error: {
-					message: "maximum context length exceeded",
-					code: "context_length_exceeded",
-					type: "invalid_request_error",
-				},
-			}),
-			{ status: 400, headers: { "content-type": "application/json" } },
-		);
-	}
-	const items: Array<Record<string, unknown>> = batchCalls?.map(([name, args], index) => ({
-		type: "function_call",
-		id: `fc_${requests.length}_${index}`,
-		call_id: `call_${requests.length}_${index}`,
-		name,
-		arguments: JSON.stringify(args),
-		status: "completed",
-	})) ?? [
-		requestedName !== undefined || boundaryInput !== undefined
-			? {
-					type: "function_call",
-					id: `fc_${requests.length}`,
-					call_id: `call_${requests.length}`,
-					name: boundaryInput !== undefined ? "boundary_case" : "name_session",
-					arguments: JSON.stringify(boundaryInput ?? { name: requestedName }),
-					status: "completed",
-				}
-			: {
-					id: `msg_${requests.length}`,
-					type: "message",
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "DONE", annotations: [] }],
-				},
-	];
-	batchCalls = undefined;
-	requestedName = boundaryInput !== undefined ? renameAfterBoundary : undefined;
-	renameAfterBoundary = undefined;
-	boundaryInput = undefined;
-	const events = [
-		...items.flatMap((item, index) => [
-			{
-				type: "response.output_item.added",
-				output_index: index,
-				item: { ...item, ...(item.type === "message" ? { content: [] } : { arguments: "" }) },
-			},
-			{ type: "response.output_item.done", output_index: index, item },
-		]),
-		{
-			type: "response.completed",
-			response: {
-				id: `resp_${requests.length}`,
-				status: "completed",
-				output: items,
-				usage: { input_tokens: inputTokens, output_tokens: 2, total_tokens: inputTokens + 2 },
-			},
-		},
-	];
-	return new Response(
-		events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
-		{ headers: { "content-type": "text/event-stream" } },
-	);
-};
 let session: AgentSession | undefined;
 const close = async (): Promise<void> => {
 	const current = session;
 	session = undefined;
 	await disposeSession(current);
 };
+
 try {
+	const cwd = join(temp, "project");
+	mkdirSync(cwd);
+	process.env.PI_CODING_AGENT_DIR = temp;
+	process.env.PI_PACKAGE_DIR = host;
+	process.env.PI_OFFLINE = "1";
+	delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
+	const requests: Array<Record<string, unknown>> = [];
+	let requestedName: string | undefined;
+	let boundaryInput: Record<string, unknown> | undefined;
+	let renameAfterBoundary: string | undefined;
+	let batchCalls: Array<[string, Record<string, unknown>]> | undefined;
+	let retainNoneNextTurn = false;
+	let overflowNextRequest = false;
+	let inputTokens = 10;
+	globalThis.fetch = async (
+		url: Parameters<typeof fetch>[0],
+		init: Parameters<typeof fetch>[1],
+	): Promise<Response> => {
+		if (typeof url !== "string") {
+			throw new Error("fixture expected a string request URL");
+		}
+		assert.equal(url, "https://naming.invalid/v1/responses", "no network may leave the fixture");
+		if (init === undefined || typeof init.body !== "string") {
+			throw new Error("fixture capture lost its request body");
+		}
+		requests.push(requireRecord(JSON.parse(init.body), "captured request"));
+		if (overflowNextRequest) {
+			overflowNextRequest = false;
+			return new Response(
+				JSON.stringify({
+					error: {
+						message: "maximum context length exceeded",
+						code: "context_length_exceeded",
+						type: "invalid_request_error",
+					},
+				}),
+				{ status: 400, headers: { "content-type": "application/json" } },
+			);
+		}
+		const items: Array<Record<string, unknown>> = batchCalls?.map(([name, args], index) => ({
+			type: "function_call",
+			id: `fc_${requests.length}_${index}`,
+			call_id: `call_${requests.length}_${index}`,
+			name,
+			arguments: JSON.stringify(args),
+			status: "completed",
+		})) ?? [
+			requestedName !== undefined || boundaryInput !== undefined
+				? {
+						type: "function_call",
+						id: `fc_${requests.length}`,
+						call_id: `call_${requests.length}`,
+						name: boundaryInput !== undefined ? "boundary_case" : "name_session",
+						arguments: JSON.stringify(boundaryInput ?? { name: requestedName }),
+						status: "completed",
+					}
+				: {
+						id: `msg_${requests.length}`,
+						type: "message",
+						role: "assistant",
+						status: "completed",
+						content: [{ type: "output_text", text: "DONE", annotations: [] }],
+					},
+		];
+		batchCalls = undefined;
+		requestedName = boundaryInput !== undefined ? renameAfterBoundary : undefined;
+		renameAfterBoundary = undefined;
+		boundaryInput = undefined;
+		const events = [
+			...items.flatMap((item, index) => [
+				{
+					type: "response.output_item.added",
+					output_index: index,
+					item: { ...item, ...(item.type === "message" ? { content: [] } : { arguments: "" }) },
+				},
+				{ type: "response.output_item.done", output_index: index, item },
+			]),
+			{
+				type: "response.completed",
+				response: {
+					id: `resp_${requests.length}`,
+					status: "completed",
+					output: items,
+					usage: { input_tokens: inputTokens, output_tokens: 2, total_tokens: inputTokens + 2 },
+				},
+			},
+		];
+		return new Response(
+			events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+			{ headers: { "content-type": "text/event-stream" } },
+		);
+	};
 	const sdkModule: unknown = await import(pathToFileURL(join(host, "dist/index.js")).href);
 	if (!isHostSdk(sdkModule)) {
 		throw new Error("host Pi SDK did not expose the expected session surface");
@@ -973,7 +975,8 @@ try {
 			dialogs,
 			[
 				{
-					message: 'Use the new name "release-planning"?',
+					message:
+						'Use the new name "release-planning"? This removes the protected token coordinator.',
 					siblingDone: true,
 					name: "release-coordinator",
 				},

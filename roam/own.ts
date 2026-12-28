@@ -20,6 +20,7 @@ import {
 	union,
 	viewer,
 } from "@earendil-works/pi-roam/v1";
+import { isRecord, repairAskQuestionArguments } from "./ask-question-arguments.ts";
 import { messages } from "./messages.ts";
 import { fitchKitPlugin } from "./plugin.ts";
 
@@ -33,17 +34,23 @@ export const AskQuestionInput = union([
 ]);
 export type AskQuestionInput = Static<typeof AskQuestionInput>;
 
-const answerItem = obj({
-	id: text,
-	selectedOptions: arr(text),
-	customText: opt(text),
-	wasCustom: bool(),
-	display: text,
-});
-export const AskQuestionAnswer = union([
-	obj({ mode: lit("questions"), answers: arr(answerItem, { min: 1 }) }),
-	obj({ mode: lit("handoff"), handoff: oneOf("done", "unable"), note: opt(str()) }),
-]);
+function answerSchema(display: typeof text) {
+	const item = obj({
+		id: text,
+		selectedOptions: arr(text),
+		customText: opt(text),
+		wasCustom: bool(),
+		display,
+	});
+	return union([
+		obj({ mode: lit("questions"), answers: arr(item, { min: 1 }) }),
+		obj({ mode: lit("handoff"), handoff: oneOf("done", "unable"), note: opt(str()) }),
+	]);
+}
+
+// Unanswered questions have an empty display until the form is complete.
+export const AskQuestionDraft = answerSchema(str());
+export const AskQuestionAnswer = answerSchema(text);
 export type AskQuestionAnswer = Static<typeof AskQuestionAnswer>;
 
 const requestId = str<RequestId>({ min: 1 });
@@ -72,7 +79,7 @@ export const FitchAskQuestionOutcome = fitchKitPlugin.remote("ask-question-outco
 	},
 });
 
-export const AskQuestionArgs = obj({
+const askQuestionFields = {
 	readId: opt(
 		described(
 			requestId,
@@ -100,7 +107,17 @@ export const AskQuestionArgs = obj({
 			"Ask in order. Overrides the single question. IDs default to question_<n>.",
 		),
 	),
-});
+};
+export const AskQuestionArgs = obj(askQuestionFields);
+
+/** Cards may see partial calls. Only Roam's worker validates the fields before execution. */
+export function prepareAskQuestionArgs(args: unknown): Record<string, unknown> {
+	const prepared = repairAskQuestionArguments(args, askQuestionFields);
+	if (!isRecord(prepared)) {
+		throw invalid("args", "Send the question arguments as an object.");
+	}
+	return prepared;
+}
 
 type NormalizedAsk =
 	| { readId: RequestId }
@@ -198,7 +215,6 @@ const askQuestion = {
 	workerRaise: true,
 	answeredBy: { atLeast: participant },
 	title: messages.message("requestTitle"),
-	waiting: messages("waiting"),
 	describe: (input: AskQuestionInput) =>
 		input.mode === "handoff"
 			? input.question
@@ -273,6 +289,8 @@ export const SETTINGS_READ = [
 export const FitchKitSettingsKind = fitchKitPlugin.thing("settings", {
 	version: 1,
 	make: { atLeast: admin },
+	placeAtLeast: admin,
+	override: true,
 	state: fields,
 	methods: { configure: method(changes) },
 	ticks: {

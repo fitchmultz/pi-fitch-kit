@@ -94,68 +94,69 @@ if (aiRoot === undefined) {
 	throw new Error("could not locate the host pi-ai package");
 }
 const temp = mkdtempSync(join(tmpdir(), "pi-backtick-guard-"));
-const cwd = join(temp, "project");
-mkdirSync(cwd);
-process.env.PI_CODING_AGENT_DIR = temp;
-process.env.PI_PACKAGE_DIR = host;
-process.env.PI_OFFLINE = "1";
 const originalFetch = globalThis.fetch;
-
-const requests: Array<Record<string, unknown>> = [];
-/** The tool call the fixture model issues on its next request. */
-let scripted: { name: string; args: Record<string, unknown> } | undefined;
-globalThis.fetch = async (
-	url: Parameters<typeof fetch>[0],
-	init: Parameters<typeof fetch>[1],
-): Promise<Response> => {
-	assert.equal(url, "https://guard.invalid/v1/responses", "no network may leave the fixture");
-	if (init === undefined || typeof init.body !== "string") {
-		throw new Error("fixture capture lost its request body");
-	}
-	requests.push(requireRecord(JSON.parse(init.body), "captured request"));
-	const item: Record<string, unknown> =
-		scripted === undefined
-			? {
-					id: `msg_${requests.length}`,
-					type: "message",
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "DONE", annotations: [] }],
-				}
-			: {
-					type: "function_call",
-					id: `fc_${requests.length}`,
-					call_id: `call_${requests.length}`,
-					name: scripted.name,
-					arguments: JSON.stringify(scripted.args),
-					status: "completed",
-				};
-	scripted = undefined;
-	const events = [
-		{
-			type: "response.output_item.added",
-			output_index: 0,
-			item: { ...item, ...(item.type === "message" ? { content: [] } : { arguments: "" }) },
-		},
-		{ type: "response.output_item.done", output_index: 0, item },
-		{
-			type: "response.completed",
-			response: {
-				id: `resp_${requests.length}`,
-				status: "completed",
-				output: [item],
-				usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
-			},
-		},
-	];
-	return new Response(
-		events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
-		{ headers: { "content-type": "text/event-stream" } },
-	);
-};
-
 let session: AgentSession | undefined;
+
 try {
+	const cwd = join(temp, "project");
+	mkdirSync(cwd);
+	process.env.PI_CODING_AGENT_DIR = temp;
+	process.env.PI_PACKAGE_DIR = host;
+	process.env.PI_OFFLINE = "1";
+
+	const requests: Array<Record<string, unknown>> = [];
+	/** The tool call the fixture model issues on its next request. */
+	let scripted: { name: string; args: Record<string, unknown> } | undefined;
+	globalThis.fetch = async (
+		url: Parameters<typeof fetch>[0],
+		init: Parameters<typeof fetch>[1],
+	): Promise<Response> => {
+		assert.equal(url, "https://guard.invalid/v1/responses", "no network may leave the fixture");
+		if (init === undefined || typeof init.body !== "string") {
+			throw new Error("fixture capture lost its request body");
+		}
+		requests.push(requireRecord(JSON.parse(init.body), "captured request"));
+		const item: Record<string, unknown> =
+			scripted === undefined
+				? {
+						id: `msg_${requests.length}`,
+						type: "message",
+						role: "assistant",
+						status: "completed",
+						content: [{ type: "output_text", text: "DONE", annotations: [] }],
+					}
+				: {
+						type: "function_call",
+						id: `fc_${requests.length}`,
+						call_id: `call_${requests.length}`,
+						name: scripted.name,
+						arguments: JSON.stringify(scripted.args),
+						status: "completed",
+					};
+		scripted = undefined;
+		const events = [
+			{
+				type: "response.output_item.added",
+				output_index: 0,
+				item: { ...item, ...(item.type === "message" ? { content: [] } : { arguments: "" }) },
+			},
+			{ type: "response.output_item.done", output_index: 0, item },
+			{
+				type: "response.completed",
+				response: {
+					id: `resp_${requests.length}`,
+					status: "completed",
+					output: [item],
+					usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+				},
+			},
+		];
+		return new Response(
+			events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+			{ headers: { "content-type": "text/event-stream" } },
+		);
+	};
+
 	const sdk: unknown = await import(pathToFileURL(join(host, "dist/index.js")).href);
 	if (!isHostSdk(sdk)) {
 		throw new Error("host Pi SDK did not expose the expected session surface");
@@ -292,6 +293,29 @@ try {
 	assert.equal(readFileSync(inProject("substituted-heredoc"), "utf8"), heredocText);
 	assert.ok(!existsSync(inProject("heredoc-ran")), "a quoted heredoc keeps backticks literal");
 	console.log("PASS backticks in a quoted heredoc run unchanged, also inside $(...)");
+
+	for (const command of [
+		"sh -c 'echo `touch shell-ran`'",
+		"bash -lc 'echo `touch shell-ran`'",
+		"eval 'echo `touch shell-ran`'",
+		"sh <<'EOF'\necho `touch shell-ran`\nEOF",
+		"echo 'echo `touch shell-ran`' | sh",
+		"printf '%s' 'echo `touch shell-ran`' | sh",
+		"cat <<'EOF' | sh\necho `touch shell-ran`\nEOF",
+	]) {
+		const output = await modelCalls("bash", { command });
+		assert.ok(output.includes(REFUSED), `${command}: ${output}`);
+		assert.ok(!existsSync(inProject("shell-ran")), command);
+	}
+	for (const command of [
+		"echo 'cat <<\"EOF\"\n`literal`\nEOF' | sh",
+		"sh <<'EOF' < /dev/null\necho `ignored`\nEOF",
+		"echo 'echo `ignored`' | sh < /dev/null",
+		"echo 'echo `ignored`' > /dev/null | sh",
+	]) {
+		assert.equal(await inspectBacktickCommand(command), undefined, command);
+	}
+	console.log("PASS nested shells, eval, heredocs, and direct pipes to a shell");
 
 	if (hasBackgroundCommand(sdk)) {
 		const background = await modelCalls("background_command", {

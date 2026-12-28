@@ -100,9 +100,9 @@ export const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 /** The sole loaded extension, failing loudly when the load did not produce one. */
 export const soleExtension = (loaded: { extensions: Extension[] }): Extension => {
-	const extension = loaded.extensions[0];
-	if (extension === undefined) {
-		throw new Error("expected exactly one loaded extension");
+	const [extension] = loaded.extensions;
+	if (loaded.extensions.length !== 1 || extension === undefined) {
+		throw new Error(`expected exactly one loaded extension, got ${loaded.extensions.length}`);
 	}
 	return extension;
 };

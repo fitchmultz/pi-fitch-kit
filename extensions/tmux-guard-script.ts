@@ -1,10 +1,18 @@
-import type { Command, CommandArgument, Word, WordPart } from "../roam/unbash.ts";
+import type {
+	Command,
+	CommandArgument,
+	Redirection,
+	RedirectOperator,
+	Word,
+	WordPart,
+} from "../roam/unbash.ts";
 import {
-	inspectProcessKill,
-	inspectTmuxArgs,
 	isWindowsPath,
 	pathBasename,
 	resolvePathAgainstDir,
+	SCRIPT_RUNNERS,
+	SHELL_RUNNERS,
+	unwrapCommand,
 	type XargsParsed,
 } from "./tmux-guard-argv.ts";
 
@@ -160,9 +168,68 @@ export const buildXargsCommand = (parsed: XargsParsed, rawInput: string): string
 	return [...base, ...inputTokens].map(shellQuoteToken).join(" ");
 };
 
+const SHELL_SCRIPT_EXT_RE = /\.(?:sh|bash|zsh|dash|ksh)$/i;
+const PROGRAM_SCRIPT_EXT_RE = /\.(?:[cm]?[jt]sx?|py|rb|pl)$/i;
+
+const shebangRunner = (source: string): string | undefined => {
+	const newline = source.indexOf("\n");
+	const firstLine = newline === -1 ? source : source.slice(0, newline);
+	if (!firstLine.startsWith("#!")) {
+		return undefined;
+	}
+	const tokens = firstLine
+		.slice(2)
+		.trim()
+		.split(/\s+/)
+		.filter((token) => token.length > 0);
+	const first = tokens[0];
+	if (first === undefined) {
+		return undefined;
+	}
+	const head = pathBasename(first);
+	if (head !== "env") {
+		return head;
+	}
+	let index = 1;
+	while (index < tokens.length) {
+		const token = tokens[index] ?? "";
+		if (token.startsWith("-") || /^[A-Za-z_]\w*=/.test(token)) {
+			index += 1;
+			continue;
+		}
+		break;
+	}
+	const runner = tokens[index];
+	return runner === undefined ? undefined : pathBasename(runner.replace(/^["']|["']$/g, ""));
+};
+
+export type ScriptScanner = "shell" | "script";
+
+/** Chooses the shell or program scanner for a local script from its extension or shebang. */
+export const scriptScannerFor = (rawPath: string, source: string): ScriptScanner => {
+	const runner = shebangRunner(source);
+	if (runner !== undefined) {
+		if (SHELL_RUNNERS.has(runner)) {
+			return "shell";
+		}
+		if (SCRIPT_RUNNERS.has(runner)) {
+			return "script";
+		}
+	}
+	if (SHELL_SCRIPT_EXT_RE.test(rawPath)) {
+		return "shell";
+	}
+	if (PROGRAM_SCRIPT_EXT_RE.test(rawPath)) {
+		return "script";
+	}
+	return "shell";
+};
+
 const SPAWN_CALL_HEAD_RE =
-	/\b(execSync|exec|execFileSync|execFile|spawnSync|spawn|run|Popen|check_call|check_output|call|system|popen)\s*\(/g;
+	/(?:((?<![\w$])[\w$]+|\/[a-z]*)\s*\.\s*)?\b(execSync|exec|execFileSync|execFile|fork|spawnSync|spawn|run|Popen|check_call|check_output|call|system|popen)\s*\(/g;
 const SHELL_STRING_FNS = new Set(["execSync", "exec", "system", "popen"]);
+const REGEX_DECLARATION_RE =
+	/(?<![\w$])([A-Za-z_$][\w$]*)\s*=\s*(?:\/(?:\\.|[^/\\\n])+\/[a-z]*|(?:new\s+)?RegExp\s*\()/g;
 const TEMPLATE_SHELL_RE = /\$\s*`((?:\\.|[^`\\])*)`/g;
 const STRING_ESCAPES: Readonly<Record<string, string>> = {
 	n: "\n",
@@ -181,7 +248,9 @@ const parseCallTokens = (rawArgs: string): { strings: string[]; argv: string[] }
 	const strings: string[] = [];
 	const argv: string[] = [];
 	const tokenRe = /'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|`((?:\\.|[^`\\])*)`|([^\s,[\]{}()]+)/g;
-	for (const match of rawArgs.matchAll(tokenRe)) {
+	// Python keyword arguments and Bun options name the command before its first token.
+	const args = rawArgs.replace(/^\s*(?:\{\s*)?(?:[\w$]+|"[\w$]+"|'[\w$]+')\s*[:=]\s*/, "");
+	for (const match of args.matchAll(tokenRe)) {
 		const rawQuoted = match[1] ?? match[2] ?? match[3];
 		if (rawQuoted !== undefined) {
 			const decoded = decodeStringEscapes(rawQuoted);
@@ -194,29 +263,16 @@ const parseCallTokens = (rawArgs: string): { strings: string[]; argv: string[] }
 	return { strings, argv };
 };
 
-const inspectSingleArgvToken = (name: string, rest: readonly string[]): string | undefined => {
-	if (name === "tmux") {
-		return inspectTmuxArgs(rest);
+const inspectArgvTokens = async (
+	tokens: readonly string[],
+	label: string,
+	inspectShell: (cmd: string) => Promise<string | undefined>,
+): Promise<string | undefined> => {
+	if (tokens.length === 0) {
+		return undefined;
 	}
-	if (name === "pkill" || name === "killall") {
-		return inspectProcessKill(name, rest, () => true);
-	}
-	return undefined;
-};
-
-const inspectArgvTokens = (tokens: readonly string[], label: string): string | undefined => {
-	for (let index = 0; index < tokens.length; index += 1) {
-		const token = tokens[index];
-		if (token === undefined) {
-			continue;
-		}
-		const name = pathBasename(token.replace(/^\\+/, ""));
-		const hit = inspectSingleArgvToken(name, tokens.slice(index + 1));
-		if (hit !== undefined) {
-			return hit.replace("Blocked: ", `Blocked in ${label}: `);
-		}
-	}
-	return undefined;
+	const hit = await inspectShell(tokens.map(shellQuoteToken).join(" "));
+	return hit === undefined ? undefined : hit.replace("Blocked: ", `Blocked in ${label}: `);
 };
 
 const skipQuotedLiteral = (source: string, quoteStart: number): number => {
@@ -265,25 +321,28 @@ const inspectSpawnCall = async (
 	inspectShell: (cmd: string) => Promise<string | undefined>,
 ): Promise<string | undefined> => {
 	const { strings, argv } = parseCallTokens(rawArgs);
-	const isShellCall = SHELL_STRING_FNS.has(fnName);
-	for (const candidate of strings) {
-		if (!isShellCall && !/\s/.test(candidate)) {
-			continue;
+	if (SHELL_STRING_FNS.has(fnName)) {
+		for (const candidate of strings) {
+			const hit = await inspectShell(candidate);
+			if (hit !== undefined) {
+				return hit.replace("Blocked: ", `Blocked in ${label}: `);
+			}
 		}
-		const hit = await inspectShell(candidate);
+		return undefined;
+	}
+	const command = argv[0];
+	if (command !== undefined && /\s/.test(command)) {
+		const hit = await inspectShell(command);
 		if (hit !== undefined) {
 			return hit.replace("Blocked: ", `Blocked in ${label}: `);
 		}
 	}
-	return inspectArgvTokens(argv, label);
+	return await inspectArgvTokens(argv, label, inspectShell);
 };
 
 const hasTmuxKillKeywords = (source: string): boolean =>
 	source.includes("tmux") &&
-	(source.includes("kill-ser") ||
-		source.includes("kill-ses") ||
-		source.includes("pkill") ||
-		source.includes("killall"));
+	(source.includes("kill") || source.includes("pgrep") || source.includes("pidof"));
 
 const inspectTemplateShellMatches = async (
 	source: string,
@@ -319,11 +378,23 @@ export const inspectScriptSourceWithShell = async (
 	if (templateHit !== undefined) {
 		return templateHit;
 	}
+	const regexReceivers = new Set(Array.from(source.matchAll(REGEX_DECLARATION_RE), (m) => m[1]));
 	for (const match of source.matchAll(SPAWN_CALL_HEAD_RE)) {
-		const fnName = match[1];
+		const [, receiver, fnName] = match;
+		if (fnName === undefined) {
+			continue;
+		}
+		// RegExp.exec searches text, even when its argument looks like a shell command.
+		if (
+			fnName === "exec" &&
+			receiver !== undefined &&
+			(receiver.startsWith("/") || regexReceivers.has(receiver))
+		) {
+			continue;
+		}
 		const openParenIndex = match.index + match[0].length - 1;
 		const rawArgs = readBalancedCallArgs(source, openParenIndex);
-		if (fnName !== undefined && rawArgs !== undefined) {
+		if (rawArgs !== undefined) {
 			const hit = await inspectSpawnCall(fnName, rawArgs, label, inspectShell);
 			if (hit !== undefined) {
 				return hit;
@@ -335,10 +406,17 @@ export const inspectScriptSourceWithShell = async (
 
 const formatEchoCall = (args: readonly string[]): string => {
 	let index = 0;
-	while (index < args.length && /^-[neE]+$/.test(args[index] ?? "")) {
+	let newline = "\n";
+	for (const arg of args) {
+		if (!/^-[neE]+$/.test(arg)) {
+			break;
+		}
+		if (arg.includes("n")) {
+			newline = "";
+		}
 		index += 1;
 	}
-	return decodeStringEscapes(args.slice(index).join(" "));
+	return decodeStringEscapes(args.slice(index).join(" ")) + newline;
 };
 
 const formatPrintfCall = (args: readonly string[]): string => {
@@ -377,4 +455,78 @@ const formatPrintfCall = (args: readonly string[]): string => {
 /** Evaluates `printf` format/arguments and `echo` flags into the text written to a redirect or pipe. */
 export const formatShellOutputCall = (head: string, args: readonly string[]): string => {
 	return head === "echo" ? formatEchoCall(args) : formatPrintfCall(args);
+};
+
+const STDOUT_WRITE_OPS = new Set<RedirectOperator>([">", ">>", ">|", "&>", "&>>"]);
+
+const isRedirectDescriptorFd = (descriptor: Redirection["descriptor"], fd: number): boolean =>
+	descriptor === undefined || (descriptor.type === "FileDescriptor" && descriptor.value === fd);
+
+const isStdinRedirect = (redir: Redirection): boolean => {
+	if (!isRedirectDescriptorFd(redir.descriptor, 0)) {
+		return false;
+	}
+	if (redir.type === "HereDoc" || redir.type === "HereString") {
+		return true;
+	}
+	return redir.operator === "<" || redir.operator === "<>" || redir.operator === "<&";
+};
+
+export const hasStdinRedirect = (redirects: readonly Redirection[]): boolean =>
+	redirects.some(isStdinRedirect);
+
+export const hasStdoutWriteRedirect = (redirects: readonly Redirection[]): boolean =>
+	redirects.some(
+		(redir) =>
+			redir.type === "Redirect" &&
+			STDOUT_WRITE_OPS.has(redir.operator) &&
+			isRedirectDescriptorFd(redir.descriptor, 1),
+	);
+
+/** Only the last stdin redirection supplies stdin; an earlier heredoc is ignored after `< file`. */
+export const lastStdinRedirectBody = (redirects: readonly Redirection[]): string | undefined => {
+	for (let index = redirects.length - 1; index >= 0; index -= 1) {
+		const redir = redirects[index];
+		if (redir === undefined || !isStdinRedirect(redir)) {
+			continue;
+		}
+		if (redir.type === "HereDoc") {
+			return redir.body.text;
+		}
+		if (redir.type === "HereString" && redir.target !== undefined) {
+			return redir.target.value;
+		}
+		return undefined;
+	}
+	return undefined;
+};
+
+const hasOnlyStdinOperands = (args: readonly string[]): boolean => {
+	let afterDoubleDash = false;
+	for (const arg of args) {
+		if (!afterDoubleDash && arg === "--") {
+			afterDoubleDash = true;
+			continue;
+		}
+		if (!afterDoubleDash && arg.startsWith("-") && arg !== "-") {
+			continue;
+		}
+		if (arg !== "-") {
+			return false;
+		}
+	}
+	return true;
+};
+
+/** Static text a simple command writes via arguments or stdin, ignoring stdout redirection. */
+export const commandStdout = (command: Command): string | undefined => {
+	const argv = unwrapCommand(commandWords(command).map(argText));
+	const head = pathBasename(argv[0] ?? "");
+	const args = argv.slice(1);
+	if (head === "echo" || head === "printf") {
+		return args.length > 0 ? formatShellOutputCall(head, args) : undefined;
+	}
+	return head === "cat" && hasOnlyStdinOperands(args)
+		? lastStdinRedirectBody(command.redirects)
+		: undefined;
 };

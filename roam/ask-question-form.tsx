@@ -21,7 +21,28 @@ import {
 	useMessages,
 	useNarrowViewport,
 } from "@earendil-works/pi-roam/v1/web";
-import { type CSSProperties, type ReactElement, type ReactNode, useId, useState } from "react";
+import {
+	type CSSProperties,
+	type ReactElement,
+	type ReactNode,
+	useEffect,
+	useId,
+	useRef,
+	useState,
+} from "react";
+import {
+	buildHandoffAnswer,
+	buildQuestionAnswerItem,
+	buildQuestionsAnswer,
+	dedupeOptions,
+	deleteDraft,
+	type DraftEntry,
+	EMPTY_DRAFT,
+	entryFromDraft,
+	recalledDraft,
+	rememberDraft,
+	toDraftAnswer,
+} from "./ask-question-drafts.ts";
 import styles from "./ask-question-form.module.css";
 import { messages } from "./messages.ts";
 import type { AskQuestionAnswer, AskQuestionInput, AskQuestionItem } from "./own.ts";
@@ -29,21 +50,6 @@ import type { AskQuestionAnswer, AskQuestionInput, AskQuestionItem } from "./own
 type Props = RequestFormProps<AskQuestionInput, AskQuestionAnswer>;
 type QuestionsInput = Extract<AskQuestionInput, { readonly mode: "questions" }>;
 type HandoffInput = Extract<AskQuestionInput, { readonly mode: "handoff" }>;
-type QuestionsAnswer = Extract<AskQuestionAnswer, { readonly mode: "questions" }>;
-type HandoffAnswer = Extract<AskQuestionAnswer, { readonly mode: "handoff" }>;
-type AnswerEntry = QuestionsAnswer["answers"][number];
-
-type DraftEntry = {
-	readonly selectedOptions: readonly string[];
-	readonly otherSelected: boolean;
-	readonly customText: string;
-};
-
-const EMPTY_DRAFT: DraftEntry = {
-	selectedOptions: [],
-	otherSelected: false,
-	customText: "",
-};
 
 // NUL prefix prevents collision with any real trimmed option string.
 const OTHER_VALUE = "\u0000other";
@@ -80,13 +86,6 @@ function settle(promise: Promise<unknown>): void {
 	void promise.catch(() => undefined);
 }
 
-function dedupeOptions(options: readonly string[] | undefined): readonly string[] {
-	if (options === undefined || options.length === 0) {
-		return [];
-	}
-	return [...new Set(options)];
-}
-
 function otherOptionLabel(
 	choices: readonly string[],
 	otherLabel: string,
@@ -101,155 +100,6 @@ function otherOptionLabel(
 		label = `${customLabel} (${suffix})`;
 	}
 	return label;
-}
-
-function entryFromDraft(
-	question: AskQuestionItem,
-	draft: AskQuestionAnswer | undefined,
-): DraftEntry {
-	if (draft?.mode !== "questions") {
-		return EMPTY_DRAFT;
-	}
-	const found = draft.answers.find((item) => item.id === question.id);
-	if (found === undefined) {
-		return EMPTY_DRAFT;
-	}
-	return {
-		selectedOptions: found.selectedOptions,
-		otherSelected: found.wasCustom,
-		customText: found.customText ?? "",
-	};
-}
-
-function formatDisplay(selectedOptions: readonly string[], customText: string): string {
-	const trimmed = customText.trim();
-	const parts = trimmed.length > 0 ? [...selectedOptions, trimmed] : [...selectedOptions];
-	return parts.join(", ");
-}
-
-function toDraftAnswer(
-	questions: readonly AskQuestionItem[],
-	entries: ReadonlyMap<string, DraftEntry>,
-): QuestionsAnswer {
-	return {
-		mode: "questions",
-		answers: questions.map((question): AnswerEntry => {
-			const entry = entries.get(question.id) ?? EMPTY_DRAFT;
-			const display = formatDisplay(
-				entry.selectedOptions,
-				entry.otherSelected ? entry.customText : "",
-			);
-			if (entry.customText.length > 0) {
-				return {
-					id: question.id,
-					selectedOptions: [...entry.selectedOptions],
-					customText: entry.customText,
-					wasCustom: entry.otherSelected,
-					display,
-				};
-			}
-			return {
-				id: question.id,
-				selectedOptions: [...entry.selectedOptions],
-				wasCustom: entry.otherSelected,
-				display,
-			};
-		}),
-	};
-}
-
-function buildQuestionAnswerItem(
-	question: AskQuestionItem,
-	entry: DraftEntry,
-): AnswerEntry | undefined {
-	const choices = dedupeOptions(question.options);
-	const trimmed = entry.customText.trim();
-
-	if (choices.length === 0) {
-		if (trimmed.length === 0) {
-			return undefined;
-		}
-		return {
-			id: question.id,
-			selectedOptions: [],
-			customText: trimmed,
-			wasCustom: true,
-			display: trimmed,
-		};
-	}
-
-	if (question.multiSelect !== true) {
-		if (entry.otherSelected) {
-			if (trimmed.length === 0) {
-				return undefined;
-			}
-			return {
-				id: question.id,
-				selectedOptions: [],
-				customText: trimmed,
-				wasCustom: true,
-				display: trimmed,
-			};
-		}
-		if (entry.selectedOptions.length !== 1) {
-			return undefined;
-		}
-		const chosen = entry.selectedOptions[0];
-		if (!choices.includes(chosen)) {
-			return undefined;
-		}
-		return {
-			id: question.id,
-			selectedOptions: [chosen],
-			wasCustom: false,
-			display: chosen,
-		};
-	}
-
-	const validChoices = choices.filter((choice) => entry.selectedOptions.includes(choice));
-	if (entry.otherSelected) {
-		if (trimmed.length === 0) {
-			return undefined;
-		}
-		return {
-			id: question.id,
-			selectedOptions: validChoices,
-			customText: trimmed,
-			wasCustom: true,
-			display: [...validChoices, trimmed].join(", "),
-		};
-	}
-	if (validChoices.length === 0) {
-		return undefined;
-	}
-	return {
-		id: question.id,
-		selectedOptions: validChoices,
-		wasCustom: false,
-		display: validChoices.join(", "),
-	};
-}
-
-function buildQuestionsAnswer(
-	questions: readonly AskQuestionItem[],
-	entries: ReadonlyMap<string, DraftEntry>,
-): QuestionsAnswer | undefined {
-	const answers: AnswerEntry[] = [];
-	for (const question of questions) {
-		const item = buildQuestionAnswerItem(question, entries.get(question.id) ?? EMPTY_DRAFT);
-		if (item === undefined) {
-			return undefined;
-		}
-		answers.push(item);
-	}
-	return { mode: "questions", answers };
-}
-
-function buildHandoffAnswer(handoff: "done" | "unable", note: string): HandoffAnswer {
-	const trimmed = note.trim();
-	return trimmed.length > 0
-		? { mode: "handoff", handoff, note: trimmed }
-		: { mode: "handoff", handoff };
 }
 
 function shouldOfferExpand(input: QuestionsInput, compact: boolean): boolean {
@@ -306,7 +156,11 @@ function SettledSummary({
 						<Chip.Label>{t(mine.handoff === "done" ? "done" : "unable")}</Chip.Label>
 					</Chip.Root>
 				</Stack>
-				{note.length > 0 ? <Text data-fitchkit-settled-note="">{note}</Text> : null}
+				{note.length > 0 ? (
+					<Text className={styles.words} data-fitchkit-settled-note="">
+						{note}
+					</Text>
+				) : null}
 			</Stack>
 		);
 	}
@@ -324,13 +178,19 @@ function SettledSummary({
 			{mine.answers.map((item) => {
 				const prompt = questionById.get(item.id)?.question;
 				return (
-					<Stack align="stretch" data-fitchkit-settled-answer={item.id} gap="xxSmall" key={item.id}>
+					<Stack
+						align="stretch"
+						className={styles.historyAnswer}
+						data-fitchkit-settled-answer={item.id}
+						gap="xxSmall"
+						key={item.id}
+					>
 						{multiple && prompt !== undefined ? (
-							<Heading level={4} size={6}>
+							<Heading className={styles.words} level={4} size={6}>
 								{prompt}
 							</Heading>
 						) : null}
-						<Text>{item.display}</Text>
+						<Text className={styles.words}>{item.display}</Text>
 					</Stack>
 				);
 			})}
@@ -363,6 +223,10 @@ function SingleSelectQuestion({
 	const fieldErrorId = useId();
 	const otherLabel = otherOptionLabel(choices, t("other"), t("customAnswer"));
 	const selectedValue = entry.otherSelected ? OTHER_VALUE : (entry.selectedOptions[0] ?? "");
+	const missingAnswer =
+		entry.otherSelected && entry.customText.trim().length === 0
+			? "textAnswerRequired"
+			: "choiceAnswerRequired";
 
 	const handleRadioChange = (value: unknown): void => {
 		if (typeof value !== "string") {
@@ -434,7 +298,7 @@ function SingleSelectQuestion({
 							id={fieldErrorId}
 							style={FIELD_ERROR_STYLE}
 						>
-							{t("choiceAnswerRequired")}
+							{t(missingAnswer)}
 						</Text>
 					) : null}
 				</Stack>
@@ -443,7 +307,9 @@ function SingleSelectQuestion({
 				<Field.Root invalid={invalid && entry.customText.trim().length === 0}>
 					<Input
 						aria-describedby={invalid ? fieldErrorId : errorId}
-						aria-label={t("customAnswer")}
+						aria-invalid={invalid || undefined}
+						aria-label={`${t("customAnswer")}: ${question.question}`}
+						className={styles.writeInInput}
 						data-fitchkit-custom-input={question.id}
 						disabled={disabled}
 						onChange={(event) => {
@@ -486,6 +352,10 @@ function MultiSelectQuestion({
 	const { t } = useMessages(messages);
 	const fieldErrorId = useId();
 	const otherLabel = otherOptionLabel(choices, t("other"), t("customAnswer"));
+	const missingAnswer =
+		entry.otherSelected && entry.customText.trim().length === 0
+			? "textAnswerRequired"
+			: "choiceAnswerRequired";
 
 	const toggleOption = (choice: string, checked: boolean): void => {
 		const nextSelected = choices.filter((item) => {
@@ -566,7 +436,7 @@ function MultiSelectQuestion({
 							id={fieldErrorId}
 							style={FIELD_ERROR_STYLE}
 						>
-							{t("choiceAnswerRequired")}
+							{t(missingAnswer)}
 						</Text>
 					) : null}
 				</Stack>
@@ -575,7 +445,9 @@ function MultiSelectQuestion({
 				<Field.Root invalid={invalid && entry.customText.trim().length === 0}>
 					<Input
 						aria-describedby={invalid ? fieldErrorId : errorId}
-						aria-label={t("customAnswer")}
+						aria-invalid={invalid || undefined}
+						aria-label={`${t("customAnswer")}: ${question.question}`}
+						className={styles.writeInInput}
 						data-fitchkit-custom-input={question.id}
 						disabled={disabled}
 						onChange={(event) => {
@@ -634,6 +506,7 @@ function QuestionSection({
 					</Field.Label>
 					<TextArea
 						aria-describedby={invalid ? fieldErrorId : errorId}
+						aria-invalid={invalid || undefined}
 						data-fitchkit-text-input={question.id}
 						disabled={disabled}
 						onValueChange={(value) => {
@@ -721,7 +594,7 @@ function FormActionBar({
 }): ReactElement {
 	if (narrow) {
 		return (
-			<Stack align="stretch" data-fitchkit-actions="stacked" gap="xSmall">
+			<Stack align="stretch" data-fitchkit-actions="stacked" gap="small">
 				{leading}
 				{primary}
 				{secondary}
@@ -768,7 +641,43 @@ function QuestionsFormBody({
 	const { t } = useMessages(messages);
 	const narrow = useNarrowViewport();
 	const [showInvalid, setShowInvalid] = useState(false);
+	const [invalidSubmit, setInvalidSubmit] = useState(0);
 	const errorId = useId();
+	const formRef = useRef<HTMLFormElement>(null);
+
+	useEffect(() => {
+		if (invalidSubmit === 0) {
+			return;
+		}
+		const form = formRef.current;
+		if (form === null) {
+			return;
+		}
+		for (const question of form.querySelectorAll<HTMLElement>("[data-fitchkit-question]")) {
+			const invalid = question.querySelector<HTMLElement>('[aria-invalid="true"]');
+			if (invalid === null) {
+				continue;
+			}
+			const selectors = [
+				"[data-fitchkit-custom-input]",
+				"[data-fitchkit-text-input]",
+				"[data-fitchkit-option]",
+				"[data-fitchkit-other]",
+				"input, textarea, select, button, [tabindex]",
+			];
+			let target: HTMLElement | null = null;
+			for (const selector of selectors) {
+				target = question.querySelector<HTMLElement>(selector);
+				if (target !== null) {
+					break;
+				}
+			}
+			const control = target ?? invalid;
+			control.scrollIntoView({ block: "nearest" });
+			control.focus();
+			return;
+		}
+	}, [invalidSubmit]);
 
 	const entries = new Map<string, DraftEntry>(
 		input.questions.map((question) => [question.id, entryFromDraft(question, draft)]),
@@ -804,12 +713,14 @@ function QuestionsFormBody({
 		<Form
 			data-fitchkit-ask-form="questions"
 			data-fitchkit-narrow={narrow ? "" : undefined}
+			ref={formRef}
 			onFormSubmit={() => {
 				if (actionsDisabled) {
 					return;
 				}
 				if (payload === undefined) {
 					setShowInvalid(true);
+					setInvalidSubmit((count) => count + 1);
 					return;
 				}
 				settle(answer(payload));
@@ -850,6 +761,7 @@ function QuestionsFormBody({
 				<FormActionBar
 					decline={
 						<Button
+							className={styles.actionButton}
 							disabled={actionsDisabled}
 							hierarchy="tertiary"
 							onClick={() => {
@@ -866,7 +778,12 @@ function QuestionsFormBody({
 					leading={!multiple ? expandButton : undefined}
 					narrow={narrow}
 					primary={
-						<Button disabled={refreshing || !canAnswer} pending={pending} type="submit">
+						<Button
+							className={styles.actionButton}
+							disabled={refreshing || !canAnswer}
+							pending={pending}
+							type="submit"
+						>
 							{t(pending ? "sending" : "send")}
 						</Button>
 					}
@@ -940,6 +857,7 @@ function HandoffFormBody({
 			<FormActionBar
 				decline={
 					<Button
+						className={styles.actionButton}
 						disabled={actionsDisabled}
 						hierarchy="tertiary"
 						onClick={() => {
@@ -956,6 +874,7 @@ function HandoffFormBody({
 				narrow={narrow}
 				primary={
 					<Button
+						className={styles.actionButton}
 						data-fitchkit-handoff="done"
 						disabled={refreshing || !canAnswer}
 						hierarchy="primary"
@@ -974,6 +893,7 @@ function HandoffFormBody({
 				}
 				secondary={
 					<Button
+						className={styles.actionButton}
 						data-fitchkit-handoff="unable"
 						disabled={actionsDisabled}
 						hierarchy="secondary"
@@ -994,19 +914,27 @@ function HandoffFormBody({
 }
 
 export function FitchAskQuestionForm(props: Props): ReactElement | null {
-	const { input, status, mine, canAnswer, refreshing } = props;
+	const { request, input, status, mine, canAnswer, refreshing } = props;
 	const hasSettledAnswer = mine !== undefined && mine !== null;
 
-	if (status !== "open") {
+	useEffect(() => {
+		if (status !== "open") {
+			deleteDraft(request);
+		}
+	}, [request, status]);
+
+	if (status !== "open" || (!canAnswer && (!refreshing || hasSettledAnswer))) {
 		return hasSettledAnswer ? <SettledSummary input={input} mine={mine} /> : null;
 	}
 
-	if (!canAnswer && (!refreshing || hasSettledAnswer)) {
-		return hasSettledAnswer ? <SettledSummary input={input} mine={mine} /> : null;
-	}
+	const draft = props.draft ?? recalledDraft(request);
+	const setDraft = (value: AskQuestionAnswer): void => {
+		rememberDraft(request, value);
+		props.setDraft(value);
+	};
 
 	if (input.mode === "handoff") {
-		return <HandoffFormBody {...props} input={input} />;
+		return <HandoffFormBody {...props} draft={draft} input={input} setDraft={setDraft} />;
 	}
-	return <QuestionsFormBody {...props} input={input} />;
+	return <QuestionsFormBody {...props} draft={draft} input={input} setDraft={setDraft} />;
 }

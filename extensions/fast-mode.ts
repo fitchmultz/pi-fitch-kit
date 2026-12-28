@@ -6,7 +6,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import {
-	ANTHROPIC_FAST_PROVIDERS,
 	ANTHROPIC_TOGGLE,
 	OPENAI_TOGGLE,
 	PRIORITY_TOGGLES,
@@ -25,6 +24,7 @@ import {
 	type Toggle,
 } from "./fast-mode-policy.ts";
 import {
+	ANTHROPIC_FAST_PROVIDERS,
 	applyOpenAiOrXaiTierToPayload,
 	ULTRAFAST_PROVIDERS,
 	ultrafastEligible,
@@ -33,8 +33,6 @@ import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { onProviderStream } from "./hook-options.ts";
 import { FastModeSession, isCacheReplay } from "./fast-mode-session.ts";
 import { googleTierStatePath, registerGoogleTier } from "./google-tier.ts";
-
-export { fastRates } from "./fast-mode-policy.ts";
 
 // /reload replaces the extension module but keeps the same session manager.
 // Hand off only that manager's unresolved launch error to its next factory.
@@ -87,6 +85,7 @@ const handleSessionStart = (
 	event: SessionStartEvent & { restoredFromWorkingSession?: true },
 	ctx: ExtensionContext,
 ): void => {
+	const coldStartup = event.reason === "startup" && event.restoredFromWorkingSession !== true;
 	let error: string | undefined;
 	// Fitch Pi restores the original flags on restart, even after a later /fast off.
 	if (event.restoredFromWorkingSession !== true) {
@@ -101,7 +100,10 @@ const handleSessionStart = (
 	const policy = session.policy(ctx);
 	if (
 		error === undefined &&
-		(policy.local === "ultrafast" || (!policy.delegated && policy.shared === "ultrafast"))
+		(policy.local === "ultrafast" ||
+			(!policy.delegated &&
+				(policy.shared === "ultrafast" ||
+					(coldStartup && pi.getFlag("fast") === true && policy.shared === "priority"))))
 	) {
 		notify(ctx, openAIStatus(ctx, policy));
 	}
@@ -228,7 +230,9 @@ function applyOpenAICommand(
 		return;
 	}
 	const label = previous === "ultrafast" && mode === "off" ? "ultrafast" : "priority";
-	notify(ctx, `OpenAI ${label} requests ${mode !== "off" ? "ON" : "OFF"}`);
+	const inactive =
+		mode !== "off" && !OPENAI_TOGGLE.eligible(ctx.model) ? " (inactive on this model)" : "";
+	notify(ctx, `OpenAI ${label} requests ${mode !== "off" ? "ON" : "OFF"}${inactive}`);
 }
 const runToggleCommand = async (
 	args: string,
@@ -253,7 +257,8 @@ const runToggleCommand = async (
 	}
 	const on = simpleToggle(command, toggle.statePath(ctx));
 	session.updateFooter(ctx, undefined, { toggle, on });
-	notify(ctx, `${toggle.label} fast mode ${on ? "ON" : "OFF"}`, "info");
+	const inactive = on && !toggle.eligible(ctx.model) ? " (inactive on this model)" : "";
+	notify(ctx, `${toggle.label} fast mode ${on ? "ON" : "OFF"}${inactive}`, "info");
 };
 
 const ULTRAFAST_VERBS = new Set(["on", "off", "toggle", "status", "reset"]);
@@ -423,19 +428,23 @@ function fastMode(pi: ExtensionAPI): void {
 	const session = new FastModeSession((type, data) => pi.appendEntry(type, data));
 
 	pi.registerFlag("fast", {
-		description: "Start with OpenAI priority/fast mode enabled",
+		description: "Start with shared OpenAI priority/fast mode enabled (persists across sessions)",
 		type: "boolean",
 		default: false,
 	});
 	pi.registerFlag("ultrafast", {
 		description:
-			"Start with Ultrafast requests on supported OpenAI or ChatGPT rotation models (up to 6x API/credit price; cannot combine with --fast)",
+			"Start with shared Ultrafast requests on supported OpenAI or ChatGPT rotation models (up to 6x API/credit price; persists across sessions; cannot combine with --fast)",
 		type: "boolean",
 		default: false,
 	});
 	pi.on("input", (event, ctx) => {
 		const error = session.startupError;
-		if (error === undefined || event.source === "extension" || !OPENAI_TOGGLE.eligible(ctx.model)) {
+		if (
+			error === undefined ||
+			event.source === "extension" ||
+			(ctx.hasUI && !OPENAI_TOGGLE.eligible(ctx.model))
+		) {
 			return;
 		}
 		notify(ctx, error, "error");

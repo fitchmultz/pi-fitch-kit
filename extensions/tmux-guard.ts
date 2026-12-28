@@ -101,9 +101,11 @@ export default function tmuxGuard(pi: ExtensionAPI): void {
 			return { block: true, reason: directHit };
 		}
 		if (!target.ok && tracker.usedRelativeLookup) {
-			const { ADVICE } = await import("./tmux-guard-argv.ts");
 			const suffix = target.error.endsWith(".") ? "" : ".";
-			return { block: true, reason: `Blocked: ${target.error}${suffix} ${ADVICE}` };
+			return {
+				block: true,
+				reason: `Blocked: ${target.error}${suffix} Nothing ran. Use an absolute path or restore the working directory, then retry.`,
+			};
 		}
 		return;
 	};

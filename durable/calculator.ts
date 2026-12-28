@@ -1,4 +1,9 @@
-import { evaluateExpression, MAX_EXPRESSION_LENGTH } from "../extensions/calculator-eval.ts";
+import {
+	CALCULATOR_DESCRIPTION,
+	CALCULATOR_EXPRESSION_DESCRIPTION,
+	evaluateExpression,
+	MAX_EXPRESSION_LENGTH,
+} from "../extensions/calculator-eval.ts";
 import { type ToolFailure, toolFailure } from "./types.ts";
 
 export { createCalculatorTool };
@@ -30,12 +35,16 @@ export type CalculatorTool = {
 function createCalculatorTool(options: CalculatorOptions = {}): CalculatorTool {
 	return {
 		name: "calculator",
-		description:
-			"Calculate decimal arithmetic, scientific functions, and statistics. Use sum([...]) for totals, roundTo(value, places) for rounding, and a flat array for multiple results.",
+		description: CALCULATOR_DESCRIPTION,
 		parameters: {
 			type: "object",
 			properties: {
-				expression: { type: "string", minLength: 1, maxLength: MAX_EXPRESSION_LENGTH },
+				expression: {
+					type: "string",
+					minLength: 1,
+					maxLength: MAX_EXPRESSION_LENGTH,
+					description: CALCULATOR_EXPRESSION_DESCRIPTION,
+				},
 			},
 			required: ["expression"],
 			additionalProperties: false,

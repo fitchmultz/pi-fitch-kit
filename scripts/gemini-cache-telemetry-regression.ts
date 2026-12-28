@@ -330,7 +330,12 @@ await test(
 	},
 );
 
-for (const model of ["gemini-helium", "models/gemini-helium", "gemini-4-helium"]) {
+for (const model of [
+	"gemini-helium",
+	"models/gemini-helium",
+	"gemini-4-helium",
+	"vendor-gemini-4-neon",
+]) {
 	await test(`GenerateContent records cache usage for ${model}`, async (t) => {
 		const { cwd, session, close } = await openSession(t, "google-generative-ai", model);
 		const path = join(cwd, "telemetry.jsonl");
@@ -618,6 +623,84 @@ await test("native hooks observe namespaced physical routes behind a virtual sel
 	assert.equal(switched.systemHashChanged, false);
 	assert.equal(switched.toolsHashChanged, false);
 	assert.equal(switched.genConfigHashChanged, false);
+});
+
+await test("missing request samples never emit false hash-change markers", async (t) => {
+	const { cwd, session, close } = await openSession(t, "google-generative-ai", "gemini-4-carbon");
+	const path = join(cwd, "rows.jsonl");
+	setEnv(t, override, path);
+	const runner = session.extensionRunner;
+	const payload = {
+		model: "gemini-live-4-neon",
+		contents: [secretPrompt],
+		system_instruction: { text: secretSystem },
+		config: {
+			temperature: 0,
+			tools: [{ functionDeclarations: [{ name: "first" }] }],
+		},
+	};
+	const emit = () => runner.emitMessageEnd({ type: "message_end", message: assistant(100) });
+	await runner.emitBeforeProviderRequest(payload);
+	await emit();
+	await emit();
+	await runner.emitBeforeProviderRequest(payload);
+	await emit();
+	await runner.emitBeforeProviderRequest({
+		...payload,
+		config: { ...payload.config, temperature: 1 },
+	});
+	await emit();
+	await close();
+	const rows = await rowsAt(path);
+	assert.equal(rows.length, 4);
+	for (const row of rows) {
+		assert.equal(row.systemHashChanged, false);
+		assert.equal(row.toolsHashChanged, false);
+	}
+	assert.deepEqual(
+		rows.map((row) => row.genConfigHashChanged),
+		[false, false, false, true],
+		"unobserved turns must neither report nor poison prefix hash comparisons",
+	);
+});
+
+await test("telemetry normalizes thinkingLevel to lowercase from payload and session context", async (t) => {
+	const { cwd, session, close } = await openSession(t, "google-generative-ai", "gemini-4-carbon");
+	const path = join(cwd, "rows.jsonl");
+	setEnv(t, override, path);
+	const runner = session.extensionRunner;
+	for (const generationConfig of [
+		{ thinking_level: "HIGH" },
+		{ thinkingConfig: { thinkingLevel: "MEDIUM" } },
+	]) {
+		await runner.emitBeforeProviderRequest({
+			model: "gemini-live-4-neon",
+			contents: [secretPrompt],
+			generationConfig,
+		});
+		await runner.emitMessageEnd({ type: "message_end", message: assistant(150) });
+	}
+	await close();
+	const rows = await rowsAt(path);
+	assert.deepEqual(
+		rows.map((row) => row.thinkingLevel),
+		["high", "medium"],
+	);
+
+	const fallbackDir = await mkdtemp(join(tmpdir(), "pi-telemetry-thinking-"));
+	t.after(() => rm(fallbackDir, { recursive: true, force: true }));
+	const fallbackPath = join(fallbackDir, "rows.jsonl");
+	process.env[override] = fallbackPath;
+	const handlers = drivenHandlers(soleExtension(await loadFactory(fallbackDir, telemetry)));
+	const ctx = {
+		agentDir: fallbackDir,
+		sessionManager: SessionManager.inMemory(fallbackDir),
+		thinkingLevel: "LOW",
+	};
+	await handlerFor(handlers, "message_end")({ message: assistant(12) }, ctx);
+	await handlerFor(handlers, "session_shutdown")({});
+	const fallbackRows = await rowsAt(fallbackPath);
+	assert.equal(fallbackRows[0]?.thinkingLevel, "low");
 });
 
 await test("failed, aborted, and zero-usage turns preserve the baseline; compaction and tree navigation clear it", async (t) => {

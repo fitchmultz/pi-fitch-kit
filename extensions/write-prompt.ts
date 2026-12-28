@@ -1,12 +1,13 @@
 import { readFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { codingAgent, isAbortError } from "./host.ts";
+import { isAbortError } from "./errno.ts";
+import { codingAgent } from "./host.ts";
 import {
+	deferredSessionPrefixSnapshot,
 	omittedMediaModalities,
 	resolveSessionWriterCandidate,
 	resolveWriterCandidates,
 	savedDraft,
-	sessionPrefixSnapshot,
 	writerSessionId,
 } from "./write-prompt-config.ts";
 import type { PreviewMeta } from "./write-prompt-dialog.ts";
@@ -151,14 +152,13 @@ function prepare(
 	if (candidates === undefined) {
 		return undefined;
 	}
-	// Snapshot both needed projections before streaming; the main turn can advance during a retry.
-	const snapshots = new Map<boolean, ReturnType<typeof sessionPrefixSnapshot>>();
+	const blockImages = pi.getSettings().images?.blockImages ?? false;
+	const boundPrefix = kind === "write_prompt";
+	// Snapshot deferred entries before streaming; media hydrates in completeCandidate after the loader mounts.
+	const snapshot = deferredSessionPrefixSnapshot(ctx, blockImages);
 	return {
 		routes: candidates.map(({ model, requestedThinking, announce }) => {
 			const omittedMedia = omittedMediaModalities(model.input);
-			const includeImages = !omittedMedia.has("image");
-			const snapshot = snapshots.get(includeImages) ?? sessionPrefixSnapshot(ctx, includeImages);
-			snapshots.set(includeImages, snapshot);
 			return {
 				model,
 				requestedThinking,
@@ -166,13 +166,15 @@ function prepare(
 				prefix: snapshot.messages,
 				omittedMedia,
 				prefixCompactionIndex: snapshot.compactionIndex,
+				hydratePrefix: snapshot.hydrate,
 				systemPrompt: writerSystemPrompt(ctx, model, runPrompts.get(ctx.sessionManager), kind),
 			};
 		}),
 		history: [],
 		sessionId: writerSessionId(ctx),
 		// Prompt rewriters only need a bounded recent tail; /side-question keeps full session history.
-		boundPrefix: kind === "write_prompt",
+		boundPrefix,
+		notified: new Set(),
 		...(recordRun === undefined ? {} : { recordRun }),
 		recordUsage(response) {
 			try {
@@ -325,7 +327,10 @@ async function draftMenu(session: RewriteSession, draft: string, rewrite: Rewrit
 	while (true) {
 		const meta = previewMetaFor(ctx, session.getRunMeta());
 		const action = await pickAction(ctx, current, WRITE_PROMPT_ACTIONS, meta);
-		if (action === undefined || action === "Deny") {
+		if (action === undefined) {
+			return;
+		}
+		if (action === "Deny") {
 			ctx.ui.notify("Denied", "info");
 			return;
 		}
@@ -428,7 +433,10 @@ function registerSideQuestion(pi: ExtensionAPI): void {
 				while (true) {
 					const meta = previewMetaFor(ctx, latestRun);
 					const action = await pickAction(ctx, current, SIDE_QUESTION_ACTIONS, meta);
-					if (action === undefined || action === "Dismiss") {
+					if (action === undefined) {
+						return;
+					}
+					if (action === "Dismiss") {
 						ctx.ui.notify("Dismissed", "info");
 						return;
 					}

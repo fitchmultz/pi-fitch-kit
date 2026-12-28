@@ -14,6 +14,7 @@ import { resolveAgentDir, tui } from "./host.ts";
 import {
 	anthropicEligible,
 	type FastModel,
+	hasAnthropicBetaTombstone,
 	mergeAnthropicFastBetas,
 	openAIEligible,
 	xaiEligible,
@@ -24,19 +25,13 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { fitClaudeRequest, sharedImageCache } from "./anthropic-image-guard.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredBranch, getDeferredEntries } from "./session-entries.ts";
-import { errnoCode } from "./stash-state.ts";
+import { errnoCode } from "./errno.ts";
 import {
 	invalidateStateFileCache,
 	readStateFileCached,
 	writeStateFileAtomic,
 	type StateFileCache,
 } from "./state-file.ts";
-
-export {
-	ANTHROPIC_FAST_BETA,
-	ANTHROPIC_FAST_PROVIDERS,
-	anthropicEligible,
-} from "./fast-mode-payload.ts";
 
 // Pi's provider composer routes both APIs to extension.streamSimple without
 // identifying the caller. Require every native-only option here until it does.
@@ -525,10 +520,10 @@ export function openAIStatus(
 	replyStatus = "",
 ): string {
 	const effective = rejected ? "off" : mode;
-	const availability =
-		effective === "ultrafast" && !ultrafastEligible(ctx.model)
-			? " (unavailable on this route)"
-			: "";
+	const unavailable =
+		(effective === "ultrafast" && !ultrafastEligible(ctx.model)) ||
+		(effective === "priority" && !OPENAI_TOGGLE.eligible(ctx.model));
+	const availability = unavailable ? " (unavailable on this route)" : "";
 	const rejection = rejected ? ` ${mode} rejected for this model on this branch.` : "";
 	return (
 		`OpenAI shared: ${shared}; session: ${local ?? "inherit"}; effective: ${effective}${availability}.${rejection}${replyStatus}` +
@@ -645,6 +640,7 @@ const anthropicFastEnabled = (
 	// Fitch Pi replays an earlier turn under the same cache ID for compaction.
 	options?.providerSummary === undefined &&
 	!(options !== undefined && "client" in options) &&
+	!hasAnthropicBetaTombstone(model.headers, options?.headers) &&
 	(!isDelegatedSubagent(ctx) ||
 		(ctx !== undefined &&
 			usesInheritedCache(ctx.sessionManager, options) &&

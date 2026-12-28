@@ -8,6 +8,7 @@ import test from "node:test";
 import {
 	createAgentSession,
 	DefaultResourceLoader,
+	initTheme,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
@@ -26,7 +27,9 @@ import {
 } from "@earendil-works/pi-tui";
 
 import askQuestion from "../extensions/ask-question.ts";
+import { askWithDialogs } from "../extensions/ask-question/ask-dialogs.ts";
 import { askWithKeyboard } from "../extensions/ask-question/ask-keyboard.ts";
+import type { QuestionDraft } from "../extensions/ask-question/form-answers.ts";
 import { buildFormPage, type FormView } from "../extensions/ask-question/form-page.ts";
 import { QuestionForm } from "../extensions/ask-question/question-form.ts";
 import { createQuestionObserver } from "../extensions/ask-question/question-observer.ts";
@@ -36,7 +39,14 @@ import type {
 	QuestionResult,
 	QuestionTimeout,
 } from "../extensions/ask-question/types.ts";
-import { disposeSession, jsonString, loadFactory, requireRecord } from "./test-harness.ts";
+import { PREVIEW_SECTIONS_EVENT } from "../extensions/system-prompt-preview.ts";
+import {
+	disposeSession,
+	drivenHandlers,
+	jsonString,
+	loadFactory,
+	requireRecord,
+} from "./test-harness.ts";
 
 const makeTheme = (): Theme => {
 	const stub = {
@@ -48,7 +58,9 @@ const makeTheme = (): Theme => {
 	return stub as unknown as Theme;
 };
 
-const makeTui = (): {
+const makeTui = (
+	rows = 24,
+): {
 	tui: TUI;
 	listeners: Set<(data: string) => unknown>;
 	renderRequests: () => number;
@@ -56,7 +68,7 @@ const makeTui = (): {
 	let renders = 0;
 	const listeners = new Set<(data: string) => unknown>();
 	const stub = {
-		terminal: { columns: 80, rows: 24 },
+		terminal: { columns: 80, rows },
 		requestRender: () => {
 			renders += 1;
 		},
@@ -143,6 +155,100 @@ const sampleQuestions: NormalizedQuestion[] = [
 		multiSelect: false,
 	},
 ];
+
+async function openQuestionSession(
+	temp: string,
+	journal: SessionManager,
+	fixtures: ((pi: ExtensionAPI) => void)[] = [],
+) {
+	const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false } });
+	const loader = new DefaultResourceLoader({
+		cwd: temp,
+		agentDir: temp,
+		settingsManager,
+		extensionFactories: [askQuestion, ...fixtures],
+		noExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await loader.reload();
+	assert.deepEqual(loader.getExtensions().errors, []);
+	const modelRuntime = await ModelRuntime.create({
+		credentials: new InMemoryCredentialStore(),
+		modelsPath: null,
+		refreshOnCreate: false,
+	});
+	const { session } = await createAgentSession({
+		cwd: temp,
+		agentDir: temp,
+		modelRuntime,
+		settingsManager,
+		sessionManager: journal,
+		resourceLoader: loader,
+		tools: [],
+	});
+	return { session, loader };
+}
+
+const makeQuestionForm = (questions: NormalizedQuestion[], rows = 24) => {
+	const pi = makePi();
+	const observer = createQuestionObserver(pi);
+	const { tui } = makeTui(rows);
+	const timeout = makeTimeout();
+	const results: QuestionResult[] = [];
+	const form = new QuestionForm(
+		{
+			questions,
+			promptId: "form-test",
+			ui: makeUi(),
+			pi,
+			observer,
+			presentation: { mode: "wait", promptId: "form-test", summary: "Pick?" },
+			timeout,
+			signal: undefined,
+			onDone: (result) => {
+				results.push(result);
+			},
+		},
+		tui,
+		makeTheme(),
+		new KeybindingsManager(TUI_KEYBINDINGS),
+	);
+	return { form, results };
+};
+
+const makeFormView = (
+	questions: NormalizedQuestion[],
+	tab: number,
+	answers: Map<string, Answer> = new Map(),
+): FormView => {
+	const current = questions[tab];
+	const choices = [...(current?.options ?? []), "Type a custom answer"];
+	return {
+		questions,
+		answers,
+		customAnswers: new Map(),
+		tab,
+		option: 0,
+		editing: false,
+		showTabs: true,
+		submitTab: questions.length,
+		timeoutActive: true,
+		mode: "wait",
+		working: false,
+		laterKey: undefined,
+		theme: makeTheme(),
+		keyText: (binding) => binding,
+		current: () => questions[tab],
+		choices: () => choices,
+		customOption: () => "Type a custom answer",
+		allAnswered: () => true,
+		selectedSet: () => new Set(),
+		renderEditor: () => [],
+	};
+};
 
 await test("askWithKeyboard catches cancelPendingUI AbortError and returns clean cancelled result", async () => {
 	const pi = makePi();
@@ -234,34 +340,7 @@ await test("pending.ts reconciles out-of-band dismissal, reply, and pending entr
 	const temp = mkdtempSync(join(tmpdir(), "pi-ask-pending-compat-"));
 	try {
 		const journal = SessionManager.inMemory(temp);
-		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false } });
-		const loader = new DefaultResourceLoader({
-			cwd: temp,
-			agentDir: temp,
-			settingsManager,
-			extensionFactories: [askQuestion],
-			noExtensions: true,
-			noSkills: true,
-			noPromptTemplates: true,
-			noThemes: true,
-			noContextFiles: true,
-		});
-		await loader.reload();
-		assert.deepEqual(loader.getExtensions().errors, []);
-		const modelRuntime = await ModelRuntime.create({
-			credentials: new InMemoryCredentialStore(),
-			modelsPath: null,
-			refreshOnCreate: false,
-		});
-		const { session } = await createAgentSession({
-			cwd: temp,
-			agentDir: temp,
-			modelRuntime,
-			settingsManager,
-			sessionManager: journal,
-			resourceLoader: loader,
-			tools: [],
-		});
+		const { session } = await openQuestionSession(temp, journal);
 		let widget = "";
 		let dialogAborted = false;
 		const dialogOpened = Promise.withResolvers<undefined>();
@@ -386,6 +465,22 @@ await test("pending.ts reconciles out-of-band dismissal, reply, and pending entr
 			});
 			await runner.emit({ type: "agent_settled", aborted: false });
 			assert.match(widget, /Queued out of band\?/);
+
+			// Padded dismissId trims once for lookup and echoes the trimmed id.
+			const paddedDismiss = requireRecord(
+				(
+					await tool.execute(
+						"dismiss-padded",
+						{ dismissId: `  ${id3}  ` },
+						undefined,
+						undefined,
+						runner.createToolContext("dismiss-padded", undefined),
+					)
+				).details,
+				"padded dismiss",
+			);
+			assert.equal(paddedDismiss.dismissed, true);
+			assert.equal(paddedDismiss.id, id3);
 		} finally {
 			await disposeSession(session);
 		}
@@ -537,6 +632,370 @@ await test("QuestionForm markInteraction ignores stray mouse motion, out-of-boun
 	}
 });
 
+await test("QuestionForm toggles and clears multi-select custom answers with Space and Enter", () => {
+	const question: NormalizedQuestion = {
+		id: "q1",
+		question: "Pick tools?",
+		options: ["Alpha", "Beta"],
+		multiSelect: true,
+	};
+	const { form, results } = makeQuestionForm([question]);
+	try {
+		const render = () => stripTerminalSequences(form.render(80).join("\n"));
+		form.handleInput("\x1b[B");
+		form.handleInput("\x1b[B");
+		assert.equal(form.option, 2);
+
+		// Enter edits the custom row.
+		form.handleInput("\r");
+		assert.equal(form.editing, true);
+		for (const char of "Custom") {
+			form.handleInput(char);
+		}
+		form.handleInput("\r");
+		assert.equal(form.editing, false);
+		assert.deepEqual(form.answers.get("q1")?.selectedOptions, ["Custom"]);
+		assert.match(render(), /☑ Type a custom answer: Custom/);
+
+		// Space toggles an existing selected custom answer off without opening the editor.
+		form.handleInput(" ");
+		assert.equal(form.editing, false);
+		assert.equal(form.answers.has("q1"), false);
+		assert.equal(form.customAnswers.has("q1"), false);
+		assert.doesNotMatch(render(), /Type a custom answer: Custom/);
+
+		// Space on the custom row with no custom answer opens the editor.
+		form.handleInput(" ");
+		assert.equal(form.editing, true);
+		for (const char of "Other") {
+			form.handleInput(char);
+		}
+		form.handleInput("\r");
+		assert.deepEqual(form.answers.get("q1")?.selectedOptions, ["Other"]);
+
+		// Enter edits the existing custom answer; blank submit clears it.
+		form.handleInput("\r");
+		assert.equal(form.editing, true);
+		for (let index = 0; index < 5; index += 1) {
+			form.handleInput("\x7f");
+		}
+		form.handleInput("\r");
+		assert.equal(form.editing, false);
+		assert.equal(form.answers.has("q1"), false);
+		assert.equal(form.customAnswers.has("q1"), false);
+		assert.match(render(), /✎ Type a custom answer/);
+
+		form.handleInput(" ");
+		assert.equal(form.editing, true);
+		form.handleInput("\x1b");
+		assert.equal(form.editing, false);
+
+		// A custom answer matching a listed option normalizes to that choice.
+		form.handleInput(" ");
+		assert.equal(form.editing, true);
+		for (const char of "Alpha") {
+			form.handleInput(char);
+		}
+		form.handleInput("\r");
+		assert.equal(form.answers.get("q1")?.wasCustom, false);
+		assert.deepEqual(form.answers.get("q1")?.selectedOptions, ["Alpha"]);
+		assert.equal(form.customAnswers.has("q1"), false);
+		const normalized = render();
+		assert.match(normalized, /☑ Alpha/);
+		assert.match(normalized, /✎ Type a custom answer/);
+		assert.doesNotMatch(normalized, /Type a custom answer: Alpha/);
+		form.handleInput("\x1b[A");
+		form.handleInput("\x1b[A");
+		form.handleInput(" ");
+		assert.equal(form.answers.has("q1"), false);
+		form.handleInput(" ");
+		assert.deepEqual(form.answers.get("q1")?.selectedOptions, ["Alpha"]);
+		assert.equal(form.customAnswers.has("q1"), false);
+		assert.doesNotMatch(render(), /Type a custom answer: Alpha/);
+		assert.equal(results.length, 0);
+	} finally {
+		form.release();
+	}
+});
+
+await test("QuestionForm revisits single-select answers with saved cursor and marker", () => {
+	const questions: NormalizedQuestion[] = [
+		{ id: "q1", question: "First?", options: ["One", "Two"], multiSelect: false },
+		{ id: "q2", question: "Second?", options: ["A", "B"], multiSelect: false },
+	];
+	const { form } = makeQuestionForm(questions);
+	try {
+		form.handleInput("\x1b[B");
+		assert.equal(form.option, 1);
+		form.handleInput("\r");
+		assert.equal(form.tab, 1);
+		assert.equal(form.option, 0);
+
+		form.handleInput("\x1b[D");
+		assert.equal(form.tab, 0);
+		assert.equal(form.option, 1);
+		assert.match(stripTerminalSequences(form.render(80).join("\n")), /> 2\.✓ Two/);
+
+		form.handleInput("\x1b[B");
+		assert.equal(form.option, 2);
+		form.handleInput("\r");
+		for (const char of "Mine") {
+			form.handleInput(char);
+		}
+		form.handleInput("\r");
+		assert.equal(form.tab, 1);
+
+		form.handleInput("\x1b[D");
+		assert.equal(form.tab, 0);
+		assert.equal(form.option, 2);
+		assert.match(stripTerminalSequences(form.render(80).join("\n")), /> 3\.✓ Type a custom answer/);
+	} finally {
+		form.release();
+	}
+});
+
+await test("QuestionForm pages overflowing options with PageUp and PageDown", () => {
+	const options = Array.from({ length: 30 }, (_, index) => `Option ${index + 1}`);
+	const { form } = makeQuestionForm(
+		[{ id: "q1", question: "Choose?", options, multiSelect: false }],
+		16,
+	);
+	const render = () => stripTerminalSequences(form.render(80).join("\n"));
+	const renderedOptions = (page: string) =>
+		Array.from(page.matchAll(/Option (\d+)/g), (match) => Number(match[1]));
+	try {
+		const first = render();
+		assert.match(first, /pageUp\/pageDown page options/);
+		assert.deepEqual(renderedOptions(first), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+		form.handleInput("\x1b[6~");
+		const second = render();
+		assert.deepEqual(renderedOptions(second), [10, 11, 12, 13, 14, 15, 16, 17, 18]);
+		assert.match(second, /> 10\.\s+Option 10/);
+		form.handleInput("\x1b[6~");
+		const third = render();
+		assert.deepEqual(renderedOptions(third), [19, 20, 21, 22, 23, 24, 25, 26, 27]);
+		assert.match(third, /> 19\.\s+Option 19/);
+		form.handleInput("\x1b[5~");
+		assert.deepEqual(renderedOptions(render()), [10, 11, 12, 13, 14, 15, 16, 17, 18]);
+		form.handleInput("\x1b[5~");
+		assert.deepEqual(renderedOptions(render()), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+		form.handleInput("\x1b[5~");
+		assert.deepEqual(
+			renderedOptions(render()),
+			[1, 2, 3, 4, 5, 6, 7, 8, 9],
+			"PageUp at the top must not wrap",
+		);
+		for (let index = 0; index < 5; index += 1) {
+			form.handleInput("\x1b[6~");
+		}
+		assert.equal(form.option, options.length);
+		const end = render();
+		assert.deepEqual(renderedOptions(end), [23, 24, 25, 26, 27, 28, 29, 30]);
+		assert.match(end, /> 31\.\s+Type a custom answer/);
+	} finally {
+		form.release();
+	}
+});
+
+await test("form-page footer hints match the active tab and question type", () => {
+	const single: NormalizedQuestion = {
+		id: "single",
+		question: "Pick one?",
+		options: ["A", "B"],
+		multiSelect: false,
+	};
+	const multi: NormalizedQuestion = {
+		id: "multi",
+		question: "Pick many?",
+		options: ["A", "B"],
+		multiSelect: true,
+	};
+	const singlePage = buildFormPage(makeFormView([single, multi], 0), 120).lines.join("\n");
+	assert.doesNotMatch(singlePage, /Space toggle multi-select/);
+	assert.match(singlePage, /options • tui\.select\.confirm next\/submit/);
+
+	const multiPage = buildFormPage(makeFormView([single, multi], 1), 120).lines.join("\n");
+	assert.match(multiPage, /options • Space toggle multi-select/);
+
+	const submitPage = buildFormPage(makeFormView([single, multi], 2), 120).lines.join("\n");
+	assert.doesNotMatch(submitPage, /Space toggle multi-select/);
+	assert.doesNotMatch(submitPage, /options •/);
+	assert.match(submitPage, /tui\.select\.confirm submit/);
+});
+
+await test("askWithDialogs returns to choices when nested note or custom inputs are canceled", async () => {
+	const question: NormalizedQuestion = {
+		id: "choice",
+		question: "Pick?",
+		options: ["Alpha", "Beta"],
+		multiSelect: false,
+	};
+	const ui = (
+		selects: (string | undefined)[],
+		inputs: (string | undefined)[],
+	): ExtensionContext["ui"] =>
+		makeUi({
+			select: async (_title, _options) => selects.shift(),
+			input: async () => inputs.shift(),
+		});
+	const customTimeout = makeTimeout();
+	let customInputActive: boolean | undefined;
+	const customSelects = ["Type a custom answer", "Alpha"];
+	const customCancel = await askWithDialogs(
+		[question],
+		makeUi({
+			select: async (_title, _options) => customSelects.shift(),
+			input: async () => {
+				customInputActive = customTimeout.active;
+				return;
+			},
+		}),
+		customTimeout,
+		undefined,
+	);
+	assert.equal(
+		customInputActive,
+		false,
+		"selecting custom answer must stop the inactivity timeout before typing",
+	);
+	assert.equal(customTimeout.stopCalls, 1);
+	assert.deepEqual(customCancel, {
+		answers: [{ id: "choice", question: "Pick?", answer: "Alpha", wasCustom: false }],
+		cancelled: false,
+	});
+
+	const handoffQuestion: NormalizedQuestion = {
+		id: "handoff",
+		question: "Sign in",
+		options: ["Done", "Unable to complete"],
+		multiSelect: false,
+	};
+	const handoffTimeout = makeTimeout();
+	const handoffSelects = ["Done", "Unable to complete"];
+	const handoffInputs: (string | undefined)[] = [undefined, "offline"];
+	let firstInputStopCalls: number | undefined;
+	let reopenedActive: boolean | undefined;
+	const noteCancel = await askWithDialogs(
+		[handoffQuestion],
+		makeUi({
+			select: async (_title, _options) => {
+				const next = handoffSelects.shift();
+				if (next === "Unable to complete") {
+					reopenedActive = handoffTimeout.active;
+				}
+				return next;
+			},
+			input: async () => {
+				if (firstInputStopCalls === undefined) {
+					firstInputStopCalls = handoffTimeout.stopCalls;
+				}
+				return handoffInputs.shift();
+			},
+		}),
+		handoffTimeout,
+		undefined,
+		true,
+	);
+	assert.equal(
+		firstInputStopCalls,
+		1,
+		"picking a handoff action must stop the inactivity timeout before typing an optional note",
+	);
+	assert.equal(
+		reopenedActive,
+		false,
+		"timeout stays stopped after interaction, matching TUI markInteraction()",
+	);
+	assert.equal(handoffTimeout.active, false);
+	assert.deepEqual(noteCancel, {
+		answers: [
+			{
+				id: "handoff",
+				question: "Sign in",
+				answer: "Unable to complete: offline",
+				wasCustom: false,
+				handoff: "unable",
+			},
+		],
+		cancelled: false,
+	});
+
+	const cancelTimeout = makeTimeout();
+	const topCancel = await askWithDialogs([question], ui([undefined], []), cancelTimeout, undefined);
+	assert.equal(cancelTimeout.active, true, "cancelling before any selection must not stop timeout");
+	assert.deepEqual(topCancel, { answers: [], cancelled: true });
+});
+
+await test("askWithDialogs accumulates distinct multi-select custom answers in drafts", async () => {
+	const question: NormalizedQuestion = {
+		id: "multi",
+		question: "Pick many?",
+		options: ["Alpha", "Beta"],
+		multiSelect: true,
+	};
+	const controller = new AbortController();
+	const inputs = ["Custom One", "Custom Two"];
+	let savedDraft: QuestionDraft | undefined;
+	let selectCalls = 0;
+	const interrupted = await askWithDialogs(
+		[question],
+		makeUi({
+			select: async (_title, choices) => {
+				selectCalls += 1;
+				if (selectCalls < 3) {
+					assert.ok(choices.includes("Type a custom answer"));
+					return "Type a custom answer";
+				}
+				controller.abort();
+				return;
+			},
+			input: async () => inputs.shift(),
+		}),
+		makeTimeout(),
+		controller.signal,
+		false,
+		{
+			draft: undefined,
+			saveDraft: (draft) => {
+				savedDraft = draft;
+			},
+		},
+	);
+	assert.equal(interrupted.cancelled, true);
+	assert.ok(savedDraft !== undefined, "aborted dialog must save its partial draft");
+	const draft = savedDraft;
+	assert.deepEqual([...draft.sheet.selectedSet(question)], ["Custom One", "Custom Two"]);
+
+	const resumeChoices = ["☑ Custom One", "Done selecting"];
+	const resumed = await askWithDialogs(
+		[question],
+		makeUi({
+			select: async (_title, choices) => {
+				const next = resumeChoices.shift();
+				if (next !== undefined) {
+					assert.ok(choices.includes(next), `expected menu choice ${next}`);
+				}
+				return next;
+			},
+			input: async () => undefined,
+		}),
+		makeTimeout(),
+		undefined,
+		false,
+		{ draft, saveDraft: () => undefined },
+	);
+	assert.equal(resumed.cancelled, false);
+	assert.deepEqual(resumed.answers, [
+		{
+			id: "multi",
+			question: "Pick many?",
+			answer: "Custom Two",
+			selectedOptions: ["Custom Two"],
+			wasCustom: true,
+		},
+	]);
+});
+
 await test("form-page.ts sanitizes ANSI, OSC, and control sequences in model-generated text and previews", () => {
 	const evilQuestion: NormalizedQuestion = {
 		id: "q1\x1b[31m\x07",
@@ -555,30 +1014,9 @@ await test("form-page.ts sanitizes ANSI, OSC, and control sequences in model-gen
 		wasCustom: true,
 	};
 	const answers = new Map<string, Answer>([[evilQuestion.id, evilAnswer]]);
-	const makeView = (tab: number): FormView => ({
-		questions: [evilQuestion],
-		answers,
-		customAnswers: new Map(),
-		tab,
-		option: 0,
-		editing: false,
-		showTabs: true,
-		submitTab: 1,
-		timeoutActive: true,
-		mode: "wait",
-		working: false,
-		laterKey: undefined,
-		theme: makeTheme(),
-		keyText: (binding) => binding,
-		current: () => (tab === 0 ? evilQuestion : undefined),
-		choices: () => [...evilQuestion.options, "Type a custom answer"],
-		customOption: () => "Type a custom answer",
-		allAnswered: () => true,
-		selectedSet: () => new Set(),
-		renderEditor: () => [],
-	});
-
-	const questionPage = buildFormPage(makeView(0), 100).lines.join("\n");
+	const questionPage = buildFormPage(makeFormView([evilQuestion], 0, answers), 100).lines.join(
+		"\n",
+	);
 	assert.doesNotMatch(
 		questionPage,
 		/\x1b|\x07|\x9b/,
@@ -590,14 +1028,202 @@ await test("form-page.ts sanitizes ANSI, OSC, and control sequences in model-gen
 	assert.match(questionPage, /Link/);
 	assert.match(questionPage, /Current answer: Picked BG\s+val/);
 
-	const reviewPage = buildFormPage(makeView(1), 100).lines.join("\n");
+	const reviewPage = buildFormPage(makeFormView([evilQuestion], 1, answers), 100).lines.join("\n");
 	assert.doesNotMatch(
 		reviewPage,
 		/\x1b|\x07|\x9b/,
 		"review page must leak zero raw escape/control chars",
 	);
-	assert.match(reviewPage, /q1\s*: Picked BG\s+val/);
+	assert.match(reviewPage, /Line 1 RED click/);
+	assert.match(reviewPage, /Line 2\s+32mok/);
+	assert.match(reviewPage, /\n\s+Answer: Picked BG\s+val/);
+	assert.doesNotMatch(reviewPage, /\bq1\b/);
 	assert.equal(stripTerminalSequences(reviewPage), reviewPage);
+});
+
+await test("RPC /answer resumes partial answers after a blocking question and reports a queued reply", async (t) => {
+	const temp = mkdtempSync(join(tmpdir(), "pi-ask-rpc-draft-"));
+	try {
+		const journal = SessionManager.inMemory(temp);
+		const { session } = await openQuestionSession(temp, journal);
+		try {
+			const notifications: string[] = [];
+			const asked: string[] = [];
+			let holdDestination = true;
+			const destinationStarted = Promise.withResolvers<undefined>();
+			const base = session.extensionRunner.createContext().ui;
+			await session.bindExtensions({
+				mode: "rpc",
+				uiContext: {
+					...base,
+					notify: (message: string) => {
+						notifications.push(message);
+					},
+					select: async (title, _options, opts) => {
+						asked.push(title);
+						if (title === "Format?") {
+							return "CSV";
+						}
+						if (title === "Destination?") {
+							if (holdDestination) {
+								holdDestination = false;
+								destinationStarted.resolve(undefined);
+								return new Promise<string | undefined>((resolve) => {
+									opts?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+								});
+							}
+							return "Local";
+						}
+						if (title === "Blocking?") {
+							return "Yes";
+						}
+						return;
+					},
+				},
+				onError: ({ error }) => assert.fail(error),
+			});
+			const send = t.mock.method(session, "sendCustomMessage", async () => {});
+			const runner = session.extensionRunner;
+			const tool = runner.getToolDefinition("ask_question");
+			const answerCmd = runner.getCommand("answer");
+			assert.ok(tool && answerCmd);
+			const queued = requireRecord(
+				(
+					await tool.execute(
+						"queue",
+						{
+							delivery: "steer",
+							questions: [
+								{ question: "Format?", options: ["CSV", "JSON"] },
+								{ question: "Destination?", options: ["Local", "Cloud"] },
+							],
+						},
+						undefined,
+						undefined,
+						runner.createToolContext("queue", undefined),
+					)
+				).details,
+				"queued request",
+			);
+			assert.equal(queued.pending, true);
+			const answerRun = answerCmd.handler("", runner.createCommandContext());
+			await destinationStarted.promise;
+			assert.deepEqual(asked, ["Format?", "Destination?"]);
+
+			await tool.execute(
+				"blocking",
+				{ question: "Blocking?", options: ["Yes"] },
+				undefined,
+				undefined,
+				runner.createToolContext("blocking", undefined),
+			);
+			await answerRun;
+			assert.equal(send.mock.callCount(), 0, "aborted /answer must not deliver partial answers");
+			assert.deepEqual(asked, ["Format?", "Destination?", "Blocking?"]);
+
+			asked.length = 0;
+			await answerCmd.handler("", runner.createCommandContext());
+			assert.deepEqual(asked, ["Destination?"], "resume must not re-ask answered questions");
+			assert.equal(send.mock.callCount(), 1);
+			const message = requireRecord(send.mock.calls[0]?.arguments[0], "queued reply");
+			assert.deepEqual(message.details, {
+				id: queued.id,
+				questions: queued.questions,
+				answers: [
+					{ id: "question_1", question: "Format?", answer: "CSV", wasCustom: false },
+					{ id: "question_2", question: "Destination?", answer: "Local", wasCustom: false },
+				],
+				cancelled: false,
+				timedOut: false,
+			});
+
+			await answerCmd.handler("", runner.createCommandContext());
+			assert.equal(notifications.at(-1), "The previous answer is waiting for delivery.");
+		} finally {
+			await disposeSession(session);
+		}
+	} finally {
+		rmSync(temp, { recursive: true, force: true });
+	}
+});
+
+await test("grill-me keeps RPC status and skips guidance and preview for delegated headless children", async () => {
+	const temp = mkdtempSync(join(tmpdir(), "pi-ask-grill-"));
+	const previousParent = process.env.PI_INTERCOM_PARENT_SESSION_ID;
+	try {
+		const journal = SessionManager.inMemory(temp);
+		journal.appendCustomEntry("ask-question.grill-me", { enabled: true });
+		let emitPreview: ((payload: unknown) => void) | undefined;
+		const { session, loader } = await openQuestionSession(temp, journal, [
+			(pi) => {
+				emitPreview = (payload) => {
+					pi.events.emit(PREVIEW_SECTIONS_EVENT, payload);
+				};
+			},
+		]);
+		try {
+			const statusCalls: Array<[string, string | undefined]> = [];
+			initTheme("dark", false);
+			const base = session.extensionRunner.createContext().ui;
+			await session.bindExtensions({
+				mode: "rpc",
+				uiContext: {
+					...base,
+					setStatus: (key, text) => {
+						statusCalls.push([key, text]);
+					},
+				},
+				onError: ({ error }) => assert.fail(error),
+			});
+			assert.ok(
+				statusCalls.some(
+					([key, text]) => key === "ask-question.grill-me" && text?.includes("grill-mode") === true,
+				),
+				"RPC clients must receive persistent grill-me status",
+			);
+
+			const extension = loader
+				.getExtensions()
+				.extensions.find(({ commands }) => commands.has("grill-me"));
+			assert.ok(extension);
+			const handlers = drivenHandlers(extension);
+			const beforeAgentStart = handlers.before_agent_start?.at(-1);
+			assert.ok(beforeAgentStart);
+			process.env.PI_INTERCOM_PARENT_SESSION_ID = "parent-session";
+			const headless = { hasUI: false, mode: "rpc" };
+			const headlessSections: Record<string, string> = {};
+			const headlessEvent = {
+				systemPrompt: "base",
+				systemPromptOptions: { sections: headlessSections },
+			};
+			assert.equal(await beforeAgentStart(headlessEvent, headless), undefined);
+			assert.equal(headlessSections.grill_me, undefined);
+			emitPreview?.({ ctx: headless, sections: headlessSections });
+			assert.equal(headlessSections.grill_me, undefined);
+
+			const interactive = { hasUI: true, mode: "rpc" };
+			const interactiveSections: Record<string, string> = {};
+			emitPreview?.({ ctx: interactive, sections: interactiveSections });
+			assert.match(interactiveSections.grill_me ?? "", /grill-me mode is active/);
+			const interactiveEventSections: Record<string, string> = {};
+			const interactiveEvent = {
+				systemPrompt: "base",
+				systemPromptOptions: { sections: interactiveEventSections },
+			};
+			await beforeAgentStart(interactiveEvent, interactive);
+			assert.match(interactiveEventSections.grill_me ?? "", /grill-me mode is active/);
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+		} finally {
+			await disposeSession(session);
+		}
+	} finally {
+		if (previousParent === undefined) {
+			delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
+		} else {
+			process.env.PI_INTERCOM_PARENT_SESSION_ID = previousParent;
+		}
+		rmSync(temp, { recursive: true, force: true });
+	}
 });
 
 // Keep loadFactory referenced cleanly for host-compatibility smoke of ask-question factory.

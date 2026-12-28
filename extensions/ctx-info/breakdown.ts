@@ -13,9 +13,12 @@ export function sanitizeLabel(text: string): string {
 export interface ContentBlock {
 	type: string;
 	text?: string;
+	textSignature?: string;
 	thinking?: string;
+	thinkingSignature?: string;
 	name?: string;
 	arguments?: unknown;
+	thoughtSignature?: string;
 }
 
 export interface MessageLike {
@@ -153,12 +156,25 @@ function buildSystemRows(input: BreakdownInput): { subs: SubRow[]; expandedSubs:
 		sectionSubRow(fileRows, input.projectContextSection, "context files", "project context"),
 		sectionSubRow(skillRows, input.skillsSection, "skills", "skills"),
 	].filter((row): row is SubRow => row !== undefined);
-	const sectionRows = Object.entries(input.sections ?? {}).flatMap(([name, text]) =>
-		text === null || text.length === 0
-			? []
-			: [{ label: sanitizeLabel(name), tokens: tokensOf(text) }],
-	);
-	return { subs, expandedSubs: [...sectionRows, ...fileRows, ...skillRows] };
+	const sectionRows = Object.entries(input.sections ?? {}).flatMap(([name, text]) => {
+		if (text === null || text.length === 0) {
+			return [];
+		}
+		if (
+			(name === "project_context" && fileRows.length > 0) ||
+			(name === "skills" && skillRows.length > 0)
+		) {
+			return [];
+		}
+		return [{ label: sanitizeLabel(name), tokens: tokensOf(text) }];
+	});
+	const expandedSubs = [...sectionRows, ...fileRows, ...skillRows];
+	const residual =
+		tokensOf(input.systemPrompt) - expandedSubs.reduce((sum, row) => sum + row.tokens, 0);
+	if (residual > 0) {
+		expandedSubs.push({ label: "base prompt / other", tokens: residual });
+	}
+	return { subs, expandedSubs };
 }
 
 /** Sub-rows and total for the active tool definitions. */
@@ -181,18 +197,83 @@ function buildToolRows(input: BreakdownInput): {
 }
 
 /** Split one assistant message into text, thinking, and tool-call categories. */
-function accountAssistantBlocks(content: MessageLike["content"], add: AddTokens): void {
-	if (!Array.isArray(content)) {
+function assistantBlockChars(
+	block: ContentBlock,
+): { key: string; visible: number; signature: number } | undefined {
+	switch (block.type) {
+		case "text":
+			return block.text === undefined
+				? undefined
+				: {
+						key: "assistant",
+						visible: block.text.length,
+						signature: block.textSignature?.length ?? 0,
+					};
+		case "thinking":
+			return block.thinking === undefined
+				? undefined
+				: {
+						key: "thinking",
+						visible: block.thinking.length,
+						signature: block.thinkingSignature?.length ?? 0,
+					};
+		case "toolCall":
+			return {
+				key: "toolcalls",
+				visible: (block.name ?? "").length + JSON.stringify(block.arguments ?? null).length,
+				signature: block.thoughtSignature?.length ?? 0,
+			};
+		default:
+			return undefined;
+	}
+}
+
+type Allocation = { key: string; chars: number };
+
+function allocateTokens(parts: readonly Allocation[], tokens: number, add: AddTokens): void {
+	const totalChars = parts.reduce((sum, part) => sum + part.chars, 0);
+	if (tokens <= 0 || totalChars <= 0) {
 		return;
 	}
-	for (const block of content) {
-		if (block.type === "text" && block.text !== undefined) {
-			add("assistant", tokensOf(block.text));
-		} else if (block.type === "thinking" && block.thinking !== undefined) {
-			add("thinking", tokensOf(block.thinking));
-		} else if (block.type === "toolCall") {
-			add("toolcalls", tokensOf((block.name ?? "") + JSON.stringify(block.arguments ?? null)));
+	let allocatedChars = 0;
+	let allocatedTokens = 0;
+	for (const part of parts) {
+		allocatedChars += part.chars;
+		const cumulativeTokens = Math.round((tokens * allocatedChars) / totalChars);
+		add(part.key, cumulativeTokens - allocatedTokens);
+		allocatedTokens = cumulativeTokens;
+	}
+}
+
+function accountAssistantBlocks(message: MessageLike, add: AddTokens): void {
+	if (!Array.isArray(message.content) || message.tokens <= 0) {
+		return;
+	}
+	const blocks: Array<{ key: string; visible: number; signature: number }> = [];
+	let visibleChars = 0;
+	let signatureChars = 0;
+	for (const block of message.content) {
+		const entry = assistantBlockChars(block);
+		if (entry !== undefined && entry.visible + entry.signature > 0) {
+			blocks.push(entry);
+			visibleChars += entry.visible;
+			signatureChars += entry.signature;
 		}
+	}
+	if (visibleChars === 0 && signatureChars === 0) {
+		return;
+	}
+	const visibleParts = blocks
+		.filter((block) => block.visible > 0)
+		.map((block) => ({ key: block.key, chars: block.visible }));
+	const signatureParts = blocks
+		.filter((block) => block.signature > 0)
+		.map((block) => ({ key: block.key, chars: block.signature }));
+	const visibleTokens = Math.min(message.tokens, Math.ceil(visibleChars / 4));
+	allocateTokens(visibleParts, visibleTokens, add);
+	const excessTokens = Math.max(0, message.tokens - visibleTokens);
+	if (excessTokens > 0) {
+		allocateTokens(signatureChars > 0 ? signatureParts : visibleParts, excessTokens, add);
 	}
 }
 
@@ -205,7 +286,7 @@ function accountMessage(message: MessageLike, add: AddTokens, largest: LargestEn
 			largest.push({ label: "user message", tokens });
 			break;
 		case "assistant":
-			accountAssistantBlocks(message.content, add);
+			accountAssistantBlocks(message, add);
 			largest.push({ label: "assistant message", tokens });
 			break;
 		case "toolResult":

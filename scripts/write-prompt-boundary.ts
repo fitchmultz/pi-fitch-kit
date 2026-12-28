@@ -145,6 +145,7 @@ if (aiRoot === undefined) {
 }
 const aiPath = realpathSync(join(aiRoot, "dist/index.js"));
 const temp = mkdtempSync(join(tmpdir(), "pi-writer-boundary-"));
+process.on("exit", () => rmSync(temp, { recursive: true, force: true }));
 const agentDir = join(temp, "agent");
 const cwd = join(temp, "project");
 const otherProject = join(temp, "other-project");

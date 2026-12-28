@@ -11,7 +11,13 @@ type Auth = Awaited<ReturnType<Registry["getApiKeyAndHeaders"]>>;
 type RouteResult = ({ ok: true } & SpeechRoute) | { ok: false; error: string };
 const NO_CREDENTIALS: RouteResult = {
 	ok: false,
-	error: "No Google or Cloudflare AI Gateway credentials configured",
+	error:
+		"No Google or Cloudflare AI Gateway credentials configured. Configure Google or Cloudflare AI Gateway credentials in Pi.",
+};
+const UNRESOLVED_GATEWAY: RouteResult = {
+	ok: false,
+	error:
+		"Cloudflare AI Gateway URL has unresolved {CLOUDFLARE_ACCOUNT_ID} or {CLOUDFLARE_GATEWAY_ID} placeholders. Configure Cloudflare AI Gateway credentials in Pi or set baseUrl in tts.json.",
 };
 const GOOGLE = new URL(DEFAULT_TTS_BASE_URL).origin;
 const GATEWAY = /^https:\/\/gateway\.ai\.cloudflare\.com\/v1\/[^/]+\/[^/]+(?=\/|$)/i;
@@ -51,7 +57,7 @@ function makeRoute(base: string | undefined, model: string, auth: Auth): RouteRe
 			(token, key: string) => auth.env?.[key] ?? token,
 		);
 		if (url.includes("{")) {
-			return NO_CREDENTIALS;
+			return UNRESOLVED_GATEWAY;
 		}
 	}
 	if (url === GOOGLE || url.endsWith("/google-ai-studio")) {
@@ -69,6 +75,7 @@ async function gatewayRoute(
 	models: Catalog,
 	modelId: string,
 ): Promise<RouteResult> {
+	let unresolved: RouteResult | undefined;
 	for (const model of models) {
 		if (model.provider !== "cloudflare-ai-gateway" || typeof model.baseUrl !== "string") {
 			continue;
@@ -85,8 +92,11 @@ async function gatewayRoute(
 		if (route.ok) {
 			return route;
 		}
+		if (route === UNRESOLVED_GATEWAY) {
+			unresolved = route;
+		}
 	}
-	return NO_CREDENTIALS;
+	return unresolved ?? NO_CREDENTIALS;
 }
 
 function apiPriority({ api }: Catalog[number]): number {
@@ -102,6 +112,7 @@ async function googleRoute(
 	models: Catalog,
 	config: RouteConfig,
 ): Promise<RouteResult> {
+	let unresolved: RouteResult | undefined;
 	for (const model of models) {
 		const auth = await registry.getApiKeyAndHeaders(model);
 		if (!auth.ok) {
@@ -111,8 +122,11 @@ async function googleRoute(
 		if (route.ok) {
 			return route;
 		}
+		if (route === UNRESOLVED_GATEWAY) {
+			unresolved = route;
+		}
 	}
-	return NO_CREDENTIALS;
+	return unresolved ?? NO_CREDENTIALS;
 }
 
 export async function resolveGoogleTtsRoute(
@@ -135,7 +149,16 @@ export async function resolveGoogleTtsRoute(
 		return fallback;
 	}
 	const direct = google.filter((model) => !usesGateway(model));
-	return googleRoute(modelRegistry, direct, config);
+	const directRoute = await googleRoute(modelRegistry, direct, config);
+	if (directRoute.ok) {
+		return directRoute;
+	}
+	for (const route of [routed, fallback, directRoute]) {
+		if (route === UNRESOLVED_GATEWAY) {
+			return UNRESOLVED_GATEWAY;
+		}
+	}
+	return NO_CREDENTIALS;
 }
 
 export type Phase = "synthesizing" | "speaking";

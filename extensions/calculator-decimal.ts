@@ -2,7 +2,7 @@ import { Decimal as DecimalBase } from "../roam/math.ts";
 import { DECIMAL_PRECISION } from "./calculator-constants.ts";
 
 export { DECIMAL_PRECISION };
-export const MAX_EXPRESSION_DEPTH = 128;
+const MAX_EXPRESSION_DEPTH = 128;
 const DECIMAL_CONFIG = {
 	defaults: true,
 	precision: DECIMAL_PRECISION,

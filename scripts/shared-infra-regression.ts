@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type * as Agent from "@earendil-works/pi-coding-agent";
 import { evaluateExpression } from "../extensions/calculator-eval.ts";
-import { errnoCode } from "../extensions/errno.ts";
+import { errnoCode, isAbortError } from "../extensions/errno.ts";
 import { resolveExecutionCwd } from "../extensions/execution-cwd.ts";
 import { loadFactory, offlineToolContext, requireRecord, soleExtension } from "./test-harness.ts";
 
@@ -134,6 +134,7 @@ await test("setup and the synchronous host helpers use the loading SDK over loca
 	const result = await tool.execute("setup", { routes: [] }, undefined, undefined, ctx);
 	const expected = {
 		projectTrusted: ctx.isProjectTrusted(),
+		agentDir: sdk.getAgentDir(),
 		supportsBuiltinChangeWorkingDir:
 			typeof Reflect.get(sdk, "createChangeWorkingDirExtension") === "function",
 		supportsToolExposure:
@@ -146,10 +147,24 @@ await test("setup and the synchronous host helpers use the loading SDK over loca
 	assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify(expected) }]);
 });
 
-await test("stash still exports the standalone errno reader", async () => {
-	assert.equal((await import("../extensions/stash-state.ts")).errnoCode, errnoCode);
+await test("errno helpers read error codes and abort errors", () => {
 	assert.equal(errnoCode(Object.assign(new Error(), { code: "ENOENT" })), "ENOENT");
 	assert.equal(errnoCode({ code: "ENOENT" }), undefined);
+	assert.equal(isAbortError(Object.assign(new Error(), { name: "AbortError" })), true);
+	assert.equal(isAbortError({ code: "ABORT_ERR" }), true);
+	assert.equal(isAbortError(new Error("stopped")), false);
+	assert.equal(isAbortError(null), false);
+});
+
+await test("ssh-env treats MOSH and OSC 52 remote clients as remote sessions", async () => {
+	const { isSshSession } = await import("../extensions/ssh-env.ts");
+	assert.equal(isSshSession({}), false);
+	assert.equal(isSshSession({ SSH_TTY: "/dev/pts/1" }), true);
+	assert.equal(isSshSession({ MOSH_CONNECTION: "10.0.0.1 60000 10.0.0.2 60001" }), true);
+	assert.equal(isSshSession({ PI_CLIPBOARD_OSC52: "1" }), true);
+	assert.equal(isSshSession({ PI_CLIPBOARD_OSC52: "0" }), false);
+	assert.equal(isSshSession({ PI_CLIPBOARD_OSC52: " 1 " }), false);
+	assert.equal(isSshSession({ SSH_CONNECTION: "   " }), false);
 });
 
 await test("execution cwd works both before built-in attach and without a listener", async () => {

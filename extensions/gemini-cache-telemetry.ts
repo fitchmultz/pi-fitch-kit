@@ -251,12 +251,13 @@ function inspectRequest(api: GoogleApi, value: unknown, fallbackThinking: string
 	const { generationConfig, tools, ...prefix } = inspectPrefix(payload);
 	const config = record(generationConfig);
 	const level = config?.thinking_level ?? record(config?.thinkingConfig)?.thinkingLevel;
+	const thinkingLevel = typeof level === "string" ? level : fallbackThinking;
 	return {
 		...inspectInput(api, payload),
 		...prefix,
 		toolCount: toolCount(api, tools),
 		genConfigHash: fingerprint(generationConfig).hash,
-		thinkingLevel: typeof level === "string" ? level : (fallbackThinking ?? null),
+		thinkingLevel: thinkingLevel === undefined ? null : thinkingLevel.toLowerCase(),
 	};
 }
 
@@ -303,7 +304,7 @@ type PreviousTurn = {
 	model: string;
 	ts: number;
 	promptTokens: number;
-	request: RequestSample;
+	request: RequestSample | undefined;
 };
 
 const missingUsage = {
@@ -340,12 +341,19 @@ function usageComparison(usage: AssistantMessage["usage"], ts: number, previous?
 	};
 }
 
-function hashChanges(request: RequestSample, previous?: PreviousTurn) {
+function hashChanges(request: RequestSample | undefined, previous?: PreviousTurn) {
 	const prior = previous?.request;
+	if (request === undefined || prior === undefined) {
+		return {
+			systemHashChanged: false,
+			toolsHashChanged: false,
+			genConfigHashChanged: false,
+		};
+	}
 	return {
-		systemHashChanged: prior !== undefined && prior.systemHash !== request.systemHash,
-		toolsHashChanged: prior !== undefined && prior.toolsHash !== request.toolsHash,
-		genConfigHashChanged: prior !== undefined && prior.genConfigHash !== request.genConfigHash,
+		systemHashChanged: prior.systemHash !== request.systemHash,
+		toolsHashChanged: prior.toolsHash !== request.toolsHash,
+		genConfigHashChanged: prior.genConfigHash !== request.genConfigHash,
 	};
 }
 
@@ -537,11 +545,8 @@ function geminiCacheTelemetry(pi: ExtensionAPI): void {
 		if (!isGoogleApi(api) || !isGeminiTelemetryModel(model)) {
 			return;
 		}
-		const observations = requestObservations(
-			matchRequest(sample, api, model),
-			api,
-			ctx.thinkingLevel,
-		);
+		const matched = matchRequest(sample, api, model);
+		const observations = requestObservations(matched, api, ctx.thinkingLevel);
 		const ts = Date.now();
 		const prior = matchPrevious(previous, provider, api, model);
 		const comparison = usageComparison(usage, ts, prior);
@@ -555,7 +560,7 @@ function geminiCacheTelemetry(pi: ExtensionAPI): void {
 			...observations,
 			...rawUsage,
 			...comparison,
-			...hashChanges(observations, prior),
+			...hashChanges(matched?.request, prior),
 			durationMs: timingValue(message.durationMs),
 			streamTiming: inspectStreamTiming(record(message)?.streamTiming),
 		};
@@ -566,7 +571,7 @@ function geminiCacheTelemetry(pi: ExtensionAPI): void {
 				model,
 				ts,
 				promptTokens: comparison.promptTokens,
-				request: observations,
+				request: matched?.request ?? prior?.request,
 			};
 		}
 		writes.enqueue(ctx, row);

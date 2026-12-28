@@ -19,6 +19,22 @@ export function mergeAnthropicFastBetas(values: (string | null)[]): string {
 
 export type ProviderHeaders = Record<string, string | null>;
 
+/** Whether effective anthropic-beta header resolution ends in a null tombstone. */
+export function hasAnthropicBetaTombstone(
+	modelHeaders: ProviderHeaders | undefined,
+	optionsHeaders?: ProviderHeaders,
+): boolean {
+	let beta: string | null | undefined;
+	for (const headers of [modelHeaders, optionsHeaders]) {
+		for (const [name, value] of Object.entries(headers ?? {})) {
+			if (name.toLowerCase() === "anthropic-beta") {
+				beta = value;
+			}
+		}
+	}
+	return beta === null;
+}
+
 const OPENAI = "openai";
 const ROTATE = "chatgpt-rotate";
 export const ULTRAFAST_PROVIDERS = [OPENAI, ROTATE];
@@ -73,9 +89,7 @@ export function applyAnthropicFastToPayload(payload: unknown, model: FastModel):
 	if (
 		!anthropicEligible(model) ||
 		!isRecord(payload) ||
-		Object.entries(model?.headers ?? {}).some(
-			([name, value]) => name.toLowerCase() === "anthropic-beta" && value === null,
-		)
+		hasAnthropicBetaTombstone(model?.headers)
 	) {
 		return payload;
 	}

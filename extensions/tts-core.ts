@@ -2,7 +2,8 @@ import { Buffer } from "node:buffer";
 import { createRequire } from "node:module";
 import type * as Entities from "entities/decode";
 import type { marked, MarkedToken, Token, Tokens } from "marked";
-import { hasVisibleText, stripAnsi } from "./visible-text.ts";
+import { errnoCode } from "./errno.ts";
+import { graphemeSegmenter, hasVisibleText, stripAnsi } from "./visible-text.ts";
 
 export const DEFAULT_TTS_VOICE = "Sulafat";
 export const DEFAULT_TTS_RATE = 1.25;
@@ -96,8 +97,22 @@ function decodeHTMLStrict(value: string): string {
 }
 
 function spokenUrl(url: string): string {
-	const address = url.replace(/[.,!?;:)]+$/, "");
-	return URL.canParse(address) ? new URL(address).hostname + url.slice(address.length) : url;
+	const punctuation = /[.,!?;:。！？；…]+$/.exec(url)?.[0] ?? "";
+	let address = url.slice(0, url.length - punctuation.length);
+	let balance = 0;
+	for (const char of address) {
+		if (char === "(") {
+			balance += 1;
+		} else if (char === ")") {
+			balance -= 1;
+		}
+	}
+	while (address.endsWith(")") && balance < 0) {
+		address = address.slice(0, -1);
+		balance += 1;
+	}
+	const normalized = /^www\./i.test(address) ? `https://${address}` : address;
+	return URL.canParse(normalized) ? new URL(normalized).hostname + url.slice(address.length) : url;
 }
 
 // Token also permits arbitrary extension tokens. We only use the stock GFM lexer.
@@ -120,13 +135,19 @@ function spokenCode(text: string): string {
 function spokenInline(token: Token): string {
 	if (isToken(token, "link")) {
 		const label = token.tokens.map(spokenToken).join("");
-		return /^https?:\/\//i.test(label) ? spokenUrl(label) : label;
+		return /^(?:https?:\/\/|www\.)\S+$/i.test(label) ? spokenUrl(label) : label;
 	}
 	if (isToken(token, "heading", "paragraph", "strong", "em", "del", "text")) {
 		return token.tokens?.map(spokenToken).join("") ?? decodeHTMLStrict(token.text);
 	}
-	if (isToken(token, "codespan", "escape", "image")) {
+	if (isToken(token, "codespan", "escape")) {
 		return decodeHTMLStrict(token.text);
+	}
+	if (isToken(token, "image")) {
+		return token.tokens.map(spokenToken).join("");
+	}
+	if (isToken(token, "html")) {
+		return /^<br\s*\/?>$/i.test(token.text) ? "\n" : "";
 	}
 	return token.type === "br" ? "\n" : "";
 }
@@ -164,21 +185,40 @@ export function prepareSpeechText(markdown: string): string {
 	return hasVisibleText(text) ? text : "";
 }
 
-function chunkBoundary(window: string): number {
+function graphemeBoundary(text: string, limit: number): number {
+	let boundary = 0;
+	for (const { index, segment } of graphemeSegmenter.segment(text)) {
+		const end = index + segment.length;
+		if (end > limit) {
+			return boundary > 0 ? boundary : end;
+		}
+		boundary = end;
+	}
+	return boundary;
+}
+
+function chunkBoundary(text: string, maxChars: number): number {
+	const window = text.slice(0, maxChars + 1);
 	const paragraph = window.lastIndexOf("\n\n");
 	if (paragraph > 0) {
 		return paragraph;
 	}
-	const sentence = [...window.matchAll(/[.!?][”"')]*\s/g)].at(-1);
-	if (sentence !== undefined) {
-		return sentence.index + sentence[0].length - 1;
+	let sentence = 0;
+	const limit = window.length - 1;
+	for (const match of window.matchAll(/[.!?][”"')]*\s|[。！？；…]+[”"')]*/g)) {
+		const end = match.index + match[0].trimEnd().length;
+		if (end <= limit) {
+			sentence = end;
+		}
+	}
+	if (sentence > 0) {
+		return sentence;
 	}
 	const word = Math.max(window.lastIndexOf(" "), window.lastIndexOf("\n"));
 	if (word > 0) {
 		return word;
 	}
-	const limit = window.length - 1;
-	return limit > 1 && /[\uD800-\uDBFF]/.test(window.charAt(limit - 1)) ? limit - 1 : limit;
+	return graphemeBoundary(text, limit);
 }
 
 // Leave ample room for style instructions under gemini-3.8-flash-tts's 8,192
@@ -193,7 +233,7 @@ export function splitSpeechChunks(text: string, maxChars = MAX_SPEECH_CHARS): st
 	// A chunk boundary must not split a terminal sequence into speakable fragments.
 	let remaining = stripAnsi(text).trim();
 	while (remaining.length > maxChars) {
-		const end = chunkBoundary(remaining.slice(0, maxChars + 1));
+		const end = chunkBoundary(remaining, maxChars);
 		chunks.push(remaining.slice(0, end).trimEnd());
 		remaining = remaining.slice(end).trimStart();
 	}
@@ -370,6 +410,10 @@ export interface SpeechRequest {
 // Don't retain a transport error as a cause: its message may itself contain credentials.
 function redactedError(error: unknown, headers: SpeechRoute["headers"]): Error {
 	let message = error instanceof Error ? error.message : "Google TTS stream failed";
+	const causeCode = error instanceof Error ? errnoCode(error.cause) : undefined;
+	if (causeCode !== undefined) {
+		message = `${message} (${causeCode})`;
+	}
 	for (const value of Object.values(headers)) {
 		const secret = value.replace(/^Bearer\s+/i, "");
 		if (secret !== "") {

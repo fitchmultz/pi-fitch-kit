@@ -81,8 +81,21 @@ export class AnswerSheet {
 		if (previous !== undefined) {
 			selected.delete(previous);
 		}
-		this.custom.set(question.id, answer);
+		this.custom.delete(question.id);
+		if (!question.options.includes(answer)) {
+			this.custom.set(question.id, answer);
+		}
 		selected.add(answer);
+	}
+
+	/** Remove the selected multi-select custom answer without rewriting the answer. */
+	removeMultiCustom(question: NormalizedQuestion): void {
+		const previous = this.custom.get(question.id);
+		if (previous === undefined) {
+			return;
+		}
+		this.selectedSet(question).delete(previous);
+		this.custom.delete(question.id);
 	}
 
 	setSingle(question: NormalizedQuestion, answer: string, wasCustom: boolean): void {

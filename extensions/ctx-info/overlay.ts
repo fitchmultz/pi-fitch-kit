@@ -48,18 +48,20 @@ export interface CtxOverlayOptions {
 	onRefresh: () => Snapshot | undefined;
 }
 
-const PALETTE: FgColor[] = [
+export const PALETTE: readonly FgColor[] = [
 	"accent",
-	"warning",
-	"success",
-	"error",
-	"toolTitle",
-	"customMessageLabel",
+	"border",
+	"mdHeading",
+	"syntaxVariable",
+	"syntaxString",
+	"syntaxNumber",
+	"thinkingMax",
 	"muted",
 	"dim",
-	"toolOutput",
-	"searchMatchText",
+	"thinkingMinimal",
 ];
+
+const COMPACT_LAYOUT_MAX_WIDTH = 50;
 
 interface CountedRowSpec {
 	prefix: string;
@@ -70,8 +72,16 @@ interface CountedRowSpec {
 }
 
 /** One aligned `label ... count` row, falling back to count-first when too wide for `width`. */
-function countedRow(spec: CountedRowSpec, width: number): string {
+function countedRow(spec: CountedRowSpec, width: number, compact: boolean): string {
 	const count = formatTokens(spec.tokens).padStart(8);
+	if (compact) {
+		const suffix = spec.suffix ?? "";
+		const labelWidth = Math.max(
+			width - 1 - visibleWidth(spec.prefix) - count.length - 2 - visibleWidth(suffix),
+			1,
+		);
+		return spec.prefix + count + "  " + truncateToWidth(spec.label, labelWidth, "…") + suffix;
+	}
 	const labelPad = " ".repeat(Math.max(spec.labelWidth - visibleWidth(spec.label), 0));
 	const wide = spec.prefix + spec.label + labelPad + count + (spec.suffix ?? "");
 	return visibleWidth(wide) < width
@@ -93,6 +103,7 @@ export class CtxOverlay implements Component {
 	private expanded = false;
 	private scrollOffset = 0;
 	private maxScroll = 0;
+	private bodyViewportHeight = 1;
 	private cachedWidth: number | undefined;
 	private cachedExpanded: boolean | undefined;
 	private cachedHeader: string[] = [];
@@ -138,6 +149,10 @@ export class CtxOverlay implements Component {
 			this.scrollTo(this.scrollOffset - 1);
 		} else if (this.keybindings.matches(data, "tui.select.down")) {
 			this.scrollTo(this.scrollOffset + 1);
+		} else if (this.keybindings.matches(data, "tui.select.pageUp")) {
+			this.scrollTo(this.scrollOffset - this.bodyViewportHeight);
+		} else if (this.keybindings.matches(data, "tui.select.pageDown")) {
+			this.scrollTo(this.scrollOffset + this.bodyViewportHeight);
 		} else if (matchesKey(data, "r")) {
 			this.refresh();
 		} else if (matchesKey(data, "e")) {
@@ -188,6 +203,7 @@ export class CtxOverlay implements Component {
 		const body = header.length > 0 ? this.cachedBody : [...this.cachedHeader, ...this.cachedBody];
 		const hintRows = overlayRows > 1 ? 1 : 0;
 		const visible = overlayRows - header.length - hintRows;
+		this.bodyViewportHeight = Math.max(1, visible);
 		this.maxScroll = Math.max(0, body.length - visible);
 		this.scrollTo(this.scrollOffset);
 
@@ -197,7 +213,11 @@ export class CtxOverlay implements Component {
 
 	private pad(line: string, width: number): string {
 		// Full-width background fill so transcript text doesn't bleed through.
-		return this.theme.bg("customMessageBg", truncateToWidth(` ${line}`, width, "...", true));
+		const truncated = truncateToWidth(` ${line}`, width, "...", true);
+		return truncated
+			.split("\x1b[0m")
+			.map((segment) => (segment.length > 0 ? this.theme.bg("customMessageBg", segment) : ""))
+			.join("\x1b[0m");
 	}
 
 	private buildHeader(width: number): string[] {
@@ -222,7 +242,7 @@ export class CtxOverlay implements Component {
 			header.push(padLine(this.fg("dim", "Pi context usage: unavailable")));
 		} else if (usage.tokens === null || usage.percent === null) {
 			// percent is null only when tokens is; both are handled as one unknown state.
-			header.push(padLine(this.fg("muted", "Pi context usage: ") + "unknown"));
+			header.push(padLine(this.fg("muted", "Pi context usage: unknown until next reply")));
 		} else {
 			const nativeUsage = `${formatTokens(usage.tokens)} (${usage.percent.toFixed(1)}% of window)`;
 			header.push(
@@ -239,7 +259,7 @@ export class CtxOverlay implements Component {
 					"dim",
 					promptSource === "prepared"
 						? "current entries/tools; last prepared request prompt"
-						: "current entries/tools; current Pi prompt (per-run guidance may be unavailable)",
+						: "current entries/tools; current Pi prompt (guidance may differ)",
 				),
 			),
 		);
@@ -254,7 +274,6 @@ export class CtxOverlay implements Component {
 					this.fg("dim", " · chars/4 heuristic"),
 			),
 		);
-		header.push(padLine(""));
 		if (breakdown.estimatedTotal > 0) {
 			header.push(padLine(this.buildBar(Math.max(Math.min(inner, 60), 20))));
 		}
@@ -266,6 +285,8 @@ export class CtxOverlay implements Component {
 		const { breakdown, contextWindow } = this.snapshot;
 		const padLine = (line: string) => this.pad(line, width);
 		const body: string[] = [];
+		const compact = width <= COMPACT_LAYOUT_MAX_WIDTH;
+		const childPrefix = compact ? "  " : "    ";
 
 		breakdown.categories.forEach((category, i) => {
 			const color = PALETTE[i % PALETTE.length] ?? "muted";
@@ -282,6 +303,7 @@ export class CtxOverlay implements Component {
 							suffix: this.fg("dim", `  ${pct}%`),
 						},
 						width,
+						compact,
 					),
 				),
 			);
@@ -292,8 +314,14 @@ export class CtxOverlay implements Component {
 						this.fg(
 							"dim",
 							countedRow(
-								{ prefix: "    ", label: sub.label, tokens: sub.tokens, labelWidth: 26 },
+								{
+									prefix: childPrefix,
+									label: sub.label,
+									tokens: sub.tokens,
+									labelWidth: 28,
+								},
 								width,
+								compact,
 							),
 						),
 					),
@@ -314,6 +342,7 @@ export class CtxOverlay implements Component {
 							suffix: this.fg("dim", `  ${pct}%`),
 						},
 						width,
+						compact,
 					),
 				),
 			);
@@ -334,6 +363,7 @@ export class CtxOverlay implements Component {
 								labelWidth: 34,
 							},
 							width,
+							compact,
 						),
 					),
 				);
@@ -343,23 +373,47 @@ export class CtxOverlay implements Component {
 	}
 
 	private buildHint(width: number): string {
-		const parts = [this.expanded ? "e collapse" : "e expand"];
+		const expand = this.expanded ? "e collapse" : "e expand";
+		const cancelKey =
+			primaryKey(this.keybindings.getKeys("tui.select.cancel")) ??
+			primaryKey(this.keybindings.getKeys("tui.select.confirm"));
+		const closeKeys = cancelKey === undefined ? ["q"] : [...new Set([cancelKey, "q"])];
+		const primaryClose = closeKeys[0] ?? "q";
+		const close = `${closeKeys.join("/")} close`;
+		const refresh = "r refresh";
+		const groups: Array<readonly string[]> = [];
+		let fallback = `${close} · ${refresh}`;
 		if (this.maxScroll > 0) {
-			const scrollKeys = [
+			const boundScroll = [
 				primaryKey(this.keybindings.getKeys("tui.select.up")),
 				primaryKey(this.keybindings.getKeys("tui.select.down")),
 			]
 				.filter((key): key is string => key !== undefined)
 				.join("/");
-			const scrollLabel = scrollKeys.length > 0 ? `${scrollKeys} scroll` : "home/end scroll";
-			parts.push(`${scrollLabel} (${this.scrollOffset}/${this.maxScroll})`);
+			const scrollKeys = boundScroll.length > 0 ? boundScroll : "home/end";
+			const scrollLabel = `${scrollKeys} scroll`;
+			groups.push(
+				[expand, `${scrollLabel} (${this.scrollOffset}/${this.maxScroll})`, close, refresh],
+				[expand, scrollLabel, close, refresh],
+				[scrollLabel, close, refresh],
+				[scrollLabel, close, "r"],
+				[scrollLabel, ...closeKeys, "r"],
+				[scrollLabel, primaryClose],
+				[scrollKeys, primaryClose],
+			);
+			fallback = `${scrollKeys} · ${primaryClose}`;
+		} else {
+			groups.push([expand, close, refresh], [close, refresh]);
 		}
-		const cancelKey =
-			primaryKey(this.keybindings.getKeys("tui.select.cancel")) ??
-			primaryKey(this.keybindings.getKeys("tui.select.confirm"));
-		const closeKeys = cancelKey === undefined ? ["q"] : [...new Set([cancelKey, "q"])];
-		parts.push(`${closeKeys.join("/")} close`, "r refresh");
-		return this.pad(this.fg("dim", parts.join(" · ")), width);
+		for (const items of groups) {
+			for (const sep of [" · ", "·"]) {
+				const candidate = items.join(sep);
+				if (visibleWidth(candidate) < width) {
+					return this.pad(this.fg("dim", candidate), width);
+				}
+			}
+		}
+		return this.pad(this.fg("dim", fallback), width);
 	}
 
 	private buildBar(barWidth: number): string {

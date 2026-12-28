@@ -12,6 +12,12 @@ import { getDeferredBranch } from "./session-entries.ts";
 import { isRecord } from "./stash-state.ts";
 import { formatTtsRate, normalizeTtsRate, PREBUILT_TTS_VOICES } from "./tts-core.ts";
 import {
+	SIGKILL_GRACE_MS,
+	TERMUX_CLEANUP_INFO_TIMEOUT_MS,
+	TERMUX_CLEANUP_STOP_TIMEOUT_MS,
+} from "./tts-player.ts";
+import {
+	POCKETMUX_LOOKUP_FAILED,
 	type PocketMuxAction,
 	pocketMuxActionError,
 	type PocketMuxIO,
@@ -29,7 +35,10 @@ import {
 } from "./tts-config.ts";
 
 const AUTO_ENTRY = "fitch-kit-tts-auto";
-const SHUTDOWN_CLEANUP_TIMEOUT_MS = 2_500;
+// Termux teardown may wait out an aborted play child plus cleanup info and stop,
+// each bounded by its own deadline and SIGKILL grace.
+const SHUTDOWN_CLEANUP_TIMEOUT_MS =
+	TERMUX_CLEANUP_INFO_TIMEOUT_MS + TERMUX_CLEANUP_STOP_TIMEOUT_MS + 3 * SIGKILL_GRACE_MS + 1_500;
 const USAGE =
 	"Usage: /tts [play [N]|stop|auto [on|off|status]|on|off|voice [name]|speed [rate]|status]";
 
@@ -49,6 +58,23 @@ function notify(
 
 function report(ctx: ExtensionContext, error: unknown): void {
 	notify(ctx, `TTS: ${error instanceof Error ? error.message : "readout failed"}`, "error");
+}
+
+function isLookupFailure(error: unknown): error is Error {
+	return error instanceof Error && error.message.startsWith(POCKETMUX_LOOKUP_FAILED);
+}
+
+function reportPocketMuxSendError(
+	ctx: ExtensionContext,
+	action: PocketMuxAction,
+	error: unknown,
+): void {
+	const detail = error instanceof Error && error.message !== "" ? `: ${error.message}` : "";
+	const prefix =
+		action.action === "config"
+			? "TTS: setting saved locally, but could not send to PocketMux"
+			: "TTS: could not send to PocketMux";
+	notify(ctx, `${prefix}${detail}`, "error");
 }
 
 function completions(prefix: string): AutocompleteItem[] | null {
@@ -147,7 +173,14 @@ async function speak(source: number | string, readout: Readout): Promise<void> {
 	}
 	const chunks = speech.splitSpeechChunks(speech.prepareSpeechText(markdown ?? ""));
 	if (chunks.length === 0) {
-		notify(ctx, "TTS: no assistant message to speak", "warning");
+		let message = "TTS: no assistant message to speak";
+		if (typeof source === "number") {
+			message =
+				source > 1
+					? `TTS: no assistant reply ${source} to speak`
+					: "TTS: no assistant reply to speak";
+		}
+		notify(ctx, message, "warning");
 		return;
 	}
 	await speech.playSpeech(chunks, readout);
@@ -160,11 +193,24 @@ class ReadoutSession {
 	private state: Phase | "idle" = "idle";
 	private readonly activeTasks = new Map<symbol, Promise<void>>();
 
-	status(ctx: ExtensionContext, { config, blockedReason }: TtsSettings): void {
+	status(ctx: ExtensionContext, settings: TtsSettings, pocketMuxManaged: boolean): void {
+		const { config, blockedReason, warning } = settings;
 		const blocked = blockedReason === undefined ? "" : ` · readout blocked: ${blockedReason}`;
+		const warned =
+			warning === undefined || blockedReason !== undefined ? "" : ` · warning: ${warning}`;
+		const shortcut = config.shortcut === false ? "disabled" : config.shortcut;
+		let state: string;
+		let auto: string;
+		if (pocketMuxManaged) {
+			state = "PocketMux";
+			auto = "managed by PocketMux";
+		} else {
+			state = this.state;
+			auto = this.auto ? "on" : "off";
+		}
 		notify(
 			ctx,
-			`TTS: ${this.state} · voice: ${config.voice} · speed: ${formatTtsRate(config.speed)} · model: ${config.model} · auto-readout: ${this.auto ? "on" : "off"} · shortcut: ${config.shortcut === false ? "disabled" : config.shortcut}${blocked}`,
+			`TTS: ${state} · voice: ${config.voice} · speed: ${formatTtsRate(config.speed)} · model: ${config.model} · auto-readout: ${auto} · shortcut: ${shortcut}${blocked}${warned}`,
 		);
 	}
 
@@ -283,12 +329,27 @@ function playIndex(arg: string): number | undefined {
 	return /^\d*$/.test(arg) && index > 0 && Number.isSafeInteger(index) ? index : undefined;
 }
 
-const SENT = {
-	play: "Sent TTS to PocketMux",
-	stop: "Stopped TTS in PocketMux",
-	auto: "Sent TTS auto-readout setting to PocketMux",
-	config: "Saved TTS setting and sent it to PocketMux",
-};
+function autoSettingLabel(enabled: boolean | "toggle"): string {
+	if (enabled === "toggle") {
+		return "toggle";
+	}
+	return enabled ? "on" : "off";
+}
+
+function sentMessage(action: PocketMuxAction): string {
+	switch (action.action) {
+		case "play":
+			return "Sent TTS to PocketMux";
+		case "stop":
+			return "Stopped TTS in PocketMux";
+		case "auto":
+			return `Sent TTS auto-readout ${autoSettingLabel(action.enabled)} to PocketMux`;
+		case "config":
+			return "voice" in action
+				? `Saved TTS voice ${action.voice} and sent it to PocketMux`
+				: `Saved TTS speed ${formatTtsRate(action.rate)} and sent it to PocketMux`;
+	}
+}
 
 async function settingValue(
 	ctx: ExtensionContext,
@@ -316,7 +377,7 @@ function changeSetting(
 	if (speed !== undefined) {
 		return { speed };
 	}
-	notify(ctx, USAGE, "warning");
+	notify(ctx, "TTS speed must be between 0.5x and 3x.", "warning");
 	return undefined;
 }
 
@@ -328,10 +389,32 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 	let picker: AbortController | undefined;
 	let playback = 0;
 
+	const pocketMuxManaged = async (ctx: ExtensionContext): Promise<boolean | undefined> => {
+		try {
+			return (await pocketMuxTarget(io)) !== undefined;
+		} catch (error) {
+			if (!isLookupFailure(error)) {
+				return false;
+			}
+			report(ctx, error);
+			return undefined;
+		}
+	};
+
 	const forward = async (ctx: ExtensionContext, action: PocketMuxAction): Promise<boolean> => {
 		const controlsPlayback = action.action === "play" || action.action === "stop";
 		const request = controlsPlayback ? ++playback : playback;
-		const send = await pocketMuxTarget(io);
+		let send: Awaited<ReturnType<typeof pocketMuxTarget>>;
+		try {
+			send = await pocketMuxTarget(io);
+		} catch (error) {
+			if (action.action === "config") {
+				const detail = isLookupFailure(error) ? error.message : POCKETMUX_LOOKUP_FAILED;
+				notify(ctx, `TTS: setting saved locally, but ${detail}`, "error");
+				return true;
+			}
+			throw error;
+		}
 		if (controlsPlayback && request !== playback) {
 			return true;
 		}
@@ -349,9 +432,9 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		}
 		try {
 			await send(action);
-			notify(ctx, SENT[action.action]);
-		} catch {
-			notify(ctx, "TTS: could not send to PocketMux", "error");
+			notify(ctx, sentMessage(action));
+		} catch (error) {
+			reportPocketMuxSendError(ctx, action, error);
 		}
 		return true;
 	};
@@ -414,13 +497,11 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 			return;
 		}
 		if (arg === "status") {
-			let pocketMuxManaged: boolean;
-			try {
-				pocketMuxManaged = (await pocketMuxTarget(io)) !== undefined;
-			} catch {
-				pocketMuxManaged = false;
+			const managed = await pocketMuxManaged(ctx);
+			if (managed === undefined) {
+				return;
 			}
-			if (pocketMuxManaged) {
+			if (managed) {
 				notify(
 					ctx,
 					"TTS auto-readout: managed by PocketMux per workspace tab (not tracked on the Pi host)",
@@ -493,9 +574,11 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 				}
 				return;
 			}
-			case "status":
-				session.status(ctx, settings);
+			case "status": {
+				const managed = await pocketMuxManaged(ctx);
+				session.status(ctx, settings, managed === true);
 				return;
+			}
 			case "on":
 			case "off":
 				return changeAuto(ctx, input);
@@ -526,7 +609,7 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 	};
 	if (shortcut !== false) {
 		pi.registerShortcut(shortcut, {
-			description: "Speak the latest assistant message, or stop active TTS playback",
+			description: "Speak the latest assistant message, or stop active host playback",
 			handler: (ctx) => handler("", ctx),
 		});
 	}
