@@ -253,6 +253,57 @@ suite("FitchAskQuestionForm", () => {
 	);
 
 	testCase(
+		"shows one inline error for an unanswered single question and places a blank write-in error below the input",
+		async () => {
+			const page = await componentPage();
+			const input: AskQuestionInput = {
+				mode: "questions",
+				questions: [
+					{
+						id: "color",
+						question: "Favorite color?",
+						options: ["Red", "Blue"],
+					},
+				],
+			};
+			page.render(<AskFormHarness input={input} page={page} />);
+
+			const sendButton = await page.screen.findByRole("button", { name: "Send answer" });
+			await page.user.click(sendButton);
+
+			const error = await waitFor(() => queryElement('[data-fitchkit-field-error="color"]'));
+			assert.equal(error.textContent, "Choose an option or write an answer.");
+			assert.equal(
+				page.screen.queryByRole("alert"),
+				null,
+				"Single-question validation should not repeat the inline error as a form-level alert",
+			);
+			const group = queryElement('[data-fitchkit-question="color"] [role="radiogroup"]');
+			assert.equal(group.getAttribute("aria-invalid"), "true");
+			assert.equal(group.getAttribute("aria-describedby"), error.id);
+
+			await page.user.click(queryElement('[data-fitchkit-other="color"]'));
+			const writeIn = await waitFor(() => queryInput('[data-fitchkit-custom-input="color"]'));
+			await page.user.click(sendButton);
+			await waitFor(() => assert.equal(document.activeElement, writeIn));
+
+			const writeInError = queryElement('[data-fitchkit-field-error="color"]');
+			assert.equal(writeInError.textContent, "Write an answer.");
+			assert.ok(
+				writeInError.getBoundingClientRect().top >= writeIn.getBoundingClientRect().bottom,
+				"Write-in error should render below the input",
+			);
+			assert.equal(writeIn.getAttribute("aria-invalid"), "true");
+			assert.equal(writeIn.getAttribute("aria-describedby"), writeInError.id);
+
+			await page.user.click(queryElement('[data-fitchkit-option="Red"]'));
+			await waitFor(() =>
+				assert.equal(document.querySelector('[data-fitchkit-field-error="color"]'), null),
+			);
+		},
+	);
+
+	testCase(
 		"handles multi-question batches, validation, Expand in compact mode, and Decline",
 		async () => {
 			const page = await componentPage();
@@ -316,6 +367,13 @@ suite("FitchAskQuestionForm", () => {
 				"Answer every question before sending.",
 			);
 			assert.equal(answers.length, 0);
+
+			// Resubmitting with the first question still unanswered via Other focuses its write-in
+			// input, rather than a later text question's field.
+			await page.user.click(queryElement('[data-fitchkit-other="q1"]'));
+			const q1WriteIn = await waitFor(() => queryInput('[data-fitchkit-custom-input="q1"]'));
+			await page.user.click(page.screen.getByRole("button", { name: "Send answer" }));
+			await waitFor(() => assert.equal(document.activeElement, q1WriteIn));
 
 			await page.user.click(queryElement('[data-fitchkit-option="next"]'));
 			const textInput = queryTextArea('[data-fitchkit-text-input="q2"]');
@@ -550,6 +608,22 @@ suite("FitchAskQuestionForm", () => {
 				expandRect.top < sendRect.top,
 				`Expected Expand (${expandRect.top}) above Send answer (${sendRect.top})`,
 			);
+			assert.equal(
+				expandButton.closest('[data-fitchkit-question-header="deploy"]'),
+				queryElement('[data-fitchkit-question-header="deploy"]'),
+				"Single-question Expand should sit in the question header",
+			);
+			assert.equal(
+				expandButton.closest("[data-fitchkit-actions]"),
+				null,
+				"Single-question Expand should not sit in the bottom action bar",
+			);
+			const firstOption = queryElement('[data-fitchkit-option="Canary"]').closest("label");
+			assert.ok(firstOption instanceof HTMLLabelElement);
+			assert.ok(
+				expandRect.bottom <= firstOption.getBoundingClientRect().top,
+				"Expected single-question Expand above the option list",
+			);
 			assert.ok(
 				sendRect.top < declineRect.top,
 				`Expected Send answer (${sendRect.top}) above Decline (${declineRect.top})`,
@@ -625,6 +699,208 @@ suite("FitchAskQuestionForm", () => {
 					`Expected handoff action button >= 48px, got ${button.getBoundingClientRect().height}`,
 				);
 			}
+		},
+	);
+
+	testCase(
+		"wraps long options and prompts within the phone viewport and aligns multiline controls with the first line",
+		async () => {
+			const page = await componentPage({ viewport: PHONE });
+			const longUrl =
+				"https://staging.example.internal/deployments/very-long-identifier-without-any-spaces-1234567890/artifacts/latest";
+			const wrappedOption = "Staging on the shared verification cluster in EU-Central";
+			page.render(
+				<AskFormHarness
+					compact
+					input={{
+						mode: "questions",
+						questions: [
+							{
+								id: "path",
+								question: `Which artifact path should I deploy from? ${longUrl}`,
+								options: ["release-candidate", longUrl, wrappedOption],
+								multiSelect: true,
+							},
+							{ id: "notes", question: "Release notes" },
+						],
+					}}
+					page={page}
+				/>,
+			);
+
+			await waitFor(() => queryElement(`[data-fitchkit-option="${longUrl}"]`));
+			const prompt = queryElement('[data-fitchkit-prompt="path"]');
+			assert.equal(getComputedStyle(prompt).overflowWrap, "anywhere");
+			const urlRow = queryElement(`[data-fitchkit-option="${longUrl}"]`).closest("label");
+			assert.ok(urlRow instanceof HTMLLabelElement);
+			assert.ok(
+				urlRow.getBoundingClientRect().right <= window.innerWidth,
+				"Unbroken option should stay inside the phone viewport",
+			);
+			assert.ok(
+				urlRow.scrollWidth <= urlRow.clientWidth,
+				`Unbroken option should wrap instead of scrolling (${urlRow.scrollWidth} > ${urlRow.clientWidth})`,
+			);
+			assert.ok(
+				document.documentElement.scrollWidth <= window.innerWidth,
+				`Page should not overflow horizontally (${document.documentElement.scrollWidth} > ${window.innerWidth})`,
+			);
+
+			const control = queryElement(`[data-fitchkit-option="${wrappedOption}"]`);
+			const row = control.closest("label");
+			assert.ok(row instanceof HTMLLabelElement);
+			assert.equal(getComputedStyle(row).alignItems, "start");
+			const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+			let textNode: Text | null = null;
+			for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+				if (node.textContent?.includes(wrappedOption)) {
+					assert.ok(node instanceof Text);
+					textNode = node;
+					break;
+				}
+			}
+			assert.ok(textNode !== null, "Expected the wrapped option label text node");
+			const range = document.createRange();
+			range.selectNodeContents(textNode);
+			const lines = [...range.getClientRects()].filter((rect) => rect.width > 0);
+			assert.ok(
+				lines.length >= 2,
+				`Expected wrapped option to use multiple lines, got ${lines.length}`,
+			);
+			const controlRect = control.getBoundingClientRect();
+			const firstLine = lines[0];
+			assert.ok(firstLine !== undefined);
+			const controlCenter = (controlRect.top + controlRect.bottom) / 2;
+			const firstLineCenter = (firstLine.top + firstLine.bottom) / 2;
+			assert.ok(
+				Math.abs(controlCenter - firstLineCenter) <= 4,
+				`Expected control center (${controlCenter}) to align with first line center (${firstLineCenter})`,
+			);
+			assert.ok(
+				row.getBoundingClientRect().height >= 44,
+				`Expected wrapped option row >= 44px, got ${row.getBoundingClientRect().height}`,
+			);
+		},
+	);
+
+	testCase(
+		"marks only the chosen handoff or question action as sending while keeping focus",
+		async () => {
+			const page = await componentPage();
+			const answers: AskQuestionAnswer[] = [];
+			const declines: number[] = [];
+			const releases: Array<() => void> = [];
+
+			function PendingHarness({ input }: { readonly input: AskQuestionInput }): ReactElement {
+				const [pending, setPending] = useState(false);
+				const [draft, setDraft] = useState<AskQuestionAnswer | undefined>(undefined);
+				const hold = (): Promise<void> =>
+					new Promise((resolve) => {
+						setPending(true);
+						releases.push(() => {
+							setPending(false);
+							resolve();
+						});
+					});
+				return (
+					<FitchAskQuestionForm
+						answer={async (value) => {
+							await hold();
+							answers.push(value);
+						}}
+						asker="Agent"
+						canAnswer
+						compact
+						decline={async () => {
+							await hold();
+							declines.push(1);
+						}}
+						draft={draft}
+						failed={false}
+						input={input}
+						mine={undefined}
+						openSheet={() => undefined}
+						pending={pending}
+						place="Team"
+						progress={{ answered: 0, declined: 0, of: 1 }}
+						refreshing={false}
+						request={REQUEST_ID}
+						setDraft={setDraft}
+						status="open"
+						why=""
+						workspace={page.team}
+					/>
+				);
+			}
+
+			page.render(<PendingHarness input={{ mode: "handoff", question: "Approve hardware key" }} />);
+			const done = await waitFor(() => queryElement('[data-fitchkit-handoff="done"]'));
+			const unable = queryElement('[data-fitchkit-handoff="unable"]');
+			const handoffDecline = page.screen.getByRole("button", { name: "Decline" });
+
+			unable.focus();
+			await page.user.click(unable);
+			await waitFor(() => {
+				assert.equal(unable.textContent, "Sending…");
+				assert.equal(unable.getAttribute("aria-busy"), "true");
+			});
+			assert.equal(document.activeElement, unable);
+			assert.equal(done.getAttribute("aria-busy"), null);
+			assert.equal(done.hasAttribute("disabled"), true);
+			assert.equal(handoffDecline.hasAttribute("disabled"), true);
+			releases.shift()?.();
+			await waitFor(() => assert.equal(answers.length, 1));
+			await waitFor(() => assert.equal(unable.textContent, "Unable to complete"));
+
+			done.focus();
+			await page.user.click(done);
+			await waitFor(() => {
+				assert.equal(done.textContent, "Sending…");
+				assert.equal(done.getAttribute("aria-busy"), "true");
+			});
+			assert.equal(document.activeElement, done);
+			assert.equal(unable.getAttribute("aria-busy"), null);
+			assert.equal(unable.hasAttribute("disabled"), true);
+			releases.shift()?.();
+			await waitFor(() => assert.equal(answers.length, 2));
+			await waitFor(() => assert.equal(done.textContent, "Done"));
+
+			page.render(
+				<PendingHarness
+					input={{
+						mode: "questions",
+						questions: [{ id: "deploy", question: "Where?", options: ["Canary", "Staging"] }],
+					}}
+				/>,
+			);
+			const send = await waitFor(() => page.screen.getByRole("button", { name: "Send answer" }));
+			const questionDecline = page.screen.getByRole("button", { name: "Decline" });
+			questionDecline.focus();
+			await page.user.click(questionDecline);
+			await waitFor(() => {
+				assert.equal(questionDecline.textContent, "Sending…");
+				assert.equal(questionDecline.getAttribute("aria-busy"), "true");
+			});
+			assert.equal(document.activeElement, questionDecline);
+			assert.equal(send.getAttribute("aria-busy"), null);
+			assert.equal(send.hasAttribute("disabled"), true);
+			releases.shift()?.();
+			await waitFor(() => assert.equal(declines.length, 1));
+			await waitFor(() => assert.equal(questionDecline.textContent, "Decline"));
+
+			await page.user.click(queryElement('[data-fitchkit-option="Staging"]'));
+			send.focus();
+			await page.user.click(send);
+			await waitFor(() => {
+				assert.equal(send.textContent, "Sending…");
+				assert.equal(send.getAttribute("aria-busy"), "true");
+			});
+			assert.equal(document.activeElement, send);
+			assert.equal(questionDecline.getAttribute("aria-busy"), null);
+			assert.equal(questionDecline.hasAttribute("disabled"), true);
+			releases.shift()?.();
+			await waitFor(() => assert.equal(answers.length, 3));
+			await waitFor(() => assert.equal(send.textContent, "Send answer"));
 		},
 	);
 

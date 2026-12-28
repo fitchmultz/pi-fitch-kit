@@ -60,12 +60,6 @@ const SECONDARY_LABEL_STYLE: CSSProperties = {
 	margin: 0,
 };
 
-const FIELD_ERROR_STYLE: CSSProperties = {
-	color: "var(--semantic-color-text-negative)",
-	font: "var(--semantic-typography-ui-secondary)",
-	margin: 0,
-};
-
 const RELATIVE_CONTAINER_STYLE: CSSProperties = {
 	position: "relative",
 };
@@ -82,8 +76,42 @@ const SR_ONLY_STYLE: CSSProperties = {
 	border: 0,
 };
 
-function settle(promise: Promise<unknown>): void {
-	void promise.catch(() => undefined);
+function usePendingAction<Action extends string>() {
+	const [active, setActive] = useState<Action | undefined>(undefined);
+	const track = (action: Action, run: () => Promise<unknown>): void => {
+		setActive(action);
+		let request: Promise<unknown>;
+		try {
+			request = run();
+		} catch {
+			setActive((current) => (current === action ? undefined : current));
+			return;
+		}
+		void request
+			.finally(() => {
+				setActive((current) => (current === action ? undefined : current));
+			})
+			.catch(() => undefined);
+	};
+	return [active, track] as const;
+}
+
+function InlineFieldError({
+	children,
+	id,
+	questionId,
+}: {
+	readonly children: ReactNode;
+	readonly id: string;
+	readonly questionId: string;
+}): ReactElement {
+	return (
+		<Field.Root>
+			<Field.Error data-fitchkit-field-error={questionId} id={id} match>
+				{children}
+			</Field.Error>
+		</Field.Root>
+	);
 }
 
 function otherOptionLabel(
@@ -254,7 +282,7 @@ function SingleSelectQuestion({
 				render={
 					<Radio.Group
 						aria-describedby={invalid ? fieldErrorId : errorId}
-						aria-invalid={invalid}
+						aria-invalid={invalid || undefined}
 						aria-label={question.question}
 						onValueChange={handleRadioChange}
 						value={selectedValue}
@@ -263,6 +291,7 @@ function SingleSelectQuestion({
 				style={hidePrompt ? RELATIVE_CONTAINER_STYLE : undefined}
 			>
 				<Fieldset.Legend
+					className={styles.wrap}
 					data-fitchkit-prompt={question.id}
 					style={hidePrompt ? SR_ONLY_STYLE : undefined}
 				>
@@ -292,19 +321,10 @@ function SingleSelectQuestion({
 					>
 						{otherLabel}
 					</SelectionControlAndLabel>
-					{invalid ? (
-						<Text
-							data-fitchkit-field-error={question.id}
-							id={fieldErrorId}
-							style={FIELD_ERROR_STYLE}
-						>
-							{t(missingAnswer)}
-						</Text>
-					) : null}
 				</Stack>
 			</Fieldset.Root>
 			{entry.otherSelected ? (
-				<Field.Root invalid={invalid && entry.customText.trim().length === 0}>
+				<Field.Root>
 					<Input
 						aria-describedby={invalid ? fieldErrorId : errorId}
 						aria-invalid={invalid || undefined}
@@ -323,6 +343,11 @@ function SingleSelectQuestion({
 						value={entry.customText}
 					/>
 				</Field.Root>
+			) : null}
+			{invalid ? (
+				<InlineFieldError id={fieldErrorId} questionId={question.id}>
+					{t(missingAnswer)}
+				</InlineFieldError>
 			) : null}
 		</Stack>
 	);
@@ -380,6 +405,7 @@ function MultiSelectQuestion({
 				style={hidePrompt ? RELATIVE_CONTAINER_STYLE : undefined}
 			>
 				<Fieldset.Legend
+					className={styles.wrap}
 					data-fitchkit-prompt={question.id}
 					style={hidePrompt ? SR_ONLY_STYLE : undefined}
 				>
@@ -430,19 +456,10 @@ function MultiSelectQuestion({
 					>
 						{otherLabel}
 					</SelectionControlAndLabel>
-					{invalid ? (
-						<Text
-							data-fitchkit-field-error={question.id}
-							id={fieldErrorId}
-							style={FIELD_ERROR_STYLE}
-						>
-							{t(missingAnswer)}
-						</Text>
-					) : null}
 				</Stack>
 			</Fieldset.Root>
 			{entry.otherSelected ? (
-				<Field.Root invalid={invalid && entry.customText.trim().length === 0}>
+				<Field.Root>
 					<Input
 						aria-describedby={invalid ? fieldErrorId : errorId}
 						aria-invalid={invalid || undefined}
@@ -461,6 +478,11 @@ function MultiSelectQuestion({
 						value={entry.customText}
 					/>
 				</Field.Root>
+			) : null}
+			{invalid ? (
+				<InlineFieldError id={fieldErrorId} questionId={question.id}>
+					{t(missingAnswer)}
+				</InlineFieldError>
 			) : null}
 		</Stack>
 	);
@@ -497,8 +519,9 @@ function QuestionSection({
 	const renderControl = (): ReactElement => {
 		if (choices.length === 0) {
 			return (
-				<Field.Root invalid={invalid} style={hidePrompt ? RELATIVE_CONTAINER_STYLE : undefined}>
+				<Field.Root style={hidePrompt ? RELATIVE_CONTAINER_STYLE : undefined}>
 					<Field.Label
+						className={styles.wrap}
 						data-fitchkit-prompt={question.id}
 						style={hidePrompt ? SR_ONLY_STYLE : undefined}
 					>
@@ -573,6 +596,10 @@ function QuestionSection({
 					</Text>
 					{headerAction}
 				</Stack>
+			) : headerAction !== undefined ? (
+				<Stack align="end" data-fitchkit-question-header={question.id}>
+					{headerAction}
+				</Stack>
 			) : null}
 			{renderControl()}
 		</Stack>
@@ -581,13 +608,11 @@ function QuestionSection({
 
 function FormActionBar({
 	narrow,
-	leading,
 	primary,
 	secondary,
 	decline,
 }: {
 	readonly narrow: boolean;
-	readonly leading?: ReactNode;
 	readonly primary: ReactNode;
 	readonly secondary?: ReactNode;
 	readonly decline: ReactNode;
@@ -595,22 +620,9 @@ function FormActionBar({
 	if (narrow) {
 		return (
 			<Stack align="stretch" data-fitchkit-actions="stacked" gap="small">
-				{leading}
 				{primary}
 				{secondary}
 				{decline}
-			</Stack>
-		);
-	}
-	if (leading !== undefined) {
-		return (
-			<Stack align="center" data-fitchkit-actions="row" direction="row" gap="auto" wrap="wrap">
-				{leading}
-				<Stack align="center" direction="row" gap="small" wrap="wrap">
-					{decline}
-					{secondary}
-					{primary}
-				</Stack>
 			</Stack>
 		);
 	}
@@ -642,9 +654,12 @@ function QuestionsFormBody({
 	const narrow = useNarrowViewport();
 	const [showInvalid, setShowInvalid] = useState(false);
 	const [invalidSubmit, setInvalidSubmit] = useState(0);
+	const [activeAction, trackAction] = usePendingAction<"send" | "decline">();
 	const errorId = useId();
 	const formRef = useRef<HTMLFormElement>(null);
 
+	// Field.Root stays without Base UI's invalid prop so Form's native invalid-field focus
+	// does not preempt this custom focus order, including blank write-in inputs.
 	useEffect(() => {
 		if (invalidSubmit === 0) {
 			return;
@@ -690,9 +705,13 @@ function QuestionsFormBody({
 	};
 
 	const payload = buildQuestionsAnswer(input.questions, entries);
-	const actionsDisabled = pending || refreshing || !canAnswer;
+	const multiple = input.questions.length > 1;
+	const anyPending = pending || activeAction !== undefined;
+	const actionsDisabled = anyPending || refreshing || !canAnswer;
 	const showValidationNotice = showInvalid && payload === undefined;
-	const hasError = showValidationNotice || (canAnswer && failed);
+	const validationNotice = showValidationNotice && multiple;
+	const sendNotice = !showValidationNotice && canAnswer && failed;
+	const hasError = validationNotice || sendNotice;
 	const expand = shouldOfferExpand(input, compact);
 	const expandButton = expand ? (
 		<Button
@@ -707,7 +726,8 @@ function QuestionsFormBody({
 			{t("expand")}
 		</Button>
 	) : undefined;
-	const multiple = input.questions.length > 1;
+	const sendPending = activeAction === "send";
+	const declinePending = activeAction === "decline";
 
 	return (
 		<Form
@@ -723,7 +743,7 @@ function QuestionsFormBody({
 					setInvalidSubmit((count) => count + 1);
 					return;
 				}
-				settle(answer(payload));
+				trackAction("send", () => answer(payload));
 			}}
 		>
 			<Stack align="stretch" gap={compact ? "small" : "medium"}>
@@ -735,10 +755,10 @@ function QuestionsFormBody({
 							{index > 0 ? <Separator /> : null}
 							<QuestionSection
 								compact={compact}
-								disabled={pending}
+								disabled={anyPending}
 								entry={entry}
 								errorId={hasError ? errorId : undefined}
-								headerAction={multiple && index === 0 ? expandButton : undefined}
+								headerAction={index === 0 ? expandButton : undefined}
 								index={index}
 								invalid={itemInvalid}
 								onChange={(next) => {
@@ -754,7 +774,7 @@ function QuestionsFormBody({
 					<Notice.Root live={false} semantic="negative">
 						<Notice.Icon />
 						<Notice.Title id={errorId} role="alert">
-							{t(showValidationNotice ? "answerRequired" : "sendFailed")}
+							{t(validationNotice ? "answerRequired" : "sendFailed")}
 						</Notice.Title>
 					</Notice.Root>
 				) : null}
@@ -762,29 +782,29 @@ function QuestionsFormBody({
 					decline={
 						<Button
 							className={styles.actionButton}
-							disabled={actionsDisabled}
+							disabled={refreshing || !canAnswer || (anyPending && !declinePending)}
 							hierarchy="tertiary"
 							onClick={() => {
 								if (actionsDisabled) {
 									return;
 								}
-								settle(decline());
+								trackAction("decline", () => decline());
 							}}
+							pending={declinePending}
 							type="button"
 						>
-							{t("decline")}
+							{t(declinePending ? "sending" : "decline")}
 						</Button>
 					}
-					leading={!multiple ? expandButton : undefined}
 					narrow={narrow}
 					primary={
 						<Button
 							className={styles.actionButton}
-							disabled={refreshing || !canAnswer}
-							pending={pending}
+							disabled={refreshing || !canAnswer || (anyPending && !sendPending)}
+							pending={sendPending}
 							type="submit"
 						>
-							{t(pending ? "sending" : "send")}
+							{t(sendPending ? "sending" : "send")}
 						</Button>
 					}
 				/>
@@ -808,7 +828,12 @@ function HandoffFormBody({
 	const { t } = useMessages(messages);
 	const narrow = useNarrowViewport();
 	const note = draft?.mode === "handoff" ? (draft.note ?? "") : "";
-	const actionsDisabled = pending || refreshing || !canAnswer;
+	const [activeAction, trackAction] = usePendingAction<"done" | "unable" | "decline">();
+	const anyPending = pending || activeAction !== undefined;
+	const actionsDisabled = anyPending || refreshing || !canAnswer;
+	const donePending = activeAction === "done";
+	const unablePending = activeAction === "unable";
+	const declinePending = activeAction === "decline";
 
 	return (
 		<Stack
@@ -858,17 +883,18 @@ function HandoffFormBody({
 				decline={
 					<Button
 						className={styles.actionButton}
-						disabled={actionsDisabled}
+						disabled={refreshing || !canAnswer || (anyPending && !declinePending)}
 						hierarchy="tertiary"
 						onClick={() => {
 							if (actionsDisabled) {
 								return;
 							}
-							settle(decline());
+							trackAction("decline", () => decline());
 						}}
+						pending={declinePending}
 						type="button"
 					>
-						{t("decline")}
+						{t(declinePending ? "sending" : "decline")}
 					</Button>
 				}
 				narrow={narrow}
@@ -876,36 +902,37 @@ function HandoffFormBody({
 					<Button
 						className={styles.actionButton}
 						data-fitchkit-handoff="done"
-						disabled={refreshing || !canAnswer}
+						disabled={refreshing || !canAnswer || (anyPending && !donePending)}
 						hierarchy="primary"
 						onClick={() => {
 							if (actionsDisabled) {
 								return;
 							}
-							settle(answer(buildHandoffAnswer("done", note)));
+							trackAction("done", () => answer(buildHandoffAnswer("done", note)));
 						}}
-						pending={pending}
+						pending={donePending}
 						semantic="positive"
 						type="button"
 					>
-						{t("done")}
+						{t(donePending ? "sending" : "done")}
 					</Button>
 				}
 				secondary={
 					<Button
 						className={styles.actionButton}
 						data-fitchkit-handoff="unable"
-						disabled={actionsDisabled}
+						disabled={refreshing || !canAnswer || (anyPending && !unablePending)}
 						hierarchy="secondary"
 						onClick={() => {
 							if (actionsDisabled) {
 								return;
 							}
-							settle(answer(buildHandoffAnswer("unable", note)));
+							trackAction("unable", () => answer(buildHandoffAnswer("unable", note)));
 						}}
+						pending={unablePending}
 						type="button"
 					>
-						{t("unable")}
+						{t(unablePending ? "sending" : "unable")}
 					</Button>
 				}
 			/>
