@@ -18,23 +18,6 @@ export function mergeAnthropicFastBetas(values: (string | null)[]): string {
 }
 
 export type ProviderHeaders = Record<string, string | null>;
-export function applyAnthropicFastBetaHeader(
-	headers: ProviderHeaders,
-	enabled: boolean,
-): ProviderHeaders {
-	if (!enabled) {
-		return headers;
-	}
-	const keys = Object.keys(headers).filter((name) => name.toLowerCase() === "anthropic-beta");
-	const updated = { ...headers };
-	for (const key of keys.slice(1)) {
-		delete updated[key];
-	}
-	updated[keys[0] ?? "anthropic-beta"] = mergeAnthropicFastBetas(
-		keys.map((key) => headers[key] ?? null),
-	);
-	return updated;
-}
 
 const OPENAI = "openai";
 const ROTATE = "chatgpt-rotate";

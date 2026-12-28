@@ -102,7 +102,14 @@ export function createFitchKitDurableExtension<
 			? {}
 			: { tools: [createCalculatorTool(calculator === true ? {} : calculator)] }),
 		...(hooks.length === 0 ? {} : { hooks }),
-		...(tmuxGuard ? { wraps: [createTmuxGuardToolWrap(backtickGuard)] } : {}),
+		...(tmuxGuard
+			? {
+					wraps: [
+						createTmuxGuardToolWrap(backtickGuard),
+						createTmuxGuardToolWrap(backtickGuard, "background_command"),
+					],
+				}
+			: {}),
 		...(localDate === undefined ? {} : { sections: [createLocalDateSection(localDate)] }),
 	};
 }

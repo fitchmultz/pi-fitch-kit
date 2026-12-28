@@ -100,7 +100,7 @@ type Executable<Args, Api, C, R> = {
 /** Preserve the host's exact argument, park, cancellation, and schema types. */
 export type ToolWrap = {
 	readonly kind: "tool";
-	readonly tool: "bash";
+	readonly tool: "bash" | "background_command";
 	readonly wrap: <Args, C, Api extends DurableToolApi<C>, R, Base extends object>(
 		base: Base & Executable<Args, Api, C, R>,
 	) => Omit<Base, "execute"> & Executable<Args, Api, C, R | ToolFailure>;

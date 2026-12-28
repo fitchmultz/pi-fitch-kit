@@ -36,7 +36,6 @@ export {
 	ANTHROPIC_FAST_BETA,
 	ANTHROPIC_FAST_PROVIDERS,
 	anthropicEligible,
-	applyAnthropicFastBetaHeader,
 } from "./fast-mode-payload.ts";
 
 // Pi's provider composer routes both APIs to extension.streamSimple without

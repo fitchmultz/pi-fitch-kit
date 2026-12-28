@@ -91,9 +91,15 @@ function otherOptionLabel(
 	otherLabel: string,
 	customLabel: string,
 ): string {
-	const normalized = otherLabel.trim().toLowerCase();
-	const collides = choices.some((choice) => choice.trim().toLowerCase() === normalized);
-	return collides ? customLabel : otherLabel;
+	const taken = new Set(choices.map((choice) => choice.trim().toLowerCase()));
+	if (!taken.has(otherLabel.trim().toLowerCase())) {
+		return otherLabel;
+	}
+	let label = customLabel;
+	for (let suffix = 2; taken.has(label.trim().toLowerCase()); suffix += 1) {
+		label = `${customLabel} (${suffix})`;
+	}
+	return label;
 }
 
 function entryFromDraft(

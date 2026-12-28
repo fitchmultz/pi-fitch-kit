@@ -66,7 +66,10 @@ await test("only the deferred calculator and both shell guards are enabled by de
 	);
 	assert.deepEqual(
 		defaults.wraps?.map(({ kind, tool }) => [kind, tool]),
-		[["tool", "bash"]],
+		[
+			["tool", "bash"],
+			["tool", "background_command"],
+		],
 	);
 	assert.ok(!("sections" in defaults));
 	assert.deepEqual(
@@ -182,6 +185,22 @@ await test("backticks are inspected only in executable bash syntax", async () =>
 	);
 });
 
+await test("both beforeTool guards inspect only background launches", async () => {
+	for (const [hook, command, reason] of [
+		[createBacktickGuardHook(), "echo `date`", /backtick/],
+		[createTmuxGuardBeforeToolHook(), "tmux kill-server", /tmux/],
+	] as const) {
+		const { beforeTool } = hook.handlers;
+		const name = "background_command";
+		for (const args of [{ command }, { action: "start", command }]) {
+			assert.match((await beforeTool({ name, arguments: args }))?.block ?? "", reason);
+		}
+		for (const action of ["status", "cancel"]) {
+			assert.equal(await beforeTool({ name, arguments: { action, command } }), undefined);
+		}
+	}
+});
+
 const context = { request: 1 };
 type ToolApi = DurableToolApi<typeof context>;
 function remote(mode: "ok" | "large" | "error" | "throw" = "ok") {
@@ -275,6 +294,37 @@ await test("bash rechecks changed arguments and reads only the execution host's 
 	assert.deepEqual(host.opened, ["/workspace/sub/remote.sh"]);
 	assert.deepEqual(host.closed, host.opened);
 	assert.deepEqual(executed, []);
+});
+
+await test("background launches inspect scripts in the host cwd override and leave job controls untouched", async () => {
+	const host = remote();
+	const args = { command: "bash ./remote.sh", cwd: "sub" };
+	type BackgroundArgs = typeof args & { action?: string };
+	const executed: BackgroundArgs[] = [];
+	const wrapped = createTmuxGuardToolWrap(true, "background_command").wrap({
+		async execute(input: BackgroundArgs, api: ToolApi, ctx: typeof context) {
+			assert.equal(api, host);
+			assert.equal(ctx, context);
+			executed.push(input);
+			return input;
+		},
+	});
+	for (const input of [
+		{ ...args, action: "start" },
+		{ ...args, cwd: "/workspace/sub" },
+	]) {
+		const result = await wrapped.execute(input, host, context);
+		assert.ok("isError" in result && result.isError);
+		assert.match(result.output[0]?.text ?? "", /tmux/);
+	}
+	assert.deepEqual(executed, []);
+	for (const action of ["status", "cancel"]) {
+		const input = { ...args, action };
+		assert.equal(await wrapped.execute(input, host, context), input);
+	}
+	assert.equal(executed.length, 2);
+	assert.deepEqual(host.opened, ["/workspace/sub/remote.sh", "/workspace/sub/remote.sh"]);
+	assert.deepEqual(host.closed, host.opened);
 });
 
 await test("remote script size, read errors, and reader lifetime follow Durable's env contract", async () => {

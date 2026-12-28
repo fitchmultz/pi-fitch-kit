@@ -16,7 +16,7 @@ declare function createBacktickGuardHook(): BeforeToolHook;
 /** No environment access before Durable records execution intent. */
 declare function createTmuxGuardBeforeToolHook(): BeforeToolHook;
 /** Inspect actual arguments after other hooks, including scripts on the execution host. */
-declare function createTmuxGuardToolWrap(backticks?: boolean): ToolWrap;
+declare function createTmuxGuardToolWrap(backticks?: boolean, tool?: ToolWrap["tool"]): ToolWrap;
 type PortablePrepare = <C>(
 	execution: BashExecution,
 	api: DurableToolApi<C>,

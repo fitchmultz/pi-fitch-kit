@@ -160,9 +160,10 @@ await describe("Fitch Kit session requests", async () => {
 			export default defineFacet((_host, self) => self.contribute(HarnessPlugins, [{
 				name: "test.fitch-kit-probe.notices",
 				hooks: [hook(GenerationTask, { beforeRequest: async ({ messages }) => {
-					const last = messages.findLast((message) => message.role === "user");
-					if (typeof last?.content === "string" && last.content.startsWith("Request status update")) {
-						await writeFile(${JSON.stringify(join(probe, "notice"))}, last.content);
+					const notices = messages.filter((message) => message.role === "user" &&
+						typeof message.content === "string" && message.content.startsWith("Request status update"));
+					if (notices.length > 0) {
+						await writeFile(${JSON.stringify(join(probe, "notices"))}, JSON.stringify(notices.map(({ content }) => content)));
 					}
 				} })],
 			}]));
@@ -190,7 +191,7 @@ await describe("Fitch Kit session requests", async () => {
 		return server.host.root(fn, context, { principal: { kind: "worker", session } });
 	}
 
-	async function sessionAsking(args: JsonObject) {
+	async function sessionAsking(args: JsonObject, followUp = ["Steered."]) {
 		const workspace = await server.host.root(
 			async (ctx) => (await ctx.get(Things, {})).pi({}, ctx),
 			context,
@@ -201,7 +202,7 @@ await describe("Fitch Kit session requests", async () => {
 				workspace,
 				by,
 				name: uuidv7(),
-				script: [callAnswer("ask_question", args), "Done.", "Steered."],
+				script: [callAnswer("ask_question", args), "Done.", ...followUp],
 			},
 			context,
 		);
@@ -415,6 +416,56 @@ await describe("Fitch Kit session requests", async () => {
 		});
 	}
 
+	async function assertNotices(view: ConversationView, replies: (typeof mixed)[]) {
+		const notices = view.entries
+			.filter(({ kind }) => kind === "pi.things.request-status")
+			.map(entryText);
+		assert.ok(notices.length === replies.length);
+		const path = join(probe, "notices");
+		const received: unknown = JSON.parse(await readFile(path, "utf8"));
+		await rm(path);
+		assert.ok(Array.isArray(received));
+		assert.ok(received.length === replies.length);
+		const answerTexts = replies.flatMap(({ answers }) =>
+			answers.flatMap(({ selectedOptions, customText }) =>
+				customText === undefined ? selectedOptions : [...selectedOptions, customText],
+			),
+		);
+		for (const [index, notice] of notices.entries()) {
+			assert.ok(!notice.includes("\nAnswer (JSON): "));
+			for (const text of answerTexts) {
+				assert.ok(!notice.includes(text), "Durable keeps the status-only transcript");
+			}
+			const prefix = `${notice}\nAnswer (JSON): `;
+			const content: unknown = received[index];
+			assert.ok(typeof content === "string" && content.startsWith(prefix));
+			assert.deepEqual(JSON.parse(content.slice(prefix.length)), replies[index]);
+		}
+	}
+
+	await it("hydrates every resolved steer on later turns and after a restart", async () => {
+		const args = { ...choices, delivery: "steer" };
+		const session = await sessionAsking(args, [
+			callAnswer("ask_question", args),
+			"Asked again.",
+			"Both answered.",
+			"Next turn.",
+			"Restarted.",
+		]);
+		const first = { mode: "questions", answers: [choice("question_1", ["Pear"])] };
+		const second = { mode: "questions", answers: [choice("question_1", [], "Plum")] };
+		await finished(session);
+		await answer((await pending()).request, first);
+		await assertNotices(await finished(session, "Asked again."), [first]);
+		await answer((await pending()).request, second);
+		await assertNotices(await finished(session, "Both answered."), [first, second]);
+		await send(session);
+		await assertNotices(await finished(session, "Next turn."), [first, second]);
+		server = await server.restart(context);
+		await send(session);
+		await assertNotices(await finished(session, "Restarted."), [first, second]);
+	});
+
 	await it("steers after restart, trims readId and dismissId, and isolates session answers", async () => {
 		const session = await sessionAsking({ ...choices, multiSelect: true, delivery: "steer" });
 		const view = await finished(session);
@@ -435,18 +486,7 @@ await describe("Fitch Kit session requests", async () => {
 		await answer(request, mixed);
 		const result = await finished(session, "Looked up.");
 		assert.deepEqual(lastResult(result), { status: "resolved", requestId: request, answer: mixed });
-		const status = result.entries.find(({ kind }) => kind === "pi.things.request-status");
-		assert.ok(status);
-		const notice = entryText(status);
-		assert.ok(!notice.includes("Plum"), "Durable keeps the status-only transcript");
-		const modelNotice = await readFile(join(probe, "notice"), "utf8");
-		assert.ok(modelNotice.startsWith(`${notice}\nAnswer (JSON): `), modelNotice);
-		assert.deepEqual(
-			JSON.parse(
-				modelNotice.slice(modelNotice.indexOf("\nAnswer (JSON): ") + "\nAnswer (JSON): ".length),
-			),
-			mixed,
-		);
+		await assertNotices(result, [mixed]);
 		const other = await sessionAsking({ ...choices, delivery: "steer" });
 		await finished(other);
 		await assert.rejects(outcome(other, session));

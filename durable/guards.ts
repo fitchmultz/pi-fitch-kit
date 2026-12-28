@@ -1,6 +1,7 @@
 import { inspectBacktickCommand } from "../extensions/backtick-guard-inspect.ts";
 import { isAbsolutePath } from "../extensions/tmux-guard-argv.ts";
 import { inspectTriggeredShellAsync, type TmuxGuardEnv } from "../extensions/tmux-guard-inspect.ts";
+import { FAST_TRIGGER_RE } from "../extensions/tmux-guard-trigger.ts";
 import {
 	type BashExecution,
 	type BashPrepare,
@@ -18,27 +19,41 @@ export {
 	createTmuxGuardBashPrepare,
 };
 
-function commandOf(args: unknown): string | undefined {
-	return typeof args === "object" &&
-		args !== null &&
-		"command" in args &&
-		typeof args.command === "string"
-		? args.command
-		: undefined;
+function shellCall(name: string, args: unknown): { command: string; cwd?: string } | undefined {
+	if (
+		typeof args !== "object" ||
+		args === null ||
+		!("command" in args) ||
+		typeof args.command !== "string"
+	) {
+		return;
+	}
+	if (name === "bash") {
+		return { command: args.command };
+	}
+	if (
+		name !== "background_command" ||
+		("action" in args && args.action !== undefined && args.action !== "start")
+	) {
+		return;
+	}
+	return "cwd" in args && typeof args.cwd === "string" && args.cwd.length > 0
+		? { command: args.command, cwd: args.cwd }
+		: { command: args.command };
 }
 
-function beforeBash(
+function beforeShell(
 	inspect: (command: string) => string | undefined | Promise<string | undefined>,
 ): BeforeToolHook {
 	return {
 		task: "pi.tool",
 		handlers: {
 			async beforeTool(call) {
-				const command = call.name === "bash" ? commandOf(call.arguments) : undefined;
-				if (command === undefined) {
+				const shell = shellCall(call.name, call.arguments);
+				if (shell === undefined) {
 					return;
 				}
-				const block = await inspect(command);
+				const block = await inspect(shell.command);
 				return block === undefined ? undefined : { block };
 			},
 		},
@@ -46,15 +61,19 @@ function beforeBash(
 }
 
 function createBacktickGuardHook(): BeforeToolHook {
-	return beforeBash(inspectBacktickCommand);
+	return beforeShell(inspectBacktickCommand);
 }
 
 /** No environment access before Durable records execution intent. */
 function createTmuxGuardBeforeToolHook(): BeforeToolHook {
-	return beforeBash(inspectTriggeredShellAsync);
+	return beforeShell(inspectTriggeredShellAsync);
 }
 
-function createDurableTmuxGuardEnv<C>(env: DurableEnv<C>, context: C, cwd = env.cwd): TmuxGuardEnv {
+async function createDurableTmuxGuardEnv<C>(
+	env: DurableEnv<C>,
+	context: C,
+	cwd = env.cwd,
+): Promise<TmuxGuardEnv> {
 	async function resolve(path: string): Promise<string | undefined> {
 		const target = isAbsolutePath(path, env.cwd)
 			? await env.absolutePath(path, context)
@@ -62,7 +81,7 @@ function createDurableTmuxGuardEnv<C>(env: DurableEnv<C>, context: C, cwd = env.
 		return target.ok ? target.value : undefined;
 	}
 	return {
-		cwd,
+		cwd: cwd === env.cwd ? cwd : ((await resolve(cwd)) ?? cwd),
 		async isDirectory(path) {
 			const target = await resolve(path);
 			if (target === undefined) {
@@ -103,27 +122,28 @@ async function inspectExecution<C>(
 	cwd?: string,
 ): Promise<string | undefined> {
 	const reason = backticks ? inspectBacktickCommand(command) : undefined;
-	if (reason !== undefined) {
+	if (reason !== undefined || !FAST_TRIGGER_RE.test(command)) {
 		return reason;
 	}
-	const env = api.env === undefined ? undefined : createDurableTmuxGuardEnv(api.env, context, cwd);
+	const env =
+		api.env === undefined ? undefined : await createDurableTmuxGuardEnv(api.env, context, cwd);
 	return inspectTriggeredShellAsync(command, { env });
 }
 
 /** Inspect actual arguments after other hooks, including scripts on the execution host. */
-function createTmuxGuardToolWrap(backticks = true): ToolWrap {
+function createTmuxGuardToolWrap(backticks = true, tool: ToolWrap["tool"] = "bash"): ToolWrap {
 	return {
 		kind: "tool",
-		tool: "bash",
+		tool,
 		wrap(base) {
 			return {
 				...base,
 				async execute(args, api, context) {
-					const command = commandOf(args);
+					const shell = shellCall(tool, args);
 					const reason =
-						command === undefined
+						shell === undefined
 							? undefined
-							: await inspectExecution(command, api, context, backticks);
+							: await inspectExecution(shell.command, api, context, backticks, shell.cwd);
 					return reason === undefined
 						? base.execute(args, api, context)
 						: toolFailure("blocked", reason);

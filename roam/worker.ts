@@ -45,6 +45,7 @@ import {
 import { createFitchKitDurableExtension } from "../durable/index.ts";
 import { normalize } from "../extensions/ask-question/normalize.ts";
 import {
+	type AskQuestionAnswer,
 	AskQuestionArgs,
 	AskQuestionResult,
 	DEFAULT_FITCH_KIT_SETTINGS,
@@ -67,6 +68,7 @@ function readAnswer(session: SessionId, request: RequestId, context: Context) {
 }
 
 const NOTICE = "Request status update (JSON): ";
+const MAX_CACHED_ANSWERS = 256;
 const Resolved = obj({ request: str<RequestId>({ min: 1 }), status: lit("resolved") });
 
 function isResolved(data: unknown): data is Static<typeof Resolved> {
@@ -90,9 +92,36 @@ function resolvedRequest(content: string): RequestId | undefined {
 /** Roam steers with a status-only message. Restore the answer in the model's
  * copy on each preparation, including after a restart, without editing history. */
 function answerNotices(session: SessionId) {
+	const cache = new Map<RequestId, AskQuestionAnswer>();
+
+	async function fetchAnswer(request: RequestId, context: Context) {
+		try {
+			const { status, answer } = await readAnswer(session, request, context);
+			if (status !== "resolved" || answer === undefined) {
+				return;
+			}
+			cache.set(request, answer);
+			if (cache.size > MAX_CACHED_ANSWERS) {
+				const oldest = cache.keys().next().value;
+				if (oldest !== undefined) {
+					cache.delete(oldest);
+				}
+			}
+			return answer;
+		} catch (error) {
+			// Leave malformed or unowned notices in the conversation as written.
+			if (isChordError(error) && (error.code === "forbidden" || error.code === "invalid")) {
+				return;
+			}
+			throw error;
+		}
+	}
+
 	return hook(GenerationTask, {
 		beforeRequest: async ({ messages }, _api, context) => {
-			let hydrated: Message[] | undefined;
+			const notices = [];
+			// Keep this turn's answers even if filling the cache evicts some of them.
+			const answers = new Map<RequestId, AskQuestionAnswer | undefined>();
 			for (const [index, message] of messages.entries()) {
 				if (message.role !== "user" || typeof message.content !== "string") {
 					continue;
@@ -101,21 +130,27 @@ function answerNotices(session: SessionId) {
 				if (request === undefined) {
 					continue;
 				}
-				try {
-					const { answer } = await readAnswer(session, request, context);
-					if (answer !== undefined) {
-						hydrated ??= [...messages];
-						hydrated[index] = {
-							...message,
-							content: `${message.content}\nAnswer (JSON): ${JSON.stringify(answer)}`,
-						};
-					}
-				} catch (error) {
-					// Leave malformed or unowned notices in the conversation as written.
-					if (isChordError(error) && (error.code === "forbidden" || error.code === "invalid")) {
-						continue;
-					}
-					throw error;
+				notices.push({ index, message, request, content: message.content });
+				answers.set(request, cache.get(request));
+			}
+			if (notices.length === 0) {
+				return;
+			}
+			const misses = [...answers.keys()].filter((request) => answers.get(request) === undefined);
+			await Promise.all(
+				misses.map(async (request) => {
+					answers.set(request, await fetchAnswer(request, context));
+				}),
+			);
+			let hydrated: Message[] | undefined;
+			for (const { index, message, request, content } of notices) {
+				const answer = answers.get(request);
+				if (answer !== undefined) {
+					hydrated ??= [...messages];
+					hydrated[index] = {
+						...message,
+						content: `${content}\nAnswer (JSON): ${JSON.stringify(answer)}`,
+					};
 				}
 			}
 			return hydrated === undefined ? undefined : { messages: hydrated };

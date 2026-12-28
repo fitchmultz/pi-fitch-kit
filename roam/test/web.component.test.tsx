@@ -497,6 +497,46 @@ suite("FitchAskQuestionForm", () => {
 		},
 	);
 
+	testCase("keeps the write-in distinct when both default labels are offered", async () => {
+		const page = await componentPage();
+		const answers: AskQuestionAnswer[] = [];
+		const options = ["Other", "Write your answer"];
+		page.render(
+			<AskFormHarness
+				input={{
+					mode: "questions",
+					questions: [{ id: "choice", question: "Pick one", options }],
+				}}
+				onAnswer={(value) => {
+					answers.push(value);
+				}}
+				page={page}
+			/>,
+		);
+
+		const writeIn = await waitFor(() => queryElement('[data-fitchkit-other="choice"]'));
+		assert.ok(page.screen.getByRole("radio", { name: "Write your answer (2)" }) === writeIn);
+		for (const name of options) {
+			assert.notEqual(page.screen.getByRole("radio", { name }), writeIn);
+		}
+		await page.user.click(writeIn);
+		await page.user.type(await page.screen.findByRole("textbox"), "Plum");
+		await page.user.click(page.screen.getByRole("button", { name: "Send answer" }));
+		await waitFor(() => assert.equal(answers.length, 1));
+		assert.deepEqual(answers[0], {
+			mode: "questions",
+			answers: [
+				{
+					id: "choice",
+					selectedOptions: [],
+					customText: "Plum",
+					wasCustom: true,
+					display: "Plum",
+				},
+			],
+		});
+	});
+
 	testCase(
 		"marks unanswered multi-select fieldsets invalid and keeps remaining errors visible while editing",
 		async () => {
