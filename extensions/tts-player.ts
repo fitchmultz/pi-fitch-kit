@@ -337,26 +337,26 @@ function runTermuxTransition<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 async function startTermuxPlay(step: Command, signal: AbortSignal): Promise<string> {
-	const start = new AbortController();
-	const timer = setTimeout(() => {
-		start.abort(new Error("Termux audio playback timed out while starting"));
-	}, TERMUX_PLAY_TIMEOUT_MS);
+	const timeout = AbortSignal.timeout(TERMUX_PLAY_TIMEOUT_MS);
 	try {
-		return await run(step, AbortSignal.any([signal, start.signal]));
-	} finally {
-		clearTimeout(timer);
+		return await run(step, AbortSignal.any([signal, timeout]));
+	} catch (error) {
+		if (!signal.aborted && timeout.aborted) {
+			throw new Error("Termux audio playback timed out while starting", { cause: error });
+		}
+		throw error;
 	}
 }
 
 async function pollTermuxInfo(command: string, signal: AbortSignal): Promise<string> {
-	const poll = new AbortController();
-	const timer = setTimeout(() => {
-		poll.abort(new Error("Termux status check timed out"));
-	}, TERMUX_POLL_TIMEOUT_MS);
+	const timeout = AbortSignal.timeout(TERMUX_POLL_TIMEOUT_MS);
 	try {
-		return await run({ command, args: ["info"] }, AbortSignal.any([signal, poll.signal]));
-	} finally {
-		clearTimeout(timer);
+		return await run({ command, args: ["info"] }, AbortSignal.any([signal, timeout]));
+	} catch (error) {
+		if (!signal.aborted && timeout.aborted) {
+			throw new Error("Termux status check timed out", { cause: error });
+		}
+		throw error;
 	}
 }
 
@@ -365,15 +365,11 @@ async function cleanupTermux(
 	args: string[],
 	timeoutMs: number,
 ): Promise<string | undefined> {
-	const cleanup = new AbortController();
-	const timer = setTimeout(() => cleanup.abort(), timeoutMs);
 	try {
-		return await run({ command, args }, cleanup.signal);
+		return await run({ command, args }, AbortSignal.timeout(timeoutMs));
 	} catch {
 		// A failed service cleanup must not mask the playback error or abort.
 		return undefined;
-	} finally {
-		clearTimeout(timer);
 	}
 }
 
