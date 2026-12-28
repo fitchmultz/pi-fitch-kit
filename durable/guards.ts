@@ -1,4 +1,5 @@
 import { inspectBacktickCommand } from "../extensions/backtick-guard-inspect.ts";
+import { extractShellCall } from "../extensions/shell-call.ts";
 import { isAbsolutePath } from "../extensions/tmux-guard-argv.ts";
 import { inspectTriggeredShellAsync, type TmuxGuardEnv } from "../extensions/tmux-guard-inspect.ts";
 import { FAST_TRIGGER_RE } from "../extensions/tmux-guard-trigger.ts";
@@ -19,29 +20,6 @@ export {
 	createTmuxGuardBashPrepare,
 };
 
-function shellCall(name: string, args: unknown): { command: string; cwd?: string } | undefined {
-	if (
-		typeof args !== "object" ||
-		args === null ||
-		!("command" in args) ||
-		typeof args.command !== "string"
-	) {
-		return;
-	}
-	if (name === "bash") {
-		return { command: args.command };
-	}
-	if (
-		name !== "background_command" ||
-		("action" in args && args.action !== undefined && args.action !== "start")
-	) {
-		return;
-	}
-	return "cwd" in args && typeof args.cwd === "string" && args.cwd.length > 0
-		? { command: args.command, cwd: args.cwd }
-		: { command: args.command };
-}
-
 function beforeShell(
 	inspect: (command: string) => string | undefined | Promise<string | undefined>,
 ): BeforeToolHook {
@@ -49,7 +27,7 @@ function beforeShell(
 		task: "pi.tool",
 		handlers: {
 			async beforeTool(call) {
-				const shell = shellCall(call.name, call.arguments);
+				const shell = extractShellCall(call.name, call.arguments);
 				if (shell === undefined) {
 					return;
 				}
@@ -139,7 +117,7 @@ function createTmuxGuardToolWrap(backticks = true, tool: ToolWrap["tool"] = "bas
 			return {
 				...base,
 				async execute(args, api, context) {
-					const shell = shellCall(tool, args);
+					const shell = extractShellCall(tool, args);
 					const reason =
 						shell === undefined
 							? undefined

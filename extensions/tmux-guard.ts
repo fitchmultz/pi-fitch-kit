@@ -1,10 +1,7 @@
 import { isAbsolute } from "node:path";
-import type {
-	ExtensionAPI,
-	ExtensionContext,
-	ToolCallEvent,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveAgainstDir, resolveExecutionCwd } from "./execution-cwd.ts";
+import { extractShellCall, type ShellCall } from "./shell-call.ts";
 import type { InspectTriggeredShellOptions } from "./tmux-guard-inspect.ts";
 import { FAST_TRIGGER_RE } from "./tmux-guard-trigger.ts";
 
@@ -61,28 +58,6 @@ export const inspectShellCommand = async (
 	return inspectTriggeredShellAsync(command, { env: createNodeTmuxGuardEnv(cwd), depth });
 };
 
-type ShellCall = { command: string; cwdOverride: string | undefined };
-
-/** Extracts the shell command and optional `cwd` override from `bash` or `background_command`. */
-const shellCall = (event: ToolCallEvent): ShellCall | undefined => {
-	if (event.toolName === "bash" && typeof event.input.command === "string") {
-		return { command: event.input.command, cwdOverride: undefined };
-	}
-	// Fitch Pi's detached shell tool. Only start (or omitted action) launches a command.
-	if (
-		event.toolName === "background_command" &&
-		(event.input.action === "start" || event.input.action === undefined) &&
-		typeof event.input.command === "string"
-	) {
-		const { cwd } = event.input;
-		return {
-			command: event.input.command,
-			cwdOverride: typeof cwd === "string" && cwd.length > 0 ? cwd : undefined,
-		};
-	}
-	return undefined;
-};
-
 const resolveCallTargetDir = (
 	resolved: ReturnType<typeof resolveExecutionCwd>,
 	fallbackCwd: string,
@@ -112,7 +87,7 @@ const resolveCallTargetDir = (
 export default function tmuxGuard(pi: ExtensionAPI): void {
 	const inspectCall = async (call: ShellCall, ctx: ExtensionContext) => {
 		const resolved = resolveExecutionCwd(pi, ctx);
-		const target = resolveCallTargetDir(resolved, ctx.cwd, call.cwdOverride);
+		const target = resolveCallTargetDir(resolved, ctx.cwd, call.cwd);
 		const inspectCwd = target.ok ? target.cwd : ctx.cwd;
 		const tracker = { usedRelativeLookup: false };
 		const { createNodeTmuxGuardEnv } = await import("./tmux-guard-node.ts");
@@ -134,7 +109,7 @@ export default function tmuxGuard(pi: ExtensionAPI): void {
 	};
 
 	pi.on("tool_call", (event, ctx) => {
-		const call = shellCall(event);
+		const call = extractShellCall(event.toolName, event.input);
 		if (call !== undefined && FAST_TRIGGER_RE.test(call.command)) {
 			return inspectCall(call, ctx);
 		}
