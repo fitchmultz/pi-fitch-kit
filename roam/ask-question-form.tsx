@@ -31,6 +31,13 @@ import {
 	useState,
 } from "react";
 import {
+	HandoffActionBar,
+	type HandoffAction,
+	QuestionsActionBar,
+	type QuestionsAction,
+	usePendingAction,
+} from "./ask-question-actions.tsx";
+import {
 	buildHandoffAnswer,
 	buildQuestionAnswerItem,
 	buildQuestionsAnswer,
@@ -75,25 +82,6 @@ const SR_ONLY_STYLE: CSSProperties = {
 	whiteSpace: "nowrap",
 	border: 0,
 };
-
-function usePendingAction<Action extends string>() {
-	const [active, setActive] = useState<Action | undefined>(undefined);
-	const track = (action: Action, run: () => Promise<unknown>): void => {
-		setActive(action);
-		const reset = (): void => {
-			setActive((current) => (current === action ? undefined : current));
-		};
-		try {
-			void run()
-				.finally(reset)
-				.catch(() => undefined);
-		} catch (error) {
-			reset();
-			throw error;
-		}
-	};
-	return [active, track] as const;
-}
 
 function InlineFieldError({
 	children,
@@ -582,58 +570,53 @@ function QuestionSection({
 
 	return (
 		<Stack align="stretch" data-fitchkit-question={question.id} gap="xSmall">
-			{total > 1 ? (
-				<Stack
-					align="center"
-					data-fitchkit-question-header={question.id}
-					direction="row"
-					gap="auto"
-					wrap="wrap"
-				>
-					<Text data-fitchkit-progress="" style={SECONDARY_LABEL_STYLE}>
-						{t("questionProgress", index + 1, total)}
-					</Text>
-					{headerAction}
-				</Stack>
-			) : headerAction !== undefined ? (
-				<Stack align="end" data-fitchkit-question-header={question.id}>
-					{headerAction}
-				</Stack>
-			) : null}
+			<QuestionHeader
+				headerAction={headerAction}
+				index={index}
+				questionId={question.id}
+				total={total}
+			/>
 			{renderControl()}
 		</Stack>
 	);
 }
 
-function FormActionBar({
-	narrow,
-	primary,
-	secondary,
-	decline,
+function QuestionHeader({
+	headerAction,
+	index,
+	questionId,
+	total,
 }: {
-	readonly narrow: boolean;
-	readonly primary: ReactNode;
-	readonly secondary?: ReactNode;
-	readonly decline: ReactNode;
-}): ReactElement {
-	if (narrow) {
+	readonly headerAction?: ReactNode;
+	readonly index: number;
+	readonly questionId: string;
+	readonly total: number;
+}): ReactElement | null {
+	const { t } = useMessages(messages);
+	if (total > 1) {
 		return (
-			<Stack align="stretch" data-fitchkit-actions="stacked" gap="small">
-				{primary}
-				{secondary}
-				{decline}
+			<Stack
+				align="center"
+				data-fitchkit-question-header={questionId}
+				direction="row"
+				gap="auto"
+				wrap="wrap"
+			>
+				<Text data-fitchkit-progress="" style={SECONDARY_LABEL_STYLE}>
+					{t("questionProgress", index + 1, total)}
+				</Text>
+				{headerAction}
 			</Stack>
 		);
 	}
-	return (
-		<Stack align="end" data-fitchkit-actions="row">
-			<Stack align="center" direction="row" gap="small" wrap="wrap">
-				{decline}
-				{secondary}
-				{primary}
+	if (headerAction !== undefined) {
+		return (
+			<Stack align="end" data-fitchkit-question-header={questionId}>
+				{headerAction}
 			</Stack>
-		</Stack>
-	);
+		);
+	}
+	return null;
 }
 
 function QuestionsFormBody({
@@ -653,7 +636,7 @@ function QuestionsFormBody({
 	const narrow = useNarrowViewport();
 	const [showInvalid, setShowInvalid] = useState(false);
 	const [invalidSubmit, setInvalidSubmit] = useState(0);
-	const [activeAction, trackAction] = usePendingAction<"send" | "decline">();
+	const [activeAction, trackAction] = usePendingAction<QuestionsAction>();
 	const errorId = useId();
 	const formRef = useRef<HTMLFormElement>(null);
 
@@ -725,9 +708,6 @@ function QuestionsFormBody({
 			{t("expand")}
 		</Button>
 	) : undefined;
-	const sendPending = activeAction === "send";
-	const declinePending = activeAction === "decline";
-
 	return (
 		<Form
 			data-fitchkit-ask-form="questions"
@@ -777,35 +757,15 @@ function QuestionsFormBody({
 						</Notice.Title>
 					</Notice.Root>
 				) : null}
-				<FormActionBar
-					decline={
-						<Button
-							className={styles.actionButton}
-							disabled={refreshing || !canAnswer || (anyPending && !declinePending)}
-							hierarchy="tertiary"
-							onClick={() => {
-								if (actionsDisabled) {
-									return;
-								}
-								trackAction("decline", () => decline());
-							}}
-							pending={declinePending}
-							type="button"
-						>
-							{t(declinePending ? "sending" : "decline")}
-						</Button>
-					}
+				<QuestionsActionBar
+					activeAction={activeAction}
+					anyPending={anyPending}
+					canAnswer={canAnswer}
 					narrow={narrow}
-					primary={
-						<Button
-							className={styles.actionButton}
-							disabled={refreshing || !canAnswer || (anyPending && !sendPending)}
-							pending={sendPending}
-							type="submit"
-						>
-							{t(sendPending ? "sending" : "send")}
-						</Button>
-					}
+					onDecline={() => {
+						trackAction("decline", () => decline());
+					}}
+					refreshing={refreshing}
 				/>
 			</Stack>
 		</Form>
@@ -827,12 +787,8 @@ function HandoffFormBody({
 	const { t } = useMessages(messages);
 	const narrow = useNarrowViewport();
 	const note = draft?.mode === "handoff" ? (draft.note ?? "") : "";
-	const [activeAction, trackAction] = usePendingAction<"done" | "unable" | "decline">();
+	const [activeAction, trackAction] = usePendingAction<HandoffAction>();
 	const anyPending = pending || activeAction !== undefined;
-	const actionsDisabled = anyPending || refreshing || !canAnswer;
-	const donePending = activeAction === "done";
-	const unablePending = activeAction === "unable";
-	const declinePending = activeAction === "decline";
 
 	return (
 		<Stack
@@ -878,62 +834,21 @@ function HandoffFormBody({
 					<Notice.Title role="alert">{t("sendFailed")}</Notice.Title>
 				</Notice.Root>
 			) : null}
-			<FormActionBar
-				decline={
-					<Button
-						className={styles.actionButton}
-						disabled={refreshing || !canAnswer || (anyPending && !declinePending)}
-						hierarchy="tertiary"
-						onClick={() => {
-							if (actionsDisabled) {
-								return;
-							}
-							trackAction("decline", () => decline());
-						}}
-						pending={declinePending}
-						type="button"
-					>
-						{t(declinePending ? "sending" : "decline")}
-					</Button>
-				}
+			<HandoffActionBar
+				activeAction={activeAction}
+				anyPending={anyPending}
+				canAnswer={canAnswer}
 				narrow={narrow}
-				primary={
-					<Button
-						className={styles.actionButton}
-						data-fitchkit-handoff="done"
-						disabled={refreshing || !canAnswer || (anyPending && !donePending)}
-						hierarchy="primary"
-						onClick={() => {
-							if (actionsDisabled) {
-								return;
-							}
-							trackAction("done", () => answer(buildHandoffAnswer("done", note)));
-						}}
-						pending={donePending}
-						semantic="positive"
-						type="button"
-					>
-						{t(donePending ? "sending" : "done")}
-					</Button>
-				}
-				secondary={
-					<Button
-						className={styles.actionButton}
-						data-fitchkit-handoff="unable"
-						disabled={refreshing || !canAnswer || (anyPending && !unablePending)}
-						hierarchy="secondary"
-						onClick={() => {
-							if (actionsDisabled) {
-								return;
-							}
-							trackAction("unable", () => answer(buildHandoffAnswer("unable", note)));
-						}}
-						pending={unablePending}
-						type="button"
-					>
-						{t(unablePending ? "sending" : "unable")}
-					</Button>
-				}
+				onDecline={() => {
+					trackAction("decline", () => decline());
+				}}
+				onDone={() => {
+					trackAction("done", () => answer(buildHandoffAnswer("done", note)));
+				}}
+				onUnable={() => {
+					trackAction("unable", () => answer(buildHandoffAnswer("unable", note)));
+				}}
+				refreshing={refreshing}
 			/>
 		</Stack>
 	);

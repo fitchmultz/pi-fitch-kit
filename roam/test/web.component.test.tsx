@@ -753,7 +753,7 @@ suite("FitchAskQuestionForm", () => {
 			const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
 			let textNode: Text | null = null;
 			for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
-				if (node.textContent?.includes(wrappedOption)) {
+				if ((node.textContent ?? "").includes(wrappedOption)) {
 					assert.ok(node instanceof Text);
 					textNode = node;
 					break;
@@ -769,7 +769,6 @@ suite("FitchAskQuestionForm", () => {
 			);
 			const controlRect = control.getBoundingClientRect();
 			const firstLine = lines[0];
-			assert.ok(firstLine !== undefined);
 			const controlCenter = (controlRect.top + controlRect.bottom) / 2;
 			const firstLineCenter = (firstLine.top + firstLine.bottom) / 2;
 			assert.ok(
