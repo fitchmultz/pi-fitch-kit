@@ -1,8 +1,16 @@
+/* Wrapped options and prompts stay inside narrow cards and phone sheets. */
+.optionRow,
+.wrap {
+	overflow-wrap: anywhere;
+}
+
 /* Touch devices keep option rows and compact expand buttons at least a finger's size. */
 @media (pointer: coarse) {
 	.optionRow {
-		display: flex;
-		align-items: center;
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr);
+		align-items: start;
+		align-content: center;
 		min-block-size: var(--semantic-dimension-size-x-large);
 	}
 
