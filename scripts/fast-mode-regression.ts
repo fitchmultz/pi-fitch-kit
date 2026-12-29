@@ -1473,7 +1473,7 @@ for (const event of subsequentStarts) {
 	if (!isReload) {
 		assert.deepEqual(await startupInput({}, uiCtx(astra)), { action: "handled" });
 	}
-	await handlerFor(freshHandlers, "session_shutdown")({ reason: "new" }, ctx);
+	await handlerFor(freshHandlers, "session_shutdown")({ reason: "quit" }, ctx);
 }
 await commandFor(commands, "ultrafast").handler("reset --session", uiCtx(astra));
 await commandFor(commands, "codex-fast").handler("off", uiCtx(astra));
@@ -1847,7 +1847,7 @@ await test("a successful Fitch fallback pauses its tier durably on the active br
 				"ultrafast",
 			);
 		} finally {
-			await handlerFor(reloadHandlers, "session_shutdown")({ reason: "new" }, reopenedCtx);
+			await handlerFor(reloadHandlers, "session_shutdown")({ reason: "quit" }, reopenedCtx);
 		}
 		const resumedAfterClear = SessionManager.open(path);
 		await runHandlers("session_start", { reason: "resume" }, uiCtx(model, resumedAfterClear));
@@ -3137,7 +3137,7 @@ await test("createStateWatcher stop({ abandon: true }) detaches and unrefs witho
 	}
 });
 
-await test("session_shutdown abandons FSWatcher only on darwin quit and closes on non-quit or non-darwin", async (t) => {
+await test("session_shutdown abandons FSWatcher only on darwin processExiting and closes on SDK quit or non-darwin", async (t) => {
 	const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 	assert.ok(originalPlatform);
 	const withPlatform = async (
@@ -3160,9 +3160,17 @@ await test("session_shutdown abandons FSWatcher only on darwin quit and closes o
 		const closeSpy = t.mock.method(quitWatcher, "close");
 		const unrefSpy = t.mock.method(quitWatcher, "unref");
 		try {
-			await runHandlers("session_shutdown", { reason: "quit" }, uiCtx(gatewayOpus));
-			assert.equal(closeSpy.mock.callCount(), 0, "darwin quit must not call FSWatcher.close()");
-			assert.equal(unrefSpy.mock.callCount(), 1, "darwin quit must unref the FSWatcher");
+			await runHandlers(
+				"session_shutdown",
+				{ reason: "quit", processExiting: true },
+				uiCtx(gatewayOpus),
+			);
+			assert.equal(
+				closeSpy.mock.callCount(),
+				0,
+				"darwin processExiting quit must not call FSWatcher.close()",
+			);
+			assert.equal(unrefSpy.mock.callCount(), 1, "darwin processExiting quit must unref FSWatcher");
 			assert.equal(quitWatcher.listenerCount("change"), 0);
 			assert.equal(quitWatcher.listenerCount("error"), 1);
 			assert.doesNotThrow(
@@ -3176,14 +3184,21 @@ await test("session_shutdown abandons FSWatcher only on darwin quit and closes o
 			quitWatcher.close();
 		}
 
-		for (const reason of ["reload", "new", "resume", "fork"] as const) {
+		for (const event of [
+			{ reason: "quit" },
+			{ reason: "quit", processExiting: false },
+			{ reason: "reload" },
+			{ reason: "new" },
+			{ reason: "resume" },
+			{ reason: "fork" },
+		] as const) {
 			await runHandlers("session_start", { reason: "startup" }, uiCtx(gatewayOpus));
 			assert.equal(openStateWatchers.size, 1);
-			await runHandlers("session_shutdown", { reason }, uiCtx(gatewayOpus));
+			await runHandlers("session_shutdown", event, uiCtx(gatewayOpus));
 			assert.equal(
 				openStateWatchers.size,
 				0,
-				`darwin ${reason} shutdown must still close the FSWatcher`,
+				`darwin shutdown (${JSON.stringify(event)}) must close the FSWatcher`,
 			);
 		}
 	});
@@ -3191,8 +3206,16 @@ await test("session_shutdown abandons FSWatcher only on darwin quit and closes o
 	await withPlatform("linux", async () => {
 		await runHandlers("session_start", { reason: "startup" }, uiCtx(gatewayOpus));
 		assert.equal(openStateWatchers.size, 1);
-		await runHandlers("session_shutdown", { reason: "quit" }, uiCtx(gatewayOpus));
-		assert.equal(openStateWatchers.size, 0, "non-darwin quit must still close the FSWatcher");
+		await runHandlers(
+			"session_shutdown",
+			{ reason: "quit", processExiting: true },
+			uiCtx(gatewayOpus),
+		);
+		assert.equal(
+			openStateWatchers.size,
+			0,
+			"non-darwin processExiting quit must still close the FSWatcher",
+		);
 	});
 });
 
