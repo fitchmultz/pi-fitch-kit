@@ -7,6 +7,7 @@ import { AddThing, type RequestFormProps, ThingPart } from "@earendil-works/pi-r
 import { waitFor } from "@testing-library/dom";
 import { type ReactElement, useState } from "react";
 import { FitchAskQuestionDescription, FitchAskQuestionForm } from "../ask-question-form.tsx";
+import { messages } from "../messages.ts";
 import { type AskQuestionAnswer, type AskQuestionInput, FitchKitSettingsKind } from "../own.ts";
 
 function toRequestId(raw: string): RequestId {
@@ -1364,28 +1365,41 @@ suite("FitchKitSettings UI", () => {
 				<ThingPart part="Settings" readOnly={false} thing={settings} workspace={page.team} />,
 			);
 
-			await page.screen.findByText("Tools & guards");
-			await page.screen.findByText("Fast & priority tiers");
-			await page.screen.findByText("Context & telemetry");
+			await page.screen.findByText("Tools & safeguards");
+			await page.screen.findByText("Response speed");
+			await page.screen.findByText("Context & diagnostics");
 
 			const calcSwitch = await waitFor(() => queryElement('[data-fitchkit-setting="calculator"]'));
 			assert.equal(calcSwitch.hasAttribute("data-checked"), true);
 			for (const [setting, description] of [
+				["calculator", "Gives the agent an exact calculator for decimal math."],
+				["backtickGuard", "Stops shell commands from executing text inside backticks by mistake."],
+				[
+					"tmuxGuard",
+					"Blocks commands and scripts from shutting down your active tmux sessions unless they target a separate tmux server.",
+				],
 				[
 					"openaiTier",
-					"Off uses the provider default. Priority or Ultrafast requests that service tier.",
+					"Off uses OpenAI’s default. Priority and Ultrafast ask for faster replies where supported.",
 				],
 				[
 					"googleTier",
-					"Off uses the provider default. Standard, Flex, or Priority requests that service tier.",
+					"Off uses Google’s default. Choose Standard, lower-cost Flex, or faster Priority.",
 				],
-				["xaiFast", "Requests the Priority service tier for xAI."],
-				["anthropicFast", "Requests Anthropic Fast mode where supported."],
+				["xaiFast", "Asks xAI for Priority processing for faster replies where supported."],
+				["anthropicFast", "Asks Anthropic for faster Claude replies where supported."],
 				[
 					"anthropicImageGuard",
-					"Resizes images to meet the Claude model’s declared image limit and the 32 MB request limit.",
+					"Shrinks large images so they fit within Claude’s image size limit and the 32 MB request limit.",
 				],
-				["geminiTelemetry", "Logs Gemini cache usage samples to the server log."],
+				[
+					"localDate",
+					"Shares the current local calendar date with the agent without running a command.",
+				],
+				[
+					"geminiTelemetry",
+					"Records Gemini prompt-cache reuse in the server output for troubleshooting.",
+				],
 			] as const) {
 				const shown = await page.screen.findByText(description);
 				assert.ok(shown.textContent.includes(description), `Expected ${setting} description`);
@@ -1416,7 +1430,7 @@ suite("FitchKitSettings UI", () => {
 				return line;
 			});
 			const toolsGroup = queryElement('[data-fitchkit-group="tools-guards"]');
-			const fastHeading = page.screen.getByText("Fast & priority tiers");
+			const fastHeading = page.screen.getByText("Response speed");
 			assert.ok(
 				(toolsGroup.compareDocumentPosition(errorLine) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
 				"Expected the error line after its changed group",
@@ -1571,5 +1585,44 @@ suite("FitchKitSettings UI", () => {
 			value.scrollWidth <= value.clientWidth,
 			`Expected Ultrafast to fit without ellipsis (${value.scrollWidth} > ${value.clientWidth})`,
 		);
+	});
+
+	testCase("keeps EN and DE message catalogs at full key parity with polished copy", async () => {
+		const enCatalog = messages.translations.find((entry) => entry.locale === "en")?.messages;
+		const deCatalog = messages.translations.find((entry) => entry.locale === "de")?.messages;
+		assert.ok(enCatalog !== undefined, "Expected English message catalog");
+		assert.ok(deCatalog !== undefined, "Expected German message catalog");
+
+		const enEntries = new Map<string, unknown>(Object.entries(enCatalog));
+		const deEntries = new Map<string, unknown>(Object.entries(deCatalog));
+		const enKeys = [...enEntries.keys()].toSorted((a, b) => a.localeCompare(b));
+		const deKeys = [...deEntries.keys()].toSorted((a, b) => a.localeCompare(b));
+		assert.deepEqual(deKeys, enKeys);
+
+		for (const key of enKeys) {
+			const enValue = enEntries.get(key);
+			const deValue = deEntries.get(key);
+			assert.equal(typeof deValue, typeof enValue, `Expected matching value type for ${key}`);
+			if (typeof enValue === "string") {
+				assert.ok(enValue.trim().length > 0, `Expected non-empty EN copy for ${key}`);
+			}
+			if (typeof deValue === "string") {
+				assert.ok(deValue.trim().length > 0, `Expected non-empty DE copy for ${key}`);
+			}
+		}
+
+		assert.equal(enEntries.get("kindTitle"), "Fitch Kit settings");
+		assert.equal(deEntries.get("kindTitle"), "Fitch-Kit-Einstellungen");
+		assert.equal(enEntries.get("cardReadQuestion"), "Checked for an answer");
+		assert.equal(enEntries.get("cardReadingQuestion"), "Checking for an answer");
+		assert.equal(deEntries.get("cardReadQuestion"), "Antwort geprüft");
+		assert.equal(deEntries.get("cardReadingQuestion"), "Antwort wird geprüft");
+		assert.equal(messages("cardAskedWith", "Ship it?"), "Asked: Ship it?");
+		assert.equal(messages("cardAskingWith", "Ship it?"), "Asking: Ship it?");
+		assert.equal(messages("cardNamedSession", "copy-polish"), "Named session “copy-polish”");
+		assert.equal(messages("cardAskedSummary", 1, "first"), "Asked 1 question");
+		assert.equal(messages("cardAskedSummary", 2, "later"), "asked 2 questions");
+		assert.equal(messages("cardNamedSessionTimes", 1, "first"), "Named session once");
+		assert.equal(messages("cardNamedSessionTimes", 1, "later"), "named session once");
 	});
 });

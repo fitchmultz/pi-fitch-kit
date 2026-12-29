@@ -128,7 +128,10 @@ export default defineFacet((_host, self) => {
 	toolCard(self, "ask_question", {
 		describe: (call) => askQuestionLabel(call, false),
 		running: (call) => askQuestionLabel(call, true),
-		summary: (count) => ({ message: messages.message("cardAskedTimes", count), count }),
+		summary: (count, place) => ({
+			message: messages.message("cardAskedSummary", count, place),
+			count,
+		}),
 	});
 
 	toolCard(self, "name_session", {
@@ -146,6 +149,9 @@ export default defineFacet((_host, self) => {
 			}
 			return { kind: "edit", verb: messages.message("cardNamingSession", name), object: name };
 		},
-		summary: (count) => ({ message: messages.message("cardNamedSessionTimes", count), count }),
+		summary: (count, place) => ({
+			message: messages.message("cardNamedSessionTimes", count, place),
+			count,
+		}),
 	});
 });
