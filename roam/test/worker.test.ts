@@ -289,14 +289,15 @@ await describe("Fitch Kit session requests", async () => {
 		await writeFile(
 			join(probe, "worker.ts"),
 			`
-			import { existsSync } from "node:fs";
 			import { writeFile } from "node:fs/promises";
+			import { setTimeout as delay } from "node:timers/promises";
 			import { bool, defineFacet, obj, untilAborted } from "@earendil-works/pi-roam/v1";
 			import { fauxAssistantMessage, fauxProvider, GenerationTask, hook } from "@earendil-works/pi-roam/v1/worker";
 			import { answered, defineTool, HarnessPlugins, thingHarness } from "@earendil-works/pi-roam/v1/worker/harness";
 			import { ModelProviderCode } from "@earendil-works/pi-roam/v1/worker/providers";
 			import { Provider } from "./provider.ts";
 			export default defineFacet((_host, self) => {
+			const siblingReady = Promise.withResolvers();
 			thingHarness(self, Provider);
 			self.contribute(ModelProviderCode, [{ kind: Provider.name, load: async () => {
 				const faux = fauxProvider({ provider: "google", api: "google-generative-ai" });
@@ -339,7 +340,7 @@ await describe("Fitch Kit session requests", async () => {
 					parameters: obj({}),
 					structuredOutputSchema: obj({ ok: bool() }),
 					execute: async () => {
-						await writeFile(${JSON.stringify(join(probe, "sibling-ran"))}, "1");
+						siblingReady.resolve(true);
 						return answered({ ok: true });
 					},
 				})],
@@ -361,14 +362,20 @@ await describe("Fitch Kit session requests", async () => {
 				}, {
 					task: "pi.tool",
 					handlers: {
-						async beforeTool(call) {
+						async beforeTool(call, _api, ctx) {
 							if (call.name !== "name_session" || call.arguments?.name !== "wait-for-sibling") return;
-							const marker = ${JSON.stringify(join(probe, "sibling-ran"))};
-							const deadline = Date.now() + 2000;
-							while (!existsSync(marker) && Date.now() < deadline) {
-								await new Promise((resolve) => setTimeout(resolve, 10));
+							const wait = new AbortController();
+							const signal = ctx?.abortSignal ? AbortSignal.any([wait.signal, ctx.abortSignal]) : wait.signal;
+							let ran = false;
+							try {
+								ran = await Promise.race([
+									siblingReady.promise,
+									delay(10_000, false, { ref: false, signal }).catch(() => false),
+								]);
+							} finally {
+								wait.abort();
 							}
-							await writeFile(${JSON.stringify(join(probe, "naming-wait"))}, existsSync(marker) ? "parallel" : "serial");
+							await writeFile(${JSON.stringify(join(probe, "naming-wait"))}, ran ? "parallel" : "serial");
 						},
 					},
 				}],
@@ -718,7 +725,6 @@ await describe("Fitch Kit session requests", async () => {
 	});
 
 	await it("runs name_session in parallel batches while serializing naming calls", async () => {
-		await rm(join(probe, "sibling-ran"), { force: true });
 		await rm(join(probe, "naming-wait"), { force: true });
 		const parallel = await sessionScript([
 			callsAnswer([

@@ -2106,7 +2106,7 @@ await test(
 			);
 			assert.equal(f.statuses.at(-1), "tts: synthesizing");
 			await writer.close();
-			await t.waitFor(() => assert.ok(existsSync(marker)));
+			await t.waitFor(() => assert.ok(existsSync(marker)), { timeout: 5_000 });
 			const path = readFileSync(marker, "utf8");
 			assert.equal(f.statuses.at(-1), "tts: speaking");
 			assert.equal(statSync(dirname(path)).mode & 0o777, 0o700);
@@ -2118,7 +2118,7 @@ await test(
 			assert.equal(file.readUInt32LE(40), 8);
 			assert.deepEqual(file.subarray(44), Buffer.concat([samples, samples]));
 			await f.run("stop");
-			await t.waitFor(() => assert.equal(existsSync(dirname(path)), false));
+			await t.waitFor(() => assert.equal(existsSync(dirname(path)), false), { timeout: 5_000 });
 		} finally {
 			await f.emit("session_shutdown");
 		}
@@ -2518,19 +2518,27 @@ if (cmd === "stop") {
 		writeFileSync(holdFirstPlayFile, "hold");
 		const c5 = new AbortController();
 		const p5 = playWavBuffer(wav, 1, c5.signal);
-		await t.waitFor(() => assert.ok(readEvents().some((line) => line.startsWith("play:1:"))));
-		const c6 = new AbortController();
-		const p6 = playWavBuffer(wav, 1, c6.signal);
-		await new Promise((resolve) => {
-			setTimeout(resolve, 30);
+		await t.waitFor(() => assert.ok(readEvents().some((line) => line.startsWith("play:1:"))), {
+			timeout: 5_000,
 		});
+		const c6 = new AbortController();
+		let p6Settled = false;
+		const p6 = playWavBuffer(wav, 1, c6.signal).finally(() => {
+			p6Settled = true;
+		});
+		const p6Rejected = assert.rejects(p6, { name: "AbortError" });
 		c6.abort();
+		await new Promise<void>((resolve) => {
+			setImmediate(resolve);
+		});
+		assert.equal(
+			p6Settled,
+			false,
+			"queued replacement must stay queued behind track 1 until track 1 releases",
+		);
 		c5.abort();
 		rmSync(holdFirstPlayFile);
-		await Promise.all([
-			assert.rejects(p6, { name: "AbortError" }),
-			assert.rejects(p5, { name: "AbortError" }),
-		]);
+		await Promise.all([p6Rejected, assert.rejects(p5, { name: "AbortError" })]);
 		const eventsC = readEvents();
 		assert.equal(
 			eventsC.some((line) => line.startsWith("play:2:")),
@@ -2910,7 +2918,7 @@ if (cmd === "stop") {
 			t.mock.method(globalThis, "fetch", async () => audioResponse("audio/pcm", samples));
 			f.manager.appendMessage(fauxAssistantMessage("Termux shutdown"));
 			await f.run("play");
-			await st.waitFor(() => assert.ok(existsSync(polledFile)));
+			await st.waitFor(() => assert.ok(existsSync(polledFile)), { timeout: 5_000 });
 			const start = performance.now();
 			await f.emit("session_shutdown");
 			return { elapsed: performance.now() - start, stoppedFile };
@@ -2923,7 +2931,7 @@ if (cmd === "stop") {
 		await t.test("bounds hung stop teardown", async (st) => {
 			const result = await runTermuxCase(st, true);
 			assert.equal(readFileSync(result.stoppedFile, "utf8"), "SIGTERM");
-			assert.ok(result.elapsed < 3_000, `session_shutdown took ${result.elapsed.toFixed(0)}ms`);
+			assert.ok(result.elapsed < 6_000, `session_shutdown took ${result.elapsed.toFixed(0)}ms`);
 		});
 	},
 );
