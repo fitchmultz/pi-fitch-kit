@@ -95,8 +95,10 @@ function completions(prefix: string): AutocompleteItem[] | null {
 
 function restoreAuto(ctx: ExtensionContext): boolean {
 	const sessionId = ctx.sessionManager.getSessionId();
-	for (const entry of getDeferredBranch(ctx.sessionManager).toReversed()) {
-		if (entry.type !== "custom" || entry.customType !== AUTO_ENTRY) {
+	const entries = getDeferredBranch(ctx.sessionManager);
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry === undefined || entry.type !== "custom" || entry.customType !== AUTO_ENTRY) {
 			continue;
 		}
 		const { data } = entry;
@@ -133,8 +135,9 @@ function lastReply(
 ): { signature: string; text: string } | undefined {
 	const seen = new Set<string>();
 	let remaining = index ?? 1;
-	for (const message of messages.toReversed()) {
-		if (message.role !== "assistant") {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message === undefined || message.role !== "assistant") {
 			continue;
 		}
 		const text = completedText(message, index === undefined);

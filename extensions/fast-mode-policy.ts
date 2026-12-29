@@ -352,7 +352,7 @@ export function completeCommandOptions(
 export type StateWatcher = {
 	start: (active: boolean, ctx?: ExtensionContext) => void;
 	sync: (ctx?: ExtensionContext) => void;
-	stop: () => void;
+	stop: (options?: { abandon?: boolean }) => void;
 };
 
 const stateJsonCache: StateFileCache<unknown> = new Map();
@@ -400,6 +400,17 @@ export function createStateWatcher(
 		watcher = undefined;
 		watchedKey = undefined;
 	};
+	const abandonWatcher = (): void => {
+		const active = watcher;
+		watcher = undefined;
+		watchedKey = undefined;
+		if (active === undefined) {
+			return;
+		}
+		active.removeAllListeners();
+		active.on("error", () => undefined);
+		active.unref();
+	};
 	const sync = (ctx?: ExtensionContext): void => {
 		if (!isActive) {
 			return;
@@ -416,7 +427,10 @@ export function createStateWatcher(
 		try {
 			mkdirSync(dir, { recursive: true });
 			watchedKey = key;
-			watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
+			const current = watch(dir, { persistent: false }, (_eventType, filename) => {
+				if (watcher !== current) {
+					return;
+				}
 				if (filename === null) {
 					invalidateToggleState();
 					onChange();
@@ -425,7 +439,12 @@ export function createStateWatcher(
 					onChange();
 				}
 			});
-			watcher.on("error", closeWatcher);
+			watcher = current;
+			current.on("error", () => {
+				if (watcher === current) {
+					closeWatcher();
+				}
+			});
 		} catch {
 			closeWatcher();
 		}
@@ -443,9 +462,13 @@ export function createStateWatcher(
 			sync(ctx);
 		},
 		sync,
-		stop(): void {
+		stop(options?: { abandon?: boolean }): void {
 			isActive = false;
-			closeWatcher();
+			if (options?.abandon === true) {
+				abandonWatcher();
+			} else {
+				closeWatcher();
+			}
 		},
 	};
 }
@@ -488,12 +511,18 @@ const sessionModeFromEntry = (
 	return { mode: data.mode === "off" || data.mode === "ultrafast" ? data.mode : undefined };
 };
 
-export function restoreSessionOpenAIMode(ctx: ExtensionContext): SessionOpenAIMode | undefined {
+export function restoreSessionOpenAIMode(
+	ctx: Pick<ExtensionContext, "sessionManager">,
+): SessionOpenAIMode | undefined {
 	const sessionId = ctx.sessionManager.getSessionId();
 	// This is session policy, not branch history: /tree must not silently change
 	// tiers, and copied entries in a fork must not enable its parent's override.
 	const entries = getDeferredEntries(ctx.sessionManager);
-	for (const entry of entries.toReversed()) {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry === undefined) {
+			continue;
+		}
 		const recorded = sessionModeFromEntry(entry, sessionId);
 		if (recorded !== undefined) {
 			return recorded.mode;

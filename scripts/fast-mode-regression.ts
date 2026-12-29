@@ -84,7 +84,8 @@ process.on("exit", () => {
 	syncBuiltinESMExports();
 });
 
-const { fastRates } = await import("../extensions/fast-mode-policy.ts");
+const { createStateWatcher, fastRates, restoreSessionOpenAIMode, SESSION_MODE_ENTRY } =
+	await import("../extensions/fast-mode-policy.ts");
 import {
 	commandFor,
 	drivenHandlers,
@@ -1472,7 +1473,7 @@ for (const event of subsequentStarts) {
 	if (!isReload) {
 		assert.deepEqual(await startupInput({}, uiCtx(astra)), { action: "handled" });
 	}
-	await handlerFor(freshHandlers, "session_shutdown")({ reason: "quit" }, ctx);
+	await handlerFor(freshHandlers, "session_shutdown")({ reason: "new" }, ctx);
 }
 await commandFor(commands, "ultrafast").handler("reset --session", uiCtx(astra));
 await commandFor(commands, "codex-fast").handler("off", uiCtx(astra));
@@ -1846,7 +1847,7 @@ await test("a successful Fitch fallback pauses its tier durably on the active br
 				"ultrafast",
 			);
 		} finally {
-			await handlerFor(reloadHandlers, "session_shutdown")({ reason: "quit" }, reopenedCtx);
+			await handlerFor(reloadHandlers, "session_shutdown")({ reason: "new" }, reopenedCtx);
 		}
 		const resumedAfterClear = SessionManager.open(path);
 		await runHandlers("session_start", { reason: "resume" }, uiCtx(model, resumedAfterClear));
@@ -3089,6 +3090,145 @@ await test("invalid headless startup flags block input on non-OpenAI routes", as
 		process.exitCode = initialExitCode;
 		await handlerFor(freshHandlers, "session_shutdown")({ reason: "quit" }, ctx);
 	}
+});
+
+await test("createStateWatcher stop({ abandon: true }) detaches and unrefs without calling close()", (t) => {
+	const dir = mkdtempSync(join(agentDir, "abandon-watcher-"));
+	let changes = 0;
+	const sw = createStateWatcher(
+		() => [join(dir, "state.json")],
+		() => {
+			changes += 1;
+		},
+	);
+	sw.start(true);
+	assert.equal(openStateWatchers.size, 1);
+	const [abandoned] = openStateWatchers;
+	assert.ok(abandoned);
+	const closeSpy = t.mock.method(abandoned, "close");
+	const removeAllSpy = t.mock.method(abandoned, "removeAllListeners");
+	const unrefSpy = t.mock.method(abandoned, "unref");
+	try {
+		sw.stop({ abandon: true });
+		assert.equal(closeSpy.mock.callCount(), 0, "abandon must not call FSWatcher.close()");
+		assert.equal(openStateWatchers.has(abandoned), true);
+		assert.equal(removeAllSpy.mock.callCount(), 1, "abandon must remove all watcher listeners");
+		assert.equal(unrefSpy.mock.callCount(), 1, "abandon must unref the watcher");
+		assert.equal(abandoned.listenerCount("change"), 0);
+		assert.equal(abandoned.listenerCount("error"), 1);
+		assert.doesNotThrow(
+			() => abandoned.emit("error", new Error("EIO")),
+			"abandoned watcher must swallow subsequent error events",
+		);
+		abandoned.emit("change", "change", "state.json");
+		assert.equal(changes, 0, "abandoned watcher must not invoke onChange");
+	} finally {
+		abandoned.close();
+	}
+
+	for (const stopArg of [undefined, { abandon: false }] as const) {
+		sw.start(true);
+		const [closedWatcher] = openStateWatchers;
+		assert.ok(closedWatcher);
+		const closedSpy = t.mock.method(closedWatcher, "close");
+		sw.stop(stopArg);
+		assert.equal(closedSpy.mock.callCount(), 1, "non-abandon stop must call FSWatcher.close()");
+		assert.equal(openStateWatchers.size, 0);
+	}
+});
+
+await test("session_shutdown abandons FSWatcher only on darwin quit and closes on non-quit or non-darwin", async (t) => {
+	const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+	assert.ok(originalPlatform);
+	const withPlatform = async (
+		platform: NodeJS.Platform,
+		fn: () => Promise<void>,
+	): Promise<void> => {
+		Object.defineProperty(process, "platform", { value: platform, configurable: true });
+		try {
+			await fn();
+		} finally {
+			Object.defineProperty(process, "platform", originalPlatform);
+		}
+	};
+
+	await withPlatform("darwin", async () => {
+		await runHandlers("session_start", { reason: "startup" }, uiCtx(gatewayOpus));
+		assert.equal(openStateWatchers.size, 1);
+		const [quitWatcher] = openStateWatchers;
+		assert.ok(quitWatcher);
+		const closeSpy = t.mock.method(quitWatcher, "close");
+		const unrefSpy = t.mock.method(quitWatcher, "unref");
+		try {
+			await runHandlers("session_shutdown", { reason: "quit" }, uiCtx(gatewayOpus));
+			assert.equal(closeSpy.mock.callCount(), 0, "darwin quit must not call FSWatcher.close()");
+			assert.equal(unrefSpy.mock.callCount(), 1, "darwin quit must unref the FSWatcher");
+			assert.equal(quitWatcher.listenerCount("change"), 0);
+			assert.equal(quitWatcher.listenerCount("error"), 1);
+			assert.doesNotThrow(
+				() => quitWatcher.emit("error", new Error("EIO")),
+				"abandoned darwin quit watcher must swallow error events",
+			);
+			status.delete("anthropic-fast");
+			quitWatcher.emit("change", "change", "anthropic-fast.json");
+			assert.equal(status.get("anthropic-fast"), undefined);
+		} finally {
+			quitWatcher.close();
+		}
+
+		for (const reason of ["reload", "new", "resume", "fork"] as const) {
+			await runHandlers("session_start", { reason: "startup" }, uiCtx(gatewayOpus));
+			assert.equal(openStateWatchers.size, 1);
+			await runHandlers("session_shutdown", { reason }, uiCtx(gatewayOpus));
+			assert.equal(
+				openStateWatchers.size,
+				0,
+				`darwin ${reason} shutdown must still close the FSWatcher`,
+			);
+		}
+	});
+
+	await withPlatform("linux", async () => {
+		await runHandlers("session_start", { reason: "startup" }, uiCtx(gatewayOpus));
+		assert.equal(openStateWatchers.size, 1);
+		await runHandlers("session_shutdown", { reason: "quit" }, uiCtx(gatewayOpus));
+		assert.equal(openStateWatchers.size, 0, "non-darwin quit must still close the FSWatcher");
+	});
+});
+
+await test("restoreSessionOpenAIMode scans entries in reverse without allocating via toReversed()", (t) => {
+	const manager = SessionManager.inMemory(agentDir);
+	const sessionId = manager.getSessionId();
+	manager.appendCustomEntry(SESSION_MODE_ENTRY, { sessionId, mode: "ultrafast" });
+	manager.appendCustomEntry(SESSION_MODE_ENTRY, { sessionId: "foreign-session", mode: "off" });
+	manager.appendCustomEntry(SESSION_MODE_ENTRY, { sessionId, mode: "off" });
+	manager.appendCustomEntry(SESSION_MODE_ENTRY, { sessionId, mode: "ultrafast" });
+	manager.appendCustomEntry("unrelated-entry", { ok: true });
+
+	let toReversedCalls = 0;
+	const realGetEntries = manager.getEntries.bind(manager);
+	t.mock.method(manager, "getEntries", (...args: Parameters<typeof manager.getEntries>) => {
+		const entries = realGetEntries(...args);
+		Object.defineProperty(entries, "toReversed", {
+			configurable: true,
+			value() {
+				toReversedCalls += 1;
+				return [...entries].reverse();
+			},
+		});
+		return entries;
+	});
+
+	assert.equal(restoreSessionOpenAIMode({ sessionManager: manager }), "ultrafast");
+	assert.equal(toReversedCalls, 0);
+
+	manager.appendCustomEntry(SESSION_MODE_ENTRY, { sessionId, mode: null });
+	assert.equal(restoreSessionOpenAIMode({ sessionManager: manager }), undefined);
+	assert.equal(toReversedCalls, 0);
+
+	manager.appendCustomEntry(SESSION_MODE_ENTRY, { sessionId, mode: "off" });
+	assert.equal(restoreSessionOpenAIMode({ sessionManager: manager }), "off");
+	assert.equal(toReversedCalls, 0);
 });
 
 console.log(

@@ -496,7 +496,10 @@ function fastMode(pi: ExtensionAPI): void {
 		if (event.reason === "reload" && session.startupError !== undefined) {
 			reloadErrors.set(ctx.sessionManager, session.startupError);
 		}
-		stateWatcher.stop();
+		// On macOS, FSWatcher.close() blocks the main thread in libuv's uv__fsevents_close()
+		// (FSEventStreamStop) for seconds under sibling-agent FS load. On process quit,
+		// detach and unref the non-persistent handle so the OS reaps it on exit.
+		stateWatcher.stop({ abandon: process.platform === "darwin" && event.reason === "quit" });
 		session.release();
 	});
 	pi.on("session_tree", (_event, ctx) => {

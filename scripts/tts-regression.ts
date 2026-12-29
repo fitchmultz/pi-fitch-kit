@@ -2935,3 +2935,77 @@ if (cmd === "stop") {
 		});
 	},
 );
+
+await test("TTS reverse scans restore auto state and pick replies without allocating via toReversed()", async (t) => {
+	const f = await fixture(t);
+	const id = f.manager.getSessionId();
+	f.manager.appendCustomEntry("fitch-kit-tts-auto", { sessionId: id, enabled: true });
+	f.manager.appendCustomEntry("fitch-kit-tts-auto", { sessionId: id, enabled: false });
+	f.manager.appendCustomEntry("fitch-kit-tts-auto", {
+		sessionId: "foreign-session",
+		enabled: false,
+	});
+	f.manager.appendCustomEntry("fitch-kit-tts-auto", { sessionId: id, enabled: true });
+	f.manager.appendCustomEntry("unrelated-entry", { ok: true });
+	f.manager.appendMessage(fauxAssistantMessage("First reply"));
+	f.manager.appendMessage(fauxAssistantMessage("Earlier snapshot", { responseId: "resp-2" }));
+	f.manager.appendMessage(fauxAssistantMessage("Second reply", { responseId: "resp-2" }));
+	f.manager.appendMessage(fauxAssistantMessage("Ignored error", { stopReason: "error" }));
+	f.manager.appendMessage(fauxAssistantMessage("   "));
+
+	const requests: RequestInit[] = [];
+	t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+		requests.push(init);
+		return pendingResponse(init);
+	});
+
+	let toReversedCalls = 0;
+	const spyToReversed = <T>(items: T[]): T[] => {
+		Object.defineProperty(items, "toReversed", {
+			configurable: true,
+			value() {
+				toReversedCalls += 1;
+				return [...items].reverse();
+			},
+		});
+		return items;
+	};
+	const realGetBranch = f.manager.getBranch.bind(f.manager);
+	t.mock.method(f.manager, "getBranch", (...args: Parameters<typeof f.manager.getBranch>) =>
+		spyToReversed(realGetBranch(...args)),
+	);
+
+	await f.emit("session_start", { reason: "resume" });
+	assert.equal(f.statuses.at(-1), "tts: auto");
+	assert.equal(toReversedCalls, 0);
+
+	await f.emit("session_tree");
+	assert.equal(f.statuses.at(-1), "tts: auto");
+	assert.equal(toReversedCalls, 0);
+
+	const turnMessages = spyToReversed([
+		fauxAssistantMessage("Turn earlier"),
+		fauxAssistantMessage("Turn latest"),
+		fauxAssistantMessage("   "),
+	]);
+	await f.emit("agent_end", { messages: turnMessages });
+	await t.waitFor(() => assert.equal(requests.length, 1));
+	assert.match(requestBody(requests[0]), /"text":"Turn latest"/);
+	assert.equal(toReversedCalls, 0);
+
+	f.manager.appendCustomEntry("fitch-kit-tts-auto", { sessionId: id, enabled: false });
+	await f.emit("session_tree");
+	assert.equal(f.statuses.at(-1), undefined);
+	assert.equal(toReversedCalls, 0);
+
+	await f.run("play");
+	await t.waitFor(() => assert.equal(requests.length, 2));
+	assert.match(requestBody(requests[1]), /"text":"Second reply"/);
+	assert.equal(toReversedCalls, 0);
+
+	await f.run("play 2");
+	await t.waitFor(() => assert.equal(requests.length, 3));
+	assert.match(requestBody(requests[2]), /"text":"First reply"/);
+	assert.equal(toReversedCalls, 0);
+	await f.emit("session_shutdown");
+});
