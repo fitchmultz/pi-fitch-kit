@@ -412,6 +412,17 @@ const validateRoamPlugin = (
 		roamPlugin.version === packageJson.version,
 		"roam/plugin.json version must match package.json",
 	);
+	const requires = jsonStrings(roamPlugin.requires, "roam/plugin.json requires");
+	assert(
+		new Set(requires).size === requires.length,
+		"roam/plugin.json requires must not contain duplicates",
+	);
+	for (const requiredPlugin of ["pi.harness", "pi.providers"] as const) {
+		assert(
+			requires.includes(requiredPlugin),
+			`roam/plugin.json requires must include ${requiredPlugin}`,
+		);
+	}
 
 	const roamPackagePath = join("roam", "package.json");
 	if (roamPackageJsonOverride === undefined) {

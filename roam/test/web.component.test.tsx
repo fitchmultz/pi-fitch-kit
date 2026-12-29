@@ -504,6 +504,7 @@ suite("FitchAskQuestionForm", () => {
 		for (const element of [settledPrompt, settledAnswer]) {
 			assert.equal(getComputedStyle(element).whiteSpace, "pre-wrap");
 			assert.equal(getComputedStyle(element).overflowWrap, "anywhere");
+			assert.equal(getComputedStyle(element).userSelect, "text");
 		}
 
 		const handoffMine: AskQuestionAnswer = {
@@ -525,6 +526,7 @@ suite("FitchAskQuestionForm", () => {
 		const settledNote = await page.screen.findByText("Completed manually");
 		assert.equal(getComputedStyle(settledNote).whiteSpace, "pre-wrap");
 		assert.equal(getComputedStyle(settledNote).overflowWrap, "anywhere");
+		assert.equal(getComputedStyle(settledNote).userSelect, "text");
 	});
 
 	testCase("adapts action bar layout to stacked touch targets on mobile viewports", async () => {
@@ -732,6 +734,7 @@ suite("FitchAskQuestionForm", () => {
 			await waitFor(() => queryElement(`[data-fitchkit-option="${longUrl}"]`));
 			const prompt = queryElement('[data-fitchkit-prompt="path"]');
 			assert.equal(getComputedStyle(prompt).overflowWrap, "anywhere");
+			assert.equal(getComputedStyle(prompt).userSelect, "text");
 			const urlRow = queryElement(`[data-fitchkit-option="${longUrl}"]`).closest("label");
 			assert.ok(urlRow instanceof HTMLLabelElement);
 			assert.ok(
@@ -791,12 +794,20 @@ suite("FitchAskQuestionForm", () => {
 			const declines: number[] = [];
 			const releases: Array<() => void> = [];
 
-			function PendingHarness({ input }: { readonly input: AskQuestionInput }): ReactElement {
+			function PendingHarness({
+				input,
+				reportParentPending = true,
+			}: {
+				readonly input: AskQuestionInput;
+				readonly reportParentPending?: boolean;
+			}): ReactElement {
 				const [pending, setPending] = useState(false);
 				const [draft, setDraft] = useState<AskQuestionAnswer | undefined>(undefined);
 				const hold = (): Promise<void> =>
 					new Promise((resolve) => {
-						setPending(true);
+						if (reportParentPending) {
+							setPending(true);
+						}
 						releases.push(() => {
 							setPending(false);
 							resolve();
@@ -833,9 +844,15 @@ suite("FitchAskQuestionForm", () => {
 				);
 			}
 
-			page.render(<PendingHarness input={{ mode: "handoff", question: "Approve hardware key" }} />);
+			page.render(
+				<PendingHarness
+					input={{ mode: "handoff", question: "Approve hardware key" }}
+					reportParentPending={false}
+				/>,
+			);
 			const done = await waitFor(() => queryElement('[data-fitchkit-handoff="done"]'));
 			const unable = queryElement('[data-fitchkit-handoff="unable"]');
+			const handoffNote = queryTextArea("[data-fitchkit-handoff-note]");
 			const handoffDecline = page.screen.getByRole("button", { name: "Decline" });
 
 			unable.focus();
@@ -848,9 +865,11 @@ suite("FitchAskQuestionForm", () => {
 			assert.equal(done.getAttribute("aria-busy"), null);
 			assert.equal(done.hasAttribute("disabled"), true);
 			assert.equal(handoffDecline.hasAttribute("disabled"), true);
+			assert.equal(handoffNote.disabled, true);
 			releases.shift()?.();
 			await waitFor(() => assert.equal(answers.length, 1));
 			await waitFor(() => assert.equal(unable.textContent, "Unable to complete"));
+			assert.equal(handoffNote.disabled, false);
 
 			done.focus();
 			await page.user.click(done);

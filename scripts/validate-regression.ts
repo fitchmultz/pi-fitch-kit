@@ -433,6 +433,21 @@ suite.push(
 			"roam/plugin.json version must match package.json",
 		);
 		rejects(
+			(input) => ({ ...input, roamPlugin: { ...roamPlugin, requires: ["pi.providers"] } }),
+			"roam/plugin.json requires must include pi.harness",
+		);
+		rejects(
+			(input) => ({ ...input, roamPlugin: { ...roamPlugin, requires: ["pi.harness"] } }),
+			"roam/plugin.json requires must include pi.providers",
+		);
+		rejects(
+			(input) => ({
+				...input,
+				roamPlugin: { ...roamPlugin, requires: ["pi.harness", "pi.providers", "pi.harness"] },
+			}),
+			"roam/plugin.json requires must not contain duplicates",
+		);
+		rejects(
 			(input) => ({ ...input, roamPackageJson: { ...roamPackageJson, version: "0.0.1" } }),
 			"roam/package.json version must match package.json",
 		);

@@ -1,7 +1,34 @@
 /* Wrapped options and prompts stay inside narrow cards and phone sheets. */
-.optionRow,
+.optionRow {
+	overflow-wrap: anywhere;
+}
+
 .wrap {
 	overflow-wrap: anywhere;
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+.secondaryLabel {
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+	margin: 0;
+}
+
+.relativeContainer {
+	position: relative;
+}
+
+.srOnly {
+	position: absolute;
+	inline-size: 1px;
+	block-size: 1px;
+	padding: 0;
+	margin: -1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+	border: 0;
 }
 
 /* Touch devices keep option rows and compact expand buttons at least a finger's size. */
@@ -27,6 +54,8 @@
 .words {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
+	-webkit-user-select: text;
+	user-select: text;
 }
 
 .historyAnswer + .historyAnswer {
