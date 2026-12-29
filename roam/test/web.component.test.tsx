@@ -1376,7 +1376,7 @@ suite("FitchKitSettings UI", () => {
 				["backtickGuard", "Stops shell commands from executing text inside backticks by mistake."],
 				[
 					"tmuxGuard",
-					"Blocks commands and scripts from shutting down your active tmux sessions unless they target a separate tmux server.",
+					"Blocks commands and scripts from shutting down the tmux server or all sessions at once unless they target a separate tmux server.",
 				],
 				[
 					"openaiTier",

@@ -55,7 +55,7 @@ export const messages = fitchKitPlugin.messages({
 			"Stops shell commands from executing text inside backticks by mistake.",
 		tmuxGuard: "Protect live tmux sessions",
 		tmuxGuardDescription:
-			"Blocks commands and scripts from shutting down your active tmux sessions unless they target a separate tmux server.",
+			"Blocks commands and scripts from shutting down the tmux server or all sessions at once unless they target a separate tmux server.",
 		openaiTier: "OpenAI speed",
 		openaiTierDescription:
 			"Off uses OpenAI’s default. Priority and Ultrafast ask for faster replies where supported.",
@@ -136,7 +136,7 @@ export const messages = fitchKitPlugin.messages({
 			"Verhindert, dass Shell-Befehle Text in Backticks versehentlich ausführen.",
 		tmuxGuard: "Laufende tmux-Sitzungen schützen",
 		tmuxGuardDescription:
-			"Verhindert, dass Befehle und Skripte deine aktiven tmux-Sitzungen beenden, sofern sie keinen eigenen tmux-Server nutzen.",
+			"Verhindert, dass Befehle und Skripte den tmux-Server oder alle Sitzungen auf einmal beenden, sofern sie keinen eigenen tmux-Server nutzen.",
 		openaiTier: "OpenAI-Geschwindigkeit",
 		openaiTierDescription:
 			"Bei „Aus“ gilt die OpenAI-Vorgabe. Priority und Ultrafast fordern schnellere Antworten an, wo verfügbar.",
