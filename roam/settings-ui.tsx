@@ -77,6 +77,7 @@ function SettingsFields({
 				<Row
 					checked={values.calculator}
 					data={{ "data-fitchkit-setting": "calculator" }}
+					description={t("calculatorDescription")}
 					disabled={pending}
 					label={t("calculator")}
 					onChange={
@@ -90,6 +91,7 @@ function SettingsFields({
 				<Row
 					checked={values.backtickGuard}
 					data={{ "data-fitchkit-setting": "backtickGuard" }}
+					description={t("backtickGuardDescription")}
 					disabled={pending}
 					label={t("backtickGuard")}
 					onChange={
@@ -103,6 +105,7 @@ function SettingsFields({
 				<Row
 					checked={values.tmuxGuard}
 					data={{ "data-fitchkit-setting": "tmuxGuard" }}
+					description={t("tmuxGuardDescription")}
 					disabled={pending}
 					label={t("tmuxGuard")}
 					onChange={
@@ -200,6 +203,7 @@ function SettingsFields({
 				<Row
 					checked={values.localDate}
 					data={{ "data-fitchkit-setting": "localDate" }}
+					description={t("localDateDescription")}
 					disabled={pending}
 					label={t("localDate")}
 					onChange={
