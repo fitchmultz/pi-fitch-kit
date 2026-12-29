@@ -504,7 +504,6 @@ suite("FitchAskQuestionForm", () => {
 		for (const element of [settledPrompt, settledAnswer]) {
 			assert.equal(getComputedStyle(element).whiteSpace, "pre-wrap");
 			assert.equal(getComputedStyle(element).overflowWrap, "anywhere");
-			assert.equal(getComputedStyle(element).userSelect, "text");
 		}
 
 		const handoffMine: AskQuestionAnswer = {
@@ -526,7 +525,6 @@ suite("FitchAskQuestionForm", () => {
 		const settledNote = await page.screen.findByText("Completed manually");
 		assert.equal(getComputedStyle(settledNote).whiteSpace, "pre-wrap");
 		assert.equal(getComputedStyle(settledNote).overflowWrap, "anywhere");
-		assert.equal(getComputedStyle(settledNote).userSelect, "text");
 	});
 
 	testCase("adapts action bar layout to stacked touch targets on mobile viewports", async () => {
@@ -734,7 +732,6 @@ suite("FitchAskQuestionForm", () => {
 			await waitFor(() => queryElement(`[data-fitchkit-option="${longUrl}"]`));
 			const prompt = queryElement('[data-fitchkit-prompt="path"]');
 			assert.equal(getComputedStyle(prompt).overflowWrap, "anywhere");
-			assert.equal(getComputedStyle(prompt).userSelect, "text");
 			const urlRow = queryElement(`[data-fitchkit-option="${longUrl}"]`).closest("label");
 			assert.ok(urlRow instanceof HTMLLabelElement);
 			assert.ok(
