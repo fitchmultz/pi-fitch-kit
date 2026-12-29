@@ -291,12 +291,15 @@ await describe("Fitch Kit session requests", async () => {
 			`
 			import { existsSync } from "node:fs";
 			import { writeFile } from "node:fs/promises";
+			import { setTimeout as delay } from "node:timers/promises";
 			import { bool, defineFacet, obj, untilAborted } from "@earendil-works/pi-roam/v1";
 			import { fauxAssistantMessage, fauxProvider, GenerationTask, hook } from "@earendil-works/pi-roam/v1/worker";
 			import { answered, defineTool, HarnessPlugins, thingHarness } from "@earendil-works/pi-roam/v1/worker/harness";
 			import { ModelProviderCode } from "@earendil-works/pi-roam/v1/worker/providers";
 			import { Provider } from "./provider.ts";
 			export default defineFacet((_host, self) => {
+			let siblingRan = false;
+			const siblingReady = Promise.withResolvers();
 			thingHarness(self, Provider);
 			self.contribute(ModelProviderCode, [{ kind: Provider.name, load: async () => {
 				const faux = fauxProvider({ provider: "google", api: "google-generative-ai" });
@@ -339,6 +342,8 @@ await describe("Fitch Kit session requests", async () => {
 					parameters: obj({}),
 					structuredOutputSchema: obj({ ok: bool() }),
 					execute: async () => {
+						siblingRan = true;
+						siblingReady.resolve();
 						await writeFile(${JSON.stringify(join(probe, "sibling-ran"))}, "1");
 						return answered({ ok: true });
 					},
@@ -361,14 +366,23 @@ await describe("Fitch Kit session requests", async () => {
 				}, {
 					task: "pi.tool",
 					handlers: {
-						async beforeTool(call) {
+						async beforeTool(call, _api, ctx) {
 							if (call.name !== "name_session" || call.arguments?.name !== "wait-for-sibling") return;
 							const marker = ${JSON.stringify(join(probe, "sibling-ran"))};
-							const deadline = Date.now() + 2000;
-							while (!existsSync(marker) && Date.now() < deadline) {
-								await new Promise((resolve) => setTimeout(resolve, 10));
+							if (!siblingRan && !existsSync(marker)) {
+								const wait = new AbortController();
+								const signal = ctx?.abortSignal ? AbortSignal.any([wait.signal, ctx.abortSignal]) : wait.signal;
+								try {
+									await Promise.race([
+										siblingReady.promise,
+										delay(10_000, undefined, { ref: false, signal }).catch(() => {}),
+									]);
+								} finally {
+									wait.abort();
+								}
 							}
-							await writeFile(${JSON.stringify(join(probe, "naming-wait"))}, existsSync(marker) ? "parallel" : "serial");
+							const ran = siblingRan || existsSync(marker);
+							await writeFile(${JSON.stringify(join(probe, "naming-wait"))}, ran ? "parallel" : "serial");
 						},
 					},
 				}],
