@@ -17,13 +17,15 @@ Use `name_session` to set a short, lowercase kebab-case name for the session's o
 
 By default, the calculator and both Bash guards are on. The backtick guard blocks backtick command substitution. The tmux guard checks commands and reads scripts through the session's execution environment to protect the default tmux server.
 
-Roam creates **Fitch Kit settings** in Pi. Admins can edit those settings or set defaults in `pi.json`. For example:
+With new settings, Roam also resizes oversized Claude images, includes the local date in prompts, and logs Gemini cache usage to the server log. Fast and priority tiers are opt-in.
+
+Roam creates **Fitch Kit settings** in Pi. Upgrading keeps existing settings and `pi.json` opt-outs in place. Admins can edit the settings in Roam or turn features off in `pi.json`. For example:
 
 ```json
 {
 	"kinds": {
 		"fitchmultz.fitchkit.settings": {
-			"value": { "anthropicImageGuard": true, "localDate": true }
+			"value": { "anthropicImageGuard": false, "localDate": false, "geminiTelemetry": false }
 		}
 	}
 }

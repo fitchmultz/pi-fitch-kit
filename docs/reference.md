@@ -24,7 +24,7 @@ Install the repository root from Git. Roam loads the bundled Chord plugin withou
 - **Delivery:** `delivery: "wait"` (default) waits for the answer. `delivery: "steer"` returns a `requestId` immediately and delivers the structured answer to the conversation later. Pass that ID to `ask_question` as `readId` alone to retrieve the status and answer, or as `dismissId` alone to withdraw a pending request.
 - **Manual handoffs:** `handoff: true` requires one instruction in `question`, no choices, and wait delivery. Choose **Done** or **Unable to complete** and optionally add a note.
 - **Session names:** `name_session` uses lowercase kebab-case. Removing `coordinator` or a numbered `subagent-<n>` requires explicit user confirmation before passing `confirmDropReserved: true`.
-- **Workspace settings:** Roam creates **Fitch Kit settings** in Pi with the calculator and both Bash guards on. Admins can edit it, set [defaults in `pi.json`](../roam/README.md#workspace-settings), or add settings in a nearer workspace. The nearest readable settings apply without a restart. [Fast modes](#fast-modes), Claude image resizing, local date, and Gemini cache telemetry are opt-in.
+- **Workspace settings:** Roam creates **Fitch Kit settings** in Pi with the calculator, both Bash guards, Claude image resizing, local date, and Gemini cache telemetry on. [Fast modes](#fast-modes) are opt-in. Admins can edit settings in Roam, set [values in `pi.json`](../roam/README.md#workspace-settings), or add settings in a nearer workspace. The nearest readable settings apply without a restart.
 
 ## Command guide
 
