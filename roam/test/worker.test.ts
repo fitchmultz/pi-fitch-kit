@@ -241,6 +241,17 @@ async function runTool(harness: TestHarness, tool: string, args: JsonObject) {
 	return result;
 }
 
+await it("declares required non-base built-ins in roam/plugin.json", async () => {
+	const manifest: unknown = JSON.parse(await readFile(join(REPO_ROOT, "roam/plugin.json"), "utf8"));
+	assert.ok(isRecord(manifest));
+	assert.deepEqual(manifest.requires, ["pi.harness", "pi.providers"]);
+	for (const pluginName of manifest.requires) {
+		assert.equal(typeof pluginName, "string");
+		const folder = pluginName.replace(/^pi\./, "");
+		assert.equal(existsSync(join(builtInPlugin(folder), "plugin.json")), true);
+	}
+});
+
 await describe("Fitch Kit session requests", async () => {
 	let server: TestServer;
 	let by: PagePerson;

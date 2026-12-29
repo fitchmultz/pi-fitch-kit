@@ -21,15 +21,7 @@ import {
 	useMessages,
 	useNarrowViewport,
 } from "@earendil-works/pi-roam/v1/web";
-import {
-	type CSSProperties,
-	type ReactElement,
-	type ReactNode,
-	useEffect,
-	useId,
-	useRef,
-	useState,
-} from "react";
+import { type ReactElement, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import {
 	HandoffActionBar,
 	type HandoffAction,
@@ -60,28 +52,6 @@ type HandoffInput = Extract<AskQuestionInput, { readonly mode: "handoff" }>;
 
 // NUL prefix prevents collision with any real trimmed option string.
 const OTHER_VALUE = "\u0000other";
-
-const SECONDARY_LABEL_STYLE: CSSProperties = {
-	color: "var(--semantic-color-text-secondary)",
-	font: "var(--semantic-typography-ui-secondary)",
-	margin: 0,
-};
-
-const RELATIVE_CONTAINER_STYLE: CSSProperties = {
-	position: "relative",
-};
-
-const SR_ONLY_STYLE: CSSProperties = {
-	position: "absolute",
-	inlineSize: "1px",
-	blockSize: "1px",
-	padding: 0,
-	margin: "-1px",
-	overflow: "hidden",
-	clipPath: "inset(50%)",
-	whiteSpace: "nowrap",
-	border: 0,
-};
 
 function InlineFieldError({
 	children,
@@ -160,7 +130,7 @@ function SettledSummary({
 			<Stack align="stretch" data-fitchkit-settled="handoff" gap="xSmall">
 				<Separator />
 				<Stack align="center" direction="row" gap="small" wrap="wrap">
-					<Text render={<span />} style={SECONDARY_LABEL_STYLE}>
+					<Text className={styles.secondaryLabel} render={<span />}>
 						{t("answer")}
 					</Text>
 					<Chip.Root
@@ -189,7 +159,7 @@ function SettledSummary({
 	return (
 		<Stack align="stretch" data-fitchkit-settled="questions" gap="xSmall">
 			<Separator />
-			<Text style={SECONDARY_LABEL_STYLE}>{t("answer")}</Text>
+			<Text className={styles.secondaryLabel}>{t("answer")}</Text>
 			{mine.answers.map((item) => {
 				const prompt = questionById.get(item.id)?.question;
 				return (
@@ -275,12 +245,11 @@ function SingleSelectQuestion({
 						value={selectedValue}
 					/>
 				}
-				style={hidePrompt ? RELATIVE_CONTAINER_STYLE : undefined}
+				className={hidePrompt ? styles.relativeContainer : undefined}
 			>
 				<Fieldset.Legend
-					className={styles.wrap}
+					className={hidePrompt ? styles.srOnly : styles.wrap}
 					data-fitchkit-prompt={question.id}
-					style={hidePrompt ? SR_ONLY_STYLE : undefined}
 				>
 					{question.question}
 				</Fieldset.Legend>
@@ -389,17 +358,16 @@ function MultiSelectQuestion({
 				aria-describedby={invalid ? fieldErrorId : errorId}
 				aria-invalid={invalid || undefined}
 				disabled={disabled}
-				style={hidePrompt ? RELATIVE_CONTAINER_STYLE : undefined}
+				className={hidePrompt ? styles.relativeContainer : undefined}
 			>
 				<Fieldset.Legend
-					className={styles.wrap}
+					className={hidePrompt ? styles.srOnly : styles.wrap}
 					data-fitchkit-prompt={question.id}
-					style={hidePrompt ? SR_ONLY_STYLE : undefined}
 				>
 					{question.question}
 				</Fieldset.Legend>
 				<Stack align="stretch" gap={compact ? "xxSmall" : "xSmall"}>
-					<Text data-fitchkit-select-many="" style={SECONDARY_LABEL_STYLE}>
+					<Text className={styles.secondaryLabel} data-fitchkit-select-many="">
 						{t("selectMany")}
 					</Text>
 					{choices.map((choice) => (
@@ -506,11 +474,10 @@ function QuestionSection({
 	const renderControl = (): ReactElement => {
 		if (choices.length === 0) {
 			return (
-				<Field.Root style={hidePrompt ? RELATIVE_CONTAINER_STYLE : undefined}>
+				<Field.Root className={hidePrompt ? styles.relativeContainer : undefined}>
 					<Field.Label
-						className={styles.wrap}
+						className={hidePrompt ? styles.srOnly : styles.wrap}
 						data-fitchkit-prompt={question.id}
-						style={hidePrompt ? SR_ONLY_STYLE : undefined}
 					>
 						{question.question}
 					</Field.Label>
@@ -602,7 +569,7 @@ function QuestionHeader({
 				gap="auto"
 				wrap="wrap"
 			>
-				<Text data-fitchkit-progress="" style={SECONDARY_LABEL_STYLE}>
+				<Text className={styles.secondaryLabel} data-fitchkit-progress="">
 					{t("questionProgress", index + 1, total)}
 				</Text>
 				{headerAction}
@@ -819,7 +786,7 @@ function HandoffFormBody({
 				<Field.Label>{t("note")}</Field.Label>
 				<TextArea
 					data-fitchkit-handoff-note=""
-					disabled={pending}
+					disabled={anyPending}
 					onValueChange={(value) => {
 						setDraft({ mode: "handoff", handoff: "done", note: value });
 					}}
