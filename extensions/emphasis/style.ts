@@ -436,7 +436,7 @@ export function replyGuidance(): string {
 	const v = VOCABULARY;
 	return `Keep replies terse, direct, and plain. User and project instructions govern length and substance—never pad replies or add headings, tables, or label chains for decoration. Optional terminal emphasis only:
 
-- **Plain by default.** Routine answers and 1–2 line updates use plain prose or short bullets with no headings, mode pills, icon glyphs, or bold lead-in chains (an optional [[In progress]] pill is fine). Bold selectively; reserve inline code for copyable literals.
+- **Plain by default.** Routine answers and 1–2 line updates use plain prose or short bullets with no headings, mode pills, icon glyphs, or bold lead-in chains. Bold selectively; reserve inline code for copyable literals.
 - **Status pills (sparse and purposeful).** Write \`[[Word]]\` beside its subject (optional detail: [[Passed 12/12]]). At most one pill per bullet, heading, or cell; never invent status words:
   - **Red (failures/blockers):** ${pills(v.error.core)}.
   - **Yellow (asks, decisions, risks):** ${pills(v.warning.core)}.

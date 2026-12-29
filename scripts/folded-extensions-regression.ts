@@ -253,6 +253,7 @@ await test("bundled emphasis styles assistant replies and adds TUI guidance", as
 		assert.match(style, /\[\[Needs you\]\]/);
 		assert.match(style, /\[\[Decision\]\]/);
 		assert.doesNotMatch(style, /\[\[Blocked\]\]/);
+		assert.doesNotMatch(style, /an optional \[\[In progress\]\] pill is fine/);
 	} finally {
 		await disposeSession(session);
 	}
