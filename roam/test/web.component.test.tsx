@@ -1372,7 +1372,7 @@ suite("FitchKitSettings UI", () => {
 			const calcSwitch = await waitFor(() => queryElement('[data-fitchkit-setting="calculator"]'));
 			assert.equal(calcSwitch.hasAttribute("data-checked"), true);
 			for (const [setting, description] of [
-				["calculator", "Gives the agent an exact calculator for decimal math."],
+				["calculator", "Gives the agent a calculator with 40 significant digits of precision."],
 				["backtickGuard", "Stops shell commands from executing text inside backticks by mistake."],
 				[
 					"tmuxGuard",

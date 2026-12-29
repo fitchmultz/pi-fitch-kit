@@ -49,7 +49,7 @@ export const messages = fitchKitPlugin.messages({
 		settingsHelp:
 			"These settings apply to sessions in this workspace and its subfolders. A closer workspace’s settings take precedence.",
 		calculator: "Calculator",
-		calculatorDescription: "Gives the agent an exact calculator for decimal math.",
+		calculatorDescription: "Gives the agent a calculator with 40 significant digits of precision.",
 		backtickGuard: "Block backtick command substitution",
 		backtickGuardDescription:
 			"Stops shell commands from executing text inside backticks by mistake.",
@@ -130,7 +130,8 @@ export const messages = fitchKitPlugin.messages({
 		settingsHelp:
 			"Diese Einstellungen gelten für Sitzungen in diesem Arbeitsbereich und seinen Unterordnern. Einstellungen in näheren Arbeitsbereichen haben Vorrang.",
 		calculator: "Taschenrechner",
-		calculatorDescription: "Stellt dem Agenten einen genauen Rechner für Dezimalrechnung bereit.",
+		calculatorDescription:
+			"Stellt dem Agenten einen Rechner mit 40 signifikanten Stellen Präzision bereit.",
 		backtickGuard: "Backtick-Befehlsersetzung blockieren",
 		backtickGuardDescription:
 			"Verhindert, dass Shell-Befehle Text in Backticks versehentlich ausführen.",
