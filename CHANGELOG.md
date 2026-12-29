@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Roam now applies service tiers and records Gemini cache usage by native provider name. Configure the automatically created **Fitch Kit settings** in `pi.json`. The calculator runs through code mode, and only the main conversation can ask questions or rename the session.
+- Roam now applies service tiers and records Gemini cache usage by native provider name. New settings enable Claude image resizing, the local date in prompts, and Gemini cache telemetry by default. Existing settings are unchanged. Configure the automatically created **Fitch Kit settings** in `pi.json`. The calculator runs through code mode, and only the main conversation can ask questions or rename the session.
 
 - The compact footer shows `directory@branch` and the latest cache hit rate on its first line when they fit. `calculator` now loads on demand through `tool_search` and remains available in `codemode`.
 

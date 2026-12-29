@@ -218,6 +218,15 @@ async function seededSettings(server: TestServer) {
 	}, context);
 }
 
+async function configuredKit(harness: TestHarness) {
+	// The default kit already has generation hooks, so wait for the held settings to apply.
+	await (await harness.harness(context)).ready(within("configured kit", context));
+	const plugins = await harness.host.registry(HarnessPlugins, context);
+	const extension = plugins.value.get(fitchKitPlugin.id("agent"))?.value;
+	assert.ok(extension);
+	return extension;
+}
+
 async function runTool(harness: TestHarness, tool: string, args: JsonObject) {
 	const count = harness.results().length;
 	harness.respond([
@@ -558,25 +567,7 @@ await describe("Fitch Kit session requests", async () => {
 		assert.ok(saved);
 		assert.equal(heldProviderType(saved.ref), "google");
 
-		const plugins = await local.host.registry(HarnessPlugins, context);
-		const agentExtension = () =>
-			[...plugins.value.values()]
-				.map((item) => item.value)
-				.find(
-					(extension) =>
-						extension.name === fitchKitPlugin.id("agent") &&
-						generationHandlers(extension).some(
-							(handlers) => handlers.beforeProviderRequest !== undefined,
-						),
-				);
-		await until(
-			plugins,
-			() => agentExtension() !== undefined,
-			within("configured kit extension", context),
-		);
-		const extension = agentExtension();
-		assert.ok(extension);
-		const handlers = generationHandlers(extension);
+		const handlers = generationHandlers(await configuredKit(local));
 		const apply = async (model: Record<string, unknown>) => {
 			let payload: unknown = { config: {} };
 			for (const { beforeProviderRequest } of handlers) {
@@ -1022,7 +1013,13 @@ await describe("Fitch Kit session requests", async () => {
 			await edit.configure({ tmuxGuard: false }, ctx);
 			await edit.configure({ openaiTier: "priority", googleTier: "flex" }, ctx);
 			await edit.configure(
-				{ anthropicFast: true, geminiTelemetry: true, backtickGuard: false },
+				{
+					anthropicFast: true,
+					backtickGuard: false,
+					anthropicImageGuard: false,
+					localDate: false,
+					geminiTelemetry: false,
+				},
 				ctx,
 			);
 		});
@@ -1038,7 +1035,9 @@ await describe("Fitch Kit session requests", async () => {
 			assert.equal(read.openaiTier.value, "priority");
 			assert.equal(read.googleTier.value, "flex");
 			assert.equal(read.anthropicFast.value, true);
-			assert.equal(read.geminiTelemetry.value, true);
+			assert.equal(read.anthropicImageGuard.value, false);
+			assert.equal(read.localDate.value, false);
+			assert.equal(read.geminiTelemetry.value, false);
 		});
 		const worker = await guardHarness(server);
 		try {
@@ -1073,21 +1072,32 @@ await describe("Fitch Kit session requests", async () => {
 	});
 });
 
-await it("pushes pi.json values to the seeded settings and locks edits at commit", async (t) => {
+await it("seeds context and telemetry on, then applies and locks pi.json opt-outs", async (t) => {
 	const server = await testServer({ plugins: [PLUGIN_ROOT, TEST_MODEL_PROVIDER] }, context);
 	t.after(() => server.close(context));
 	const seed = await seededSettings(server);
+	const principal = await owner(server, context);
+	await server.host.root(
+		async (ctx) => {
+			const read = withTicks(await ctx.get(FitchKitSettingsKind.contract, seed), "read");
+			assert.ok(read);
+			assert.equal(read.anthropicImageGuard.value, true);
+			assert.equal(read.localDate.value, true);
+			assert.equal(read.geminiTelemetry.value, true);
+		},
+		context,
+		{ principal },
+	);
 	const value = {
-		anthropicImageGuard: true,
-		localDate: true,
-		geminiTelemetry: true,
+		anthropicImageGuard: false,
+		localDate: false,
+		geminiTelemetry: false,
 		googleTier: "flex",
 	};
 	const configure = async (lock: boolean) => {
 		const kinds = { [FitchKitSettingsKind.name]: { value, lock } };
 		await writeFile(join(server.dataDir, "pi.json"), JSON.stringify({ kinds }), { mode: 0o600 });
 	};
-	const principal = await owner(server, context);
 	await configure(false);
 	await server.host.root(
 		async (ctx) => {
@@ -1112,9 +1122,9 @@ await it("pushes pi.json values to the seeded settings and locks edits at commit
 			assert.equal(withTicks(settings, "edit"), undefined);
 			const read = withTicks(settings, "read");
 			assert.ok(read);
-			assert.equal(read.anthropicImageGuard.value, true);
-			assert.equal(read.localDate.value, true);
-			assert.equal(read.geminiTelemetry.value, true);
+			assert.equal(read.anthropicImageGuard.value, false);
+			assert.equal(read.localDate.value, false);
+			assert.equal(read.geminiTelemetry.value, false);
 			assert.equal(read.googleTier.value, "flex");
 			assert.equal(read.calculator.value, false);
 		},
@@ -1131,7 +1141,7 @@ await it("pushes pi.json values to the seeded settings and locks edits at commit
 	worker.respond([fauxAssistantMessage([fauxText("Done.")])]);
 	assert.equal((await worker.ask("First request", context)).status, "done");
 
-	assert.ok(worker.sections().has("fitch_kit_local_date"));
+	assert.equal(worker.sections().has("fitch_kit_local_date"), false);
 	assert.doesNotMatch(worker.sections().get("codemode") ?? "", /fitchmultz__fitch_kit/);
 	assert.deepEqual(server.errors, []);
 });
@@ -1309,7 +1319,7 @@ await describe("Fitch Kit", async () => {
 		const hasCalculator = async () =>
 			(await root.agent(context)).callable.some(({ name }) => name === "calculator");
 		assert.ok(!(await hasCalculator()));
-		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
+		assert.ok(harness.sections().has("fitch_kit_local_date"));
 
 		// Hiding the inherited setting must withdraw the previous give, even if
 		// its last edit and the hide arrive before the next request.
@@ -1329,7 +1339,7 @@ await describe("Fitch Kit", async () => {
 				const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, parent), "edit");
 				const hide = withTicks(await ctx.get(Workspace, { workspace }), "hide");
 				assert.ok(edit && hide);
-				await edit.configure({ localDate: true }, ctx);
+				await edit.configure({ localDate: false }, ctx);
 				await hide.hideThing({ thing: parent.thing, shown: false }, ctx);
 			},
 			context,
@@ -1345,7 +1355,7 @@ await describe("Fitch Kit", async () => {
 		);
 		await call("bash", { command: "echo hidden" });
 		assert.ok(await hasCalculator());
-		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
+		assert.ok(harness.sections().has("fitch_kit_local_date"));
 		await setShown(true);
 		await harness.held(
 			parent.thing,
@@ -1354,10 +1364,7 @@ await describe("Fitch Kit", async () => {
 		);
 		await call("bash", { command: "echo shown" });
 		assert.ok(!(await hasCalculator()));
-		assert.match(
-			harness.sections().get("fitch_kit_local_date") ?? "",
-			/Local date: \d{4}-\d\d-\d\d/,
-		);
+		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
 
 		// Revoking the inherited read grant must withdraw the previous give.
 		const setAgentRole = (thing: typeof parent.thing, role: "none" | undefined) =>
@@ -1386,7 +1393,7 @@ await describe("Fitch Kit", async () => {
 		);
 		await call("bash", { command: "echo revoked" });
 		assert.ok(await hasCalculator());
-		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
+		assert.ok(harness.sections().has("fitch_kit_local_date"));
 		await setAgentRole(parent.thing, undefined);
 		await harness.held(
 			parent.thing,
@@ -1395,10 +1402,7 @@ await describe("Fitch Kit", async () => {
 		);
 		await call("bash", { command: "echo restored" });
 		assert.ok(!(await hasCalculator()));
-		assert.match(
-			harness.sections().get("fitch_kit_local_date") ?? "",
-			/Local date: \d{4}-\d\d-\d\d/,
-		);
+		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
 
 		const { thing } = await server.host.root(
 			async (ctx) =>
@@ -1408,7 +1412,7 @@ await describe("Fitch Kit", async () => {
 					{
 						workspace,
 						name: "Kit",
-						input: { calculator: true, backtickGuard: false, localDate: true },
+						input: { calculator: true, backtickGuard: false },
 						by: { kind: "person", person: by.person },
 					},
 					ctx,
@@ -1439,10 +1443,7 @@ await describe("Fitch Kit", async () => {
 		const fallback = await call("bash", { command: "echo `echo blocked`" });
 		assert.match(fallback.text, /Blocked: backtick/);
 		assert.ok(!(await hasCalculator()));
-		assert.match(
-			harness.sections().get("fitch_kit_local_date") ?? "",
-			/Local date: \d{4}-\d\d-\d\d/,
-		);
+		assert.equal(harness.sections().has("fitch_kit_local_date"), false);
 		await setAgentRole(thing, undefined);
 		await harness.held(
 			thing,
@@ -1544,30 +1545,14 @@ await describe("Fitch Kit", async () => {
 		await removeSettings(by);
 	});
 
-	await it("wires fast tiers, image guard, and Gemini telemetry from settings", async (t) => {
+	await it("wires configured fast tiers and default-on image guard and Gemini telemetry", async (t) => {
 		const localHarness = await settingsHarness(t, {
 			openaiTier: "priority",
 			googleTier: "standard",
 			xaiFast: true,
 			anthropicFast: true,
-			anthropicImageGuard: true,
-			geminiTelemetry: true,
 		});
-		const plugins = await localHarness.host.registry(HarnessPlugins, context);
-		const kitName = fitchKitPlugin.id("agent");
-		const installed = await until(
-			plugins,
-			(extensions) =>
-				[...extensions.values()].some(
-					({ value }) => value.name === kitName && generationHandlers(value).length > 0,
-				),
-			within("configured kit hooks", context),
-		);
-		const extension = [...installed.values()]
-			.map(({ value }) => value)
-			.find((candidate) => candidate.name === kitName && generationHandlers(candidate).length > 0);
-		assert.ok(extension);
-		const handlers = generationHandlers(extension);
+		const handlers = generationHandlers(await configuredKit(localHarness));
 		const requestHandlers = handlers.flatMap((handler) =>
 			handler.beforeProviderRequest === undefined ? [] : [handler.beforeProviderRequest],
 		);
@@ -1677,7 +1662,7 @@ await describe("Fitch Kit", async () => {
 	});
 
 	await it("uses the current local date on fresh sessions and across local midnight", async (t) => {
-		const localHarness = await settingsHarness(t, { localDate: true });
+		const localHarness = await settingsHarness(t, {});
 		t.mock.timers.enable({
 			apis: ["Date"],
 			now: new Date(2031, 11, 31, 23, 50, 0).getTime(),

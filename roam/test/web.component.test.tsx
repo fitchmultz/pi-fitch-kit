@@ -1460,7 +1460,7 @@ suite("FitchKitSettings UI", () => {
 		assert.equal(page.calls.log.filter((call) => call.method === "configure").length, 0);
 	});
 
-	testCase("stages choices in FitchKitSettingsMake and submits them via Make", async () => {
+	testCase("stages a fast tier and a default-on opt-out in the Make form", async () => {
 		const page = await componentPage({ as: "admin" });
 
 		page.render(
@@ -1477,6 +1477,10 @@ suite("FitchKitSettings UI", () => {
 		);
 		await page.user.click(anthropicSwitch);
 		await waitFor(() => assert.equal(anthropicSwitch.hasAttribute("data-checked"), true));
+		const dateSwitch = queryElement('[data-fitchkit-setting="localDate"]');
+		assert.equal(dateSwitch.hasAttribute("data-checked"), true);
+		await page.user.click(dateSwitch);
+		await waitFor(() => assert.equal(dateSwitch.hasAttribute("data-checked"), false));
 
 		await page.user.click(queryElement("[data-things-make-go]"));
 		await waitFor(() => {
@@ -1484,7 +1488,7 @@ suite("FitchKitSettings UI", () => {
 			assert.equal(makeCalls.length, 1);
 			assert.partialDeepStrictEqual(makeCalls[0]?.args[0], {
 				kind: FitchKitSettingsKind.name,
-				input: { anthropicFast: true },
+				input: { anthropicFast: true, localDate: false },
 			});
 		});
 	});

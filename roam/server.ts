@@ -34,6 +34,15 @@ import {
 } from "./own.ts";
 import { fitchKitPlugin } from "./plugin.ts";
 
+// Chord doesn't persist no-op writes. Keep the old defaults for existing things
+// with no document, including pi.json opt-outs Roam already marked as applied.
+const LEGACY_FITCH_KIT_SETTINGS = {
+	...DEFAULT_FITCH_KIT_SETTINGS,
+	anthropicImageGuard: false,
+	localDate: false,
+	geminiTelemetry: false,
+};
+
 // Keep the existing thingValue owner, document name, and schema. Owning its transaction lets
 // both configure and policy writes check the lock at commit.
 const Stored = obj({ value: settings });
@@ -42,7 +51,7 @@ const Configurations = fitchKitPlugin.document("configuration", {
 	schema: Stored,
 	keyed: true,
 	persist: true,
-	initial: () => ({ value: DEFAULT_FITCH_KIT_SETTINGS }),
+	initial: () => ({ value: LEGACY_FITCH_KIT_SETTINGS }),
 	checkpointWhen: () => true,
 });
 const thingId = str<IdOf<typeof FitchKitSettingsKind>>();
@@ -153,7 +162,8 @@ export default defineFacet((host, facet) => {
 			};
 		},
 		making: async ({ thing, input }, ctx) => {
-			await (await ctx.get(SettingsStore, {})).set({ thing, patch: input }, ctx);
+			const store = await ctx.get(SettingsStore, {});
+			await store.set({ thing, patch: { ...DEFAULT_FITCH_KIT_SETTINGS, ...input } }, ctx);
 		},
 		deleted: async (thing, ctx) => {
 			await (await ctx.get(SettingsStore, {})).clear({ thing }, ctx);
@@ -163,7 +173,7 @@ export default defineFacet((host, facet) => {
 				fields,
 				read: async (thing, ctx) => {
 					const store = await ctx.get(SettingsStore, {});
-					return (await store.configurations.get(thing, ctx))?.value ?? DEFAULT_FITCH_KIT_SETTINGS;
+					return (await store.configurations.get(thing, ctx))?.value ?? LEGACY_FITCH_KIT_SETTINGS;
 				},
 				apply: async (thing, patch, ctx) => {
 					await (await ctx.get(SettingsStore, {})).set({ thing, patch }, ctx);

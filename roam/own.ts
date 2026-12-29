@@ -256,9 +256,9 @@ export const DEFAULT_FITCH_KIT_SETTINGS: FitchKitSettingsState = {
 	xaiFast: false,
 	anthropicFast: false,
 	googleTier: "off",
-	anthropicImageGuard: false,
-	localDate: false,
-	geminiTelemetry: false,
+	anthropicImageGuard: true,
+	localDate: true,
+	geminiTelemetry: true,
 };
 export const changes = obj({
 	calculator: opt(fields.calculator),
