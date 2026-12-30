@@ -169,7 +169,9 @@ const FIND_VALUES = new Set(
 );
 
 const FIND_EXEMPT = new Set([...FIND_ACTIONS, "--help", "--version"]);
-const FIND_CONTROL = [...FIND_EXEMPT, "-maxdepth"];
+const FIND_CONTROL = [...FIND_EXEMPT, "-maxdepth", "-prune"];
+const FIND_PRE_PATH_FLAGS = new Set(["-H", "-L", "-P", "-E", "-X", "-s", "-x", "-d"]);
+const FIND_PRE_PATH_VALUES = new Set(["-D", "-f"]);
 
 function canAlterFindWalk(arg: DynamicSearchArg): boolean {
 	return (
@@ -182,7 +184,45 @@ function canAlterFindWalk(arg: DynamicSearchArg): boolean {
 const isFindValue = (arg: SearchArg | undefined): boolean =>
 	typeof arg === "string" || (arg !== undefined && (arg.arity === "one" || !canAlterFindWalk(arg)));
 
+const isFindStartingPath = (arg: SearchArg | undefined): boolean =>
+	typeof arg === "string"
+		? arg !== "!" && arg !== "(" && arg !== "," && (arg === "-" || !arg.startsWith("-"))
+		: arg !== undefined && arg.nonOption;
+
+function findExpressionStart(args: readonly SearchArg[]): {
+	readonly index: number;
+	readonly depthFirst: boolean;
+} {
+	let i = 0;
+	let depthFirst = false;
+	while (i < args.length) {
+		const arg = args[i];
+		if (typeof arg !== "string") {
+			break;
+		}
+		if (arg === "--") {
+			i += 1;
+			break;
+		}
+		if (FIND_PRE_PATH_FLAGS.has(arg) || /^-O[0-3]$/.test(arg)) {
+			depthFirst ||= arg === "-d";
+			i += 1;
+		} else if (FIND_PRE_PATH_VALUES.has(arg)) {
+			i += 2;
+		} else {
+			break;
+		}
+	}
+	while (i < args.length && isFindStartingPath(args[i])) {
+		i += 1;
+	}
+	return { index: i, depthFirst };
+}
+
 function recursiveFind(args: readonly SearchArg[]): boolean {
+	const start = findExpressionStart(args);
+	const leadingPrune = args[start.index] === "-prune";
+	let depthFirst = start.depthFirst;
 	let maxDepth = Infinity;
 	for (let i = 0; i < args.length; i += 1) {
 		const arg = args[i] ?? "";
@@ -195,7 +235,9 @@ function recursiveFind(args: readonly SearchArg[]): boolean {
 		if (FIND_EXEMPT.has(arg)) {
 			return false;
 		}
-		if (arg === "-maxdepth") {
+		if (arg === "-depth") {
+			depthFirst = true;
+		} else if (arg === "-maxdepth") {
 			const depth = args[++i];
 			if (typeof depth !== "string" || !/^\+?\d+$/.test(depth)) {
 				return false;
@@ -208,7 +250,7 @@ function recursiveFind(args: readonly SearchArg[]): boolean {
 			}
 		}
 	}
-	return maxDepth > 1;
+	return maxDepth > 1 && !(leadingPrune && !depthFirst);
 }
 
 function staticStdin(command: Command): string | undefined {
