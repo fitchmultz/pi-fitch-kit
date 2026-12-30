@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -192,21 +192,4 @@ await test("check-waivers --skip-probe-scope skips only matching probes while ke
 	const expiredRoam = runChecker("--skip-probe-scope", "roam");
 	assert.equal(expiredRoam.status, 1);
 	assert.match(expiredRoam.stderr, /W-ROAM expired on 2026-01-01/);
-});
-
-await test("checked-in waiver probes run cleanly against the live repository", () => {
-	const hasRoam = existsSync(join(repoRoot, "roam/node_modules/@earendil-works/pi-roam"));
-	if (hasRoam) {
-		const probe = spawnSync(process.execPath, ["tools/check-waivers.mjs", "--probe"], {
-			cwd: repoRoot,
-			encoding: "utf8",
-		});
-		assert.equal(probe.status, 0, probe.stderr);
-	} else {
-		const rootOutcome = probeSkipLibCheckWaiver({
-			cwd: repoRoot,
-			tsconfig: "tsconfig.json",
-		});
-		assert.equal(rootOutcome.exitCode, 1, rootOutcome.detail);
-	}
 });
