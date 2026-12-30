@@ -244,3 +244,42 @@ await test("TTS config reports stat access failures instead of cached missing de
 	failStat = false;
 	assert.equal(readTtsConfig(dir).blockedReason, undefined, "stat recovery returns defaults");
 });
+
+await test("TTS config cache retains entries across more than 64 paths without arbitrary eviction", (t) => {
+	const root = temp(t);
+	const dirs = Array.from({ length: 70 }, (_, index) => {
+		const dir = join(root, `agent-${String(index)}`);
+		mkdirSync(dir);
+		writeFileSync(ttsConfigFile(dir), JSON.stringify({ speed: 1.5 }));
+		return dir;
+	});
+	for (const dir of dirs) {
+		assert.equal(readTtsConfig(dir).config.speed, 1.5);
+	}
+	const firstDir = dirs[0];
+	assert.ok(firstDir !== undefined);
+	const firstFile = ttsConfigFile(firstDir);
+	const originalReadFileSync = fs.readFileSync;
+	const originalDescriptor = Object.getOwnPropertyDescriptor(fs, "readFileSync");
+	assert.ok(originalDescriptor);
+	let firstReads = 0;
+	Object.defineProperty(fs, "readFileSync", {
+		configurable: true,
+		enumerable: originalDescriptor.enumerable ?? true,
+		writable: true,
+		value: (path: unknown, ...args: unknown[]): unknown => {
+			if (path === firstFile) {
+				firstReads += 1;
+			}
+			const result: unknown = Reflect.apply(originalReadFileSync, fs, [path, ...args]);
+			return result;
+		},
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		Object.defineProperty(fs, "readFileSync", originalDescriptor);
+		syncBuiltinESMExports();
+	});
+	assert.equal(readTtsConfig(firstDir).config.speed, 1.5);
+	assert.equal(firstReads, 0, "oldest cached config path should remain cached without eviction");
+});

@@ -132,23 +132,12 @@ function blocked(config: TtsConfig, reason: string): TtsSettings {
 	return { config, warning: `TTS readout blocked: ${reason}`, blockedReason: reason };
 }
 
-const MAX_TTS_CONFIG_CACHE_ENTRIES = 64;
 const ttsConfigCache: StateFileCache<TtsSettings> = new Map();
-
-function pruneTtsConfigCache(): void {
-	while (ttsConfigCache.size > MAX_TTS_CONFIG_CACHE_ENTRIES) {
-		const oldest = ttsConfigCache.keys().next();
-		if (oldest.done === true) {
-			break;
-		}
-		ttsConfigCache.delete(oldest.value);
-	}
-}
 
 export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
 	const path = ttsConfigFile(agentDir);
 	try {
-		const settings = readStateFileCached(ttsConfigCache, path, () => {
+		return readStateFileCached(ttsConfigCache, path, () => {
 			const { config, invalid } = parseFields(readFields(agentDir));
 			if (invalid.includes("baseUrl")) {
 				return blocked(
@@ -163,8 +152,6 @@ export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
 						warning: `Invalid tts.json settings: ${invalid.join(", ")}. Using defaults for these settings.`,
 					};
 		});
-		pruneTtsConfigCache();
-		return settings;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		const code = errnoCode(error);

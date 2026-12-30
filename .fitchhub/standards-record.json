@@ -22,7 +22,7 @@
       "reason": "@earendil-works/pi-ai@1.12.0 pins @google/genai@3.6.1, whose node.d.ts references browser DOM globals (RequestInfo, ErrorEvent, HeadersInit) absent from the Node-only [ES2025, ESNext.Disposable] lib.",
       "compensatingCheck": "tsconfig.declarations.json checks all maintained declarations (extensions/**/*.d.ts and types/**/*.d.ts) with skipLibCheck: false, durable/tsconfig.json checks durable/ with skipLibCheck: false, and the packed-tarball export-types smoke checks shipped entrypoints with skipLibCheck: false and exactOptionalPropertyTypes: true.",
       "expiresOn": "2027-06-30",
-      "removalCommand": "test -x node_modules/.bin/tsc || exit 2; if node_modules/.bin/tsc --noEmit -p tsconfig.json --skipLibCheck false >/dev/null 2>&1; then exit 0; else exit 1; fi"
+      "removalCommand": "node scripts/probe-skiplibcheck-waiver.ts tsconfig.json"
     },
     {
       "id": "W-ROAM-SKIPLIBCHECK",
@@ -33,7 +33,7 @@
       "reason": "@earendil-works/pi-roam@1.12.0 and its transitive @earendil-works/chord and @earendil-works/pi-env declarations fail skipLibCheck: false (missing ws types, missing node:path PlatformPath, and Principal under exactOptionalPropertyTypes).",
       "compensatingCheck": "roam/ contains zero maintained .d.ts files, ../extensions/expr-eval-fork.d.ts is checked under tsconfig.declarations.json with skipLibCheck: false, and all 14 other tsconfig.base.json strict options remain enabled in roam/tsconfig.json.",
       "expiresOn": "2027-06-30",
-      "removalCommand": "test -x node_modules/.bin/tsc || exit 2; test -d roam/node_modules/@earendil-works/pi-roam || exit 1; if node_modules/.bin/tsc --noEmit -p roam/tsconfig.json --skipLibCheck false >/dev/null 2>&1; then exit 0; else exit 1; fi"
+      "removalCommand": "node scripts/probe-skiplibcheck-waiver.ts roam/tsconfig.json --require roam/node_modules/@earendil-works/pi-roam"
     }
   ],
   "sizeOverrides": []

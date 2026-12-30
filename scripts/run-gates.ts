@@ -67,7 +67,12 @@ if (mode === "all" || mode === "static") {
 		{ name: "lint", command: [process.execPath, oxlint, ...lint, "."] },
 		{ name: "format", command: [process.execPath, oxfmt, "--check", "."] },
 		{ name: "size", command: ["sh", "tools/check-size.sh", "--root", "."] },
-		{ name: "waivers", command: [process.execPath, "tools/check-waivers.mjs", "--probe"] },
+		{
+			name: "waivers",
+			command: hasRoamSdk
+				? [process.execPath, "tools/check-waivers.mjs", "--probe"]
+				: [process.execPath, "tools/check-waivers.mjs", "--probe", "--skip-probe-scope", "roam"],
+		},
 		{ name: "directives", command: [process.execPath, "scripts/check-directives.ts"] },
 		{ name: "workflow pins", command: [process.execPath, "scripts/check-workflow-pins.ts"] },
 		{ name: "validate", command: [process.execPath, "scripts/validate.ts"] },

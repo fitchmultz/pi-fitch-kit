@@ -5,7 +5,6 @@ type QuestionsAnswer = Extract<AskQuestionAnswer, { readonly mode: "questions" }
 type HandoffAnswer = Extract<AskQuestionAnswer, { readonly mode: "handoff" }>;
 type AnswerEntry = QuestionsAnswer["answers"][number];
 
-const MAX_FALLBACK_DRAFTS = 64;
 const fallbackDrafts = new Map<RequestId, AskQuestionAnswer>();
 
 function draftStorageKey(request: RequestId): string {
@@ -23,18 +22,12 @@ export function deleteDraft(request: RequestId): void {
 
 export function rememberDraft(request: RequestId, value: AskQuestionAnswer): void {
 	const serialized = JSON.stringify(value);
-	fallbackDrafts.delete(request);
 	try {
 		sessionStorage.setItem(draftStorageKey(request), serialized);
+		fallbackDrafts.delete(request);
 	} catch {
 		// A failed write can leave an older value in storage. Prefer the latest edit.
 		fallbackDrafts.set(request, value);
-		if (fallbackDrafts.size > MAX_FALLBACK_DRAFTS) {
-			const oldest = fallbackDrafts.keys().next().value;
-			if (oldest !== undefined) {
-				fallbackDrafts.delete(oldest);
-			}
-		}
 	}
 }
 

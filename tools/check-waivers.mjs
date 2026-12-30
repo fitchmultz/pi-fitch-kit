@@ -29,6 +29,7 @@ const SIZE_OVERRIDE_KEYS = new Set(["path", "maxBytes", "maxLines", "reason"]);
  *   rootDir: string | undefined;
  *   today: string;
  *   probe: boolean;
+ *   skipProbeScopes: string[];
  *   help: boolean;
  * }} CliOptions
  */
@@ -140,6 +141,28 @@ function checkAllowedKeys(obj, allowed, label, errors) {
 }
 
 /**
+ * @param {string} flag
+ * @param {string} value
+ * @param {CliOptions} options
+ * @param {string[]} errors
+ */
+function applyOptionValue(flag, value, options, errors) {
+	if (flag === "--file") {
+		options.filePath = value;
+	} else if (flag === "--root") {
+		options.rootDir = value;
+	} else if (flag === "--today") {
+		options.today = value;
+	} else if (!isSafeRelativePath(value, false)) {
+		errors.push(`Invalid --skip-probe-scope "${value}" (expected safe relative POSIX path).`);
+	} else {
+		options.skipProbeScopes.push(value.replace(/\/+$/u, ""));
+	}
+}
+
+const VALUE_OPTIONS = new Set(["--file", "--root", "--today", "--skip-probe-scope"]);
+
+/**
  * @param {string[]} argv
  * @returns {{ options: CliOptions; errors: string[] }}
  */
@@ -150,6 +173,7 @@ function parseArgs(argv) {
 		rootDir: undefined,
 		today: new Date().toISOString().slice(0, 10),
 		probe: false,
+		skipProbeScopes: [],
 		help: false,
 	};
 	/** @type {string[]} */
@@ -161,19 +185,13 @@ function parseArgs(argv) {
 			options.help = true;
 		} else if (arg === "--probe") {
 			options.probe = true;
-		} else if (arg === "--file" || arg === "--root" || arg === "--today") {
+		} else if (arg !== undefined && VALUE_OPTIONS.has(arg)) {
 			const next = argv[i + 1];
 			if (next === undefined || next.startsWith("-")) {
 				errors.push(`Option ${arg} requires a value.`);
 			} else {
 				i += 1;
-				if (arg === "--file") {
-					options.filePath = next;
-				} else if (arg === "--root") {
-					options.rootDir = next;
-				} else {
-					options.today = next;
-				}
+				applyOptionValue(arg, next, options, errors);
 			}
 		} else {
 			errors.push(`Unknown argument: ${arg ?? ""}`);
@@ -369,14 +387,62 @@ function validateWaiverFields(entry, label, seenIds, errors) {
 }
 
 /**
+ * @param {string | undefined} scope
+ * @param {readonly string[]} skipProbeScopes
+ * @returns {boolean}
+ */
+function shouldSkipProbe(scope, skipProbeScopes) {
+	if (scope === undefined || skipProbeScopes.length === 0) {
+		return false;
+	}
+	const normalized = scope.replace(/\/+$/u, "");
+	return skipProbeScopes.some(
+		(prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`),
+	);
+}
+
+/**
+ * @param {string} id
+ * @param {string} removalCommand
+ * @param {string} repoRoot
+ * @param {string[]} errors
+ */
+function runRemovalProbe(id, removalCommand, repoRoot, errors) {
+	const probeResult = spawnSync("sh", ["-c", removalCommand], {
+		cwd: repoRoot,
+		stdio: "ignore",
+	});
+	if (probeResult.error !== undefined) {
+		errors.push(`Waiver ${id}: failed to execute removalCommand: ${probeResult.error.message}`);
+	} else if (probeResult.status === 0) {
+		errors.push(`Waiver ${id} is stale: removalCommand exited 0.`);
+	} else if (probeResult.status !== 1) {
+		const detail =
+			probeResult.signal !== null
+				? `was terminated by ${probeResult.signal}`
+				: `exited ${String(probeResult.status)}`;
+		errors.push(`Waiver ${id}: broken removalCommand ${detail}; expected exit 1 while active.`);
+	}
+}
+
+/**
  * @param {unknown} rawWaivers
  * @param {string} repoRoot
  * @param {string} today
  * @param {boolean} probe
+ * @param {readonly string[]} skipProbeScopes
  * @param {readonly string[] | undefined} trackedFiles
  * @param {string[]} errors
  */
-function validateWaivers(rawWaivers, repoRoot, today, probe, trackedFiles, errors) {
+function validateWaivers(
+	rawWaivers,
+	repoRoot,
+	today,
+	probe,
+	skipProbeScopes,
+	trackedFiles,
+	errors,
+) {
 	if (!isUnknownArray(rawWaivers)) {
 		errors.push("waivers: must be an array.");
 		return;
@@ -407,26 +473,12 @@ function validateWaivers(rawWaivers, repoRoot, today, probe, trackedFiles, error
 			);
 		}
 
-		if (probe && waiver.removalCommand !== undefined) {
-			const probeResult = spawnSync("sh", ["-c", waiver.removalCommand], {
-				cwd: repoRoot,
-				stdio: "ignore",
-			});
-			if (probeResult.error !== undefined) {
-				errors.push(
-					`Waiver ${waiver.id}: failed to execute removalCommand: ${probeResult.error.message}`,
-				);
-			} else if (probeResult.status === 0) {
-				errors.push(`Waiver ${waiver.id} is stale: removalCommand exited 0.`);
-			} else if (probeResult.status !== 1) {
-				const detail =
-					probeResult.signal !== null
-						? `was terminated by ${probeResult.signal}`
-						: `exited ${String(probeResult.status)}`;
-				errors.push(
-					`Waiver ${waiver.id}: broken removalCommand ${detail}; expected exit 1 while active.`,
-				);
-			}
+		if (
+			probe &&
+			waiver.removalCommand !== undefined &&
+			!shouldSkipProbe(waiver.scope, skipProbeScopes)
+		) {
+			runRemovalProbe(waiver.id, waiver.removalCommand, repoRoot, errors);
 		}
 	}
 }
@@ -502,7 +554,7 @@ function main() {
 	const { options, errors } = parseArgs(process.argv.slice(2));
 	if (options.help) {
 		process.stderr.write(
-			"Usage: check-waivers.mjs [--file <path>] [--root <dir>] [--today YYYY-MM-DD] [--probe]\n",
+			"Usage: check-waivers.mjs [--file <path>] [--root <dir>] [--today YYYY-MM-DD] [--probe] [--skip-probe-scope <path>]\n",
 		);
 		return 0;
 	}
@@ -548,7 +600,15 @@ function main() {
 	)
 		? listTrackedFiles(repoRoot, errors)
 		: undefined;
-	validateWaivers(waivers, repoRoot, options.today, options.probe, trackedFiles, errors);
+	validateWaivers(
+		waivers,
+		repoRoot,
+		options.today,
+		options.probe,
+		options.skipProbeScopes,
+		trackedFiles,
+		errors,
+	);
 	validateSizeOverrides(sizeOverrides, trackedFiles, errors);
 
 	if (errors.length > 0) {
