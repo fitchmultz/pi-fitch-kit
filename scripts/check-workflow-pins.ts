@@ -4,6 +4,18 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+	type Alias,
+	isAlias,
+	isMap,
+	isNode,
+	isScalar,
+	isSeq,
+	LineCounter,
+	type Node,
+	parseDocument,
+	visit,
+} from "yaml";
 
 /** One workflow pin violation at an exact 1-based line. */
 export type WorkflowPinViolation = {
@@ -12,299 +24,134 @@ export type WorkflowPinViolation = {
 	readonly message: string;
 };
 
-type MappingEntry = {
-	readonly line: number;
-	readonly key: string;
-	value: string;
-	children: MappingEntry[];
-};
-
-type IndentedEntry = { indent: number; entry: MappingEntry };
-
-const FULL_COMMIT_SHA_USES = /^[^@\s]+@[0-9a-f]{40}$/;
+const FULL_COMMIT_SHA_USES = /^[^@\s]+@[0-9a-fA-F]{40}$/;
 const FIRST_PARTY_REUSABLE = /^fitchmultz\/\.github\/\.github\/workflows\/[^\s@]+@main$/;
-const SHA256_DIGEST = /@sha256:[0-9a-f]{64}$/;
-const BLOCK_SCALAR_HEADER = /^[|>](?:[+-]?\d?|\d[+-]?)$/;
-
-const stripYamlComment = (raw: string): string => {
-	let quote: "'" | '"' | undefined;
-	for (let index = 0; index < raw.length; index += 1) {
-		const ch = raw[index];
-		if (quote !== undefined) {
-			if (ch === "\\" && quote === '"') {
-				index += 1;
-			} else if (ch === quote) {
-				quote = undefined;
-			}
-			continue;
-		}
-		if (ch === "'" || ch === '"') {
-			quote = ch;
-		} else if (ch === "#" && (index === 0 || /\s/.test(raw[index - 1] ?? ""))) {
-			return raw.slice(0, index).trim();
-		}
-	}
-	return raw.trim();
-};
-
-const unquoteYamlScalar = (value: string): string => {
-	if (
-		value.length >= 2 &&
-		((value.startsWith('"') && value.endsWith('"')) ||
-			(value.startsWith("'") && value.endsWith("'")))
-	) {
-		return value.slice(1, -1).trim();
-	}
-	return value;
-};
-
-const parseMappingEntry = (text: string, line: number): MappingEntry | undefined => {
-	const groups = /^(?<key>[\w-]+|"[^"]+"|'[^']+')\s*:\s*(?<value>[\s\S]*)$/.exec(text)?.groups;
-	const key = groups?.["key"];
-	const value = groups?.["value"];
-	if (key === undefined || value === undefined) {
-		return undefined;
-	}
-	return {
-		line,
-		key: unquoteYamlScalar(key),
-		value: value.trim(),
-		children: [],
-	};
-};
-
-const isFlowCollection = (text: string): boolean => text.startsWith("{") || text.startsWith("[");
-const newlineCount = (text: string): number => text.split("\n").length - 1;
-
-// Split only at outer commas. Quoted scalars and nested flow collections stay intact.
-const splitFlowCollection = (
-	source: string,
-	line: number,
-): { parts: { text: string; line: number }[]; lastLine: number; end: number } | undefined => {
-	const parts: { text: string; line: number }[] = [];
-	let start = 1;
-	let depth = 1;
-	let partLine = line;
-	for (const { 0: token, index } of source
-		.slice(1)
-		.matchAll(/"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[{}[\],]/gsu)) {
-		const offset = index + 1;
-		if (token === "{" || token === "[") {
-			depth += 1;
-		} else if (token === "}" || token === "]") {
-			depth -= 1;
-		}
-		if (depth === 0 || (depth === 1 && token === ",")) {
-			const part = source.slice(start, offset);
-			const text = part.trim();
-			if (text.length > 0) {
-				const leading = part.slice(0, part.length - part.trimStart().length);
-				parts.push({ text, line: partLine + newlineCount(leading) });
-			}
-			partLine += newlineCount(part);
-			start = offset + 1;
-			if (depth === 0) {
-				return { parts, lastLine: partLine, end: start };
-			}
-		}
-	}
-	return undefined;
-};
-
-type FlowCollection = NonNullable<ReturnType<typeof splitFlowCollection>>;
-
-const parseFlowEntries = (collection: FlowCollection): MappingEntry[] =>
-	collection.parts.flatMap(({ text, line }) => {
-		const entry = parseMappingEntry(text, line);
-		const inner = entry?.value ?? text;
-		const valueLine = line + newlineCount(text.slice(0, text.length - inner.length));
-		const nested = isFlowCollection(inner) ? splitFlowCollection(inner, valueLine) : undefined;
-		const children = nested === undefined ? [] : parseFlowEntries(nested);
-		if (entry === undefined) {
-			return children;
-		}
-		entry.children = children;
-		return [entry];
-	});
-
-const readFlowEntry = (
-	entry: MappingEntry,
-	start: string,
-	line: number,
-	lines: readonly string[],
-): number => {
-	let source = start;
-	let flow = splitFlowCollection(source, line);
-	if (flow === undefined) {
-		source += `\n${lines.slice(line).map(stripYamlComment).join("\n")}`;
-		flow = splitFlowCollection(source, line);
-	}
-	if (flow === undefined) {
-		return line;
-	}
-	entry.value = source.slice(0, flow.end);
-	entry.children = parseFlowEntries(flow);
-	return flow.lastLine;
-};
-
-const readStandaloneFlow = (
-	parent: IndentedEntry | undefined,
-	text: string,
-	indent: number,
-	line: number,
-	lines: readonly string[],
-): number => {
-	if (
-		isFlowCollection(text) &&
-		parent !== undefined &&
-		parent.indent < indent &&
-		parent.entry.value.length === 0
-	) {
-		return readFlowEntry(parent.entry, text, line, lines);
-	}
-	return line;
-};
-
-const parseYamlEntries = (source: string): MappingEntry[] => {
-	const root: MappingEntry[] = [];
-	const stack: IndentedEntry[] = [];
-	const lines = source.replaceAll("\r\n", "\n").split("\n");
-	let blockScalarIndent: number | undefined;
-
-	for (let index = 0; index < lines.length; index += 1) {
-		const raw = lines[index] ?? "";
-		const text = stripYamlComment(raw);
-		if (text.length === 0) {
-			continue;
-		}
-		const sequencePrefix = /^-\s+/.exec(text)?.[0].length ?? 0;
-		const indent = raw.length - raw.trimStart().length + sequencePrefix;
-		if (blockScalarIndent !== undefined) {
-			if (indent > blockScalarIndent) {
-				continue;
-			}
-			blockScalarIndent = undefined;
-		}
-		const entry = parseMappingEntry(text.slice(sequencePrefix), index + 1);
-		if (entry === undefined) {
-			index = readStandaloneFlow(stack.at(-1), text, indent, index + 1, lines) - 1;
-			continue;
-		}
-		if (isFlowCollection(entry.value)) {
-			index = readFlowEntry(entry, entry.value, entry.line, lines) - 1;
-		} else if (BLOCK_SCALAR_HEADER.test(entry.value)) {
-			blockScalarIndent = indent;
-		}
-		let parent = stack.at(-1);
-		while (parent !== undefined && parent.indent >= indent) {
-			stack.pop();
-			parent = stack.at(-1);
-		}
-		(parent?.entry.children ?? root).push(entry);
-		stack.push({ indent, entry });
-	}
-	return root;
-};
-
-const isSafePermissionValue = (scope: string, level: string): boolean => {
-	if (scope === "id-token") {
-		return level === "none";
-	}
-	return level === "read" || level === "none";
-};
-
-const isReadOnlyPermissions = ({ value, children }: MappingEntry): boolean =>
-	unquoteYamlScalar(value) === "read-all" ||
-	/^\{\s*\}$/u.test(value) ||
-	((value.length === 0 || value.startsWith("{")) &&
-		children.length > 0 &&
-		children.every(({ key, value: level }) =>
-			isSafePermissionValue(key.toLowerCase(), unquoteYamlScalar(level).toLowerCase()),
-		));
-
-const validateUsesTarget = (
-	value: string,
-	readOnlyTopPermissions: boolean,
-	jobUnsafe: boolean,
-): string | undefined => {
-	if (value.startsWith("docker://")) {
-		return SHA256_DIGEST.test(value)
-			? undefined
-			: `docker uses target must be pinned to a @sha256 digest: ${value}`;
-	}
-	if (FULL_COMMIT_SHA_USES.test(value)) {
-		return undefined;
-	}
-	if (FIRST_PARTY_REUSABLE.test(value)) {
-		if (readOnlyTopPermissions && !jobUnsafe) {
-			return undefined;
-		}
-		return `first-party reusable workflow "${value}" requires read-only top-level permissions without write, id-token, or secrets access (or pin to a 40-hex SHA)`;
-	}
-	return `uses target must be pinned to a 40-hex commit SHA: ${value}`;
-};
-
-const imageEntries = (job: MappingEntry): MappingEntry[] =>
-	job.children.flatMap((entry) => {
-		if (entry.key === "container") {
-			if (entry.value.length > 0 && !isFlowCollection(entry.value)) {
-				return [entry];
-			}
-			return entry.children.filter(({ key }) => key === "image");
-		}
-		if (entry.key === "services") {
-			return entry.children.flatMap((service) =>
-				service.children.filter(({ key }) => key === "image"),
-			);
-		}
-		return [];
-	});
+const SHA256_DIGEST = /^[^@\s]+@sha256:[0-9a-f]{64}$/;
 
 /** Checks one GitHub Actions workflow file for SHA-pinned actions and digest-pinned images. */
 export function checkWorkflowText(file: string, source: string): WorkflowPinViolation[] {
-	const entries = parseYamlEntries(source);
-	const permissions = entries.filter(({ key }) => key === "permissions");
-	const readOnlyTopPermissions = permissions.length > 0 && permissions.every(isReadOnlyPermissions);
+	const lineCounter = new LineCounter();
+	const doc = parseDocument(source, { lineCounter, prettyErrors: false });
+	if (doc.errors.length > 0) {
+		return doc.errors.map(({ pos, message }) => ({
+			file,
+			line: lineCounter.linePos(pos[0]).line,
+			message,
+		}));
+	}
+
 	const violations: WorkflowPinViolation[] = [];
-
-	const checkUses = (entry: MappingEntry, jobUnsafe: boolean): void => {
-		const target = unquoteYamlScalar(entry.value);
-		if (entry.key === "uses" && target.length > 0) {
-			const message = validateUsesTarget(target, readOnlyTopPermissions, jobUnsafe);
-			if (message !== undefined) {
-				violations.push({ file, line: entry.line, message });
-			}
-		}
-		for (const child of entry.children) {
-			checkUses(child, jobUnsafe);
-		}
+	const report = (node: unknown, message: string): void => {
+		const offset = isNode(node) ? node.range?.[0] : undefined;
+		violations.push({ file, line: lineCounter.linePos(offset ?? 0).line, message });
 	};
 
-	const checkJob = (job: MappingEntry): void => {
-		const unsafe = job.children.some(
-			(entry) =>
-				entry.key === "secrets" || (entry.key === "permissions" && !isReadOnlyPermissions(entry)),
+	const aliases = new Map<Alias, Node>();
+	visit(doc, {
+		Alias: (_, alias) => {
+			const target = alias.resolve(doc);
+			if (target === undefined) {
+				report(alias, `unresolved YAML alias: *${alias.source}`);
+			} else {
+				aliases.set(alias, target);
+			}
+		},
+	});
+	if (violations.length > 0) {
+		return violations;
+	}
+
+	const dereference = (node: unknown): unknown => (isAlias(node) ? aliases.get(node) : node);
+	const stringValue = (node: unknown): string | undefined => {
+		const value = dereference(node);
+		return isScalar(value) && typeof value.value === "string" ? value.value : undefined;
+	};
+	const fields = (node: unknown) => {
+		const value = dereference(node);
+		return isMap(value) ? value.items : [];
+	};
+	const field = (node: unknown, name: string): unknown =>
+		fields(node).find(({ key }) => stringValue(key) === name)?.value;
+
+	const isReadOnly = (node: unknown): boolean => {
+		const value = dereference(node);
+		return (
+			stringValue(value) === "read-all" ||
+			(isMap(value) &&
+				value.items.every(({ value: level }) => {
+					const access = stringValue(level);
+					return access === "read" || access === "none";
+				}))
 		);
-		for (const entry of job.children) {
-			checkUses(entry, unsafe);
+	};
+	const hasNoSecrets = (node: unknown): boolean => {
+		const value = dereference(node);
+		return (
+			value === undefined ||
+			(isScalar(value) && value.value === null) ||
+			(isMap(value) && value.items.length === 0)
+		);
+	};
+
+	const checkCommit = (node: unknown, target: string): void => {
+		if (!FULL_COMMIT_SHA_USES.test(target)) {
+			report(node, `uses target must be pinned to a 40-hex commit SHA: ${target}`);
 		}
-		for (const entry of imageEntries(job)) {
-			const image = unquoteYamlScalar(entry.value);
-			if (image.length > 0 && !SHA256_DIGEST.test(image)) {
-				violations.push({
-					file,
-					line: entry.line,
-					message: `${entry.key} reference must be pinned to a @sha256 digest: ${image}`,
-				});
+	};
+	const checkStepUses = (node: unknown): void => {
+		const target = stringValue(node) ?? "(expected a string)";
+		if (target.startsWith("docker://")) {
+			if (!SHA256_DIGEST.test(target.slice("docker://".length))) {
+				report(node, `docker uses target must be pinned to a @sha256 digest: ${target}`);
+			}
+		} else if (!target.startsWith("./")) {
+			checkCommit(node, target);
+		}
+	};
+	const checkImage = (node: unknown, kind: string): void => {
+		const isImageMapping = isMap(dereference(node));
+		const imageNode = isImageMapping ? field(node, "image") : node;
+		if (imageNode !== undefined) {
+			const image = stringValue(imageNode) ?? "(expected a string)";
+			if (!SHA256_DIGEST.test(image)) {
+				report(
+					imageNode,
+					`${isImageMapping ? "image" : kind} reference must be pinned to a @sha256 digest: ${image}`,
+				);
 			}
 		}
 	};
 
-	for (const entry of entries) {
-		if (entry.key === "jobs") {
-			entry.children.forEach(checkJob);
-		} else {
-			checkUses(entry, false);
+	const topPermissions = field(doc.contents, "permissions");
+	for (const { value: job } of fields(field(doc.contents, "jobs"))) {
+		const uses = field(job, "uses");
+		if (uses !== undefined) {
+			const target = stringValue(uses) ?? "(expected a string)";
+			if (FIRST_PARTY_REUSABLE.test(target)) {
+				const permissions = field(job, "permissions");
+				if (!isReadOnly(permissions ?? topPermissions) || !hasNoSecrets(field(job, "secrets"))) {
+					report(
+						uses,
+						`first-party reusable workflow "${target}" requires read-only permissions and no secrets (or pin to a 40-hex SHA)`,
+					);
+				}
+			} else {
+				checkCommit(uses, target);
+			}
+		}
+
+		const steps = dereference(field(job, "steps"));
+		if (isSeq(steps)) {
+			for (const step of steps.items) {
+				const action = field(step, "uses");
+				if (action !== undefined) {
+					checkStepUses(action);
+				}
+			}
+		}
+		checkImage(field(job, "container"), "container");
+		for (const { value: service } of fields(field(job, "services"))) {
+			checkImage(service, "service");
 		}
 	}
 	return violations.sort((a, b) => a.line - b.line);

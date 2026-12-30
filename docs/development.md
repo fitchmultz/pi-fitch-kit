@@ -49,7 +49,7 @@ Inventory tracked sources with `git ls-files -z` and include new files under rev
 
 Keep generated and vendored artifact exclusions synchronized across [`.ignore`](../.ignore) for repository search, [`.gitattributes`](../.gitattributes) for Git and the size gate, and the lint and format profiles. Attribute declarations do not configure Oxlint or Oxfmt.
 
-Put root suites in `tests/*.test.ts` and shared test-only modules in `tests/support/*.test-support.ts`. Register suites in [`scripts/run-gates.ts`](../scripts/run-gates.ts) and keep test-only lint overrides aligned with the layout. Await test registration directly or as a group, and always await nested subtests.
+Put root suites in `tests/*.test.ts` and shared test-only modules in `tests/support/*.test-support.ts`. The runtime gate discovers root suites automatically, except `package-smoke.test.ts`, which runs via `npm run smoke`. Keep test-only lint overrides aligned with the layout. Await test registration directly or as a group, and always await nested subtests.
 
 ## Live writer quality checks (opt-in)
 

@@ -1,66 +1,10 @@
 #!/usr/bin/env node
 // Canonical acceptance runner: execute every gate and aggregate the results
 // so one failing gate cannot hide the outcome of the others.
+import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
-
-const testFiles = [
-	"tests/ask-question-compat.test.ts",
-	"tests/backtick-guard-boundary.test.ts",
-	"tests/calculator.test.ts",
-	"tests/check-directives.test.ts",
-	"tests/clean-footer.test.ts",
-	"tests/copy-message.test.ts",
-	"tests/ctx-info-compat.test.ts",
-	"tests/durable-compat.test.ts",
-	"tests/export-types-smoke.test.ts",
-	"tests/fast-mode-anthropic.test.ts",
-	"tests/fast-mode-delegation.test.ts",
-	"tests/fast-mode-google.test.ts",
-	"tests/fast-mode-openai.test.ts",
-	"tests/fast-mode-policy.test.ts",
-	"tests/fast-mode-sessions.test.ts",
-	"tests/fast-mode-startup.test.ts",
-	"tests/fast-mode-watchers.test.ts",
-	"tests/folded-ask-question-context.test.ts",
-	"tests/folded-ask-question-pending.test.ts",
-	"tests/folded-ask-question.test.ts",
-	"tests/folded-clean-footer.test.ts",
-	"tests/folded-ctx-info.test.ts",
-	"tests/folded-runtime-hooks.test.ts",
-	"tests/folded-setup-emphasis.test.ts",
-	"tests/gemini-cache-telemetry.test.ts",
-	"tests/image-budget.test.ts",
-	"tests/image-guard-smoke.test.ts",
-	"tests/session-name-boundary.test.ts",
-	"tests/session-name.test.ts",
-	"tests/setup-lifecycle-smoke.test.ts",
-	"tests/shared-infra.test.ts",
-	"tests/stash-picker.test.ts",
-	"tests/stash.test.ts",
-	"tests/tmux-guard-boundary.test.ts",
-	"tests/tts-config.test.ts",
-	"tests/tts-factory.test.ts",
-	"tests/tts-host-readout.test.ts",
-	"tests/tts-playback.test.ts",
-	"tests/tts-routing.test.ts",
-	"tests/tts-session.test.ts",
-	"tests/tts-speech.test.ts",
-	"tests/tts-streaming.test.ts",
-	"tests/validate.test.ts",
-	"tests/write-prompt-boundary.test.ts",
-	"tests/write-prompt-command.test.ts",
-	"tests/write-prompt-compaction.test.ts",
-	"tests/write-prompt-config.test.ts",
-	"tests/write-prompt-dialog.test.ts",
-	"tests/write-prompt-history.test.ts",
-	"tests/write-prompt-lifecycle.test.ts",
-	"tests/write-prompt-preview.test.ts",
-	"tests/write-prompt-projection.test.ts",
-	"tests/write-prompt-routes.test.ts",
-	"tests/write-prompt-system-prompt.test.ts",
-] as const;
 
 /** One acceptance gate and the command that runs it. */
 type Gate = {
@@ -197,6 +141,11 @@ if (mode === "all" || mode === "roam") {
 }
 
 if (mode === "all" || mode === "runtime") {
+	const testFiles = readdirSync("tests")
+		.filter((name) => name.endsWith(".test.ts") && name !== "package-smoke.test.ts")
+		.sort((a, b) => a.localeCompare(b))
+		.map((name) => `tests/${name}`);
+	assert(testFiles.length > 0, "No runtime test suites found in tests/*.test.ts");
 	gates.push({ name: "tests", command: [process.execPath, "--test", ...testFiles] });
 }
 
