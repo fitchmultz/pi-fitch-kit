@@ -93,9 +93,15 @@ import {
 	requireRecord,
 	soleExtension,
 } from "./test-harness.ts";
-const { discoverAndLoadExtensions, SessionManager } =
-	await import("@earendil-works/pi-coding-agent");
-import type { ProviderConfig } from "@earendil-works/pi-coding-agent";
+const {
+	createAgentSessionFromServices,
+	createAgentSessionRuntime,
+	createAgentSessionServices,
+	discoverAndLoadExtensions,
+	SessionManager,
+	SettingsManager,
+} = await import("@earendil-works/pi-coding-agent");
+import type { ProviderConfig, SessionShutdownEvent } from "@earendil-works/pi-coding-agent";
 const defaultSession = SessionManager.inMemory(agentDir);
 const loaded = await discoverAndLoadExtensions(
 	[join(import.meta.dirname, "../extensions/fast-mode.ts")],
@@ -3137,55 +3143,20 @@ await test("createStateWatcher stop({ abandon: true }) detaches and unrefs witho
 	}
 });
 
-await test("session_shutdown abandons FSWatcher only on darwin processExiting and closes on SDK quit or non-darwin", async (t) => {
+async function withPlatform(platform: NodeJS.Platform, fn: () => Promise<void>): Promise<void> {
 	const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 	assert.ok(originalPlatform);
-	const withPlatform = async (
-		platform: NodeJS.Platform,
-		fn: () => Promise<void>,
-	): Promise<void> => {
-		Object.defineProperty(process, "platform", { value: platform, configurable: true });
-		try {
-			await fn();
-		} finally {
-			Object.defineProperty(process, "platform", originalPlatform);
-		}
-	};
+	Object.defineProperty(process, "platform", { value: platform, configurable: true });
+	try {
+		await fn();
+	} finally {
+		Object.defineProperty(process, "platform", originalPlatform);
+	}
+}
 
+await test("session_shutdown closes FSWatcher for unmarked or non-darwin teardown", async () => {
 	await withPlatform("darwin", async () => {
-		await runHandlers("session_start", { reason: "startup" }, uiCtx(gatewayOpus));
-		assert.equal(openStateWatchers.size, 1);
-		const [quitWatcher] = openStateWatchers;
-		assert.ok(quitWatcher);
-		const closeSpy = t.mock.method(quitWatcher, "close");
-		const unrefSpy = t.mock.method(quitWatcher, "unref");
-		try {
-			await runHandlers(
-				"session_shutdown",
-				{ reason: "quit", processExiting: true },
-				uiCtx(gatewayOpus),
-			);
-			assert.equal(
-				closeSpy.mock.callCount(),
-				0,
-				"darwin processExiting quit must not call FSWatcher.close()",
-			);
-			assert.equal(unrefSpy.mock.callCount(), 1, "darwin processExiting quit must unref FSWatcher");
-			assert.equal(quitWatcher.listenerCount("change"), 0);
-			assert.equal(quitWatcher.listenerCount("error"), 1);
-			assert.doesNotThrow(
-				() => quitWatcher.emit("error", new Error("EIO")),
-				"abandoned darwin quit watcher must swallow error events",
-			);
-			status.delete("anthropic-fast");
-			quitWatcher.emit("change", "change", "anthropic-fast.json");
-			assert.equal(status.get("anthropic-fast"), undefined);
-		} finally {
-			quitWatcher.close();
-		}
-
 		for (const event of [
-			{ reason: "quit" },
 			{ reason: "quit", processExiting: false },
 			{ reason: "reload" },
 			{ reason: "new" },
@@ -3218,6 +3189,104 @@ await test("session_shutdown abandons FSWatcher only on darwin processExiting an
 		);
 	});
 });
+
+for (const [name, cliExit] of [
+	["SDK disposal", false],
+	["CLI-style disposal", true],
+] as const) {
+	await test(`AgentSessionRuntime ${name} releases fast-mode's darwin FSWatcher`, async (t) => {
+		const shutdownEvents: SessionShutdownEvent[] = [];
+		const runtime = await createAgentSessionRuntime(
+			async ({ cwd, agentDir: runtimeAgentDir, sessionManager }) => {
+				const services = await createAgentSessionServices({
+					cwd,
+					agentDir: runtimeAgentDir,
+					settingsManager: SettingsManager.inMemory(),
+					resourceLoaderOptions: {
+						noExtensions: true,
+						noSkills: true,
+						noContextFiles: true,
+						additionalExtensionPaths: [join(import.meta.dirname, "../extensions/fast-mode.ts")],
+						extensionFactories: [
+							(pi) => {
+								pi.on("session_shutdown", (event) => {
+									shutdownEvents.push(event);
+								});
+							},
+						],
+					},
+				});
+				return {
+					...(await createAgentSessionFromServices({ services, sessionManager })),
+					services,
+					diagnostics: services.diagnostics,
+				};
+			},
+			{ cwd: agentDir, agentDir, sessionManager: SessionManager.inMemory(agentDir) },
+		);
+		let disposalStarted = false;
+		t.after(async () => {
+			if (!disposalStarted) {
+				await runtime.dispose();
+			}
+		});
+		try {
+			await runtime.session.bindExtensions({
+				mode: "tui",
+				uiContext: runtime.session.extensionRunner.createContext().ui,
+				onError: ({ error }) => assert.fail(error),
+			});
+			assert.equal(openStateWatchers.size, 1);
+			const [runtimeWatcher] = openStateWatchers;
+			assert.ok(runtimeWatcher);
+			const close = t.mock.method(runtimeWatcher, "close");
+			const unref = t.mock.method(runtimeWatcher, "unref");
+			const detach = t.mock.method(runtimeWatcher, "removeAllListeners");
+			await withPlatform("darwin", async () => {
+				disposalStarted = true;
+				if (cliExit) {
+					// Fitch Pi's unmanaged CLI passes a disposition callback and the exit marker.
+					// Official Pi declares no parameters and ignores the extra options at runtime.
+					const dispose: (options: {
+						disposition: () => undefined;
+						processExiting: true;
+					}) => Promise<void> = runtime.dispose.bind(runtime);
+					await dispose({ disposition: () => undefined, processExiting: true });
+				} else {
+					await runtime.dispose();
+				}
+			});
+
+			assert.equal(shutdownEvents.length, 1);
+			const [observed] = shutdownEvents;
+			assert.ok(observed);
+			assert.equal(observed.reason, "quit");
+			const marker: unknown = "processExiting" in observed ? observed.processExiting : undefined;
+			const processExiting = marker === true;
+			if (!cliExit) {
+				assert.equal(processExiting, false, "SDK disposal must not mark process exit");
+			} else if (process.env.PI_COMPAT_HOST === "fork") {
+				assert.equal(processExiting, true, "Fitch Pi must emit the process exit marker");
+			}
+
+			if (processExiting) {
+				assert.equal(close.mock.callCount(), 0, "process exit must not close the darwin watcher");
+				assert.equal(unref.mock.callCount(), 1);
+				assert.equal(detach.mock.callCount(), 1);
+				assert.equal(runtimeWatcher.listenerCount("change"), 0);
+				assert.equal(runtimeWatcher.listenerCount("error"), 1);
+				assert.doesNotThrow(() => runtimeWatcher.emit("error", new Error("EIO")));
+			} else {
+				assert.equal(close.mock.callCount(), 1, "unmarked disposal must close the watcher");
+				assert.equal(openStateWatchers.size, 0);
+			}
+		} finally {
+			for (const remainingWatcher of openStateWatchers) {
+				remainingWatcher.close();
+			}
+		}
+	});
+}
 
 await test("restoreSessionOpenAIMode scans entries in reverse without allocating via toReversed()", (t) => {
 	const manager = SessionManager.inMemory(agentDir);

@@ -499,8 +499,8 @@ function fastMode(pi: ExtensionAPI): void {
 		// On macOS, FSWatcher.close() blocks the main thread in libuv's uv__fsevents_close()
 		// (FSEventStreamStop) for seconds under sibling-agent FS load. Only abandon when
 		// the host explicitly signals process exit so embedded SDK disposals still close handles.
-		const processExiting = "processExiting" in event && event.processExiting === true;
-		stateWatcher.stop({ abandon: process.platform === "darwin" && processExiting });
+		const processExiting: unknown = "processExiting" in event ? event.processExiting : undefined;
+		stateWatcher.stop({ abandon: process.platform === "darwin" && processExiting === true });
 		session.release();
 	});
 	pi.on("session_tree", (_event, ctx) => {
