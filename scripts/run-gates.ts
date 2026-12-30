@@ -3,22 +3,16 @@
 // so one failing gate cannot hide the outcome of the others.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { isRecord } from "../extensions/record.ts";
 
-/** One acceptance gate and the command or check that runs it. */
-type Gate =
-	| {
-			name: string;
-			command: readonly [string, ...string[]];
-			cwd?: string;
-			requireNonZeroPass?: boolean;
-	  }
-	| {
-			name: string;
-			check: () => boolean;
-	  };
+/** One acceptance gate and the command that runs it. */
+type Gate = {
+	name: string;
+	command: readonly [string, ...string[]];
+	cwd?: string;
+	requireNonZeroPass?: boolean;
+};
 
 type Mode = "all" | "static" | "runtime" | "roam";
 
@@ -59,64 +53,6 @@ if (mode === "roam" && !hasRoamSdk) {
 
 const gates: Gate[] = [];
 
-const runWaiverProbe = (id: string, removalCommand: string): boolean => {
-	const probeResult = spawnSync("sh", ["-c", removalCommand], {
-		cwd: process.cwd(),
-		stdio: "ignore",
-	});
-	if (probeResult.error !== undefined) {
-		console.error(`Waiver ${id}: failed to execute removalCommand: ${probeResult.error.message}`);
-		return false;
-	}
-	if (probeResult.status === 0) {
-		console.error(`Waiver ${id} is stale: removalCommand exited 0.`);
-		return false;
-	}
-	if (probeResult.status !== 1) {
-		const detail =
-			probeResult.signal !== null
-				? `was terminated by ${probeResult.signal}`
-				: `exited ${String(probeResult.status)}`;
-		console.error(`Waiver ${id}: broken removalCommand ${detail}; expected exit 1 while active.`);
-		return false;
-	}
-	return true;
-};
-
-const probeNonRoamWaivers = (): boolean => {
-	const parsed: unknown = JSON.parse(readFileSync(".fitchhub/standards-record.json", "utf8"));
-	if (!isRecord(parsed) || !Array.isArray(parsed["waivers"])) {
-		console.error("Invalid .fitchhub/standards-record.json: missing waivers array.");
-		return false;
-	}
-	let ok = true;
-	const skippedRoam: string[] = [];
-	for (const entry of parsed["waivers"]) {
-		if (!isRecord(entry) || typeof entry["removalCommand"] !== "string") {
-			continue;
-		}
-		const removalCommand = entry["removalCommand"].trim();
-		if (removalCommand.length === 0) {
-			continue;
-		}
-		const id = typeof entry["id"] === "string" ? entry["id"] : "unknown";
-		const scope = typeof entry["scope"] === "string" ? entry["scope"] : "";
-		if (scope === "roam" || scope.startsWith("roam/")) {
-			skippedRoam.push(id);
-			continue;
-		}
-		if (!runWaiverProbe(id, removalCommand)) {
-			ok = false;
-		}
-	}
-	if (skippedRoam.length > 0) {
-		console.log(
-			`Skipping Roam waiver probe (${skippedRoam.join(", ")}): install the SDK with npm ci --prefix roam --ignore-scripts.`,
-		);
-	}
-	return ok;
-};
-
 if (mode === "all" || mode === "static") {
 	gates.push(
 		{ name: "typecheck", command: [process.execPath, tsc, "--noEmit"] },
@@ -131,17 +67,12 @@ if (mode === "all" || mode === "static") {
 		{ name: "lint", command: [process.execPath, oxlint, ...lint, "."] },
 		{ name: "format", command: [process.execPath, oxfmt, "--check", "."] },
 		{ name: "size", command: ["sh", "tools/check-size.sh", "--root", "."] },
-		...(hasRoamSdk
-			? [
-					{
-						name: "waivers",
-						command: [process.execPath, "tools/check-waivers.mjs", "--probe"] as const,
-					},
-				]
-			: [
-					{ name: "waivers", command: [process.execPath, "tools/check-waivers.mjs"] as const },
-					{ name: "root waivers probe", check: probeNonRoamWaivers },
-				]),
+		{
+			name: "waivers",
+			command: hasRoamSdk
+				? [process.execPath, "tools/check-waivers.mjs", "--probe"]
+				: [process.execPath, "tools/check-waivers.mjs", "--probe", "--skip-probe-scope", "roam"],
+		},
 		{ name: "directives", command: [process.execPath, "scripts/check-directives.ts"] },
 		{ name: "workflow pins", command: [process.execPath, "scripts/check-workflow-pins.ts"] },
 		{ name: "validate", command: [process.execPath, "scripts/validate.ts"] },
@@ -231,12 +162,6 @@ delete testEnv["PI_INTERCOM_PARENT_SESSION_ID"];
 
 for (const gate of gates) {
 	console.log(`\n=== ${gate.name} ===`);
-	if ("check" in gate) {
-		if (!gate.check()) {
-			failures.push(gate.name);
-		}
-		continue;
-	}
 	const [command, ...args] = gate.command;
 	const capture = gate.requireNonZeroPass === true;
 	const result = spawnSync(command, args, {

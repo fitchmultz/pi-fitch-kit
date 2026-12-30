@@ -128,4 +128,14 @@ await test("checked-in waiver probes run cleanly against the live repository", (
 		});
 		assert.equal(probe.status, 0, probe.stderr);
 	}
+
+	const rootOnly = spawnSync(
+		process.execPath,
+		["tools/check-waivers.mjs", "--probe", "--skip-probe-scope", "roam"],
+		{
+			cwd: repoRoot,
+			encoding: "utf8",
+		},
+	);
+	assert.equal(rootOnly.status, 0, rootOnly.stderr);
 });
