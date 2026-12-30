@@ -81,6 +81,11 @@ function SettingsFields({
 							onChange({ tmuxGuard }, "tools-guards");
 						},
 					},
+					searchGuard: {
+						onChange: (searchGuard: boolean) => {
+							onChange({ searchGuard }, "tools-guards");
+						},
+					},
 					openaiTier: {
 						onPick: (openaiTier: OpenAiTier) => {
 							onChange({ openaiTier }, "fast-tiers");
@@ -153,6 +158,14 @@ function SettingsFields({
 					disabled={pending}
 					label={t("tmuxGuard")}
 					{...changes.tmuxGuard}
+				/>
+				<Row
+					checked={values.searchGuard}
+					data={{ "data-fitchkit-setting": "searchGuard" }}
+					description={t("searchGuardDescription")}
+					disabled={pending}
+					label={t("searchGuard")}
+					{...changes.searchGuard}
 				/>
 			</RowList>
 			{error !== undefined && errorGroup === "tools-guards" ? <ErrorLine text={error} /> : null}
@@ -244,6 +257,7 @@ export function FitchKitSettings({
 		calculator: held.data.calculator,
 		backtickGuard: held.data.backtickGuard,
 		tmuxGuard: held.data.tmuxGuard,
+		searchGuard: held.data.searchGuard,
 		openaiTier: held.data.openaiTier,
 		xaiFast: held.data.xaiFast,
 		anthropicFast: held.data.anthropicFast,
@@ -316,6 +330,7 @@ function FromOverridden({
 			calculator: data.calculator,
 			backtickGuard: data.backtickGuard,
 			tmuxGuard: data.tmuxGuard,
+			searchGuard: data.searchGuard,
 			openaiTier: data.openaiTier,
 			xaiFast: data.xaiFast,
 			anthropicFast: data.anthropicFast,

@@ -16,6 +16,7 @@ export type FitchKitDurableOptions<Input extends PromptInput = PromptInput, C = 
 	readonly name?: string;
 	readonly calculator?: boolean | CalculatorOptions;
 	readonly backtickGuard?: boolean;
+	readonly searchGuard?: boolean;
 	readonly tmuxGuard?: boolean;
 	readonly fastMode?: FastModeOptions;
 	readonly anthropicImageGuard?: true | AnthropicImageGuardOptions;

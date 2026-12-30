@@ -14,6 +14,7 @@ import {
 	createFitchKitDurableExtension,
 	createGeminiCacheTelemetryHooks,
 	createLocalDateSection,
+	createSearchGuardHook,
 	createTmuxGuardBashPrepare,
 	createTmuxGuardBeforeToolHook,
 	createTmuxGuardToolWrap,
@@ -58,6 +59,7 @@ await test("Durable bundles as standalone neutral ESM with no Pi, host, or Node 
 	});
 	const inputs = Object.keys(result.metafile.inputs);
 	assert.ok(inputs.includes("extensions/backtick-guard-inspect.ts"));
+	assert.ok(inputs.includes("extensions/search-guard-inspect.ts"));
 	assert.ok(!inputs.includes("extensions/backtick-guard.ts"));
 	assert.ok(!inputs.includes("extensions/host.ts"));
 	for (const input of inputs.filter((path) => path.includes("node_modules/"))) {
@@ -81,7 +83,7 @@ await test("Durable bundles as standalone neutral ESM with no Pi, host, or Node 
 	assert.equal(bytes, Buffer.byteLength(JSON.stringify({ ...payload, stream: true }), "utf8"));
 });
 
-await test("only the deferred calculator and both shell guards are enabled by default", () => {
+await test("only the deferred calculator and shell guards are enabled by default", () => {
 	const defaults = createFitchKitDurableExtension();
 	assert.equal(defaults.name, "fitch-kit");
 	assert.deepEqual(
@@ -91,7 +93,7 @@ await test("only the deferred calculator and both shell guards are enabled by de
 	assert.equal(defaults.tools[0]?.deferred, true);
 	assert.deepEqual(
 		defaults.hooks?.map(({ task }) => task),
-		["pi.tool", "pi.tool"],
+		["pi.tool", "pi.tool", "pi.tool"],
 	);
 	assert.deepEqual(
 		defaults.wraps?.map(({ kind, tool }) => [kind, tool]),
@@ -107,6 +109,7 @@ await test("only the deferred calculator and both shell guards are enabled by de
 			calculator: false,
 			backtickGuard: false,
 			tmuxGuard: false,
+			searchGuard: false,
 			fastMode: {},
 		}),
 		{ name: "empty" },
@@ -115,6 +118,7 @@ await test("only the deferred calculator and both shell guards are enabled by de
 		calculator: { deferred: false, callers: ["tools"] },
 		backtickGuard: false,
 		tmuxGuard: false,
+		searchGuard: false,
 		fastMode: { googleTier: "flex" },
 		anthropicImageGuard: true,
 		localDate: { getDate: () => "2026-12-27" },
@@ -224,10 +228,11 @@ await test("backticks are inspected only in executable bash syntax", async () =>
 	);
 });
 
-await test("both beforeTool guards inspect only background launches", async () => {
+await test("beforeTool guards inspect only background launches", async () => {
 	for (const [hook, command, reason] of [
 		[createBacktickGuardHook(), "echo `date`", /backtick/],
 		[createTmuxGuardBeforeToolHook(), "tmux kill-server", /tmux/],
+		[createSearchGuardHook(), "find .", /Nothing ran.*native find tool/],
 	] as const) {
 		const { beforeTool } = hook.handlers;
 		const name = "background_command";
@@ -238,6 +243,21 @@ await test("both beforeTool guards inspect only background launches", async () =
 			assert.equal(await beforeTool({ name, arguments: { action, command } }), undefined);
 		}
 	}
+});
+
+await test("the Durable search guard is independently enabled by default", async () => {
+	const options = { backtickGuard: false, tmuxGuard: false };
+	const [search] = createFitchKitDurableExtension(options).hooks ?? [];
+	assert.equal(search?.task, "pi.tool");
+	const { beforeTool } = search.handlers;
+	assert.match(
+		(await beforeTool(bash("grep -r foo .")))?.block ?? "",
+		/Nothing ran.*native grep tool/,
+	);
+	assert.equal(await beforeTool(bash("grep foo file.ts")), undefined);
+	assert.equal(await beforeTool(bash("find . -maxdepth 1")), undefined);
+	assert.equal(await beforeTool({ name: "find", arguments: { command: "find ." } }), undefined);
+	assert.equal(createFitchKitDurableExtension({ ...options, searchGuard: false }).hooks, undefined);
 });
 
 const context = { request: 1 };

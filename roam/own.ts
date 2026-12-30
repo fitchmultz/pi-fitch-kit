@@ -238,6 +238,7 @@ export const fields = {
 	calculator: bool(),
 	backtickGuard: bool(),
 	tmuxGuard: bool(),
+	searchGuard: bool(),
 	openaiTier: oneOf(...OPENAI_TIERS),
 	xaiFast: bool(),
 	anthropicFast: bool(),
@@ -252,6 +253,7 @@ export const DEFAULT_FITCH_KIT_SETTINGS: FitchKitSettingsState = {
 	calculator: true,
 	backtickGuard: true,
 	tmuxGuard: true,
+	searchGuard: true,
 	openaiTier: "off",
 	xaiFast: false,
 	anthropicFast: false,
@@ -264,6 +266,7 @@ export const changes = obj({
 	calculator: opt(fields.calculator),
 	backtickGuard: opt(fields.backtickGuard),
 	tmuxGuard: opt(fields.tmuxGuard),
+	searchGuard: opt(fields.searchGuard),
 	openaiTier: opt(fields.openaiTier),
 	xaiFast: opt(fields.xaiFast),
 	anthropicFast: opt(fields.anthropicFast),
@@ -277,6 +280,7 @@ export const SETTINGS_READ = [
 	"calculator",
 	"backtickGuard",
 	"tmuxGuard",
+	"searchGuard",
 	"openaiTier",
 	"xaiFast",
 	"anthropicFast",
@@ -287,7 +291,7 @@ export const SETTINGS_READ = [
 ] as const;
 
 export const FitchKitSettingsKind = fitchKitPlugin.thing("settings", {
-	version: 1,
+	version: 2,
 	make: { atLeast: admin },
 	placeAtLeast: admin,
 	override: true,

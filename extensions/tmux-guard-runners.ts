@@ -206,12 +206,10 @@ const isShortFlagWith = (arg: string, letter: string): boolean =>
 	arg.startsWith("-") && !arg.startsWith("--") && arg.includes(letter);
 
 const SHELL_VALUE_FLAGS = new Set(["--rcfile", "--init-file"]);
+const NAMED_SHELL_OPTION = /^[+-][a-zA-Z]*[oO][a-zA-Z]*$/;
 
 const hasShellOptionArg = (arg: string): boolean =>
-	SHELL_VALUE_FLAGS.has(arg) ||
-	((arg.startsWith("-") || arg.startsWith("+")) &&
-		!arg.startsWith("--") &&
-		(arg.endsWith("o") || arg.endsWith("O")));
+	SHELL_VALUE_FLAGS.has(arg) || NAMED_SHELL_OPTION.test(arg);
 
 const isShellFlag = (arg: string): boolean => arg.startsWith("-") || arg.startsWith("+");
 
@@ -223,28 +221,51 @@ const resolveShellOperand = (
 	scriptPath: !forceStdin && arg !== "-" ? arg : undefined,
 });
 
+const shellNoexec = (arg: string, next: string | undefined, noexec: boolean): boolean =>
+	/^[+-][a-zA-Z]*n/.test(arg) ||
+	(NAMED_SHELL_OPTION.test(arg) && arg.includes("o") && next === "noexec")
+		? arg.startsWith("-")
+		: noexec;
+
 /** Extracts `-c` inline command or positional script file from shell runner arguments. */
 export const parseShellRunnerArgs = (
 	args: readonly string[],
-): { inline: string | undefined; scriptPath: string | undefined } => {
+	{ executionOnly = false }: { executionOnly?: boolean } = {},
+): { inline: string | undefined; scriptPath: string | undefined; runsCode?: false } => {
 	let forceStdin = false;
+	let commandString = false;
+	let noexec = false;
+	const report = { inline: undefined, scriptPath: undefined, runsCode: false } as const;
+	const operand = (arg: string | undefined) => {
+		if (noexec || (executionOnly && commandString && arg === undefined)) {
+			return report;
+		}
+		return commandString
+			? { inline: arg, scriptPath: undefined }
+			: resolveShellOperand(arg, forceStdin);
+	};
 	for (let index = 0; index < args.length; index += 1) {
 		const arg = args[index] ?? "";
-		if (arg === "--") {
-			return resolveShellOperand(args[index + 1], forceStdin);
+		if (executionOnly) {
+			if (arg === "--help" || arg === "--version") {
+				return report;
+			}
+			noexec = shellNoexec(arg, args[index + 1], noexec);
 		}
-		if (isShortFlagWith(arg, "c")) {
-			return { inline: args[index + 1], scriptPath: undefined };
+		if (arg === "--" || arg === "-") {
+			return operand(args[index + 1]);
 		}
+		commandString ||= isShortFlagWith(arg, "c");
 		if (isShortFlagWith(arg, "s")) {
 			forceStdin = true;
-		} else if (hasShellOptionArg(arg)) {
+		}
+		if (hasShellOptionArg(arg)) {
 			index += 1;
 		} else if (!isShellFlag(arg)) {
-			return resolveShellOperand(arg, forceStdin);
+			return operand(arg);
 		}
 	}
-	return { inline: undefined, scriptPath: undefined };
+	return operand(undefined);
 };
 
 /** Extracts output paths and append mode (`-a` / `--append`) from `tee` arguments. */

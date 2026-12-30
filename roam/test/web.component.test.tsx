@@ -1374,6 +1374,10 @@ describe("FitchKitSettings UI", () => {
 				"Blocks commands and scripts from shutting down the tmux server or all sessions at once unless they target a separate tmux server.",
 			],
 			[
+				"searchGuard",
+				"Redirects recursive grep and find searches to the native search tools, or to rg and fd in shell pipelines.",
+			],
+			[
 				"openaiTier",
 				"Off uses OpenAI’s default. Priority and Ultrafast ask for faster replies where supported.",
 			],

@@ -6,16 +6,21 @@ import { join, relative, sep } from "node:path";
 import { after, before, describe, it, type TestContext } from "node:test";
 import {
 	BACKGROUND_CONTEXT as context,
+	constant,
+	defineFacet,
 	idOf,
 	type InputOf,
 	type JsonObject,
 	type JsonValue,
+	method,
+	obj,
 	Request,
 	type RequestId,
 	RequestInbox,
 	type SessionId,
 	sessionOf,
 	SessionRequests,
+	str,
 	ThingsList,
 	until,
 	uuidv7,
@@ -24,7 +29,13 @@ import {
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
-import { makeThing, makeWorkspace, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
+import {
+	makeThing,
+	makeWorkspace,
+	OneThing,
+	Things,
+	thingServer,
+} from "@earendil-works/pi-roam/v1/server";
 import {
 	AgentConversation,
 	AgentKind,
@@ -56,6 +67,8 @@ import {
 } from "@earendil-works/pi-roam/v1/worker";
 import { HarnessPlugins, HeldThings } from "@earendil-works/pi-roam/v1/worker/harness";
 import {
+	DEFAULT_FITCH_KIT_SETTINGS,
+	fields,
 	FitchAskQuestionOutcome,
 	FitchAskQuestionSteerRequest,
 	FitchAskQuestionWaitRequest,
@@ -1078,7 +1091,8 @@ await describe("Fitch Kit session requests", async () => {
 			);
 			assert.ok(edit);
 			assert.equal(edit.tmuxGuard.value, true);
-			await edit.configure({ tmuxGuard: false }, ctx);
+			assert.equal(edit.searchGuard.value, true);
+			await edit.configure({ tmuxGuard: false, searchGuard: false }, ctx);
 			await edit.configure({ openaiTier: "priority", googleTier: "flex" }, ctx);
 			await edit.configure(
 				{
@@ -1099,6 +1113,7 @@ await describe("Fitch Kit session requests", async () => {
 			);
 			assert.ok(read);
 			assert.equal(read.tmuxGuard.value, false);
+			assert.equal(read.searchGuard.value, false);
 			assert.equal(read.calculator.value, true);
 			assert.equal(read.openaiTier.value, "priority");
 			assert.equal(read.googleTier.value, "flex");
@@ -1118,27 +1133,114 @@ await describe("Fitch Kit session requests", async () => {
 			const run = (command: string) => runTool(worker, "bash", { command });
 			const substitution = 'echo "`printf ok`"';
 			const stub = 'PATH="$PWD" tmux kill-server';
+			const search = "touch search-ran; find . -name search-ran";
 			assert.ok((await run("pwd")).text.trim() === activeServer.home);
 			assert.equal((await run(substitution)).text.trim(), "ok");
 			assert.equal((await run(stub)).isError, false);
 			const marker = join(activeServer.home, "tmux-ran");
 			assert.ok(existsSync(marker));
 			await rm(marker);
+			const searchMarker = join(activeServer.home, "search-ran");
+			assert.equal((await run(search)).text.trim(), "./search-ran");
+			await rm(searchMarker);
 			await asOwner(async (ctx) => {
 				const edit = withTicks(
 					await ctx.get(FitchKitSettingsKind.contract, { thing, workspace }),
 					"edit",
 				);
 				assert.ok(edit);
-				await edit.configure({ backtickGuard: true, tmuxGuard: true }, ctx);
+				await edit.configure({ backtickGuard: true, tmuxGuard: true, searchGuard: true }, ctx);
 			});
 			assert.match((await run(substitution)).text, /Blocked: backtick/);
 			assert.match((await run(stub)).text, /Blocked: unisolated tmux kill-server/);
 			assert.equal(existsSync(marker), false);
+			assert.match((await run(search)).text, /Blocked: recursive find\. Nothing ran\./);
+			assert.equal(existsSync(searchMarker), false);
+			assert.equal((await run("find . -maxdepth 1 -name search-ran")).isError, false);
 		} finally {
 			await worker.close(context);
 		}
 	});
+});
+
+await it("upgrades a persisted v1 settings document without resetting existing choices", async (t) => {
+	const { searchGuard: _field, ...legacyFields } = fields;
+	const { searchGuard: _default, ...legacyDefaults } = DEFAULT_FITCH_KIT_SETTINGS;
+	const legacy = { ...legacyDefaults, calculator: false, googleTier: "flex" } as const;
+	const stored = fitchKitPlugin.document("configuration", {
+		version: 1,
+		schema: obj({ value: obj(legacyFields) }),
+		keyed: true,
+		persist: true,
+		initial: () => ({ value: legacyDefaults }),
+		checkpointWhen: () => true,
+	});
+	// Write through Chord under the production owner and document name.
+	const store = fitchKitPlugin.local("configuration", {
+		version: 2,
+		params: {},
+		members: { seed: method(obj({ thing: str() })) },
+	});
+	const facet = defineFacet((host) => {
+		host.serve(store, (_params, self) => {
+			const configurations = self.document(stored);
+			return {
+				seed: ({ thing }, ctx) =>
+					self.tx(async (tx) => {
+						const draft = await tx.draft(configurations, thing);
+						draft.value = legacy;
+						return null;
+					}, ctx),
+			};
+		});
+		thingServer(host, FitchKitSettingsKind, {
+			implement: () => ({
+				calculator: () => constant(legacy.calculator),
+				backtickGuard: () => constant(legacy.backtickGuard),
+				tmuxGuard: () => constant(legacy.tmuxGuard),
+				searchGuard: () => constant(true),
+				openaiTier: () => constant(legacy.openaiTier),
+				xaiFast: () => constant(legacy.xaiFast),
+				anthropicFast: () => constant(legacy.anthropicFast),
+				googleTier: () => constant(legacy.googleTier),
+				anthropicImageGuard: () => constant(legacy.anthropicImageGuard),
+				localDate: () => constant(legacy.localDate),
+				geminiTelemetry: () => constant(legacy.geminiTelemetry),
+				configure: () => Promise.resolve(null),
+			}),
+			making: async ({ thing }, ctx) => {
+				await (await ctx.get(store, {})).seed({ thing }, ctx);
+			},
+		});
+	});
+	const old = await testServer({ facets: [{ name: fitchKitPlugin.name, facet }] }, context);
+	let upgraded = old;
+	t.after(async () => {
+		try {
+			await upgraded.close(context);
+		} finally {
+			if (upgraded !== old) {
+				await old.close(context);
+			}
+		}
+	});
+	const seed = await seededSettings(old);
+	await old.stop(context);
+
+	upgraded = await testServer({ dataDir: old.dataDir, plugins: [PLUGIN_ROOT] }, context);
+	assert.deepEqual(await seededSettings(upgraded), seed);
+	await upgraded.host.root(
+		async (ctx) => {
+			const read = withTicks(await ctx.get(FitchKitSettingsKind.contract, seed), "read");
+			assert.ok(read);
+			assert.equal(read.searchGuard.value, true);
+			assert.equal(read.calculator.value, false);
+			assert.equal(read.googleTier.value, "flex");
+		},
+		context,
+		{ principal: await owner(upgraded, context) },
+	);
+	assert.deepEqual(upgraded.errors, []);
 });
 
 await it("seeds context and telemetry on, then applies and locks pi.json opt-outs", async (t) => {

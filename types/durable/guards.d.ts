@@ -8,11 +8,13 @@ import type {
 } from "./types.js";
 export {
 	createBacktickGuardHook,
+	createSearchGuardHook,
 	createTmuxGuardBeforeToolHook,
 	createTmuxGuardToolWrap,
 	createTmuxGuardBashPrepare,
 };
 declare function createBacktickGuardHook(): BeforeToolHook;
+declare function createSearchGuardHook(): BeforeToolHook;
 /** No environment access before Durable records execution intent. */
 declare function createTmuxGuardBeforeToolHook(): BeforeToolHook;
 /** Inspect actual arguments after other hooks, including scripts on the execution host. */

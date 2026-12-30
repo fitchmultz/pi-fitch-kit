@@ -1,6 +1,7 @@
 import { type CalculatorOptions, type CalculatorTool, createCalculatorTool } from "./calculator.ts";
 import {
 	createBacktickGuardHook,
+	createSearchGuardHook,
 	createTmuxGuardBeforeToolHook,
 	createTmuxGuardToolWrap,
 } from "./guards.ts";
@@ -31,6 +32,7 @@ export type FitchKitDurableOptions<Input extends PromptInput = PromptInput, C = 
 	readonly name?: string;
 	readonly calculator?: boolean | CalculatorOptions;
 	readonly backtickGuard?: boolean;
+	readonly searchGuard?: boolean;
 	readonly tmuxGuard?: boolean;
 	readonly fastMode?: FastModeOptions;
 	readonly anthropicImageGuard?: true | AnthropicImageGuardOptions;
@@ -85,6 +87,7 @@ export function createFitchKitDurableExtension<
 		name = "fitch-kit",
 		calculator = true,
 		backtickGuard = true,
+		searchGuard = true,
 		tmuxGuard = true,
 		localDate,
 	} = options;
@@ -94,6 +97,9 @@ export function createFitchKitDurableExtension<
 	}
 	if (tmuxGuard) {
 		hooks.push(createTmuxGuardBeforeToolHook());
+	}
+	if (searchGuard) {
+		hooks.push(createSearchGuardHook());
 	}
 	hooks.push(...generationHooks(options));
 	return {

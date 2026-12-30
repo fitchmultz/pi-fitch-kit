@@ -296,13 +296,22 @@ function kit(
 	runtime: WorkerRuntime,
 	providerType: (id: string) => string,
 ): Extension {
-	const { calculator, backtickGuard, tmuxGuard, openaiTier, xaiFast, googleTier, anthropicFast } =
-		settings;
+	const {
+		calculator,
+		backtickGuard,
+		tmuxGuard,
+		searchGuard,
+		openaiTier,
+		xaiFast,
+		googleTier,
+		anthropicFast,
+	} = settings;
 	const extension = createFitchKitDurableExtension<PromptInput, Context>({
 		name: fitchKitPlugin.id("agent"),
 		calculator,
 		backtickGuard,
 		tmuxGuard,
+		searchGuard,
 		fastMode: {
 			anthropicFast,
 			...(openaiTier === "off" ? {} : { openaiTier }),
@@ -399,6 +408,7 @@ export default defineFacet((host) => {
 								calculator: read.calculator.value,
 								backtickGuard: read.backtickGuard.value,
 								tmuxGuard: read.tmuxGuard.value,
+								searchGuard: read.searchGuard.value,
 								openaiTier: read.openaiTier.value,
 								xaiFast: read.xaiFast.value,
 								anthropicFast: read.anthropicFast.value,

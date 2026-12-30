@@ -10,11 +10,11 @@ Requires Pi 1.9.0 or later. Apple Silicon macOS and Linux are actively tested, a
 
 ### Target compatibility
 
-| Host pair                                                                                | Integration surface                                               | What it provides                                                                                                                                                                                                                                                     |
-| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Coding-agent hosts (official Pi and [Fitch Pi](https://github.com/fitchmultz/pi))        | `package.json#pi`                                                 | All 17 individually toggleable extensions, prompt templates, and the `calm` theme. `/fitch-setup` capability-gates Fitch-only settings (`compactView`, `toolExposure`, and retiring standalone working-directory packages where built-in `change_dir` is available). |
-| Pi Durable hosts (official `@earendil-works/pi-durable` and Fitch Pi `packages/durable`) | `@fitchmultz/pi-fitch-kit/durable`                                | `createFitchKitDurableExtension` and individual builders: `calculator`, `backtick-guard`, `ExecutionEnv`-backed `tmux-guard`, opt-in [Fast modes](#fast-modes) and `anthropic-image-guard`, host-committed `local-date`, and callback `gemini-cache-telemetry`.      |
-| Pi Roam hosts (official `@earendil-works/pi-roam` and Fitch Pi `apps/roam`)              | [Roam plugin](#roam-plugin) under `roam/` (`fitchmultz.fitchkit`) | `ask_question`, `name_session`, `calculator`, both Bash guards, and workspace settings.                                                                                                                                                                              |
+| Host pair                                                                                | Integration surface                                               | What it provides                                                                                                                                                                                                                                                                |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Coding-agent hosts (official Pi and [Fitch Pi](https://github.com/fitchmultz/pi))        | `package.json#pi`                                                 | All 18 individually toggleable extensions, prompt templates, and the `calm` theme. `/fitch-setup` capability-gates Fitch-only settings (`compactView`, `toolExposure`, and retiring standalone working-directory packages where built-in `change_dir` is available).            |
+| Pi Durable hosts (official `@earendil-works/pi-durable` and Fitch Pi `packages/durable`) | `@fitchmultz/pi-fitch-kit/durable`                                | `createFitchKitDurableExtension` and individual builders: `calculator`, `backtick-guard`, `ExecutionEnv`-backed `tmux-guard`, `search-guard`, opt-in [Fast modes](#fast-modes) and `anthropic-image-guard`, host-committed `local-date`, and callback `gemini-cache-telemetry`. |
+| Pi Roam hosts (official `@earendil-works/pi-roam` and Fitch Pi `apps/roam`)              | [Roam plugin](#roam-plugin) under `roam/` (`fitchmultz.fitchkit`) | `ask_question`, `name_session`, `calculator`, Bash guards, and workspace settings.                                                                                                                                                                                              |
 
 ### Roam plugin
 
@@ -24,7 +24,7 @@ Install the repository root from Git. Roam loads the bundled Chord plugin withou
 - **Delivery:** `delivery: "wait"` (default) waits for the answer. `delivery: "steer"` returns a `requestId` immediately and delivers the structured answer to the conversation later. Pass that ID to `ask_question` as `readId` alone to retrieve the status and answer, or as `dismissId` alone to withdraw a pending request.
 - **Manual handoffs:** `handoff: true` requires one instruction in `question`, no choices, and wait delivery. Choose **Done** or **Unable to complete** and optionally add a note.
 - **Session names:** `name_session` uses lowercase kebab-case. Removing `coordinator` or a numbered `subagent-<n>` requires explicit user confirmation before passing `confirmDropReserved: true`.
-- **Workspace settings:** Roam creates **Fitch Kit settings** in Pi with the calculator, both Bash guards, Claude image resizing, local date, and Gemini cache telemetry on. [Fast modes](#fast-modes) are opt-in. Admins can edit settings in Roam, set [values in `pi.json`](../roam/README.md#workspace-settings), or add settings in a nearer workspace. The nearest readable settings apply without a restart.
+- **Workspace settings:** Roam creates **Fitch Kit settings** in Pi with the calculator, Bash guards, Claude image resizing, local date, and Gemini cache telemetry on. [Fast modes](#fast-modes) are opt-in. Admins can edit settings in Roam, set [values in `pi.json`](../roam/README.md#workspace-settings), or add settings in a nearer workspace. The nearest readable settings apply without a restart.
 
 ## Command guide
 
@@ -355,6 +355,14 @@ The guard parses the shell command with [`unbash`](https://github.com/webpro-nl/
 The guard checks the effective socket: the last `-S` takes precedence over any `-L`; without `-S`, the last `-L` applies. The refusal tells the model to pass a literal non-default socket or kill only its named session with `tmux kill-session -t =<name>`. The guard adds no text to the system prompt or tool declarations, and does not check commands you type with `!`.
 
 To turn the guard off, run `pi config`, or add `-dist/extensions/tmux-guard.js` to the `extensions` list of the kit's package entry in your settings.
+
+### Search guard
+
+[`search-guard`](../extensions/search-guard.ts) checks agent calls to `bash` and `background_command` launches before they run. It uses [`unbash`](https://github.com/webpro-nl/unbash) to identify recursive `grep` and deep or unbounded `find` searches, including in literal shell scripts and common `xargs` calls. Refusals suggest the native `grep` or `find` tool, or `rg` or `fd` if the search needs to stay in a shell pipeline.
+
+Ordinary `grep` filters and file searches, `git grep`, shallow `find -maxdepth 0` or `-maxdepth 1`, and `find` actions like `-exec` and `-delete` still run. The guard leaves comments, quoted text, and flags that depend on shell expansion alone.
+
+On coding-agent hosts, use `pi config` or the package filter `-dist/extensions/search-guard.js` to turn it off. In Durable, set `searchGuard: false`. In Roam, turn off **Use dedicated search tools** in **Fitch Kit settings**.
 
 ### Voice prompt skill
 

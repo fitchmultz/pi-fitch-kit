@@ -72,7 +72,7 @@ const isLiteralWordPart = (part: WordPart): boolean => {
 	}
 };
 
-const isStaticPathWord = (word: Word): boolean =>
+export const isStaticPathWord = (word: Word): boolean =>
 	word.parts === undefined || word.parts.every(isLiteralWordPart);
 
 export const isLiteralWord = (word: Word): boolean =>
@@ -457,7 +457,7 @@ const STDOUT_WRITE_OPS = new Set<RedirectOperator>([">", ">>", ">|", "&>", "&>>"
 const isRedirectDescriptorFd = (descriptor: Redirection["descriptor"], fd: number): boolean =>
 	descriptor === undefined || (descriptor.type === "FileDescriptor" && descriptor.value === fd);
 
-const isStdinRedirect = (redir: Redirection): boolean => {
+export const isStdinRedirect = (redir: Redirection): boolean => {
 	if (!isRedirectDescriptorFd(redir.descriptor, 0)) {
 		return false;
 	}
