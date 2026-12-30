@@ -138,6 +138,7 @@
       "./dist/extensions/fast-mode.js",
       "./dist/extensions/gemini-cache-telemetry.js",
       "./dist/extensions/local-date.js",
+      "./dist/extensions/search-guard.js",
       "./dist/extensions/session-name.js",
       "./extensions/setup-models.ts",
       "./dist/extensions/stash.js",

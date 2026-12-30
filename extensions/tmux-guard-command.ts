@@ -31,11 +31,13 @@ export const flagStep = (arg: string, valueFlags: ReadonlySet<string>): number =
 	return 1;
 };
 
+const isHelpOrVersion = (arg: string): boolean => arg === "--help" || arg === "--version";
+
 /** Skips flags before a wrapped command, consuming option values for flags in `valueFlags`. */
 const skipFlagsWithValues = (
 	args: readonly string[],
 	valueFlags: ReadonlySet<string>,
-	allowAssignments = false,
+	stopOnReport = false,
 ): readonly string[] => {
 	let index = 0;
 	while (index < args.length) {
@@ -47,11 +49,10 @@ const skipFlagsWithValues = (
 			return args.slice(index + 1);
 		}
 		if (arg.startsWith("-") && arg !== "-") {
+			if (stopOnReport && isHelpOrVersion(arg)) {
+				return [];
+			}
 			index += flagStep(arg, valueFlags);
-			continue;
-		}
-		if (allowAssignments && /^[A-Za-z_]\w*=/.test(arg)) {
-			index += 1;
 			continue;
 		}
 		break;
@@ -128,6 +129,7 @@ const unwrapEnvLayer = (
 	args: readonly string[],
 	chdirs: string[],
 	splitStrings: string[],
+	stopOnReport: boolean,
 ): readonly string[] => {
 	let index = 0;
 	while (index < args.length) {
@@ -137,6 +139,9 @@ const unwrapEnvLayer = (
 		}
 		if (arg === "--") {
 			return args.slice(index + 1);
+		}
+		if (stopOnReport && isHelpOrVersion(arg)) {
+			return [];
 		}
 		const consumed = consumeEnvFlag(arg, args[index + 1], chdirs, splitStrings);
 		if (consumed !== undefined) {
@@ -209,24 +214,25 @@ const unwrapOneLayer = (
 	rest: readonly string[],
 	chdirs: string[],
 	splitStrings: string[],
+	literalInvocation: boolean,
 ): readonly string[] | undefined => {
 	if (SIMPLE_WRAPPERS.has(head)) {
-		return skipFlagsWithValues(rest, new Set());
+		return skipFlagsWithValues(rest, new Set(), literalInvocation && head === "nohup");
 	}
 	if (head === "exec") {
 		return skipFlagsWithValues(rest, EXEC_VALUE_FLAGS);
 	}
 	if (head === "env") {
-		return unwrapEnvLayer(rest, chdirs, splitStrings);
+		return unwrapEnvLayer(rest, chdirs, splitStrings, literalInvocation);
 	}
 	if (head === "sudo") {
 		return unwrapSudoLayer(rest, chdirs);
 	}
 	if (head === "timeout") {
-		return skipFlagsWithValues(rest, TIMEOUT_VALUE_FLAGS).slice(1);
+		return skipFlagsWithValues(rest, TIMEOUT_VALUE_FLAGS, literalInvocation).slice(1);
 	}
 	if (head === "nice") {
-		return skipFlagsWithValues(rest, NICE_VALUE_FLAGS);
+		return skipFlagsWithValues(rest, NICE_VALUE_FLAGS, literalInvocation);
 	}
 	if (head === "sandbox-exec") {
 		return skipFlagsWithValues(rest, SANDBOX_VALUE_FLAGS);
@@ -235,21 +241,72 @@ const unwrapOneLayer = (
 };
 
 /** Unwraps command wrappers while preserving `env`/`sudo` chdir and `env -S` split-string options. */
-export const unwrapCommandDetail = (argv: readonly string[]): UnwrappedCommand => {
+export const unwrapCommandDetail = (
+	argv: readonly string[],
+	{ literalInvocation = false }: { literalInvocation?: boolean } = {},
+): UnwrappedCommand => {
 	let current = argv;
 	const chdirs: string[] = [];
 	const splitStrings: string[] = [];
 	while (current.length > 0) {
 		const head = pathBasename(current[0] ?? "");
-		const next = unwrapOneLayer(head, current.slice(1), chdirs, splitStrings);
+		const args = current.slice(1);
+		if (literalInvocation && wrapperDoesNotRunCommand(head, args)) {
+			return { argv: [], chdirs, splitStrings };
+		}
+		const next = unwrapOneLayer(head, args, chdirs, splitStrings, literalInvocation);
 		if (next === undefined) {
 			return { argv: current, chdirs, splitStrings };
 		}
 		current = next;
+		if (literalInvocation && splitStrings.length > 0) {
+			return { argv: [], chdirs, splitStrings };
+		}
 	}
 	return { argv: current, chdirs, splitStrings };
 };
 
+const sudoHasNonExecutingMode = (args: readonly string[]): boolean => {
+	for (let i = 0; i < args.length;) {
+		const option = args[i] ?? "";
+		if (option === "--" || !option.startsWith("-")) {
+			return false;
+		}
+		if (option.startsWith("--")) {
+			if (/^--(?:edit|help|list|validate|version)$/.test(option)) {
+				return true;
+			}
+		} else {
+			for (const flag of option.slice(1)) {
+				if ("elvV".includes(flag)) {
+					return true;
+				}
+				if (SUDO_VALUE_FLAGS.has(`-${flag}`)) {
+					break;
+				}
+			}
+		}
+		i += sudoFlagStep(option, args[i + 1], []);
+	}
+	return false;
+};
+
+const wrapperDoesNotRunCommand = (head: string, args: readonly string[]): boolean => {
+	if (head === "command") {
+		for (const option of args) {
+			if (option === "--" || !option.startsWith("-")) {
+				break;
+			}
+			if (/[vV]/.test(option)) {
+				return true;
+			}
+		}
+	}
+	return head === "sudo" && sudoHasNonExecutingMode(args);
+};
+
 /** Strips transparent command wrappers like `env`, `exec`, `command`, `timeout`, `nice`, `sudo`. */
-export const unwrapCommand = (argv: readonly string[]): readonly string[] =>
-	unwrapCommandDetail(argv).argv;
+export const unwrapCommand = (
+	argv: readonly string[],
+	options?: Parameters<typeof unwrapCommandDetail>[1],
+): readonly string[] => unwrapCommandDetail(argv, options).argv;

@@ -439,6 +439,7 @@ assert.equal(createNodeTmuxGuardEnv(process.cwd()).readScript(process.argv[1], 2
 
 	const pureBlocked = [
 		"/opt/homebrew/bin/tmux kill-server",
+		`bash -c -oe errexit 'tmux kill-server'`,
 		'env -S "tmux kill-server"',
 		'env -S"tmux kill-server"',
 		'env --split-string="tmux kill-server"',
@@ -729,6 +730,10 @@ assert.equal(createNodeTmuxGuardEnv(process.cwd()).readScript(process.argv[1], 2
 		"extensions/tmux-guard-inspect.ts",
 		"extensions/backtick-guard-inspect.ts",
 		"extensions/backtick-guard.ts",
+		"extensions/search-guard-inspect.ts",
+		"extensions/search-guard-argv.ts",
+		"extensions/search-guard-trigger.ts",
+		"extensions/search-guard.ts",
 	]) {
 		const source = readFileSync(join(root, rel), "utf8");
 		assert.ok(!/\bfrom\s+["']node:/.test(source), `${rel} must not import node:*`);

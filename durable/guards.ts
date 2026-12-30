@@ -1,4 +1,6 @@
 import { inspectBacktickCommand } from "../extensions/backtick-guard-inspect.ts";
+import { inspectTriggeredSearchCommand } from "../extensions/search-guard-inspect.ts";
+import { SEARCH_TRIGGER } from "../extensions/search-guard-trigger.ts";
 import { extractShellCall } from "../extensions/shell-call.ts";
 import { inspectTriggeredShellAsync, type TmuxGuardEnv } from "../extensions/tmux-guard-inspect.ts";
 import { isAbsolutePath, isWindowsPath } from "../extensions/tmux-guard-paths.ts";
@@ -16,6 +18,7 @@ import {
 
 export {
 	createBacktickGuardHook,
+	createSearchGuardHook,
 	createTmuxGuardBeforeToolHook,
 	createTmuxGuardToolWrap,
 	createTmuxGuardBashPrepare,
@@ -41,6 +44,13 @@ function beforeShell(
 
 function createBacktickGuardHook(): BeforeToolHook {
 	return beforeShell(inspectBacktickCommand);
+}
+
+function createSearchGuardHook(): BeforeToolHook {
+	// Roam facets cannot use dynamic imports. Durable's other guards already share this parser.
+	return beforeShell((command) =>
+		SEARCH_TRIGGER.test(command) ? inspectTriggeredSearchCommand(command) : undefined,
+	);
 }
 
 /** No environment access before Durable records execution intent. */

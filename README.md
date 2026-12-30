@@ -31,7 +31,7 @@ Review the rewritten request before sending it. To ask about the current task wi
 - Press `Ctrl+Shift+A` or run `/tts` to hear the latest reply or stop playback. [Text-to-speech](docs/reference.md#text-to-speech) sends the spoken text to Google through your configured route. Automatic readout is off by default.
 - Ask Pi to calculate statistics or review a project with one of the [audit prompts](docs/reference.md#command-guide).
 
-The kit also gives agents and subagents the [local date](docs/reference.md#local-date), names sessions, resizes images for Claude, and blocks backtick command substitutions and unisolated `tmux kill-server` calls.
+The kit also gives agents and subagents the [local date](docs/reference.md#local-date), names sessions, resizes images for Claude, blocks backtick command substitutions and unisolated `tmux kill-server` calls, and [steers recursive searches to dedicated tools](docs/reference.md#search-guard).
 
 ## Optional guided setup
 
@@ -52,7 +52,7 @@ On macOS, [macuse](https://github.com/fitchmultz/macuse) optionally adds native 
 
 The package supports six Pi hosts across three runtime surfaces (see the [compatibility matrix](docs/reference.md#target-compatibility)):
 
-- **Coding-agent hosts (official Pi and Fitch Pi):** install the Pi package (`package.json#pi`) for all 17 individually toggleable extensions, prompts, and the `calm` theme. Setup capability-gates Fitch-only settings (`compactView`, `toolExposure`, and built-in `change_dir`).
+- **Coding-agent hosts (official Pi and Fitch Pi):** install the Pi package (`package.json#pi`) for all 18 individually toggleable extensions, prompts, and the `calm` theme. Setup capability-gates Fitch-only settings (`compactView`, `toolExposure`, and built-in `change_dir`).
 - **Pi Durable hosts (official `@earendil-works/pi-durable` and Fitch Pi `packages/durable`):** import `@fitchmultz/pi-fitch-kit/durable` for `createFitchKitDurableExtension` or individual builders for the calculator, Bash guards, [Fast modes](docs/reference.md#fast-modes), Claude image resizing, local date, and Gemini cache telemetry.
 - **Pi Roam hosts (official `@earendil-works/pi-roam` and Fitch Pi `apps/roam`):** install the [Roam plugin](docs/reference.md#roam-plugin) directly from the Git repository root. Answer questions and manual handoffs inline or in the Inbox, name sessions, and configure the calculator and Bash guards in **Fitch Kit settings**.
 

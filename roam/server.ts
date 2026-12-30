@@ -10,6 +10,7 @@ import {
 	method,
 	obj,
 	SessionRequests,
+	type Static,
 	str,
 } from "@earendil-works/pi-roam/v1";
 import {
@@ -43,20 +44,32 @@ const LEGACY_FITCH_KIT_SETTINGS = {
 	geminiTelemetry: false,
 };
 
-// Keep the existing thingValue owner, document name, and schema. Owning its transaction lets
-// both configure and policy writes check the lock at commit.
+// Keep the existing thingValue owner and document name so stored settings can migrate.
+const { searchGuard: _searchGuard, ...legacyFields } = fields;
+const StoredV1 = obj({ value: obj(legacyFields) });
 const Stored = obj({ value: settings });
+
+function isStoredV1(value: unknown): value is Static<typeof StoredV1> {
+	return checkValue(StoredV1, value) === undefined;
+}
+
 const Configurations = fitchKitPlugin.document("configuration", {
-	version: 1,
+	version: 2,
 	schema: Stored,
 	keyed: true,
 	persist: true,
 	initial: () => ({ value: LEGACY_FITCH_KIT_SETTINGS }),
+	migrate(old, from) {
+		if (from !== 1 || !isStoredV1(old)) {
+			throw new Error(`Cannot upgrade Fitch Kit settings from version ${from}.`);
+		}
+		return { value: { ...old.value, searchGuard: DEFAULT_FITCH_KIT_SETTINGS.searchGuard } };
+	},
 	checkpointWhen: () => true,
 });
 const thingId = str<IdOf<typeof FitchKitSettingsKind>>();
 const SettingsStore = fitchKitPlugin.local("configuration", {
-	version: 2,
+	version: 3,
 	params: {},
 	members: {
 		configurations: keyed(Stored),
@@ -151,6 +164,7 @@ export default defineFacet((host, facet) => {
 				calculator: () => field("calculator"),
 				backtickGuard: () => field("backtickGuard"),
 				tmuxGuard: () => field("tmuxGuard"),
+				searchGuard: () => field("searchGuard"),
 				openaiTier: () => field("openaiTier"),
 				xaiFast: () => field("xaiFast"),
 				anthropicFast: () => field("anthropicFast"),

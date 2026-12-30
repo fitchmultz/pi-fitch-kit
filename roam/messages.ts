@@ -56,6 +56,9 @@ export const messages = fitchKitPlugin.messages({
 		tmuxGuard: "Protect live tmux sessions",
 		tmuxGuardDescription:
 			"Blocks commands and scripts from shutting down the tmux server or all sessions at once unless they target a separate tmux server.",
+		searchGuard: "Use dedicated search tools",
+		searchGuardDescription:
+			"Redirects recursive grep and find searches to the native search tools, or to rg and fd in shell pipelines.",
 		openaiTier: "OpenAI speed",
 		openaiTierDescription:
 			"Off uses OpenAI’s default. Priority and Ultrafast ask for faster replies where supported.",
@@ -138,6 +141,9 @@ export const messages = fitchKitPlugin.messages({
 		tmuxGuard: "Laufende tmux-Sitzungen schützen",
 		tmuxGuardDescription:
 			"Verhindert, dass Befehle und Skripte den tmux-Server oder alle Sitzungen auf einmal beenden, sofern sie keinen eigenen tmux-Server nutzen.",
+		searchGuard: "Spezielle Suchwerkzeuge verwenden",
+		searchGuardDescription:
+			"Verweist bei rekursiven Suchen mit grep und find auf die integrierten Suchwerkzeuge oder in Shell-Pipelines auf rg und fd.",
 		openaiTier: "OpenAI-Geschwindigkeit",
 		openaiTierDescription:
 			"Bei „Aus“ gilt die OpenAI-Vorgabe. Priority und Ultrafast fordern schnellere Antworten an, wo verfügbar.",

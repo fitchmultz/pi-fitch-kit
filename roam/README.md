@@ -15,7 +15,7 @@ Use `name_session` to set a short, lowercase kebab-case name for the session's o
 
 ## Workspace settings
 
-By default, the calculator and both Bash guards are on. The backtick guard blocks backtick command substitution. The tmux guard checks commands and reads scripts through the session's execution environment to protect the default tmux server.
+By default, the calculator and Bash guards are on. The backtick guard blocks backtick command substitution. The tmux guard checks commands and reads scripts through the session's execution environment to protect the default tmux server. The search guard redirects recursive `grep` and `find` searches to the native tools, or to `rg` and `fd` for pipelines.
 
 With new settings, Roam also resizes oversized Claude images, includes the local date in prompts, and logs Gemini cache usage to the server log. Fast and priority tiers are opt-in.
 
