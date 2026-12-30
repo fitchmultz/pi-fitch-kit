@@ -66,6 +66,8 @@ const blockedFind = [
 	"find . -depth -prune -print",
 	"find . -prune -depth",
 	"find -d ./src/* -prune -type f -print",
+	"find . -prune -mindepth 3 -print",
+	"find . -prune -mindepth 2 -print",
 	`sh -c 'eval "find ."'`,
 	"echo $(find .)",
 ];
@@ -126,6 +128,7 @@ const allowed = [
 	"find ./src/* -prune -type f -print",
 	"find -L ./src/* -prune -type f",
 	"find . -prune",
+	"find . -prune -mindepth 1 -print",
 	"find --help",
 	"find --version",
 	`echo 'grep -r'`,

@@ -163,7 +163,7 @@ const FIND_ACTIONS = new Set([
 	"-fprintf",
 ]);
 const FIND_VALUES = new Set(
-	"-D -f -Bmin -Bnewer -Btime -amin -anewer -atime -cmin -cnewer -context -ctime -files0-from -flags -fstype -gid -group -ilname -iname -inum -ipath -iregex -iwholename -links -lname -mindepth -mmin -mnewer -mtime -name -newer -path -perm -printf -regex -regextype -samefile -size -type -uid -used -user -wholename -xattrname -xtype".split(
+	"-D -f -Bmin -Bnewer -Btime -amin -anewer -atime -cmin -cnewer -context -ctime -files0-from -flags -fstype -gid -group -ilname -iname -inum -ipath -iregex -iwholename -links -lname -mmin -mnewer -mtime -name -newer -path -perm -printf -regex -regextype -samefile -size -type -uid -used -user -wholename -xattrname -xtype".split(
 		" ",
 	),
 );
@@ -219,11 +219,37 @@ function findExpressionStart(args: readonly SearchArg[]): {
 	return { index: i, depthFirst };
 }
 
+const parseFindDepth = (arg: SearchArg | undefined): number | undefined =>
+	typeof arg === "string" && /^\+?\d+$/.test(arg) ? Number(arg) : undefined;
+
+const findTakesValue = (arg: string): boolean =>
+	FIND_VALUES.has(arg) || /^-newer[Bacmt]{2}$/.test(arg);
+
+function parseFindDepthOption(
+	flag: "-maxdepth" | "-mindepth",
+	depth: SearchArg | undefined,
+	state: { minDepth: number; maxDepth: number },
+): boolean {
+	const parsed = parseFindDepth(depth);
+	if (flag === "-maxdepth") {
+		if (parsed === undefined) {
+			return false;
+		}
+		state.maxDepth = parsed;
+		return true;
+	}
+	if (!isFindValue(depth)) {
+		return false;
+	}
+	state.minDepth = parsed ?? Infinity;
+	return true;
+}
+
 function recursiveFind(args: readonly SearchArg[]): boolean {
 	const start = findExpressionStart(args);
 	const leadingPrune = args[start.index] === "-prune";
 	let depthFirst = start.depthFirst;
-	let maxDepth = Infinity;
+	const state = { minDepth: 0, maxDepth: Infinity };
 	for (let i = 0; i < args.length; i += 1) {
 		const arg = args[i] ?? "";
 		if (typeof arg !== "string") {
@@ -237,20 +263,15 @@ function recursiveFind(args: readonly SearchArg[]): boolean {
 		}
 		if (arg === "-depth") {
 			depthFirst = true;
-		} else if (arg === "-maxdepth") {
-			const depth = args[++i];
-			if (typeof depth !== "string" || !/^\+?\d+$/.test(depth)) {
+		} else if (arg === "-maxdepth" || arg === "-mindepth") {
+			if (!parseFindDepthOption(arg, args[++i], state)) {
 				return false;
 			}
-			maxDepth = Number(depth);
-		} else if (FIND_VALUES.has(arg) || /^-newer[Bacmt]{2}$/.test(arg)) {
-			// Predicate operands and explicit paths are never interpreted as actions.
-			if (!isFindValue(args[++i])) {
-				return false;
-			}
+		} else if (findTakesValue(arg) && !isFindValue(args[++i])) {
+			return false;
 		}
 	}
-	return maxDepth > 1 && !(leadingPrune && !depthFirst);
+	return state.maxDepth > 1 && !(leadingPrune && !depthFirst && state.minDepth <= 1);
 }
 
 function staticStdin(command: Command): string | undefined {
