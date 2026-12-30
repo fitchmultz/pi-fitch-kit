@@ -932,3 +932,36 @@ await test("Stale phase and completion callbacks from an aborted utterance never
 	});
 	assert.equal(probe.status, 0, probe.stderr);
 });
+
+await test(
+	"Termux playback does not truncate player stdout beyond 64 KiB",
+	{ skip: process.platform === "win32", timeout: 10_000 },
+	async (t) => {
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		assert.ok(originalPlatform);
+		Object.defineProperty(process, "platform", {
+			configurable: true,
+			enumerable: originalPlatform.enumerable ?? true,
+			writable: false,
+			value: "linux",
+		});
+		t.after(() => {
+			Object.defineProperty(process, "platform", originalPlatform);
+		});
+
+		const dir = temp(t);
+		installPlayer(
+			t,
+			dir,
+			"termux-media-player",
+			`const cmd = process.argv[2];
+if (cmd === "play") {
+  process.stdout.end("x".repeat(70 * 1024) + "\\nNow Playing: " + process.argv[3] + "\\n");
+} else if (cmd === "info") {
+  process.stdout.end("No track playing\\n");
+}`,
+		);
+		const wav = Buffer.concat([createWavHeader({ sampleRate: 24000, channels: 1 }, 4), samples]);
+		await playWavBuffer(wav, 1, new AbortController().signal);
+	},
+);

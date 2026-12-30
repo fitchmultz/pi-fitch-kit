@@ -1270,8 +1270,8 @@ describe("FitchAskQuestionForm", () => {
 		assert.equal(owner().value, "");
 	});
 
-	it("keeps recent drafts when tab storage is full and ignores malformed stored JSON", () => {
-		const requests = Array.from({ length: 65 }, (_, index) => toRequestId(`draft-${index}`));
+	it("keeps all unsaved drafts when tab storage is full until deleted and ignores malformed stored JSON", () => {
+		const requests = Array.from({ length: 80 }, (_, index) => toRequestId(`draft-${index}`));
 		const [first, next] = requests;
 		const latest = requests.at(-1);
 		assert.ok(first !== undefined && next !== undefined && latest !== undefined);
@@ -1290,14 +1290,15 @@ describe("FitchAskQuestionForm", () => {
 					throw new DOMException("Tab storage is full", "QuotaExceededError");
 				},
 			});
-			for (const request of requests.slice(0, -1)) {
+			for (const request of requests) {
 				rememberDraft(request, earlier);
 			}
 			rememberDraft(first, updated);
-			rememberDraft(latest, earlier);
 			assert.deepEqual(recalledDraft(first), updated);
-			assert.equal(recalledDraft(next), undefined);
+			assert.deepEqual(recalledDraft(next), earlier);
 			assert.deepEqual(recalledDraft(latest), earlier);
+			deleteDraft(next);
+			assert.equal(recalledDraft(next), undefined);
 		} finally {
 			Object.defineProperty(Storage.prototype, "setItem", setItem);
 			for (const request of requests) {

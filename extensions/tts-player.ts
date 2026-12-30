@@ -243,8 +243,6 @@ function spawnPlayer({ command, args, env }: Command, hasInput: boolean, detache
 	});
 }
 
-const MAX_PLAYER_OUTPUT_CHARS = 64 * 1024;
-
 async function run(
 	step: Command,
 	signal?: AbortSignal,
@@ -255,11 +253,7 @@ async function run(
 	const child = spawnPlayer(step, input !== undefined, detached);
 	let output = "";
 	child.stdout?.setEncoding("utf8").on("data", (data: string) => {
-		if (output.length >= MAX_PLAYER_OUTPUT_CHARS) {
-			return;
-		}
-		const remaining = MAX_PLAYER_OUTPUT_CHARS - output.length;
-		output += data.length <= remaining ? data : data.slice(0, remaining);
+		output += data;
 	});
 	const aborter = createChildAborter(child, detached);
 	const onAbort = (): void => aborter.abort();
