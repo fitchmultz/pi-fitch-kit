@@ -113,13 +113,88 @@ await test("probeSkipLibCheckWaiver distinguishes clean (0), node_modules-only (
 	assert.equal(probeSkipLibCheckWaiver({ cwd: dir, tsconfig: "tsconfig.json" }).exitCode, 2);
 });
 
-await test("checked-in waiver probes run cleanly against the live repository", () => {
-	const rootOutcome = probeSkipLibCheckWaiver({
-		cwd: repoRoot,
-		tsconfig: "tsconfig.json",
-	});
-	assert.equal(rootOutcome.exitCode, 1, rootOutcome.detail);
+await test("check-waivers --skip-probe-scope skips only matching probes while keeping full validation", (t) => {
+	const dir = tempDir(t);
+	const recordFile = join(dir, "standards-record.json");
+	const writeRecord = (rootCmd: string, roamCmd: string, roamExpiresOn = "2027-06-30"): void => {
+		writeFileSync(
+			recordFile,
+			JSON.stringify({
+				standards: [
+					{
+						slug: "oxlint-oxfmt",
+						version: "v6.4",
+						url: "https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md",
+					},
+				],
+				waivers: [
+					{
+						id: "W-ROOT",
+						rule: "oxlint-oxfmt/v6.4#4.2:skipLibCheck",
+						scope: "tsconfig.json",
+						approvedBy: "test",
+						approvedAt: "2026-12-30",
+						reason: "test root waiver",
+						compensatingCheck: "test check",
+						expiresOn: "2027-06-30",
+						removalCommand: rootCmd,
+					},
+					{
+						id: "W-ROAM",
+						rule: "oxlint-oxfmt/v6.4#4.2:skipLibCheck",
+						scope: "roam/tsconfig.json",
+						approvedBy: "test",
+						approvedAt: "2026-12-30",
+						reason: "test roam waiver",
+						compensatingCheck: "test check",
+						expiresOn: roamExpiresOn,
+						removalCommand: roamCmd,
+					},
+				],
+			}),
+		);
+	};
 
+	const runChecker = (...extraArgs: string[]) =>
+		spawnSync(
+			process.execPath,
+			[
+				"tools/check-waivers.mjs",
+				"--file",
+				recordFile,
+				"--root",
+				repoRoot,
+				"--today",
+				"2026-12-30",
+				"--probe",
+				...extraArgs,
+			],
+			{ cwd: repoRoot, encoding: "utf8" },
+		);
+
+	// Roam probe exits 2, root probe exits 1: fails without filter, passes with --skip-probe-scope roam.
+	writeRecord("exit 1", "exit 2");
+	const unfiltered = runChecker();
+	assert.equal(unfiltered.status, 1);
+	assert.match(unfiltered.stderr, /W-ROAM: broken removalCommand exited 2/);
+
+	const filtered = runChecker("--skip-probe-scope", "roam");
+	assert.equal(filtered.status, 0, filtered.stderr);
+
+	// Root probe exiting 0 must still fail under --skip-probe-scope roam (filter does not skip all probes).
+	writeRecord("exit 0", "exit 2");
+	const staleRoot = runChecker("--skip-probe-scope", "roam");
+	assert.equal(staleRoot.status, 1);
+	assert.match(staleRoot.stderr, /W-ROOT is stale: removalCommand exited 0/);
+
+	// Non-probe validation (e.g. expiration) still enforces on skipped scopes.
+	writeRecord("exit 1", "exit 2", "2026-01-01");
+	const expiredRoam = runChecker("--skip-probe-scope", "roam");
+	assert.equal(expiredRoam.status, 1);
+	assert.match(expiredRoam.stderr, /W-ROAM expired on 2026-01-01/);
+});
+
+await test("checked-in waiver probes run cleanly against the live repository", () => {
 	const hasRoam = existsSync(join(repoRoot, "roam/node_modules/@earendil-works/pi-roam"));
 	if (hasRoam) {
 		const probe = spawnSync(process.execPath, ["tools/check-waivers.mjs", "--probe"], {
@@ -127,15 +202,11 @@ await test("checked-in waiver probes run cleanly against the live repository", (
 			encoding: "utf8",
 		});
 		assert.equal(probe.status, 0, probe.stderr);
-	}
-
-	const rootOnly = spawnSync(
-		process.execPath,
-		["tools/check-waivers.mjs", "--probe", "--skip-probe-scope", "roam"],
-		{
+	} else {
+		const rootOutcome = probeSkipLibCheckWaiver({
 			cwd: repoRoot,
-			encoding: "utf8",
-		},
-	);
-	assert.equal(rootOnly.status, 0, rootOnly.stderr);
+			tsconfig: "tsconfig.json",
+		});
+		assert.equal(rootOutcome.exitCode, 1, rootOutcome.detail);
+	}
 });
