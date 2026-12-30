@@ -11,24 +11,22 @@ import {
 	forEachChild,
 	parse,
 } from "../roam/unbash.ts";
+import { unwrapCommand, unwrapCommandDetail } from "./tmux-guard-command.ts";
 import {
 	ADVICE,
 	inspectProcessLookup,
 	inspectProcessKill,
 	inspectTmuxArgs,
-	isAbsolutePath,
 	isSignalZeroProbe,
+} from "./tmux-guard-kill.ts";
+import { isAbsolutePath, pathBasename } from "./tmux-guard-paths.ts";
+import {
 	parseRunnerArgs,
 	parseShellRunnerArgs,
 	parseTeeArgs,
-	parseXargsArgs,
-	pathBasename,
 	SCRIPT_RUNNERS,
 	SHELL_RUNNERS,
-	unwrapCommand,
-	unwrapCommandDetail,
-	type XargsParsed,
-} from "./tmux-guard-argv.ts";
+} from "./tmux-guard-runners.ts";
 import {
 	argText,
 	buildXargsCommand,
@@ -44,6 +42,7 @@ import {
 	shellQuoteToken,
 } from "./tmux-guard-script.ts";
 import { FAST_TRIGGER_RE } from "./tmux-guard-trigger.ts";
+import { parseXargsArgs, type XargsParsed } from "./tmux-guard-xargs.ts";
 
 /** Bounds cyclic shell invocations (e.g. `sh a.sh` invoking `sh a.sh`). */
 const MAX_INSPECT_DEPTH = 3;
@@ -930,7 +929,7 @@ const inspectShellWithCwds = async (
 		? inspectTriggeredShell(command, cwds, depth, env, onRelativeLookup)
 		: undefined;
 
-export const inspectTriggeredShell = async (
+const inspectTriggeredShell = async (
 	command: string,
 	cwds: readonly string[],
 	depth: number,

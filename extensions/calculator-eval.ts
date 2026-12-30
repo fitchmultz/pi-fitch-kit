@@ -36,14 +36,7 @@ let factorialWorkLeft = 0;
 let expensiveWorkLeft = 0;
 const EMPTY_VARIABLES: Record<string, never> = nullMap({});
 
-// The dependency declares these fields as any; this instance replaces them with decimal tables.
-class DecimalParser extends Parser {
-	declare unaryOps: Record<string, (value: unknown) => DecimalValue>;
-	declare functions: Record<string, (...args: readonly unknown[]) => DecimalValue>;
-	declare consts: Record<string, DecimalValue>;
-}
-
-const parser = new DecimalParser({
+const parser = new Parser({
 	allowMemberAccess: false,
 	operators: {
 		assignment: false,
@@ -320,7 +313,7 @@ parser.unaryOps = nullMap({
 	"+": toDec,
 	"-": (value: unknown) => toDec(value).negated(),
 	"!": factorial,
-});
+} satisfies Record<string, (value: unknown) => DecimalValue>);
 
 parser.binaryOps = nullMap({
 	"+": (a: unknown, b: unknown) => toDec(a).plus(toDec(b)),
@@ -420,9 +413,9 @@ parser.functions = nullMap({
 		requireArity("stdevs", args, 1);
 		return standardDeviation(decimals(args[0], "stdevs", 2), true);
 	},
-});
+} satisfies Record<string, (...args: readonly unknown[]) => DecimalValue>);
 
-parser.consts = nullMap({ PI, E });
+parser.consts = nullMap({ PI, E } satisfies Record<string, DecimalValue>);
 
 function normalizeExpression(expression: string): string {
 	const trimmed = expression.trim();

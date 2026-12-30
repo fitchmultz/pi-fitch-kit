@@ -1,4 +1,5 @@
 import { formatTime, roleLabel } from "./copy-message-display.ts";
+import { isRecord } from "./record.ts";
 import { type DeferredBranchManager, getDeferredBranch } from "./session-entries.ts";
 import { hasVisibleText } from "./visible-text.ts";
 
@@ -11,45 +12,10 @@ export interface CopyableMessage {
 	text: string;
 }
 
-/** A persisted session entry inspected field by field; nothing here is trusted to be shaped right. */
-interface SessionRecord {
-	type?: unknown;
-	text?: unknown;
-	id?: unknown;
-	timestamp?: unknown;
-	summary?: unknown;
-	content?: unknown;
-	display?: unknown;
-	message?: unknown;
-	firstKeptEntryId?: unknown;
-	providerSummary?: unknown;
-	systemMessage?: unknown;
-	targetId?: unknown;
-	replacement?: unknown;
-}
-
-interface SessionMessage {
-	role?: unknown;
-	type?: unknown;
-	text?: unknown;
-	display?: unknown;
-	responseId?: unknown;
-	stopReason?: unknown;
-	content?: unknown;
-	command?: unknown;
-	output?: unknown;
-	summary?: unknown;
-}
+/** Persisted entries and their messages are checked field by field. */
+type SessionRecord = Record<string, unknown>;
 
 export type CopyBranchManager = DeferredBranchManager<unknown>;
-
-function isRecord(value: unknown): value is SessionRecord {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isMessage(value: unknown): value is SessionMessage {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function stringField(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
@@ -65,24 +31,24 @@ function textFromContent(content: unknown): string {
 	return content
 		.filter(
 			(part): part is { type: string; text: string } =>
-				isMessage(part) && part.type === "text" && typeof part.text === "string",
+				isRecord(part) && part["type"] === "text" && typeof part["text"] === "string",
 		)
 		.map((part) => part.text)
 		.join("");
 }
 
-function textFromMessage(message: SessionMessage): string {
-	switch (message.role) {
+function textFromMessage(message: SessionRecord): string {
+	switch (message["role"]) {
 		case "bashExecution": {
-			const command = stringField(message.command) ?? "";
-			const output = stringField(message.output) ?? "";
+			const command = stringField(message["command"]) ?? "";
+			const output = stringField(message["output"]) ?? "";
 			return command === "" ? output : `$ ${command}\n${output}`.trimEnd();
 		}
 		case "branchSummary":
 		case "compactionSummary":
-			return stringField(message.summary) ?? "";
+			return stringField(message["summary"]) ?? "";
 		default:
-			return textFromContent(message.content);
+			return textFromContent(message["content"]);
 	}
 }
 
@@ -95,16 +61,16 @@ function copyableFrom(
 		return undefined;
 	}
 	return {
-		id: stringField(record.id) ?? "unknown",
+		id: stringField(record["id"]) ?? "unknown",
 		role,
-		timestamp: stringField(record.timestamp),
+		timestamp: stringField(record["timestamp"]),
 		text,
 	};
 }
 
-function messageEntry(entry: SessionRecord, message: SessionMessage): CopyableMessage | undefined {
-	const role = stringField(message.role) ?? "message";
-	if (role === "system" || (role === "custom" && message.display !== true)) {
+function messageEntry(entry: SessionRecord, message: SessionRecord): CopyableMessage | undefined {
+	const role = stringField(message["role"]) ?? "message";
+	if (role === "system" || (role === "custom" && message["display"] !== true)) {
 		return undefined;
 	}
 	return copyableFrom(entry, role, textFromMessage(message));
@@ -114,17 +80,19 @@ function entryToCopyableMessage(entry: unknown): CopyableMessage | undefined {
 	if (!isRecord(entry)) {
 		return undefined;
 	}
-	if (entry.type === "message" && isMessage(entry.message)) {
-		return messageEntry(entry, entry.message);
+	const { type } = entry;
+	if (type === "message") {
+		const { message } = entry;
+		return isRecord(message) ? messageEntry(entry, message) : undefined;
 	}
-	if (entry.type === "branch_summary") {
-		return copyableFrom(entry, "branchSummary", stringField(entry.summary) ?? "");
+	if (type === "branch_summary") {
+		return copyableFrom(entry, "branchSummary", stringField(entry["summary"]) ?? "");
 	}
-	if (entry.type === "compaction") {
-		return copyableFrom(entry, "compactionSummary", stringField(entry.summary) ?? "");
+	if (type === "compaction") {
+		return copyableFrom(entry, "compactionSummary", stringField(entry["summary"]) ?? "");
 	}
-	if (entry.type === "custom_message" && entry.display === true) {
-		return copyableFrom(entry, "custom", textFromContent(entry.content));
+	if (type === "custom_message" && entry["display"] === true) {
+		return copyableFrom(entry, "custom", textFromContent(entry["content"]));
 	}
 	return undefined;
 }
@@ -135,24 +103,24 @@ function entryToCopyableMessage(entry: unknown): CopyableMessage | undefined {
  * one that already holds at least as much content.
  */
 function responseIdOf(record: SessionRecord): string | undefined {
-	if (record.type !== "message" || !isMessage(record.message)) {
+	if (record["type"] !== "message") {
 		return undefined;
 	}
-	if (record.message.role !== "assistant") {
-		return undefined;
-	}
-	return stringField(record.message.responseId);
+	const { message } = record;
+	return isRecord(message) && message["role"] === "assistant"
+		? stringField(message["responseId"])
+		: undefined;
 }
 
 function contentLengthOf(record: SessionRecord): number {
-	if (!isMessage(record.message) || !Array.isArray(record.message.content)) {
-		return 0;
-	}
-	return record.message.content.length;
+	const { message } = record;
+	const content = isRecord(message) ? message["content"] : undefined;
+	return Array.isArray(content) ? content.length : 0;
 }
 
 function stopReasonOf(record: SessionRecord): string | undefined {
-	return isMessage(record.message) ? stringField(record.message.stopReason) : undefined;
+	const { message } = record;
+	return isRecord(message) ? stringField(message["stopReason"]) : undefined;
 }
 
 function keepsSnapshot(earlier: SessionRecord, latest: SessionRecord): boolean {
@@ -200,38 +168,42 @@ function isKeptPreCompactionEntry(entry: unknown): boolean {
 	if (!isRecord(entry)) {
 		return true;
 	}
-	if (entry.type === "compaction") {
-		return false;
+	const { type } = entry;
+	if (type !== "message") {
+		return type !== "compaction";
 	}
-	return !(entry.type === "message" && isMessage(entry.message) && entry.message.role === "system");
+	const { message } = entry;
+	return !isRecord(message) || message["role"] !== "system";
 }
 
 function hasSummaryBlock(entry: unknown): boolean {
+	if (!isRecord(entry) || entry["type"] !== "compaction") {
+		return false;
+	}
+	const { providerSummary } = entry;
 	return (
-		isRecord(entry) &&
-		entry.type === "compaction" &&
-		isRecord(entry.providerSummary) &&
-		Reflect.get(entry.providerSummary, "block") !== undefined &&
-		entry.systemMessage !== undefined
+		isRecord(providerSummary) &&
+		providerSummary["block"] !== undefined &&
+		entry["systemMessage"] !== undefined
 	);
 }
 
 function activeContextEntries(branch: readonly unknown[]): unknown[] {
 	const compactionIdx = branch.findLastIndex(
-		(entry) => isRecord(entry) && entry.type === "compaction",
+		(entry) => isRecord(entry) && entry["type"] === "compaction",
 	);
 	if (compactionIdx < 0) {
 		return [...branch];
 	}
 	const compaction = branch[compactionIdx];
 	const firstKeptEntryId = isRecord(compaction)
-		? stringField(compaction.firstKeptEntryId)
+		? stringField(compaction["firstKeptEntryId"])
 		: undefined;
 	const hasProviderSummaryBlock = hasSummaryBlock(compaction);
 	const kept: unknown[] = [];
 	let foundFirstKept = false;
 	for (const entry of branch.slice(0, compactionIdx)) {
-		if (isRecord(entry) && firstKeptEntryId !== undefined && entry.id === firstKeptEntryId) {
+		if (isRecord(entry) && firstKeptEntryId !== undefined && entry["id"] === firstKeptEntryId) {
 			foundFirstKept = true;
 		}
 		if (foundFirstKept && isKeptPreCompactionEntry(entry)) {
@@ -258,15 +230,20 @@ function applyContextEdit(entry: unknown, edit: SessionRecord | undefined): unkn
 	if (!isRecord(replacement) || !isRecord(entry)) {
 		return entry;
 	}
-	if (entry.type === "message" && isMessage(entry.message)) {
-		const role = stringField(entry.message.role);
+	const { type } = entry;
+	if (type === "message") {
+		const { message } = entry;
+		if (!isRecord(message)) {
+			return entry;
+		}
+		const role = stringField(message["role"]);
 		if (role === undefined || !EDITABLE_MESSAGE_ROLES.has(role)) {
 			return entry;
 		}
-		return { ...entry, message: { ...entry.message, content: replacement.content } };
+		return { ...entry, message: { ...message, content: replacement["content"] } };
 	}
-	if (entry.type === "custom_message") {
-		return { ...entry, content: replacement.content };
+	if (type === "custom_message") {
+		return { ...entry, content: replacement["content"] };
 	}
 	return entry;
 }
@@ -278,12 +255,16 @@ export function collectProjectedMessages(ctx: {
 	const contextEntries = activeContextEntries(getDeferredBranch(ctx.sessionManager));
 	const edits = new Map<string, SessionRecord>();
 	for (const entry of contextEntries) {
-		if (isRecord(entry) && entry.type === "context_edit" && typeof entry.targetId === "string") {
-			edits.set(entry.targetId, entry);
+		if (
+			isRecord(entry) &&
+			entry["type"] === "context_edit" &&
+			typeof entry["targetId"] === "string"
+		) {
+			edits.set(entry["targetId"], entry);
 		}
 	}
 	const projected = contextEntries.flatMap((entry): unknown[] => {
-		const id = isRecord(entry) ? stringField(entry.id) : undefined;
+		const id = isRecord(entry) ? stringField(entry["id"]) : undefined;
 		const resolved = applyContextEdit(entry, id === undefined ? undefined : edits.get(id));
 		return resolved === undefined ? [] : [resolved];
 	});
@@ -303,11 +284,11 @@ export function getMostRecentUserMessage(ctx: {
 
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const entry = branch[i];
-		if (!isRecord(entry) || entry.type !== "message" || !isMessage(entry.message)) {
+		if (!isRecord(entry) || entry["type"] !== "message") {
 			continue;
 		}
-		const message = entry.message;
-		if (message.role !== "user") {
+		const { message } = entry;
+		if (!isRecord(message) || message["role"] !== "user") {
 			continue;
 		}
 		sawUserMessage = true;

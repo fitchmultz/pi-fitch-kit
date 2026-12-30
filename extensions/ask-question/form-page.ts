@@ -19,6 +19,12 @@ import { formatAnswer } from "./normalize.ts";
 import { wrapByColumn } from "./text.ts";
 import { QUESTION_TIMEOUT_MINUTES, type Answer, type NormalizedQuestion } from "./types.ts";
 
+/** Theme subset used by the question form and its page builders. */
+export type FormTheme = Pick<Theme, "fg" | "bg" | "bold">;
+
+/** Widget subset of the host UI used to reserve spacer rows below the form overlay. */
+export type FormWidgetUi = Pick<ExtensionContext["ui"], "setWidget">;
+
 /** Read-only form surface the page builders render from. */
 export type FormView = {
 	readonly questions: NormalizedQuestion[];
@@ -33,7 +39,7 @@ export type FormView = {
 	readonly mode: QuestionMode;
 	readonly working: boolean;
 	readonly laterKey: string | undefined;
-	readonly theme: Theme;
+	readonly theme: FormTheme;
 	keyText: (binding: Keybinding) => string;
 	current: () => NormalizedQuestion | undefined;
 	choices: () => string[];
@@ -178,7 +184,7 @@ export function buildFormPage(view: FormView, width: number): PageBuilder {
 
 /** The single-line hint shown while the user reads the conversation. */
 export function contextHint(
-	theme: Theme,
+	theme: FormTheme,
 	width: number,
 	mode: QuestionMode,
 ): { line: string; width: number } {
@@ -214,7 +220,7 @@ export class ContextReader {
 		}
 	}
 
-	renderHint(theme: Theme, width: number, mode: QuestionMode): string[] {
+	renderHint(theme: FormTheme, width: number, mode: QuestionMode): string[] {
 		const hint = contextHint(theme, width, mode);
 		this.hintStart = 0;
 		this.hintEnd = 1;
@@ -230,7 +236,7 @@ export class ContextReader {
 }
 
 /** The inline editor for typed custom answers. */
-export function createPromptEditor(tui: TUI, theme: Theme): Editor {
+export function createPromptEditor(tui: TUI, theme: FormTheme): Editor {
 	return new Editor(tui, {
 		borderColor: (text) => theme.fg("accent", text),
 		selectList: {
@@ -245,7 +251,7 @@ export function createPromptEditor(tui: TUI, theme: Theme): Editor {
 
 /** Reserve terminal rows below the form overlay so the transcript does not shift. */
 export function reserveWidgetRows(
-	ui: ExtensionContext["ui"],
+	ui: FormWidgetUi,
 	widgetKey: string,
 	reservedRows: () => number,
 ): void {

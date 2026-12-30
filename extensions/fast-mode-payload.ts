@@ -1,3 +1,5 @@
+import { isRecord } from "./record.ts";
+
 export type FastModel =
 	| {
 			id?: string;
@@ -91,9 +93,6 @@ export function ultrafastEligible(model: FastModel): boolean {
 	);
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
-
 // pi-ai computes feature betas before this hook. The SDK moves betas into the header.
 export function applyAnthropicFastToPayload(payload: unknown, model: FastModel): unknown {
 	if (
@@ -103,10 +102,11 @@ export function applyAnthropicFastToPayload(payload: unknown, model: FastModel):
 	) {
 		return payload;
 	}
-	const existing: unknown[] = Array.isArray(payload.betas) ? payload.betas : [];
+	const rawBetas = payload["betas"];
+	const existing: unknown[] = Array.isArray(rawBetas) ? rawBetas : [];
 	const betas = new Set(existing);
 	if (
-		payload.speed === "fast" &&
+		payload["speed"] === "fast" &&
 		betas.has(ANTHROPIC_FAST_BETA) &&
 		betas.size === existing.length
 	) {
@@ -151,7 +151,7 @@ export function applyOpenAiOrXaiTierToPayload(
 	if (tier === "priority" && (openAIEligible(model) || xaiEligible(model))) {
 		return { ...payload, service_tier: tier };
 	}
-	if (tier === "ultrafast" && ultrafastEligible(model) && payload.model === model?.id) {
+	if (tier === "ultrafast" && ultrafastEligible(model) && payload["model"] === model?.id) {
 		return { ...payload, service_tier: tier };
 	}
 	return payload;

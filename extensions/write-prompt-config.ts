@@ -16,13 +16,12 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { errnoCode } from "./errno.ts";
 import { codingAgent, resolveAgentDir } from "./host.ts";
+import { isRecord } from "./record.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 
 export const WRITE_PROMPT_FILE = "write-prompt.json";
 
-export type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
+type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
 
 const THINKING_LEVELS: readonly ThinkingLevel[] = [
 	"off",
@@ -152,7 +151,7 @@ function overrideTarget(
 	return { provider, id };
 }
 
-export const MEDIA_MODALITIES = ["image", "audio", "video", "document"] as const;
+const MEDIA_MODALITIES = ["image", "audio", "video", "document"] as const;
 export type MediaModality = (typeof MEDIA_MODALITIES)[number];
 export const NO_OMITTED_MEDIA: ReadonlySet<MediaModality> = new Set();
 export type MessageContentBlock = Extract<UserMessage["content"], readonly unknown[]>[number];
@@ -161,7 +160,7 @@ export function blockMediaModality(part: unknown): MediaModality | undefined {
 	if (!isRecord(part)) {
 		return undefined;
 	}
-	return MEDIA_MODALITIES.find((candidate) => candidate === part.type);
+	return MEDIA_MODALITIES.find((candidate) => candidate === part["type"]);
 }
 
 /** Determines which media modalities Pi omits for a model's declared `input` list. */
@@ -343,7 +342,7 @@ function recordDeferredBlocks(message: Message, ownerId: string, owners: Deferre
 }
 
 function isContentBlock(part: unknown): part is MessageContentBlock {
-	return isRecord(part) && (part.type === "text" || blockMediaModality(part) !== undefined);
+	return isRecord(part) && (part["type"] === "text" || blockMediaModality(part) !== undefined);
 }
 
 function liveContentBlock(entry: SessionEntry, index: number): MessageContentBlock | undefined {

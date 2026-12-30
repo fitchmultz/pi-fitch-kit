@@ -28,8 +28,19 @@ type Background = Parameters<ThemeLike["getBgAnsi"]>[0];
 
 // The environment accepts the host's theme token names, which vary between hosts.
 function themeForeground(theme: ThemeLike, name: string, text: string): string {
-	const colored: unknown = Reflect.apply(theme.fg, theme, [name, text]);
-	return typeof colored === "string" ? colored : text;
+	if (name === "mdLink") {
+		return theme.fg(name, text);
+	}
+	try {
+		// Pi exposes no runtime list of foreground tokens. Let the host check the configured name.
+		const colored: unknown = Reflect.apply(theme.fg, theme, [name, text]);
+		return typeof colored === "string" ? colored : theme.fg("mdLink", text);
+	} catch (error) {
+		if (!(error instanceof Error) || error.message !== `Unknown theme color: ${name}`) {
+			throw error;
+		}
+		return theme.fg("mdLink", text);
+	}
 }
 
 /** Each tone's words. `core` are the words agents are told to write; `also` are accepted and colored the same. */
@@ -234,7 +245,11 @@ function splitLabel(label: string): LabelParts {
 	const key = (canonical ?? known ?? lower).toLowerCase();
 	const word =
 		canonical !== undefined && known !== undefined ? canonical + text.slice(known.length) : text;
-	return { icon: own?.[1] ?? PILL_ICONS[key], word, key };
+	return {
+		icon: own?.[1] ?? (Object.hasOwn(PILL_ICONS, key) ? PILL_ICONS[key] : undefined),
+		word,
+		key,
+	};
 }
 
 function toneOfKey(key: string): PillTone {
@@ -295,7 +310,7 @@ export function createPalette(theme: ThemeLike, boldColor = "mdLink"): Palette {
 		},
 		arrow: fg("accent"),
 		tree: fg("dim"),
-		roundCaps: process.env.PI_EMPHASIS_ROUND_CAPS !== "0",
+		roundCaps: process.env["PI_EMPHASIS_ROUND_CAPS"] !== "0",
 	};
 }
 
@@ -330,26 +345,31 @@ export const LOCAL_PATH_RE = new RegExp(
 
 /** Return the Nerd Font icon for a known heading or leading bold label, or undefined. */
 export function labelIconFor(label: string): string | undefined {
-	if (OWN_ICON.test(label) || process.env.PI_EMPHASIS_PILL_ICONS === "0") {
+	if (OWN_ICON.test(label) || process.env["PI_EMPHASIS_PILL_ICONS"] === "0") {
 		return undefined;
 	}
 	const word = label
 		.replace(/[:\s]+$/, "")
 		.trim()
 		.toLowerCase();
-	return LABEL_ICONS[word] ?? (label.trimEnd().endsWith(":") ? ACTION_ICONS[word] : undefined);
+	if (Object.hasOwn(LABEL_ICONS, word)) {
+		return LABEL_ICONS[word];
+	}
+	return label.trimEnd().endsWith(":") && Object.hasOwn(ACTION_ICONS, word)
+		? ACTION_ICONS[word]
+		: undefined;
 }
 
 /** Return the Nerd Font icon for an inline action lead-in (`**Check:**`, `**Next:**`, etc.). */
 export function actionIconFor(label: string): string | undefined {
-	if (OWN_ICON.test(label) || process.env.PI_EMPHASIS_PILL_ICONS === "0") {
+	if (OWN_ICON.test(label) || process.env["PI_EMPHASIS_PILL_ICONS"] === "0") {
 		return undefined;
 	}
 	if (!label.trimEnd().endsWith(":")) {
 		return undefined;
 	}
 	const word = label.slice(0, -1).trim().toLowerCase();
-	return ACTION_ICONS[word];
+	return Object.hasOwn(ACTION_ICONS, word) ? ACTION_ICONS[word] : undefined;
 }
 
 export interface SpanStyle {
@@ -370,7 +390,7 @@ function pillCap(sgr: string, glyph: string, bold: boolean): string {
 function pillText({ icon, word }: LabelParts, label: string): string {
 	const fallback = word.length > 0 ? word : label.trim();
 	const text =
-		icon !== undefined && word.length > 0 && process.env.PI_EMPHASIS_PILL_ICONS !== "0"
+		icon !== undefined && word.length > 0 && process.env["PI_EMPHASIS_PILL_ICONS"] !== "0"
 			? `${icon} ${word}`
 			: fallback;
 	return text.replace(/ /g, "\u00a0");

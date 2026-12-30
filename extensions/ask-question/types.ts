@@ -1,13 +1,5 @@
 /** Shared domain types and constants for the ask_question extension. */
 
-/** A single question as received through the tool schema. */
-export type Question = {
-	id?: string;
-	question: string;
-	options?: string[];
-	multiSelect?: boolean;
-};
-
 /** A question after normalization: identified, cleaned, and complete. */
 export type NormalizedQuestion = {
 	id: string;

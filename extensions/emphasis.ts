@@ -20,8 +20,8 @@ function inheritedReplyStyle(ctx: ExtensionContext): string | undefined {
 	if (ctx.sessionManager.getHeader()?.parentSession === undefined) {
 		return undefined;
 	}
-	const wrapped = getCurrentSystemMessage(getDeferredSystemMessages(ctx.sessionManager))?.sections
-		?.reply_style;
+	const sections = getCurrentSystemMessage(getDeferredSystemMessages(ctx.sessionManager))?.sections;
+	const wrapped = sections?.["reply_style"];
 	// Prompt options take the body. Pi adds the same wrapper when constructing the message.
 	const open = "<reply_style>\n";
 	const close = "\n</reply_style>";
@@ -32,7 +32,7 @@ function inheritedReplyStyle(ctx: ExtensionContext): string | undefined {
 
 function replyStyle(ctx: ExtensionContext, current: string | undefined): string | undefined {
 	if (ctx.mode === "tui") {
-		return current ?? (process.env.PI_EMPHASIS_GUIDANCE === "0" ? undefined : replyGuidance());
+		return current ?? (process.env["PI_EMPHASIS_GUIDANCE"] === "0" ? undefined : replyGuidance());
 	}
 	// Preserve the parent prompt byte for byte on a headless fork.
 	return current ?? inheritedReplyStyle(ctx);
@@ -48,11 +48,11 @@ export default function emphasis(pi: ExtensionAPI): void {
 		unsubscribePreview = pi.events.on(PREVIEW_SECTIONS_EVENT, (request) => {
 			if (isPreviewSectionsRequest(request)) {
 				const { ctx, sections } = request;
-				const style = replyStyle(ctx, sections.reply_style);
+				const style = replyStyle(ctx, sections["reply_style"]);
 				if (style !== undefined) {
-					sections.reply_style = style;
+					sections["reply_style"] = style;
 				} else {
-					delete sections.reply_style;
+					delete sections["reply_style"];
 				}
 			}
 		});
@@ -70,11 +70,11 @@ export default function emphasis(pi: ExtensionAPI): void {
 	});
 	pi.on("before_agent_start", (event, ctx) => {
 		const { sections } = event.systemPromptOptions;
-		const style = replyStyle(ctx, sections.reply_style);
+		const style = replyStyle(ctx, sections["reply_style"]);
 		if (style === undefined) {
-			delete sections.reply_style;
+			delete sections["reply_style"];
 		} else {
-			sections.reply_style = style;
+			sections["reply_style"] = style;
 		}
 	});
 }
@@ -83,7 +83,7 @@ function registerRenderer(pi: ExtensionAPI, getTheme: () => ThemeLike | undefine
 	const portablePi: ExtensionAPI & {
 		registerMarkdownRenderDecorator?: (create: (theme: Theme) => RenderDecorator) => void;
 	} = pi;
-	const configuredColor = process.env.PI_EMPHASIS_COLOR;
+	const configuredColor = process.env["PI_EMPHASIS_COLOR"];
 	const boldColor =
 		configuredColor === undefined || configuredColor.length === 0 ? "mdLink" : configuredColor;
 	if (typeof portablePi.registerMarkdownRenderDecorator === "function") {

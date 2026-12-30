@@ -2,9 +2,7 @@
 
 import {
 	keyText as piKeyText,
-	type ExtensionAPI,
-	type ExtensionContext,
-	type Theme,
+	type KeybindingsManager as AppKeybindingsManager,
 } from "@earendil-works/pi-coding-agent";
 import {
 	isKeyRelease,
@@ -14,7 +12,6 @@ import {
 	type Editor,
 	type Focusable,
 	type Keybinding,
-	type KeybindingsManager,
 	type OverlayHandle,
 	type TUI,
 	type TuiMouseEvent,
@@ -26,13 +23,15 @@ import {
 	ContextReader,
 	createPromptEditor,
 	reserveWidgetRows,
+	type FormTheme,
 	type FormView,
+	type FormWidgetUi,
 } from "./form-page.ts";
 import { FormScrolls } from "./form-scrolls.ts";
 import { clean, handoffAnswer, uniqueOptionLabel } from "./normalize.ts";
 import { PromptChannel, type ChannelHost } from "./prompt-channel.ts";
 import type { ValidatedRemoteAnswer } from "./remote-answers.ts";
-import type { QuestionObserver } from "./question-observer.ts";
+import type { QuestionObserver, QuestionPi } from "./question-observer.ts";
 import {
 	CUSTOM_OPTION,
 	type Answer,
@@ -41,13 +40,16 @@ import {
 	type QuestionTimeout,
 } from "./types.ts";
 
+/** Keybinding matcher subset used by the question form. */
+export type FormKeys = Pick<AppKeybindingsManager, "matches">;
+
 /** Wiring the form needs from the registering ask flow. */
 export type QuestionFormDeps = {
 	presentation: Presentation;
 	questions: NormalizedQuestion[];
 	promptId: string;
-	ui: ExtensionContext["ui"];
-	pi: ExtensionAPI;
+	ui: FormWidgetUi;
+	pi: QuestionPi;
 	observer: QuestionObserver;
 	timeout: QuestionTimeout;
 	signal: AbortSignal | undefined;
@@ -58,8 +60,8 @@ export type QuestionFormDeps = {
 export class QuestionForm implements Component, Focusable, FormView, ChannelHost {
 	private readonly deps: QuestionFormDeps;
 	private readonly tui: TUI;
-	readonly theme: Theme;
-	private readonly keys: KeybindingsManager;
+	readonly theme: FormTheme;
+	private readonly keys: FormKeys;
 	readonly capturesViewportInput = true;
 	private readonly sheet: AnswerSheet;
 	private readonly scrolls = new FormScrolls();
@@ -87,7 +89,7 @@ export class QuestionForm implements Component, Focusable, FormView, ChannelHost
 	private cachedWorking = false;
 	private cachedLines: string[] | undefined;
 
-	constructor(deps: QuestionFormDeps, tui: TUI, theme: Theme, keys: KeybindingsManager) {
+	constructor(deps: QuestionFormDeps, tui: TUI, theme: FormTheme, keys: FormKeys) {
 		this.deps = deps;
 		this.tui = tui;
 		this.theme = theme;

@@ -109,8 +109,9 @@ export function FitchAskQuestionDescription({
 	if (input.mode === "handoff") {
 		return input.question;
 	}
-	if (input.questions.length === 1) {
-		return input.questions[0].question;
+	const [question] = input.questions;
+	if (question !== undefined && input.questions.length === 1) {
+		return question.question;
 	}
 	return t("questionCount", input.questions.length);
 }
@@ -130,7 +131,7 @@ function SettledSummary({
 			<Stack align="stretch" data-fitchkit-settled="handoff" gap="xSmall">
 				<Separator />
 				<Stack align="center" direction="row" gap="small" wrap="wrap">
-					<Text className={styles.secondaryLabel} render={<span />}>
+					<Text className={styles["secondaryLabel"]} render={<span />}>
 						{t("answer")}
 					</Text>
 					<Chip.Root
@@ -142,7 +143,7 @@ function SettledSummary({
 					</Chip.Root>
 				</Stack>
 				{note.length > 0 ? (
-					<Text className={styles.words} data-fitchkit-settled-note="">
+					<Text className={styles["words"]} data-fitchkit-settled-note="">
 						{note}
 					</Text>
 				) : null}
@@ -159,23 +160,23 @@ function SettledSummary({
 	return (
 		<Stack align="stretch" data-fitchkit-settled="questions" gap="xSmall">
 			<Separator />
-			<Text className={styles.secondaryLabel}>{t("answer")}</Text>
+			<Text className={styles["secondaryLabel"]}>{t("answer")}</Text>
 			{mine.answers.map((item) => {
 				const prompt = questionById.get(item.id)?.question;
 				return (
 					<Stack
 						align="stretch"
-						className={styles.historyAnswer}
+						className={styles["historyAnswer"]}
 						data-fitchkit-settled-answer={item.id}
 						gap="xxSmall"
 						key={item.id}
 					>
 						{multiple && prompt !== undefined ? (
-							<Heading className={styles.words} level={4} size={6}>
+							<Heading className={styles["words"]} level={4} size={6}>
 								{prompt}
 							</Heading>
 						) : null}
-						<Text className={styles.words}>{item.display}</Text>
+						<Text className={styles["words"]}>{item.display}</Text>
 					</Stack>
 				);
 			})}
@@ -245,10 +246,10 @@ function SingleSelectQuestion({
 						value={selectedValue}
 					/>
 				}
-				className={hidePrompt ? styles.relativeContainer : undefined}
+				className={hidePrompt ? styles["relativeContainer"] : undefined}
 			>
 				<Fieldset.Legend
-					className={hidePrompt ? styles.srOnly : styles.wrap}
+					className={hidePrompt ? styles["srOnly"] : styles["wrap"]}
 					data-fitchkit-prompt={question.id}
 				>
 					{question.question}
@@ -256,7 +257,7 @@ function SingleSelectQuestion({
 				<Stack align="stretch" gap={compact ? "xxSmall" : "xSmall"}>
 					{choices.map((choice) => (
 						<SelectionControlAndLabel
-							className={styles.optionRow}
+							className={styles["optionRow"]}
 							key={choice}
 							control={
 								<Radio.Root data-fitchkit-option={choice} value={choice}>
@@ -268,7 +269,7 @@ function SingleSelectQuestion({
 						</SelectionControlAndLabel>
 					))}
 					<SelectionControlAndLabel
-						className={styles.optionRow}
+						className={styles["optionRow"]}
 						control={
 							<Radio.Root data-fitchkit-other={question.id} value={OTHER_VALUE}>
 								<Radio.Indicator />
@@ -285,7 +286,7 @@ function SingleSelectQuestion({
 						aria-describedby={invalid ? fieldErrorId : errorId}
 						aria-invalid={invalid || undefined}
 						aria-label={`${t("customAnswer")}: ${question.question}`}
-						className={styles.writeInInput}
+						className={styles["writeInInput"]}
 						data-fitchkit-custom-input={question.id}
 						disabled={disabled}
 						onChange={(event) => {
@@ -358,21 +359,21 @@ function MultiSelectQuestion({
 				aria-describedby={invalid ? fieldErrorId : errorId}
 				aria-invalid={invalid || undefined}
 				disabled={disabled}
-				className={hidePrompt ? styles.relativeContainer : undefined}
+				className={hidePrompt ? styles["relativeContainer"] : undefined}
 			>
 				<Fieldset.Legend
-					className={hidePrompt ? styles.srOnly : styles.wrap}
+					className={hidePrompt ? styles["srOnly"] : styles["wrap"]}
 					data-fitchkit-prompt={question.id}
 				>
 					{question.question}
 				</Fieldset.Legend>
 				<Stack align="stretch" gap={compact ? "xxSmall" : "xSmall"}>
-					<Text className={styles.secondaryLabel} data-fitchkit-select-many="">
+					<Text className={styles["secondaryLabel"]} data-fitchkit-select-many="">
 						{t("selectMany")}
 					</Text>
 					{choices.map((choice) => (
 						<SelectionControlAndLabel
-							className={styles.optionRow}
+							className={styles["optionRow"]}
 							key={choice}
 							control={
 								<Checkbox.Root
@@ -391,7 +392,7 @@ function MultiSelectQuestion({
 						</SelectionControlAndLabel>
 					))}
 					<SelectionControlAndLabel
-						className={styles.optionRow}
+						className={styles["optionRow"]}
 						control={
 							<Checkbox.Root
 								checked={entry.otherSelected}
@@ -419,7 +420,7 @@ function MultiSelectQuestion({
 						aria-describedby={invalid ? fieldErrorId : errorId}
 						aria-invalid={invalid || undefined}
 						aria-label={`${t("customAnswer")}: ${question.question}`}
-						className={styles.writeInInput}
+						className={styles["writeInInput"]}
 						data-fitchkit-custom-input={question.id}
 						disabled={disabled}
 						onChange={(event) => {
@@ -474,9 +475,9 @@ function QuestionSection({
 	const renderControl = (): ReactElement => {
 		if (choices.length === 0) {
 			return (
-				<Field.Root className={hidePrompt ? styles.relativeContainer : undefined}>
+				<Field.Root className={hidePrompt ? styles["relativeContainer"] : undefined}>
 					<Field.Label
-						className={hidePrompt ? styles.srOnly : styles.wrap}
+						className={hidePrompt ? styles["srOnly"] : styles["wrap"]}
 						data-fitchkit-prompt={question.id}
 					>
 						{question.question}
@@ -569,7 +570,7 @@ function QuestionHeader({
 				gap="auto"
 				wrap="wrap"
 			>
-				<Text className={styles.secondaryLabel} data-fitchkit-progress="">
+				<Text className={styles["secondaryLabel"]} data-fitchkit-progress="">
 					{t("questionProgress", index + 1, total)}
 				</Text>
 				{headerAction}
@@ -664,7 +665,7 @@ function QuestionsFormBody({
 	const expand = shouldOfferExpand(input, compact);
 	const expandButton = expand ? (
 		<Button
-			className={styles.expandButton}
+			className={styles["expandButton"]}
 			data-fitchkit-expand=""
 			density="compact"
 			hierarchy="secondary"
@@ -770,7 +771,7 @@ function HandoffFormBody({
 				</Chip.Root>
 				{compact ? (
 					<Button
-						className={styles.expandButton}
+						className={styles["expandButton"]}
 						data-fitchkit-expand=""
 						density="compact"
 						hierarchy="secondary"

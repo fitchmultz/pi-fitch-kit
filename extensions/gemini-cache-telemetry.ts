@@ -5,14 +5,12 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveAgentDir } from "./host.ts";
 import { type GoogleApi, isGoogleApi, isGeminiTelemetryModel } from "./gemini-telemetry-model.ts";
+import { isRecord } from "./record.ts";
 
 // Fitch Pi exposes this via pi-ai's cache-warming module; official Pi does not.
 const GOOGLE_IMPLICIT_CACHE_UNCACHED_TAIL_TOKENS = 2_050;
 const MAX_PENDING_WRITES = 32;
 const SHUTDOWN_FLUSH_MS = 500;
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
 	isRecord(value) ? value : undefined;
@@ -54,7 +52,7 @@ function inspectStreamTiming(value: unknown) {
 		terminal === "eof" ||
 		terminal === "interrupted"
 	) {
-		timing.terminal = terminal;
+		timing["terminal"] = terminal;
 	}
 	return Object.keys(timing).length === 0 ? undefined : timing;
 }
@@ -68,7 +66,8 @@ function isCacheableObjectShape(value: object): boolean {
 	const proto: unknown = Object.getPrototypeOf(value);
 	return (
 		(Array.isArray(value) || proto === Object.prototype || proto === null) &&
-		typeof Reflect.get(value, "toJSON") !== "function"
+		// Own toJSON properties are checked alongside other children without invoking accessors.
+		(!("toJSON" in value) || Object.hasOwn(value, "toJSON"))
 	);
 }
 
@@ -215,14 +214,14 @@ function inspectPrefix(payload: Record<string, unknown>) {
 		abortSignal: _abortSignal,
 		httpOptions: _httpOptions,
 		...sdkGenerationConfig
-	} = record(payload.config) ?? {};
+	} = record(payload["config"]) ?? {};
 	const system = fingerprint(
-		payload.system_instruction ?? payload.systemInstruction ?? systemInstruction,
+		payload["system_instruction"] ?? payload["systemInstruction"] ?? systemInstruction,
 	);
-	const tools = payload.tools ?? sdkTools;
+	const tools = payload["tools"] ?? sdkTools;
 	const generationConfig =
-		payload.generation_config ??
-		payload.generationConfig ??
+		payload["generation_config"] ??
+		payload["generationConfig"] ??
 		(Object.keys(sdkGenerationConfig).length === 0 ? undefined : sdkGenerationConfig);
 	return {
 		systemLen: system.length,
@@ -241,7 +240,7 @@ function toolCount(api: GoogleApi, tools: unknown): number {
 		return tools.length;
 	}
 	return tools.reduce((count: number, tool: unknown) => {
-		const declarations = record(tool)?.functionDeclarations;
+		const declarations = record(tool)?.["functionDeclarations"];
 		return count + (Array.isArray(declarations) ? declarations.length : 1);
 	}, 0);
 }
@@ -250,7 +249,7 @@ function inspectRequest(api: GoogleApi, value: unknown, fallbackThinking: string
 	const payload = record(value) ?? {};
 	const { generationConfig, tools, ...prefix } = inspectPrefix(payload);
 	const config = record(generationConfig);
-	const level = config?.thinking_level ?? record(config?.thinkingConfig)?.thinkingLevel;
+	const level = config?.["thinking_level"] ?? record(config?.["thinkingConfig"])?.["thinkingLevel"];
 	const thinkingLevel = typeof level === "string" ? level : fallbackThinking;
 	return {
 		...inspectInput(api, payload),
@@ -262,24 +261,26 @@ function inspectRequest(api: GoogleApi, value: unknown, fallbackThinking: string
 }
 
 const interactionsUsage = (data: Record<string, unknown> | undefined) =>
-	record(record(data?.interaction)?.usage) ??
-	record(data?.usage) ??
-	record(record(data?.metadata)?.total_usage);
+	record(record(data?.["interaction"])?.["usage"]) ??
+	record(data?.["usage"]) ??
+	record(record(data?.["metadata"])?.["total_usage"]);
 
 /** Latest usage-bearing event; events without usage leave the sample alone. */
 function inspectUsage(api: GoogleApi, value: unknown) {
 	const data = record(value);
 	const interactions = api === "google-interactions";
-	const usage = interactions ? interactionsUsage(data) : record(data?.usageMetadata);
+	const usage = interactions ? interactionsUsage(data) : record(data?.["usageMetadata"]);
 	if (usage === undefined) {
 		return;
 	}
 	const rawTotalCachedTokens = numeric(
-		interactions ? usage.total_cached_tokens : usage.cachedContentTokenCount,
+		interactions ? usage["total_cached_tokens"] : usage["cachedContentTokenCount"],
 	);
 	return {
 		rawCachedKeyPresent: rawTotalCachedTokens !== null,
-		rawTotalInputTokens: numeric(interactions ? usage.total_input_tokens : usage.promptTokenCount),
+		rawTotalInputTokens: numeric(
+			interactions ? usage["total_input_tokens"] : usage["promptTokenCount"],
+		),
 		rawTotalCachedTokens,
 	};
 }
@@ -359,17 +360,14 @@ function hashChanges(request: RequestSample | undefined, previous?: PreviousTurn
 
 function requestRoute(value: unknown, current: { id: string; api: unknown } | undefined) {
 	const payload = record(value);
-	if (
-		payload !== undefined &&
-		typeof payload.model === "string" &&
-		isGeminiTelemetryModel(payload.model)
-	) {
+	const model = payload?.["model"];
+	if (payload !== undefined && typeof model === "string" && isGeminiTelemetryModel(model)) {
 		// The selected model can be virtual. Identify the physical route from its payload.
-		if (Array.isArray(payload.contents)) {
-			return { api: "google-generative-ai" as const, model: payload.model };
+		if (Array.isArray(payload["contents"])) {
+			return { api: "google-generative-ai" as const, model };
 		}
 		if ("input" in payload) {
-			return { api: "google-interactions" as const, model: payload.model };
+			return { api: "google-interactions" as const, model };
 		}
 	}
 	if (current !== undefined && isGoogleApi(current.api) && isGeminiTelemetryModel(current.id)) {
@@ -419,7 +417,7 @@ async function appendTelemetry(path: string, line: string): Promise<void> {
 	try {
 		await appendFile(path, line, { mode: 0o600 });
 	} catch (error) {
-		if (record(error)?.code !== "ENOENT") {
+		if (record(error)?.["code"] !== "ENOENT") {
 			throw error;
 		}
 		await mkdir(dirname(path), { recursive: true, mode: 0o700 });
@@ -428,7 +426,7 @@ async function appendTelemetry(path: string, line: string): Promise<void> {
 }
 
 function telemetryPath(ctx: ExtensionContext): string {
-	const override = process.env.PI_GEMINI_CACHE_TELEMETRY_PATH;
+	const override = process.env["PI_GEMINI_CACHE_TELEMETRY_PATH"];
 	return override === undefined || override === ""
 		? join(resolveAgentDir(ctx), "telemetry", "gemini-cache-telemetry.jsonl")
 		: override;
@@ -562,7 +560,7 @@ function geminiCacheTelemetry(pi: ExtensionAPI): void {
 			...comparison,
 			...hashChanges(matched?.request, prior),
 			durationMs: timingValue(message.durationMs),
-			streamTiming: inspectStreamTiming(record(message)?.streamTiming),
+			streamTiming: inspectStreamTiming(record(message)?.["streamTiming"]),
 		};
 		if (comparison.promptTokens > 0 && stopReason !== "error" && stopReason !== "aborted") {
 			previous = {
@@ -581,7 +579,10 @@ function geminiCacheTelemetry(pi: ExtensionAPI): void {
 	pi.on("session_compact", resetPrefix);
 	pi.on("session_tree", resetPrefix);
 	// Keep accepting terminal messages while the old instance flushes and Pi tears it down.
-	pi.on("session_shutdown", () => writes.flush());
+	pi.on("session_shutdown", () => {
+		stringFingerprints.clear();
+		return writes.flush();
+	});
 }
 
 export default Object.assign(geminiCacheTelemetry, { supportsLiveSteering: true as const });

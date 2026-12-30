@@ -1,7 +1,7 @@
 import { inspectBacktickCommand } from "../extensions/backtick-guard-inspect.ts";
 import { extractShellCall } from "../extensions/shell-call.ts";
-import { isAbsolutePath, isWindowsPath } from "../extensions/tmux-guard-argv.ts";
 import { inspectTriggeredShellAsync, type TmuxGuardEnv } from "../extensions/tmux-guard-inspect.ts";
+import { isAbsolutePath, isWindowsPath } from "../extensions/tmux-guard-paths.ts";
 import { isHomePath } from "../extensions/tmux-guard-script.ts";
 import { FAST_TRIGGER_RE } from "../extensions/tmux-guard-trigger.ts";
 import {
@@ -93,13 +93,26 @@ async function createDurableTmuxGuardEnv<C>(
 				return;
 			}
 			const reader = opened.value;
+			const closeReader = async (readCompleted: boolean): Promise<void> => {
+				try {
+					await reader.close(context);
+				} catch (error) {
+					if (readCompleted) {
+						throw error;
+					}
+				}
+			};
+			let readCompleted = false;
 			try {
 				const read = await reader.read(0, maxBytes + 1, context);
-				return read.ok && read.value.byteLength <= maxBytes
-					? new TextDecoder().decode(read.value)
-					: undefined;
+				const script =
+					read.ok && read.value.byteLength <= maxBytes
+						? new TextDecoder().decode(read.value)
+						: undefined;
+				readCompleted = true;
+				return script;
 			} finally {
-				await reader.close(context);
+				await closeReader(readCompleted);
 			}
 		},
 	};

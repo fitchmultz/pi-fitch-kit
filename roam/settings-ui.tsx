@@ -15,7 +15,7 @@ import {
 	useMessages,
 	useOverriddenStart,
 } from "@earendil-works/pi-roam/v1/web";
-import { type ReactElement, useMemo, useState } from "react";
+import { type ReactElement, startTransition, useMemo, useState } from "react";
 import { messages } from "./messages.ts";
 import {
 	DEFAULT_FITCH_KIT_SETTINGS,
@@ -62,11 +62,67 @@ function SettingsFields({
 		[t],
 	);
 
+	const changes =
+		onChange === undefined
+			? {}
+			: {
+					calculator: {
+						onChange: (calculator: boolean) => {
+							onChange({ calculator }, "tools-guards");
+						},
+					},
+					backtickGuard: {
+						onChange: (backtickGuard: boolean) => {
+							onChange({ backtickGuard }, "tools-guards");
+						},
+					},
+					tmuxGuard: {
+						onChange: (tmuxGuard: boolean) => {
+							onChange({ tmuxGuard }, "tools-guards");
+						},
+					},
+					openaiTier: {
+						onPick: (openaiTier: OpenAiTier) => {
+							onChange({ openaiTier }, "fast-tiers");
+						},
+					},
+					googleTier: {
+						onPick: (googleTier: GoogleTier) => {
+							onChange({ googleTier }, "fast-tiers");
+						},
+					},
+					xaiFast: {
+						onChange: (xaiFast: boolean) => {
+							onChange({ xaiFast }, "fast-tiers");
+						},
+					},
+					anthropicFast: {
+						onChange: (anthropicFast: boolean) => {
+							onChange({ anthropicFast }, "fast-tiers");
+						},
+					},
+					anthropicImageGuard: {
+						onChange: (anthropicImageGuard: boolean) => {
+							onChange({ anthropicImageGuard }, "context-telemetry");
+						},
+					},
+					localDate: {
+						onChange: (localDate: boolean) => {
+							onChange({ localDate }, "context-telemetry");
+						},
+					},
+					geminiTelemetry: {
+						onChange: (geminiTelemetry: boolean) => {
+							onChange({ geminiTelemetry }, "context-telemetry");
+						},
+					},
+				};
+
 	return (
 		<Stack
 			align="stretch"
 			aria-busy={pending}
-			className={styles.settings}
+			className={styles["settings"]}
 			data-fitchkit-settings=""
 			gap="xxSmall"
 		>
@@ -80,13 +136,7 @@ function SettingsFields({
 					description={t("calculatorDescription")}
 					disabled={pending}
 					label={t("calculator")}
-					onChange={
-						onChange === undefined
-							? undefined
-							: (calculator) => {
-									onChange({ calculator }, "tools-guards");
-								}
-					}
+					{...changes.calculator}
 				/>
 				<Row
 					checked={values.backtickGuard}
@@ -94,13 +144,7 @@ function SettingsFields({
 					description={t("backtickGuardDescription")}
 					disabled={pending}
 					label={t("backtickGuard")}
-					onChange={
-						onChange === undefined
-							? undefined
-							: (backtickGuard) => {
-									onChange({ backtickGuard }, "tools-guards");
-								}
-					}
+					{...changes.backtickGuard}
 				/>
 				<Row
 					checked={values.tmuxGuard}
@@ -108,16 +152,10 @@ function SettingsFields({
 					description={t("tmuxGuardDescription")}
 					disabled={pending}
 					label={t("tmuxGuard")}
-					onChange={
-						onChange === undefined
-							? undefined
-							: (tmuxGuard) => {
-									onChange({ tmuxGuard }, "tools-guards");
-								}
-					}
+					{...changes.tmuxGuard}
 				/>
 			</RowList>
-			{errorGroup === "tools-guards" ? <ErrorLine text={error} /> : null}
+			{error !== undefined && errorGroup === "tools-guards" ? <ErrorLine text={error} /> : null}
 
 			<RowHeading>{t("groupFastTiers")}</RowHeading>
 			<RowList data={{ "data-fitchkit-group": "fast-tiers" }}>
@@ -125,13 +163,7 @@ function SettingsFields({
 					data={{ "data-fitchkit-setting": "openaiTier" }}
 					description={t("openaiTierDescription")}
 					label={t("openaiTier")}
-					onPick={
-						onChange === undefined
-							? undefined
-							: (openaiTier) => {
-									onChange({ openaiTier }, "fast-tiers");
-								}
-					}
+					{...changes.openaiTier}
 					options={openaiOptions}
 					pending={pending}
 					presentation="dropdown"
@@ -141,13 +173,7 @@ function SettingsFields({
 					data={{ "data-fitchkit-setting": "googleTier" }}
 					description={t("googleTierDescription")}
 					label={t("googleTier")}
-					onPick={
-						onChange === undefined
-							? undefined
-							: (googleTier) => {
-									onChange({ googleTier }, "fast-tiers");
-								}
-					}
+					{...changes.googleTier}
 					options={googleOptions}
 					pending={pending}
 					presentation="dropdown"
@@ -159,13 +185,7 @@ function SettingsFields({
 					description={t("xaiFastDescription")}
 					disabled={pending}
 					label={t("xaiFast")}
-					onChange={
-						onChange === undefined
-							? undefined
-							: (xaiFast) => {
-									onChange({ xaiFast }, "fast-tiers");
-								}
-					}
+					{...changes.xaiFast}
 				/>
 				<Row
 					checked={values.anthropicFast}
@@ -173,16 +193,10 @@ function SettingsFields({
 					description={t("anthropicFastDescription")}
 					disabled={pending}
 					label={t("anthropicFast")}
-					onChange={
-						onChange === undefined
-							? undefined
-							: (anthropicFast) => {
-									onChange({ anthropicFast }, "fast-tiers");
-								}
-					}
+					{...changes.anthropicFast}
 				/>
 			</RowList>
-			{errorGroup === "fast-tiers" ? <ErrorLine text={error} /> : null}
+			{error !== undefined && errorGroup === "fast-tiers" ? <ErrorLine text={error} /> : null}
 
 			<RowHeading>{t("groupContextTelemetry")}</RowHeading>
 			<RowList data={{ "data-fitchkit-group": "context-telemetry" }}>
@@ -192,13 +206,7 @@ function SettingsFields({
 					description={t("anthropicImageGuardDescription")}
 					disabled={pending}
 					label={t("anthropicImageGuard")}
-					onChange={
-						onChange === undefined
-							? undefined
-							: (anthropicImageGuard) => {
-									onChange({ anthropicImageGuard }, "context-telemetry");
-								}
-					}
+					{...changes.anthropicImageGuard}
 				/>
 				<Row
 					checked={values.localDate}
@@ -206,13 +214,7 @@ function SettingsFields({
 					description={t("localDateDescription")}
 					disabled={pending}
 					label={t("localDate")}
-					onChange={
-						onChange === undefined
-							? undefined
-							: (localDate) => {
-									onChange({ localDate }, "context-telemetry");
-								}
-					}
+					{...changes.localDate}
 				/>
 				<Row
 					checked={values.geminiTelemetry}
@@ -220,16 +222,12 @@ function SettingsFields({
 					description={t("geminiTelemetryDescription")}
 					disabled={pending}
 					label={t("geminiTelemetry")}
-					onChange={
-						onChange === undefined
-							? undefined
-							: (geminiTelemetry) => {
-									onChange({ geminiTelemetry }, "context-telemetry");
-								}
-					}
+					{...changes.geminiTelemetry}
 				/>
 			</RowList>
-			{errorGroup === "context-telemetry" ? <ErrorLine text={error} /> : null}
+			{error !== undefined && errorGroup === "context-telemetry" ? (
+				<ErrorLine text={error} />
+			) : null}
 		</Stack>
 	);
 }
@@ -264,7 +262,10 @@ export function FitchKitSettings({
 					? undefined
 					: (patch, group) => {
 							setErrorGroup(group);
-							void action.run((ctx) => edit.configure(patch, ctx)).catch(reportError);
+							const result = action.run((ctx) => edit.configure(patch, ctx));
+							startTransition(async () => {
+								await result;
+							});
 						}
 			}
 			pending={action.pending}

@@ -12,8 +12,11 @@ import {
 	type QuestionTimeout,
 } from "./types.ts";
 
+/** Dialog subset of the host UI used by RPC sequential question prompts. */
+export type DialogUi = Pick<ExtensionContext["ui"], "select" | "input">;
+
 type DialogContext = {
-	ui: ExtensionContext["ui"];
+	ui: DialogUi;
 	timeout: QuestionTimeout;
 	signal: AbortSignal | undefined;
 };
@@ -30,7 +33,7 @@ type DialogAnswer = { status: "retry" } | { status: "picked"; answer: string; wa
 /** Ask one question set through sequential select/input dialogs. */
 export async function askWithDialogs(
 	questions: NormalizedQuestion[],
-	ui: ExtensionContext["ui"],
+	ui: DialogUi,
 	timeout: QuestionTimeout,
 	signal: AbortSignal | undefined,
 	handoff = false,

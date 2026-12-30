@@ -4,12 +4,16 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function readList(value: string, isItem: (item: unknown) => boolean): unknown {
+	let list: unknown;
 	try {
-		const list: unknown = JSON.parse(value);
-		return Array.isArray(list) && list.every(isItem) ? list : value;
-	} catch {
-		return value;
+		list = JSON.parse(value);
+	} catch (error) {
+		if (error instanceof SyntaxError) {
+			return value;
+		}
+		throw error;
 	}
+	return Array.isArray(list) && list.every(isItem) ? list : value;
 }
 
 function omitNullOptionals(input: Record<string, unknown>, optional: readonly string[]) {
@@ -19,8 +23,8 @@ function omitNullOptionals(input: Record<string, unknown>, optional: readonly st
 }
 
 function repairOptions(input: Record<string, unknown>) {
-	if (typeof input.options === "string") {
-		input.options = readList(input.options, (option) => typeof option === "string");
+	if (typeof input["options"] === "string") {
+		input["options"] = readList(input["options"], (option) => typeof option === "string");
 	}
 	return input;
 }
@@ -37,12 +41,12 @@ export function repairAskQuestionArguments(args: unknown, fields: object): unkno
 		return args;
 	}
 	const input = omitNullOptionals(args, Object.keys(fields));
-	if (typeof input.questions === "string") {
-		input.questions = readList(input.questions, isRecord);
+	if (typeof input["questions"] === "string") {
+		input["questions"] = readList(input["questions"], isRecord);
 	}
-	if (!Array.isArray(input.questions) || input.questions.length === 0) {
+	if (!Array.isArray(input["questions"]) || input["questions"].length === 0) {
 		return repairOptions(input);
 	}
 	const { question: _question, options: _options, multiSelect: _multiSelect, ...rest } = input;
-	return { ...rest, questions: input.questions.map(repairQuestion) };
+	return { ...rest, questions: input["questions"].map(repairQuestion) };
 }

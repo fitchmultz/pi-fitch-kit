@@ -1,0 +1,5 @@
+package-lock.json linguist-generated=true
+roam/package-lock.json linguist-generated=true
+types/** linguist-generated=true
+* text=auto eol=lf
+*.png binary

@@ -87,16 +87,19 @@ function isResolved(data: unknown): data is Static<typeof Resolved> {
 
 function resolvedRequest(content: string): RequestId | undefined {
 	if (!content.startsWith(NOTICE)) {
-		return;
+		return undefined;
 	}
+	let data: unknown;
 	try {
-		const data: unknown = JSON.parse(content.slice(NOTICE.length));
-		if (isResolved(data)) {
-			return data.request;
-		}
-	} catch {
+		data = JSON.parse(content.slice(NOTICE.length));
+	} catch (error) {
 		// A person may also write a message starting with the notice text.
+		if (error instanceof SyntaxError) {
+			return undefined;
+		}
+		throw error;
 	}
+	return isResolved(data) ? data.request : undefined;
 }
 
 /** Roam steers with a status-only message. Restore the answer in the model's
@@ -322,35 +325,36 @@ function kit(
 				}
 			: {}),
 	});
+	// Official Roam replaces model.provider with a Thing ID before Durable sees
+	// the model. Its held provider still exposes the pi-ai id on its public info.
+	const hooks = extension.hooks?.map((registration) => {
+		if (registration.task !== "pi.generation") {
+			return registration;
+		}
+		const { beforeProviderRequest } = registration.handlers;
+		return {
+			task: registration.task,
+			handlers: {
+				...registration.handlers,
+				beforeProviderRequest(request: ProviderRequest, api: GenerationApi) {
+					const { model } = request;
+					if (model.underlyingProvider !== undefined || model.provider === undefined) {
+						return beforeProviderRequest(request, api);
+					}
+					return beforeProviderRequest(
+						{ ...request, model: { ...model, provider: providerType(model.provider) } },
+						api,
+					);
+				},
+			},
+		};
+	});
 	return {
 		...extension,
 		...(calculator
 			? { namespace: { name: "fitchmultz__fitch_kit", description: "Fitch Kit calculator." } }
 			: {}),
-		// Official Roam replaces model.provider with a Thing ID before Durable sees
-		// the model. Its held provider still exposes the pi-ai id on its public info.
-		hooks: extension.hooks?.map((registration) => {
-			if (registration.task !== "pi.generation") {
-				return registration;
-			}
-			const { beforeProviderRequest } = registration.handlers;
-			return {
-				task: registration.task,
-				handlers: {
-					...registration.handlers,
-					beforeProviderRequest(request: ProviderRequest, api: GenerationApi) {
-						const { model } = request;
-						if (model.underlyingProvider !== undefined || model.provider === undefined) {
-							return beforeProviderRequest(request, api);
-						}
-						return beforeProviderRequest(
-							{ ...request, model: { ...model, provider: providerType(model.provider) } },
-							api,
-						);
-					},
-				},
-			};
-		}),
+		...(hooks === undefined ? {} : { hooks }),
 	};
 }
 

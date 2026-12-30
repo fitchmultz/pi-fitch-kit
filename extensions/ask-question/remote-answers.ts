@@ -1,8 +1,9 @@
 /** Cooperative answer-bus protocol: request shapes and validation. */
 
+import { isRecord } from "../record.ts";
 import { clean } from "./normalize.ts";
 import { MAX_REMOTE_ANSWER_LENGTH, type NormalizedQuestion } from "./types.ts";
-import { isRecord, isStringArray, validId } from "./validate.ts";
+import { isStringArray, validId } from "./validate.ts";
 
 /** A shape-checked request from the cooperative answer bus. */
 export type RemoteAnswerRequest = {
@@ -36,7 +37,7 @@ export function parseRemoteAnswerRequest(data: unknown): RemoteAnswerRequest | u
 	if (!isRecord(data)) {
 		return undefined;
 	}
-	const requestId = data.requestId;
+	const requestId = data["requestId"];
 	if (!validId(requestId)) {
 		return undefined;
 	}

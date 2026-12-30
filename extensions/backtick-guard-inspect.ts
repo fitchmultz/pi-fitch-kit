@@ -7,12 +7,9 @@ import {
 	forEachChild,
 	parse,
 } from "../roam/unbash.ts";
-import {
-	parseShellRunnerArgs,
-	pathBasename,
-	SHELL_RUNNERS,
-	unwrapCommand,
-} from "./tmux-guard-argv.ts";
+import { unwrapCommand } from "./tmux-guard-command.ts";
+import { pathBasename } from "./tmux-guard-paths.ts";
+import { parseShellRunnerArgs, SHELL_RUNNERS } from "./tmux-guard-runners.ts";
 import {
 	argText,
 	commandStdout,

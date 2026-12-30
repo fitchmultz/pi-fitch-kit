@@ -12,6 +12,18 @@ if (existsSync(new URL("../node_modules/esbuild/package.json", import.meta.url))
 	await buildExtensions(await import("esbuild"));
 } else {
 	const prefix = mkdtempSync(join(tmpdir(), "pi-fitch-kit-build-"));
+	const cleanupPrefix = () => {
+		rmSync(prefix, { recursive: true, force: true });
+	};
+	/** @param {NodeJS.Signals} signal */
+	const onSignal = (signal) => {
+		cleanupPrefix();
+		process.off("SIGINT", onSignal);
+		process.off("SIGTERM", onSignal);
+		process.kill(process.pid, signal);
+	};
+	process.on("SIGINT", onSignal);
+	process.on("SIGTERM", onSignal);
 	/** @type {typeof import("esbuild") | undefined} */
 	let esbuild;
 	try {
@@ -25,7 +37,7 @@ if (existsSync(new URL("../node_modules/esbuild/package.json", import.meta.url))
 			"--include=optional",
 			`esbuild@${manifest.devDependencies.esbuild}`,
 		];
-		const npm = process.env.npm_execpath;
+		const npm = process.env["npm_execpath"];
 		if (npm?.endsWith("npm-cli.js") === true) {
 			execFileSync(process.execPath, [npm, ...args], { stdio: "inherit" });
 		} else {
@@ -36,9 +48,11 @@ if (existsSync(new URL("../node_modules/esbuild/package.json", import.meta.url))
 		esbuild = require("esbuild");
 		await buildExtensions(esbuild);
 	} finally {
+		process.off("SIGINT", onSignal);
+		process.off("SIGTERM", onSignal);
 		if (esbuild !== undefined) {
 			await esbuild.stop();
 		}
-		rmSync(prefix, { recursive: true, force: true });
+		cleanupPrefix();
 	}
 }

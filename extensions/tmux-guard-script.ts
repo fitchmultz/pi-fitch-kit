@@ -6,15 +6,10 @@ import type {
 	Word,
 	WordPart,
 } from "../roam/unbash.ts";
-import {
-	isWindowsPath,
-	pathBasename,
-	resolvePathAgainstDir,
-	SCRIPT_RUNNERS,
-	SHELL_RUNNERS,
-	unwrapCommand,
-	type XargsParsed,
-} from "./tmux-guard-argv.ts";
+import { unwrapCommand } from "./tmux-guard-command.ts";
+import { isWindowsPath, pathBasename, resolvePathAgainstDir } from "./tmux-guard-paths.ts";
+import { SCRIPT_RUNNERS, SHELL_RUNNERS } from "./tmux-guard-runners.ts";
+import type { XargsParsed } from "./tmux-guard-xargs.ts";
 
 interface PathResolveOptions {
 	readonly homeDir?: string | undefined;
@@ -77,7 +72,7 @@ const isLiteralWordPart = (part: WordPart): boolean => {
 	}
 };
 
-export const isStaticPathWord = (word: Word): boolean =>
+const isStaticPathWord = (word: Word): boolean =>
 	word.parts === undefined || word.parts.every(isLiteralWordPart);
 
 export const isLiteralWord = (word: Word): boolean =>

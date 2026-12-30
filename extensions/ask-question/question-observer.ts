@@ -1,8 +1,23 @@
 /** Runtime-local observer for the cooperative answer-bus protocol. */
 
 import { hash, randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isRecord, validId } from "./validate.ts";
+import type {
+	EventBus,
+	ExtensionContext,
+	ExtensionHandler,
+	SessionShutdownEvent,
+	SessionStartEvent,
+} from "@earendil-works/pi-coding-agent";
+import { isRecord } from "../record.ts";
+import { MAX_REMOTE_REQUESTS } from "./types.ts";
+import { validId } from "./validate.ts";
+
+/** Narrow ExtensionAPI surface needed by the question observer, channel, and form. */
+export type QuestionPi = {
+	on: ((event: "session_start", handler: ExtensionHandler<SessionStartEvent>) => () => void) &
+		((event: "session_shutdown", handler: ExtensionHandler<SessionShutdownEvent>) => () => void);
+	events: EventBus;
+};
 
 /** A prompt target: which prompt, question, and revision an answer applies to. */
 export type Target = {
@@ -45,7 +60,7 @@ export type QuestionObserver = {
  * Runtime-local receipts attest application only. They are not a durable answer queue.
  */
 class RuntimeObserver implements QuestionObserver {
-	private readonly pi: ExtensionAPI;
+	private readonly pi: QuestionPi;
 	private readonly ownerGeneration = randomUUID();
 	private readonly protocolVersion = 1;
 	private readonly accepted = new Map<string, Receipt>();
@@ -55,7 +70,7 @@ class RuntimeObserver implements QuestionObserver {
 	private mode: ExtensionContext["mode"] | undefined;
 	private current: (() => Waiting | undefined) | undefined;
 
-	constructor(pi: ExtensionAPI) {
+	constructor(pi: QuestionPi) {
 		this.pi = pi;
 		this.unsubscribeQuery = pi.events.on("pi-ask-question:query", (data) => {
 			if (!isRecord(data)) {
@@ -105,11 +120,11 @@ class RuntimeObserver implements QuestionObserver {
 	matches(request: Record<string, unknown>, deadline: number): boolean {
 		// Existing unversioned clients keep their original prompt/revision contract.
 		return (
-			request.protocolVersion === undefined ||
-			(request.protocolVersion === this.protocolVersion &&
-				request.ownerGeneration === this.ownerGeneration &&
-				request.nativeRoot === this.nativeRoot &&
-				request.deadline === deadline)
+			request["protocolVersion"] === undefined ||
+			(request["protocolVersion"] === this.protocolVersion &&
+				request["ownerGeneration"] === this.ownerGeneration &&
+				request["nativeRoot"] === this.nativeRoot &&
+				request["deadline"] === deadline)
 		);
 	}
 
@@ -133,7 +148,7 @@ class RuntimeObserver implements QuestionObserver {
 			requestId,
 			answerFingerprint: fingerprint,
 		});
-		if (this.accepted.size > 1024) {
+		if (this.accepted.size > MAX_REMOTE_REQUESTS) {
 			const oldest = this.accepted.keys().next().value;
 			if (oldest !== undefined) {
 				this.accepted.delete(oldest);
@@ -142,15 +157,16 @@ class RuntimeObserver implements QuestionObserver {
 	}
 
 	private emitSnapshot(query: Record<string, unknown>): void {
-		if (!validId(query.queryId)) {
+		const queryId = query["queryId"];
+		if (!validId(queryId)) {
 			return;
 		}
 		const waiting =
-			query.protocolVersion === this.protocolVersion && this.mode === "tui"
+			query["protocolVersion"] === this.protocolVersion && this.mode === "tui"
 				? this.current?.()
 				: undefined;
 		this.pi.events.emit("pi-ask-question:snapshot", {
-			queryId: query.queryId,
+			queryId,
 			...this.identity(),
 			mode: this.mode,
 			status: this.snapshotStatus(query),
@@ -159,30 +175,27 @@ class RuntimeObserver implements QuestionObserver {
 	}
 
 	private snapshotStatus(query: Record<string, unknown>): "unsupported" | "idle" {
-		if (query.protocolVersion !== this.protocolVersion || this.mode !== "tui") {
+		if (query["protocolVersion"] !== this.protocolVersion || this.mode !== "tui") {
 			return "unsupported";
 		}
 		return "idle";
 	}
 
 	private emitLookupResult(query: Record<string, unknown>): void {
-		if (
-			!validId(query.queryId) ||
-			!validId(query.requestId) ||
-			typeof query.promptId !== "string"
-		) {
+		const queryId = query["queryId"];
+		const requestId = query["requestId"];
+		const promptId = query["promptId"];
+		if (!validId(queryId) || !validId(requestId) || typeof promptId !== "string") {
 			return;
 		}
 		const status = lookupStatus(query, this.owner());
 		const receipt =
-			status === undefined
-				? this.accepted.get(JSON.stringify([query.promptId, query.requestId]))
-				: undefined;
+			status === undefined ? this.accepted.get(JSON.stringify([promptId, requestId])) : undefined;
 		this.pi.events.emit("pi-ask-question:lookup-result", {
-			queryId: query.queryId,
+			queryId,
 			...this.identity(),
-			promptId: query.promptId,
-			requestId: query.requestId,
+			promptId,
+			requestId,
 			status: status ?? (receipt !== undefined ? "answered" : "unknown"),
 			...receipt,
 		});
@@ -193,7 +206,7 @@ class RuntimeObserver implements QuestionObserver {
 	}
 }
 
-export function createQuestionObserver(pi: ExtensionAPI): QuestionObserver {
+export function createQuestionObserver(pi: QuestionPi): QuestionObserver {
 	return new RuntimeObserver(pi);
 }
 
@@ -201,10 +214,13 @@ function lookupStatus(
 	query: Record<string, unknown>,
 	owner: ObserverIdentity & { mode: ExtensionContext["mode"] | undefined },
 ): "unsupported" | "stale" | undefined {
-	if (query.protocolVersion !== owner.protocolVersion || owner.mode !== "tui") {
+	if (query["protocolVersion"] !== owner.protocolVersion || owner.mode !== "tui") {
 		return "unsupported";
 	}
-	if (query.ownerGeneration !== owner.ownerGeneration || query.nativeRoot !== owner.nativeRoot) {
+	if (
+		query["ownerGeneration"] !== owner.ownerGeneration ||
+		query["nativeRoot"] !== owner.nativeRoot
+	) {
 		return "stale";
 	}
 	return undefined;

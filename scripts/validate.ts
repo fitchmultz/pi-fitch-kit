@@ -13,7 +13,7 @@ import {
 	jsonString,
 	jsonStrings,
 	requireRecord,
-} from "./test-harness.ts";
+} from "./json-values.ts";
 
 /** Inputs for structural validation; omitted fields are read from `root`. */
 export type ValidateKitInput = {
@@ -21,6 +21,7 @@ export type ValidateKitInput = {
 	manifest?: Record<string, unknown>;
 	packageJson?: Record<string, unknown>;
 	packageLock?: Record<string, unknown>;
+	roamPackageLock?: Record<string, unknown>;
 	settingsExample?: Record<string, unknown>;
 	agreement?: string;
 	promptOverrides?: ReadonlyMap<string, string>;
@@ -36,6 +37,8 @@ const PI_PACKAGES = [
 
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const UNPINNED_SOURCE = /^(?:npm:(?:@[\w.-]+\/)?[\w.-]+|git:github\.com\/[\w.-]+\/[\w.-]+)$/;
+const SRI_INTEGRITY =
+	/^sha(?:256|384|512)-[A-Za-z0-9+/=]+(?:\s+sha(?:256|384|512)-[A-Za-z0-9+/=]+)*$/;
 const SUBPATH_EXPORTS = [
 	{
 		subpath: "./durable",
@@ -138,45 +141,61 @@ const checkPromptFrontmatter = (
 	}
 };
 
+const validateLockfilePackages = (lockPackages: Record<string, unknown>, label: string): void => {
+	const resolvedOrigins: string[] = [];
+	for (const [pkgPath, rawEntry] of Object.entries(lockPackages)) {
+		const entry = requireRecord(rawEntry, `${label} entry`);
+		const resolved = entry["resolved"];
+		if (typeof resolved !== "string") {
+			continue;
+		}
+		resolvedOrigins.push(new URL(resolved).origin);
+		if (pkgPath === "" || entry["link"] === true) {
+			continue;
+		}
+		const integrity = entry["integrity"];
+		assert(
+			typeof integrity === "string" && SRI_INTEGRITY.test(integrity),
+			`${label} entry ${pkgPath} must declare a valid SRI integrity hash`,
+		);
+	}
+	assert(resolvedOrigins.length > 0, `${label} must contain resolved package origins`);
+	assert(
+		resolvedOrigins.every((origin) => origin === "https://registry.npmjs.org"),
+		`${label} must use only the npm registry; found ${[...new Set(resolvedOrigins)].join(", ")}`,
+	);
+};
+
 const validateRuntimeAndLockfile = (
 	manifest: Record<string, unknown>,
 	packageJson: Record<string, unknown>,
 	packageLock: Record<string, unknown>,
 ): string => {
-	assert(manifest.schemaVersion === 9, "setup manifest schema must be version 9");
-	assert(packageJson.private === true, "package.json must stay private");
+	assert(manifest["schemaVersion"] === 9, "setup manifest schema must be version 9");
+	assert(packageJson["private"] === true, "package.json must stay private");
 	const runtime = jsonField(manifest, "runtime", "manifest runtime");
-	const runtimePi = jsonString(runtime.pi, "runtime.pi");
+	const runtimePi = jsonString(runtime["pi"], "runtime.pi");
 	const piFloor = runtimePi.startsWith(">=") ? runtimePi.slice(2) : undefined;
 	assert(
 		piFloor !== undefined && isExactRelease(piFloor),
 		"runtime.pi must be a >=x.y.z floor without leading zeros",
 	);
 	assert(
-		jsonField(packageJson, "engines", "package engines").node === runtime.node,
+		jsonField(packageJson, "engines", "package engines")["node"] === runtime["node"],
 		"package and manifest Node floors must match",
 	);
 	assert(
-		typeof packageJson.version === "string" && /^\d+\.\d+\.\d+$/.test(packageJson.version),
+		typeof packageJson["version"] === "string" && /^\d+\.\d+\.\d+$/.test(packageJson["version"]),
 		"package version must be a release version",
 	);
 	const lockPackages = jsonField(packageLock, "packages", "lockfile packages");
 	assert(
-		packageLock.version === packageJson.version &&
-			requireRecord(lockPackages[""], "lockfile root package").version === packageJson.version,
+		packageLock["version"] === packageJson["version"] &&
+			requireRecord(lockPackages[""], "lockfile root package")["version"] ===
+				packageJson["version"],
 		"lockfile version must match package.json",
 	);
-	const resolvedOrigins = Object.values(lockPackages)
-		.flatMap((entry) => {
-			const resolved = requireRecord(entry, "lockfile entry").resolved;
-			return typeof resolved === "string" ? [resolved] : [];
-		})
-		.map((resolved) => new URL(resolved).origin);
-	assert(resolvedOrigins.length > 0, "the lockfile must contain resolved package origins");
-	assert(
-		resolvedOrigins.every((origin) => origin === "https://registry.npmjs.org"),
-		`the public lockfile must use only the npm registry; found ${[...new Set(resolvedOrigins)].join(", ")}`,
-	);
+	validateLockfilePackages(lockPackages, "the public lockfile");
 	return piFloor;
 };
 
@@ -212,7 +231,7 @@ const validatePiCohort = (packageJson: Record<string, unknown>, piFloor: string)
 		);
 		const peerMeta = peerDependenciesMeta[dependency];
 		assert(
-			isRecord(peerMeta) && peerMeta.optional === true,
+			isRecord(peerMeta) && peerMeta["optional"] === true,
 			`${dependency} must remain an optional Pi peer`,
 		);
 	}
@@ -231,8 +250,8 @@ const validateBundledResources = (
 	const piField = jsonField(packageJson, "pi", "package pi field");
 	const kitResources = jsonField(manifest, "kitResources", "manifest kitResources");
 	const resourceFiles: string[] = [
-		jsonString(kitResources.workingAgreementTemplate, "kitResources.workingAgreementTemplate"),
-		jsonString(kitResources.settingsExample, "kitResources.settingsExample"),
+		jsonString(kitResources["workingAgreementTemplate"], "kitResources.workingAgreementTemplate"),
+		jsonString(kitResources["settingsExample"], "kitResources.settingsExample"),
 	];
 
 	let promptFiles: string[] = [];
@@ -265,7 +284,7 @@ const validateBundledResources = (
 const validatePackageSources = (manifest: Record<string, unknown>): void => {
 	const retiredPackageSources = new Set<string>();
 	for (const source of jsonStrings(
-		manifest.retiredPackageSourcesWithBuiltinChangeWorkingDir,
+		manifest["retiredPackageSourcesWithBuiltinChangeWorkingDir"],
 		"retiredPackageSourcesWithBuiltinChangeWorkingDir",
 	)) {
 		assert(
@@ -283,8 +302,8 @@ const validatePackageSources = (manifest: Record<string, unknown>): void => {
 	for (const group of ["corePackages", "optionalPackages"]) {
 		for (const [index, entry] of jsonList(manifest[group], group).entries()) {
 			const pkg = requireRecord(entry, `${group}[${index}]`);
-			const id = jsonString(pkg.id, `${group}[${index}].id`);
-			const source = jsonString(pkg.source, `${group} ${id} source`);
+			const id = jsonString(pkg["id"], `${group}[${index}].id`);
+			const source = jsonString(pkg["source"], `${group} ${id} source`);
 			assert(
 				UNPINNED_SOURCE.test(source),
 				`${group} ${id} must use an unpinned npm or Git source: ${source}`,
@@ -295,7 +314,7 @@ const validatePackageSources = (manifest: Record<string, unknown>): void => {
 			seenIds.add(id);
 			seenSources.add(source);
 			assert(
-				jsonString(pkg.provides, `${group} ${id} provides`).length > 0,
+				jsonString(pkg["provides"], `${group} ${id} provides`).length > 0,
 				`${group} ${id} must say what it provides`,
 			);
 		}
@@ -307,7 +326,7 @@ const validateModelRoutesAndSettings = (
 	manifest: Record<string, unknown>,
 	settingsExample: Record<string, unknown>,
 ): void => {
-	const compaction = isRecord(settingsExample.compaction) ? settingsExample.compaction : {};
+	const compaction = isRecord(settingsExample["compaction"]) ? settingsExample["compaction"] : {};
 	for (const key of ["reserveTokens", "keepRecentTokens"]) {
 		const value = compaction[key];
 		assert(
@@ -334,7 +353,7 @@ const validateModelRoutesAndSettings = (
 			`modelContextWindows value for ${route} must be a safe integer exceeding the compaction reserve plus recent tokens`,
 		);
 	}
-	const enabledModels = jsonStrings(settingsExample.enabledModels, "settings enabledModels");
+	const enabledModels = jsonStrings(settingsExample["enabledModels"], "settings enabledModels");
 	assert(
 		new Set(enabledModels).size === enabledModels.length,
 		"settings enabledModels must be unique",
@@ -345,13 +364,13 @@ const validateModelRoutesAndSettings = (
 			`settings enabled model ${route} must be a manifest model route`,
 		);
 	}
-	const defaultRoute = `${jsonString(settingsExample.defaultProvider, "settings defaultProvider")}/${jsonString(
-		settingsExample.defaultModel,
+	const defaultRoute = `${jsonString(settingsExample["defaultProvider"], "settings defaultProvider")}/${jsonString(
+		settingsExample["defaultModel"],
 		"settings defaultModel",
 	)}`;
 	assert(enabledModels.includes(defaultRoute), "settings default model must be enabled");
 	const thinkingLevel = jsonString(
-		settingsExample.defaultThinkingLevel,
+		settingsExample["defaultThinkingLevel"],
 		"settings defaultThinkingLevel",
 	);
 	assert(
@@ -371,12 +390,15 @@ const validateAgreement = (
 		readFileSync(
 			join(
 				root,
-				jsonString(kitResources.workingAgreementTemplate, "kitResources.workingAgreementTemplate"),
+				jsonString(
+					kitResources["workingAgreementTemplate"],
+					"kitResources.workingAgreementTemplate",
+				),
 			),
 			"utf-8",
 		);
 	for (const section of jsonStrings(
-		manifest.workingAgreementSections,
+		manifest["workingAgreementSections"],
 		"workingAgreementSections",
 	)) {
 		const start = `<!-- fitch-pi-kit:${section}:start -->`;
@@ -397,7 +419,7 @@ const validateRoamPlugin = (
 	roamPackageJsonOverride?: Record<string, unknown>,
 ): void => {
 	const chord = jsonField(packageJson, "chord", "package chord");
-	const plugins = jsonStrings(chord.plugins, "package chord.plugins");
+	const plugins = jsonStrings(chord["plugins"], "package chord.plugins");
 	assert(plugins.includes("roam"), 'package.json chord.plugins must include "roam"');
 
 	const roamPluginPath = join("roam", "plugin.json");
@@ -409,10 +431,10 @@ const validateRoamPlugin = (
 	}
 	const roamPlugin = roamPluginOverride ?? readJsonDocument(root, roamPluginPath);
 	assert(
-		roamPlugin.version === packageJson.version,
+		roamPlugin["version"] === packageJson["version"],
 		"roam/plugin.json version must match package.json",
 	);
-	const requires = jsonStrings(roamPlugin.requires, "roam/plugin.json requires");
+	const requires = jsonStrings(roamPlugin["requires"], "roam/plugin.json requires");
 	assert(
 		new Set(requires).size === requires.length,
 		"roam/plugin.json requires must not contain duplicates",
@@ -433,7 +455,7 @@ const validateRoamPlugin = (
 	}
 	const roamPackageJson = roamPackageJsonOverride ?? readJsonDocument(root, roamPackagePath);
 	assert(
-		roamPackageJson.version === packageJson.version,
+		roamPackageJson["version"] === packageJson["version"],
 		"roam/package.json version must match package.json",
 	);
 
@@ -466,12 +488,31 @@ const validateRoamPlugin = (
 	}
 };
 
+const validateRoamLockfile = (
+	root: string,
+	roamPackageLockOverride?: Record<string, unknown>,
+): void => {
+	const roamLockPath = join("roam", "package-lock.json");
+	const roamPackageLock =
+		roamPackageLockOverride ??
+		(lstatSync(join(root, roamLockPath), { throwIfNoEntry: false })?.isFile() === true
+			? readJsonDocument(root, roamLockPath)
+			: undefined);
+	if (roamPackageLock === undefined) {
+		return;
+	}
+	validateLockfilePackages(
+		jsonField(roamPackageLock, "packages", "roam/package-lock.json packages"),
+		"roam/package-lock.json",
+	);
+};
+
 const validateSubpathExports = (root: string, packageJson: Record<string, unknown>): void => {
 	const exportsMap = jsonField(packageJson, "exports", "package exports");
 	const hasDist = lstatSync(join(root, "dist"), { throwIfNoEntry: false })?.isDirectory() === true;
 	for (const { subpath, expectedImport, expectedTypes } of SUBPATH_EXPORTS) {
 		const entry = jsonField(exportsMap, subpath, `package exports ${subpath}`);
-		const typesPath = jsonString(entry.types, `package exports ${subpath}.types`);
+		const typesPath = jsonString(entry["types"], `package exports ${subpath}.types`);
 		assert(
 			typesPath === expectedTypes,
 			`package.json exports["${subpath}"].types must be ${expectedTypes}`,
@@ -480,7 +521,7 @@ const validateSubpathExports = (root: string, packageJson: Record<string, unknow
 			lstatSync(join(root, typesPath), { throwIfNoEntry: false })?.isFile() === true,
 			`package.json exports["${subpath}"].types target missing: ${typesPath}`,
 		);
-		const importPath = jsonString(entry.import, `package exports ${subpath}.import`);
+		const importPath = jsonString(entry["import"], `package exports ${subpath}.import`);
 		assert(
 			importPath === expectedImport,
 			`package.json exports["${subpath}"].import must be ${expectedImport}`,
@@ -507,6 +548,7 @@ export function validateKit(input: ValidateKitInput): { ok: true; manifestChecke
 	validatePiCohort(packageJson, piFloor);
 	const kitResources = validateBundledResources(root, manifest, packageJson, input.promptOverrides);
 	validateRoamPlugin(root, packageJson, input.roamPlugin, input.roamPackageJson);
+	validateRoamLockfile(root, input.roamPackageLock);
 	validateSubpathExports(root, packageJson);
 	validatePackageSources(manifest);
 	validateModelRoutesAndSettings(manifest, settingsExample);

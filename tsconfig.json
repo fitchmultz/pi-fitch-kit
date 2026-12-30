@@ -1,28 +1,27 @@
 {
+  "extends": "./tsconfig.base.json",
   "compilerOptions": {
-    "target": "ES2024",
-    "lib": ["ES2024", "DOM", "DOM.Iterable", "ESNext.Disposable"],
+    "target": "ES2025",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "strict": true,
     "allowJs": true,
     "checkJs": true,
     "resolveJsonModule": true,
-    "noUnusedLocals": true,
-    "noUnusedParameters": true,
-    "noImplicitReturns": true,
-    "noFallthroughCasesInSwitch": true,
-    "noImplicitOverride": true,
-    "noUncheckedIndexedAccess": true,
-    "exactOptionalPropertyTypes": true,
-    "noUncheckedSideEffectImports": true,
-    "forceConsistentCasingInFileNames": true,
     "noEmit": true,
-    "noCheck": false,
-    "erasableSyntaxOnly": true,
-    "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["durable/**/*.ts", "extensions/**/*.ts", "scripts/**/*.ts", "scripts/*.mjs"]
+  "include": [
+    "durable/**/*.ts",
+    "extensions/**/*.ts",
+    "roam/ask-question-arguments.ts",
+    "roam/math.ts",
+    "roam/unbash.ts",
+    "scripts/**/*.ts",
+    "scripts/*.mjs",
+    "tests/**/*.ts",
+    "tools/*.mjs",
+    "types/**/*.d.ts"
+  ]
 }

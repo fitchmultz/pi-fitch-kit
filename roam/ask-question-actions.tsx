@@ -4,6 +4,7 @@ import {
 	type ButtonSemantic,
 	Stack,
 } from "@earendil-works/elanor-react";
+import { reportError } from "@earendil-works/pi-roam/v1";
 import { useMessages } from "@earendil-works/pi-roam/v1/web";
 import { type ReactElement, type ReactNode, useState } from "react";
 import styles from "./ask-question-form.module.css";
@@ -21,17 +22,16 @@ export function usePendingAction<Action extends string>(): PendingActionState<Ac
 	const [active, setActive] = useState<Action | undefined>(undefined);
 	const track = (action: Action, run: () => Promise<unknown>): void => {
 		setActive(action);
-		const reset = (): void => {
-			setActive((current) => (current === action ? undefined : current));
+		const finish = async (): Promise<void> => {
+			try {
+				await run();
+			} finally {
+				setActive((current) => (current === action ? undefined : current));
+			}
 		};
-		try {
-			void run()
-				.finally(reset)
-				.catch(() => undefined);
-		} catch (error) {
-			reset();
-			throw error;
-		}
+		finish().catch((error: unknown) => {
+			reportError("Fitch Kit could not submit a request response", error);
+		});
 	};
 	return [active, track] as const;
 }
@@ -73,9 +73,10 @@ function ActionButton({
 	const pending = activeAction === action;
 	const actionsDisabled = anyPending || refreshing || !canAnswer;
 	const handoff = action === "done" || action === "unable" ? action : undefined;
+	const className = styles["actionButton"];
 	return (
 		<Button
-			className={styles.actionButton}
+			{...(className === undefined ? {} : { className })}
 			data-fitchkit-handoff={handoff}
 			disabled={actionDisabled({ anyPending, canAnswer, pending, refreshing })}
 			hierarchy={hierarchy}
@@ -86,7 +87,7 @@ function ActionButton({
 				onClick?.();
 			}}
 			pending={pending}
-			semantic={semantic}
+			{...(semantic === undefined ? {} : { semantic })}
 			type={action === "send" ? "submit" : "button"}
 		>
 			{t(pending ? "sending" : action)}

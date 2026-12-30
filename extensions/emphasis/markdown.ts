@@ -73,29 +73,39 @@ function unparsedLinkSpanStart(line: string, closeIdx: number): number {
 
 function decorateMarksAndPills(text: string, ctx: DecorateContext, palette: Palette): string {
 	// Avoid emitting \x1b[ inside an unparsed `[...](` span, or marked pairs the CSI `[` with `](` as a fake link.
-	if (text.includes("](")) {
-		return text
-			.split(/(\r?\n)/)
-			.map((part, idx) => {
-				if (idx % 2 === 1) {
-					return part;
-				}
-				const closeIdx = part.lastIndexOf("](");
-				if (closeIdx < 0) {
-					return decorateMarksAndPills(part, ctx, palette);
-				}
-				const spanStart = unparsedLinkSpanStart(part, closeIdx);
-				const splitAt = closeIdx + 2;
-				const before =
-					spanStart > 0 ? decorateMarksAndPills(part.slice(0, spanStart), ctx, palette) : "";
-				return (
-					before +
-					part.slice(spanStart, splitAt) +
-					decorateMarksAndPills(part.slice(splitAt), ctx, palette)
-				);
-			})
-			.join("");
+	if (!text.includes("](")) {
+		return decoratePlainText(text, ctx, palette);
 	}
+	return text
+		.split(/(\r?\n)/)
+		.map((part, idx) => (idx % 2 === 0 ? decorateUnparsedLinks(part, ctx, palette) : part))
+		.join("");
+}
+
+function decorateUnparsedLinks(line: string, ctx: DecorateContext, palette: Palette): string {
+	// Find the rightmost span first, since it may contain other `](` sequences.
+	const spans: Array<{ start: number; end: number }> = [];
+	let limit = line.length;
+	while (limit >= 2) {
+		const close = line.lastIndexOf("](", limit - 2);
+		if (close < 0) {
+			break;
+		}
+		const start = unparsedLinkSpanStart(line, close);
+		spans.push({ start, end: close + 2 });
+		limit = start;
+	}
+	const out: string[] = [];
+	let cursor = 0;
+	for (const { start, end } of spans.reverse()) {
+		out.push(decoratePlainText(line.slice(cursor, start), ctx, palette), line.slice(start, end));
+		cursor = end;
+	}
+	out.push(decoratePlainText(line.slice(cursor), ctx, palette));
+	return out.join("");
+}
+
+function decoratePlainText(text: string, ctx: DecorateContext, palette: Palette): string {
 	const afterMark = restoreAfterMark(ctx, palette);
 	let out = text;
 	const { passed } = palette;
@@ -143,9 +153,14 @@ function avoidLeadingAutolink(text: FramedText): FramedText | undefined {
 }
 
 function avoidTrailingAutolink(text: FramedText): FramedText | undefined {
-	const split = text.text.match(/^([\s\S]*?)([^A-Za-z0-9._+-]+)$/);
-	const [, prefix = "", suffix = ""] = split ?? [];
-	return prefix.length > 0 ? { ...text, text: prefix, right: suffix } : undefined;
+	const content = text.text;
+	let split = content.length;
+	while (split > 0 && !/[A-Za-z0-9._+-]/.test(content.charAt(split - 1))) {
+		split -= 1;
+	}
+	return split > 0 && split < content.length
+		? { ...text, text: content.slice(0, split), right: content.slice(split) }
+		: undefined;
 }
 
 function safeBoldSpan(
@@ -168,11 +183,22 @@ function decorateBoldLine(
 	avoidLeadingEdge: boolean,
 	avoidTrailingEdge: boolean,
 ): string {
-	const [, left = "", text = "", right = ""] = segment.match(/^([ \t]*)([\s\S]*?)([ \t]*)$/) ?? [];
-	if (text.length === 0) {
+	let start = 0;
+	while (segment[start] === " " || segment[start] === "\t") {
+		start += 1;
+	}
+	if (start === segment.length) {
 		return segment;
 	}
-	const span = safeBoldSpan({ left, text, right }, avoidLeadingEdge, avoidTrailingEdge);
+	let end = segment.length;
+	while (segment[end - 1] === " " || segment[end - 1] === "\t") {
+		end -= 1;
+	}
+	const span = safeBoldSpan(
+		{ left: segment.slice(0, start), text: segment.slice(start, end), right: segment.slice(end) },
+		avoidLeadingEdge,
+		avoidTrailingEdge,
+	);
 	if (span === undefined) {
 		return decorateMarksAndPills(segment, { ...ctx, inBold: false }, palette);
 	}

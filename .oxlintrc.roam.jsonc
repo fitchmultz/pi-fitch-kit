@@ -1,0 +1,74 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "extends": ["./.oxlintrc.base.jsonc"],
+  "options": {
+    "typeAware": true,
+    "typeCheck": false,
+    "denyWarnings": true,
+    "reportUnusedDisableDirectives": "error",
+    "respectEslintDisableDirectives": false,
+  },
+  "overrides": [
+    {
+      "files": ["roam/**/*.{js,jsx,ts,tsx}"],
+      "plugins": ["react"],
+      "rules": {
+        "react/exhaustive-deps": "off",
+        "react/jsx-key": "error",
+        "react/jsx-no-duplicate-props": "error",
+        "react/jsx-no-undef": "error",
+        "react/react-in-jsx-scope": "off",
+        "react/no-object-type-as-default-prop": "off",
+        "import/no-unassigned-import": [
+          "error",
+          {
+            "allow": ["**/*.css", "server-only", "client-only"],
+          },
+        ],
+      },
+    },
+    {
+      "files": ["roam/**/*.{js,jsx,tsx}"],
+      "plugins": ["jsx-a11y"],
+      "rules": {
+        "jsx-a11y/no-noninteractive-element-interactions": "error",
+        "jsx-a11y/no-noninteractive-tabindex": "error",
+        "jsx-a11y/prefer-tag-over-role": "off",
+        "jsx-a11y/no-autofocus": "off",
+      },
+    },
+    {
+      "files": ["roam/**/*.{jsx,tsx}"],
+      "rules": {
+        "typescript/explicit-module-boundary-types": "off",
+        "typescript/no-misused-promises": [
+          "error",
+          {
+            "checksConditionals": true,
+          },
+        ],
+      },
+    },
+    {
+      "files": ["roam/test/**/*.test.{ts,tsx}"],
+      "rules": {
+        "typescript/no-floating-promises": [
+          "error",
+          {
+            "checkThenables": true,
+            "ignoreIIFE": false,
+            "ignoreVoid": false,
+            "allowForKnownSafeCalls": [
+              {
+                "from": "package",
+                "package": "node:test",
+                "name": ["describe", "it"],
+              },
+            ],
+            "allowForKnownSafePromises": [],
+          },
+        ],
+      },
+    },
+  ],
+}

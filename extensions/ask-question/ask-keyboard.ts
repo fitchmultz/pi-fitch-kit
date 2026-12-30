@@ -1,21 +1,38 @@
 /** Keyboard-mode ask flow: full-screen form plus cooperative-bus wiring. */
 
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Component, TUI } from "@earendil-works/pi-tui";
 import { isAbortError } from "../errno.ts";
+import type { FormTheme, FormWidgetUi } from "./form-page.ts";
 // This module is already lazy. A nested native import bypasses official Pi's host aliases.
-import { QuestionForm } from "./question-form.ts";
-import type { QuestionObserver } from "./question-observer.ts";
+import { QuestionForm, type FormKeys } from "./question-form.ts";
+import type { QuestionObserver, QuestionPi } from "./question-observer.ts";
 import type { Presentation } from "./form-answers.ts";
 import type { NormalizedQuestion, QuestionResult, QuestionTimeout } from "./types.ts";
+
+type DisposableComponent = Component & { dispose?: () => void };
+
+/** Host UI subset needed to run the full-screen keyboard question form. */
+export type QuestionUi = FormWidgetUi & {
+	custom: (
+		factory: (
+			tui: TUI,
+			theme: FormTheme,
+			keybindings: FormKeys,
+			done: (result: QuestionResult) => void,
+		) => DisposableComponent | Promise<DisposableComponent>,
+		options?: Parameters<ExtensionContext["ui"]["custom"]>[1],
+	) => Promise<QuestionResult>;
+};
 
 const isSignalAborted = (signal: AbortSignal | undefined): boolean => signal?.aborted === true;
 
 /** Ask through the full-screen keyboard UI with cooperative-bus support. */
 export async function askWithKeyboard(params: {
 	questions: NormalizedQuestion[];
-	ui: ExtensionContext["ui"];
-	pi: ExtensionAPI;
+	ui: QuestionUi;
+	pi: QuestionPi;
 	observer: QuestionObserver;
 	presentation: Presentation;
 	timeout: QuestionTimeout;
@@ -28,7 +45,7 @@ export async function askWithKeyboard(params: {
 	const promptId = presentation.mode === "steer" ? randomUUID() : presentation.promptId;
 	let form: QuestionForm | undefined;
 	try {
-		return await params.ui.custom<QuestionResult>(
+		return await params.ui.custom(
 			(tui, theme, keys, done) => {
 				form = new QuestionForm(
 					{

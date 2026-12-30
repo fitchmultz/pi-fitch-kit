@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
-import { accessSync, constants, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -147,9 +147,16 @@ function preprocess(
 
 function onPath(command: string): boolean {
 	const name = process.platform === "win32" ? `${command}.exe` : command;
-	return (process.env.PATH ?? "").split(delimiter).some((dir) => {
+	return (process.env["PATH"] ?? "").split(delimiter).some((dir) => {
+		if (dir === "") {
+			return false;
+		}
+		const candidate = join(dir, name);
 		try {
-			accessSync(join(dir, name), constants.X_OK);
+			if (!statSync(candidate).isFile()) {
+				return false;
+			}
+			accessSync(candidate, constants.X_OK);
 			return true;
 		} catch {
 			return false;
@@ -236,6 +243,8 @@ function spawnPlayer({ command, args, env }: Command, hasInput: boolean, detache
 	});
 }
 
+const MAX_PLAYER_OUTPUT_CHARS = 64 * 1024;
+
 async function run(
 	step: Command,
 	signal?: AbortSignal,
@@ -246,7 +255,11 @@ async function run(
 	const child = spawnPlayer(step, input !== undefined, detached);
 	let output = "";
 	child.stdout?.setEncoding("utf8").on("data", (data: string) => {
-		output += data;
+		if (output.length >= MAX_PLAYER_OUTPUT_CHARS) {
+			return;
+		}
+		const remaining = MAX_PLAYER_OUTPUT_CHARS - output.length;
+		output += data.length <= remaining ? data : data.slice(0, remaining);
 	});
 	const aborter = createChildAborter(child, detached);
 	const onAbort = (): void => aborter.abort();
@@ -292,6 +305,7 @@ export async function playAudioStream(
 	signal.throwIfAborted();
 	const player = planStreamPlayback(speed, process.platform, onPath);
 	const iterator = chunks[Symbol.asyncIterator]();
+	let primaryFailed = false;
 	try {
 		const first = await iterator.next();
 		if (first.done === true) {
@@ -314,11 +328,20 @@ export async function playAudioStream(
 		onFirstAudio?.();
 		await playWavBuffer(wav, speed, signal);
 	} catch (error) {
+		primaryFailed = true;
 		// An async generator queues return() behind any pending read.
 		abortSource?.();
 		throw error;
 	} finally {
-		await iterator.return?.();
+		if (primaryFailed) {
+			try {
+				await iterator.return?.();
+			} catch {
+				// Preserve primary playback error or abort.
+			}
+		} else {
+			await iterator.return?.();
+		}
 	}
 }
 

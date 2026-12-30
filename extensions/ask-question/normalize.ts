@@ -7,7 +7,7 @@ import {
 	type Answer,
 	type NormalizedQuestion,
 } from "./types.ts";
-import { isRecord } from "./validate.ts";
+import { isRecord } from "../record.ts";
 
 export function handoffAnswer(
 	question: NormalizedQuestion,
@@ -54,15 +54,15 @@ function normalizeOptions(options: unknown): string[] {
 }
 
 function rawQuestions(params: Record<string, unknown>): unknown[] {
-	if (Array.isArray(params.questions) && params.questions.length > 0) {
-		return Array.from(params.questions);
+	if (Array.isArray(params["questions"]) && params["questions"].length > 0) {
+		return Array.from(params["questions"]);
 	}
 	return [
 		{
 			id: "question_1",
-			question: params.question,
-			options: params.options,
-			multiSelect: params.multiSelect,
+			question: params["question"],
+			options: params["options"],
+			multiSelect: params["multiSelect"],
 		},
 	];
 }
@@ -91,15 +91,15 @@ export function normalize(params: unknown): NormalizedQuestion[] {
 		if (!isRecord(entry)) {
 			continue;
 		}
-		const text = clean(entry.question);
+		const text = clean(entry["question"]);
 		if (text === undefined) {
 			continue;
 		}
 		result.push({
-			id: nextQuestionId(entry.id, index, assigned),
+			id: nextQuestionId(entry["id"], index, assigned),
 			question: text,
-			options: normalizeOptions(entry.options),
-			multiSelect: entry.multiSelect === true,
+			options: normalizeOptions(entry["options"]),
+			multiSelect: entry["multiSelect"] === true,
 		});
 	}
 

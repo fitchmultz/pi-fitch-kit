@@ -9,7 +9,7 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { resolveAgentDir } from "./host.ts";
 import { getDeferredBranch } from "./session-entries.ts";
-import { isRecord } from "./stash-state.ts";
+import { isRecord } from "./record.ts";
 import { formatTtsRate, normalizeTtsRate, PREBUILT_TTS_VOICES } from "./tts-core.ts";
 import {
 	SIGKILL_GRACE_MS,
@@ -102,8 +102,8 @@ function restoreAuto(ctx: ExtensionContext): boolean {
 			continue;
 		}
 		const { data } = entry;
-		if (isRecord(data) && data.sessionId === sessionId && typeof data.enabled === "boolean") {
-			return data.enabled;
+		if (isRecord(data) && data["sessionId"] === sessionId && typeof data["enabled"] === "boolean") {
+			return data["enabled"];
 		}
 	}
 	return false;

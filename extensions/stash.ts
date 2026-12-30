@@ -10,12 +10,12 @@ import { getAgentDir, resolveAgentDir } from "./host.ts";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { EXECUTION_CWD_CHANGED_EVENT, resolveExecutionCwd } from "./execution-cwd.ts";
 import { writeStateFileAtomic } from "./state-file.ts";
+import { isRecord } from "./record.ts";
 import {
 	clampSelectedIndex,
 	compactCwdScope,
 	countLabel,
 	isBlankDraft,
-	isRecord,
 	latestDraft,
 	MAX_STASHED_DRAFTS,
 	previewDraft,
@@ -48,7 +48,7 @@ function resolveShortcut(
 	if (typeof value === "string") {
 		const trimmed = value.trim();
 		if (trimmed.length > 0) {
-			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-007: Pi exposes no keybinding-ID parser; forward the configured string to Pi's matcher.
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Pi's matcher accepts binding strings, but its public API has no parser to narrow a configured shortcut to KeyId.
 			return trimmed as KeyId;
 		}
 	}
@@ -68,8 +68,10 @@ function readConfig(file: string): unknown {
 	try {
 		return JSON.parse(raw);
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		throw new Error(`Failed to parse ${file}: ${message}`, { cause: error });
+		if (!(error instanceof SyntaxError)) {
+			throw error;
+		}
+		throw new Error(`Failed to parse ${file}: ${error.message}`, { cause: error });
 	}
 }
 
@@ -85,7 +87,7 @@ export function resolveShortcuts(agentDir: string = getAgentDir()): {
 	if (!isRecord(parsed)) {
 		throw new Error(`Invalid config in ${file}: expected a JSON object`);
 	}
-	const shortcuts = "shortcuts" in parsed ? parsed.shortcuts : undefined;
+	const shortcuts = "shortcuts" in parsed ? parsed["shortcuts"] : undefined;
 	if (shortcuts === undefined || shortcuts === null) {
 		return { ...DEFAULT_SHORTCUTS };
 	}
@@ -93,8 +95,8 @@ export function resolveShortcuts(agentDir: string = getAgentDir()): {
 		throw new Error(`Invalid shortcuts in ${file}: expected an object`);
 	}
 	return {
-		stash: resolveShortcut(shortcuts.stash, DEFAULT_SHORTCUTS.stash, "stash", file),
-		restore: resolveShortcut(shortcuts.restore, DEFAULT_SHORTCUTS.restore, "restore", file),
+		stash: resolveShortcut(shortcuts["stash"], DEFAULT_SHORTCUTS.stash, "stash", file),
+		restore: resolveShortcut(shortcuts["restore"], DEFAULT_SHORTCUTS.restore, "restore", file),
 	};
 }
 
@@ -126,8 +128,10 @@ function loadDrafts(file: string): string[] {
 	try {
 		parsed = JSON.parse(text);
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		throw new Error(`Invalid stash file ${file}: ${message}`, { cause: error });
+		if (!(error instanceof SyntaxError)) {
+			throw error;
+		}
+		throw new Error(`Invalid stash file ${file}: ${error.message}`, { cause: error });
 	}
 	const drafts = readDrafts(parsed);
 	if (drafts === undefined) {
@@ -180,12 +184,20 @@ async function withStashLock<T>(file: string, signal: AbortSignal, run: () => T)
 			await delay(20, undefined, { signal });
 		}
 	}
+	let result: T;
 	try {
 		signal.throwIfAborted();
-		return run();
-	} finally {
-		await rmdir(lock);
+		result = run();
+	} catch (error) {
+		try {
+			await rmdir(lock);
+		} catch {
+			// Preserve primary error thrown by run() or abort.
+		}
+		throw error;
 	}
+	await rmdir(lock);
+	return result;
 }
 
 async function updateDrafts(
@@ -501,7 +513,8 @@ function parseDraftNumber(value: string): number | undefined {
 	if (!/^\d+$/.test(value)) {
 		return undefined;
 	}
-	return Number.parseInt(value, 10);
+	const parsed = Number.parseInt(value, 10);
+	return parsed >= 1 && Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
 type StashListAction =
