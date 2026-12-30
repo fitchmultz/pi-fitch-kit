@@ -17,7 +17,7 @@ function declarationText(path: string): string {
 	);
 }
 
-function emit(dir: string, types: string, ...files: string[]): void {
+function emit(dir: string, types: string, lib: string, ...files: string[]): void {
 	execFileSync(
 		process.execPath,
 		[
@@ -26,12 +26,36 @@ function emit(dir: string, types: string, ...files: string[]): void {
 			"--declaration",
 			"--emitDeclarationOnly",
 			"--target",
-			"ES2024",
+			"ES2025",
+			"--lib",
+			lib,
 			"--module",
+			"NodeNext",
+			"--moduleResolution",
 			"NodeNext",
 			"--types",
 			types,
 			"--strict",
+			"--exactOptionalPropertyTypes",
+			"--noUncheckedIndexedAccess",
+			"--noPropertyAccessFromIndexSignature",
+			"--noUnusedLocals",
+			"--noUnusedParameters",
+			"--noImplicitReturns",
+			"--noFallthroughCasesInSwitch",
+			"--noImplicitOverride",
+			"--allowUnusedLabels",
+			"false",
+			"--allowUnreachableCode",
+			"false",
+			"--noUncheckedSideEffectImports",
+			"--forceConsistentCasingInFileNames",
+			"--verbatimModuleSyntax",
+			"--erasableSyntaxOnly",
+			"--skipLibCheck",
+			"false",
+			"--noCheck",
+			"false",
 			"--allowImportingTsExtensions",
 			"--rootDir",
 			root,
@@ -43,11 +67,18 @@ function emit(dir: string, types: string, ...files: string[]): void {
 	);
 }
 
+/** Emits public `.d.ts` declarations for `./tts` and `./durable` into `out`. */
 export function emitPublicTypes(out: string): void {
 	const dir = mkdtempSync(join(tmpdir(), "pi-kit-declarations-"));
 	try {
-		emit(dir, "node", "extensions/tts-core.ts");
-		emit(dir, "", "durable/index.ts", "extensions/expr-eval-fork.d.ts");
+		emit(dir, "node", "ES2025,ESNext.Disposable", "extensions/tts-core.ts");
+		emit(
+			dir,
+			"",
+			"ES2025,DOM,ESNext.Disposable",
+			"durable/index.ts",
+			"extensions/expr-eval-fork.d.ts",
+		);
 		mkdirSync(join(out, "durable/shared"), { recursive: true });
 		const tts = declarationText(join(dir, "extensions/tts-core.d.ts"));
 		writeFileSync(join(out, "tts.d.ts"), header + tts);

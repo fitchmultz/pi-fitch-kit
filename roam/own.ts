@@ -124,7 +124,7 @@ type NormalizedAsk =
 	| { dismissId: RequestId }
 	| { delivery: "wait" | "steer"; input: AskQuestionInput };
 
-function isRequestId(value: string): value is RequestId {
+export function isRequestId(value: string): value is RequestId {
 	return checkValue(requestId, value) === undefined;
 }
 

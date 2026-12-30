@@ -229,7 +229,7 @@ function deferredAssistantStream(
 			outer.push({ type: "error", reason: aborted ? "aborted" : "error", error: message });
 			outer.end(message);
 		});
-	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-008: AssistantMessageEventStream carries #private and private fields; DeferredAssistantMessageEventStream implements its full public API (push, end, result, async iteration) without importing pi-ai/compat at startup.
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The deferred stream implements the public stream contract without loading pi-ai/compat at startup; private fields prevent structural assignment.
 	return outer as unknown as AssistantMessageEventStream;
 }
 

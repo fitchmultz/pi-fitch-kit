@@ -58,7 +58,7 @@ const ROLE_LABELS: Readonly<Record<string, string>> = {
 };
 
 export function roleLabel(role: string): string {
-	const mapped = ROLE_LABELS[role];
+	const mapped = Object.hasOwn(ROLE_LABELS, role) ? ROLE_LABELS[role] : undefined;
 	if (mapped !== undefined) {
 		return mapped;
 	}

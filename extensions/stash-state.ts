@@ -1,14 +1,11 @@
 import { basename } from "node:path";
 import { tui } from "./host.ts";
+import { isRecord } from "./record.ts";
 
 export const MAX_STASHED_DRAFTS = 10;
 
 export function isBlankDraft(text: string | undefined): boolean {
 	return text === undefined || text.trim().length === 0;
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isStringArray(value: unknown): value is string[] {

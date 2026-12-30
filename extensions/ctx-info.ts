@@ -16,7 +16,11 @@ import {
 } from "./ctx-info/loadout.ts";
 import { resolveExecutionCwd } from "./execution-cwd.ts";
 import { getDeferredBranch } from "./session-entries.ts";
-import { PREVIEW_SECTIONS_EVENT, type PreviewSectionsRequest } from "./system-prompt-preview.ts";
+import {
+	isSectionsRecord,
+	PREVIEW_SECTIONS_EVENT,
+	type PreviewSectionsRequest,
+} from "./system-prompt-preview.ts";
 import type {
 	OverlayCustomFactory,
 	OverlayKeybindings,
@@ -62,25 +66,24 @@ type SystemSectionsInput = Pick<
 const DEFAULT_SELECTED_TOOLS = ["read", "bash", "edit", "write"] as const;
 const SKILL_READERS = ["read", "bash"] as const;
 
-function isSectionsRecord(value: unknown): value is Record<string, string> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
-		return false;
-	}
-	return Object.values(value).every((entry) => typeof entry === "string");
+function hasHostSectionsBuilder(
+	module: unknown,
+): module is { buildSystemPromptSections: (input: SystemPromptOptions) => unknown } {
+	return (
+		typeof module === "object" &&
+		module !== null &&
+		"buildSystemPromptSections" in module &&
+		typeof module.buildSystemPromptSections === "function"
+	);
 }
 
 function resolveHostSectionsBuilder(module: unknown): SystemPromptSectionsBuilder | undefined {
-	if (
-		typeof module !== "object" ||
-		module === null ||
-		!("buildSystemPromptSections" in module) ||
-		typeof module.buildSystemPromptSections !== "function"
-	) {
+	if (!hasHostSectionsBuilder(module)) {
 		return undefined;
 	}
-	const fn = module.buildSystemPromptSections;
+	const build = module.buildSystemPromptSections.bind(module);
 	return (input) => {
-		const built: unknown = Reflect.apply(fn, module, [input]);
+		const built = build(input);
 		return isSectionsRecord(built) ? built : {};
 	};
 }
@@ -146,8 +149,8 @@ function preparedSectionsInput(
 	options: SystemPromptOptions,
 	sections: NonNullable<SystemMessage["sections"]>,
 ): SystemSectionsInput {
-	const projectContextSection = sections.project_context ?? "";
-	const skillsSection = sections.skills ?? "";
+	const projectContextSection = sections["project_context"] ?? "";
+	const skillsSection = sections["skills"] ?? "";
 	return {
 		contextFiles: projectContextSection.length > 0 ? (options.contextFiles ?? []) : [],
 		skills: skillsSection.length > 0 ? invocableSkills(options.skills ?? []) : [],
@@ -195,14 +198,12 @@ function fallbackSectionsOnOfficialHost(options: SystemPromptOptions): SystemSec
 			? sdk().formatSkillsForPrompt(skills, skillFileReadTool).trim()
 			: "";
 	const customSections = options.sections ?? {};
+	const { project_context: projectContext = "", skills: customSkills = "" } = customSections;
 	const projectContextBody =
-		customSections.project_context !== undefined && customSections.project_context.length > 0
-			? customSections.project_context
+		projectContext.length > 0
+			? projectContext
 			: renderProjectContextBody(options.contextFiles ?? []);
-	const skillsBody =
-		customSections.skills !== undefined && customSections.skills.length > 0
-			? customSections.skills
-			: builtSkills;
+	const skillsBody = customSkills.length > 0 ? customSkills : builtSkills;
 	return preparedSectionsInput(options, {
 		...Object.fromEntries(
 			Object.entries(customSections).map(([name, body]) => [name, wrapSection(name, body)]),
@@ -322,7 +323,10 @@ function snapshotTools(
 function registerCtx(pi: ExtensionAPI): void {
 	let codemodePreviewPromise: Promise<CodemodePreview> | undefined;
 	const getCodemodePreview = (): Promise<CodemodePreview> => {
-		codemodePreviewPromise ??= prepareCodemodePreview(pi);
+		codemodePreviewPromise ??= prepareCodemodePreview(pi).catch((error: unknown) => {
+			codemodePreviewPromise = undefined;
+			throw error;
+		});
 		return codemodePreviewPromise;
 	};
 	let prepared: PreparedPrompt | undefined;

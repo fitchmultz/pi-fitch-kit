@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { tui } from "../host.ts";
+import { isRecord } from "../record.ts";
 import { getDeferredBranch, getDeferredEntry } from "../session-entries.ts";
 import { deferredBranchForEvent } from "./branch-cache.ts";
 import type { QuestionDraft } from "./form-answers.ts";
@@ -14,7 +15,7 @@ import type {
 	QuestionResult,
 	QuestionTimeout,
 } from "./types.ts";
-import { isRecord, isStringArray, validId } from "./validate.ts";
+import { isStringArray, validId } from "./validate.ts";
 
 const PENDING = "fitch-kit-pending-question";
 const REPLY = "fitch-kit-question-reply";
@@ -29,17 +30,17 @@ type PendingQuestions = {
 function isPending(data: unknown): data is Pending {
 	return (
 		isRecord(data) &&
-		typeof data.sessionId === "string" &&
-		validId(data.id) &&
-		Array.isArray(data.questions) &&
-		data.questions.length > 0 &&
-		data.questions.every(
+		typeof data["sessionId"] === "string" &&
+		validId(data["id"]) &&
+		Array.isArray(data["questions"]) &&
+		data["questions"].length > 0 &&
+		data["questions"].every(
 			(item: unknown) =>
 				isRecord(item) &&
-				typeof item.id === "string" &&
-				typeof item.question === "string" &&
-				isStringArray(item.options) &&
-				typeof item.multiSelect === "boolean",
+				typeof item["id"] === "string" &&
+				typeof item["question"] === "string" &&
+				isStringArray(item["options"]) &&
+				typeof item["multiSelect"] === "boolean",
 		)
 	);
 }
@@ -48,7 +49,7 @@ function isReply(entry: { customType: string; details?: unknown }): entry is {
 	customType: typeof REPLY;
 	details: { id: string };
 } {
-	return entry.customType === REPLY && isRecord(entry.details) && validId(entry.details.id);
+	return entry.customType === REPLY && isRecord(entry.details) && validId(entry.details["id"]);
 }
 
 type ContextEditEntry = Extract<SessionEntry, { type: "context_edit" }>;
@@ -135,7 +136,7 @@ export function registerPendingQuestions(
 	let active: { id: string; controller: AbortController } | undefined;
 	let blocking = false;
 	let sending: string | undefined;
-	const key = process.env.PI_ANSWER_KEY?.toLowerCase() ?? "f8";
+	const key = process.env["PI_ANSWER_KEY"]?.toLowerCase() ?? "f8";
 	const shortcut = isFunctionKey(key) ? key : undefined;
 	const available = () => !active && !blocking && sending === undefined;
 

@@ -1,0 +1,27 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "extends": ["./.oxlintrc.base.jsonc"],
+  "options": {
+    "typeAware": true,
+    "typeCheck": false,
+    "denyWarnings": true,
+    "reportUnusedDisableDirectives": "error",
+    "respectEslintDisableDirectives": false,
+  },
+  // Exclude only the 13 Roam-SDK-dependent files from root lint (root CI runs without roam/node_modules).
+  // The 3 SDK-free shared modules (roam/math.ts, roam/unbash.ts, roam/ask-question-arguments.ts) stay covered here;
+  // all 16 roam/ files are semantically linted via .oxlintrc.roam.jsonc whenever roam/node_modules is installed.
+  "ignorePatterns": [
+    "roam/ask-question-actions.tsx",
+    "roam/ask-question-drafts.ts",
+    "roam/ask-question-form.tsx",
+    "roam/messages.ts",
+    "roam/own.ts",
+    "roam/plugin.ts",
+    "roam/server.ts",
+    "roam/settings-ui.tsx",
+    "roam/test/**",
+    "roam/web.tsx",
+    "roam/worker.ts",
+  ],
+}

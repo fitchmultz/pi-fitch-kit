@@ -33,18 +33,18 @@ function askQuestionCard(call: CardCall): AskQuestionCard {
 		return { kind: "ask" };
 	}
 	const args = prepareAskQuestionArgs(call.args.value);
-	if (nonBlankString(args.readId) !== undefined) {
+	if (nonBlankString(args["readId"]) !== undefined) {
 		return { kind: "read" };
 	}
-	if (nonBlankString(args.dismissId) !== undefined) {
+	if (nonBlankString(args["dismissId"]) !== undefined) {
 		return { kind: "dismiss" };
 	}
-	const batch = args.questions;
+	const batch = args["questions"];
 	if (Array.isArray(batch) && batch.length > 0) {
 		const prompts: string[] = [];
 		for (const entry of batch) {
 			if (isRecord(entry)) {
-				const text = nonBlankString(entry.question);
+				const text = nonBlankString(entry["question"]);
 				if (text !== undefined) {
 					prompts.push(text);
 				}
@@ -56,7 +56,7 @@ function askQuestionCard(call: CardCall): AskQuestionCard {
 		const only = prompts.at(0);
 		return only === undefined ? { kind: "ask" } : { kind: "prompt", prompt: only };
 	}
-	const direct = nonBlankString(args.question);
+	const direct = nonBlankString(args["question"]);
 	return direct === undefined ? { kind: "ask" } : { kind: "prompt", prompt: direct };
 }
 
@@ -97,7 +97,7 @@ function sessionNameTarget(call: CardCall): string | undefined {
 	if (call.args.kind !== "object") {
 		return undefined;
 	}
-	return nonBlankString(call.args.value.name);
+	return nonBlankString(call.args.value["name"]);
 }
 
 export default defineFacet((_host, self) => {

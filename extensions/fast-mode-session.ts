@@ -16,6 +16,7 @@ import {
 import { applyOpenAiOrXaiTierToPayload, ultrafastEligible } from "./fast-mode-payload.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredBranch } from "./session-entries.ts";
+import { isRecord } from "./record.ts";
 
 const TERMINAL_RESPONSES = new Set<unknown>([
 	"response.completed",
@@ -53,15 +54,12 @@ const PAUSE_ENTRY = "openai-tier-pause";
 const tierKey = ({ provider, model, tier }: TierRequest): string =>
 	JSON.stringify([provider, model, tier]);
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
-
 // Pi's cache warmer reuses the request callbacks without emitting message_end.
 // The native hooks omit the stream options (including cacheWarm) on idle replays.
 export function isCacheReplay(event: object, data: unknown, ctx: ExtensionContext): boolean {
 	return (
 		("cacheWarm" in event && event.cacheWarm === true) ||
-		(isRecord(data) && data.cacheWarm === true) ||
+		(isRecord(data) && data["cacheWarm"] === true) ||
 		ctx.isIdle()
 	);
 }
@@ -71,12 +69,12 @@ const isCompactionTrigger = (payload: object): boolean => {
 		return false;
 	}
 	const last: unknown = payload.input.at(-1);
-	return isRecord(last) && last.type === "compaction_trigger";
+	return isRecord(last) && last["type"] === "compaction_trigger";
 };
 
 function readPauseAction(data: unknown, sessionId: string): PauseAction | undefined {
 	// Forks can copy the entries but have a different native session ID.
-	if (!isRecord(data) || data.sessionId !== sessionId) {
+	if (!isRecord(data) || data["sessionId"] !== sessionId) {
 		return undefined;
 	}
 	const { action, provider, model, tier } = data;
@@ -116,14 +114,14 @@ const TIER_NOT_ALLOWED =
 	/\bservice_tier_not_allowed\b|\b(?:Ultrafast|Fast) mode isn't available for the selected model in your workspace\b/;
 
 function fallbackRejectedTier(value: unknown, tier: OpenAITier): boolean {
-	if (!isRecord(value) || value.type !== "service_tier_fallback") {
+	if (!isRecord(value) || value["type"] !== "service_tier_fallback") {
 		return false;
 	}
 	const { error, details } = value;
-	if (!isRecord(error) || error.code !== "service_tier_not_allowed") {
+	if (!isRecord(error) || error["code"] !== "service_tier_not_allowed") {
 		return false;
 	}
-	const rejected = isRecord(details) ? details.rejectedTier : undefined;
+	const rejected = isRecord(details) ? details["rejectedTier"] : undefined;
 	return rejected === undefined || rejected === tier;
 }
 

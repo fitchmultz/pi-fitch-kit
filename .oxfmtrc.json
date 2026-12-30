@@ -12,7 +12,7 @@
   "sortPackageJson": true,
   "sortTailwindcss": false,
   "jsdoc": false,
-  "ignorePatterns": ["package-lock.json"],
+  "ignorePatterns": ["package-lock.json", "roam/package-lock.json"],
   "overrides": [
     {
       "files": ["**/*.json", "**/*.jsonc"],

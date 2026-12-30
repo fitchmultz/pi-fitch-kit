@@ -37,11 +37,16 @@ import { googleTierStatePath, registerGoogleTier } from "./google-tier.ts";
 // /reload replaces the extension module but keeps the same session manager.
 // Hand off only that manager's unresolved launch error to its next factory.
 const RELOAD_ERRORS = Symbol.for("pi-fitch-kit.openai-reload-errors");
+const isReloadErrorStore = (value: unknown): value is WeakMap<object, unknown> =>
+	value instanceof WeakMap;
 const reloadGlobals: typeof globalThis & {
-	[RELOAD_ERRORS]?: WeakMap<ExtensionContext["sessionManager"], string>;
+	[RELOAD_ERRORS]?: unknown;
 } = globalThis;
-reloadGlobals[RELOAD_ERRORS] ??= new WeakMap();
-const reloadErrors = reloadGlobals[RELOAD_ERRORS];
+const existingReloadErrors = reloadGlobals[RELOAD_ERRORS];
+const reloadErrors: WeakMap<object, unknown> = isReloadErrorStore(existingReloadErrors)
+	? existingReloadErrors
+	: new WeakMap<object, unknown>();
+reloadGlobals[RELOAD_ERRORS] = reloadErrors;
 
 /** The startup validation error implied by the --fast/--ultrafast flags, if any. */
 const startupFlagError = (
@@ -92,7 +97,8 @@ const handleSessionStart = (
 		if (event.reason === "startup") {
 			error = applyStartupFlags(pi, ctx);
 		} else if (event.reason === "reload") {
-			error = reloadErrors.get(ctx.sessionManager);
+			const stored = reloadErrors.get(ctx.sessionManager);
+			error = typeof stored === "string" ? stored : undefined;
 		}
 	}
 	reloadErrors.delete(ctx.sessionManager);

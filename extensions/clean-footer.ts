@@ -106,10 +106,7 @@ class FooterSnapshot {
 		this.pendingLeaf = undefined;
 		if (ctx !== undefined && ctx.mode === "tui" && this.factsDirty) {
 			const manager = ctx.sessionManager;
-			const leaf = manager.getLeafId();
-			if (!this.applyForwardDelta(manager, leaf)) {
-				this.reconcileFromEntries(manager, leaf);
-			}
+			this.refreshFacts(manager, manager.getLeafId());
 			this.factsDirty = false;
 		}
 		this.dirty = true;
@@ -142,9 +139,9 @@ class FooterSnapshot {
 		const leaf = manager.getLeafId();
 		if (sessionId !== this.sessionId || sessionFile !== this.sessionFile) {
 			this.resetFacts(sessionId, sessionFile);
-			this.applyForwardDelta(manager, leaf);
+			this.refreshFacts(manager, leaf);
 		} else if (this.factsDue(leaf)) {
-			this.applyForwardDelta(manager, leaf);
+			this.refreshFacts(manager, leaf);
 			if (this.pendingLeaf === undefined) {
 				this.factsDirty = false;
 			} else {
@@ -196,6 +193,12 @@ class FooterSnapshot {
 
 	private factsDue(leaf: string | null): boolean {
 		return this.factsDirty && (this.pendingLeaf === undefined || leaf !== this.pendingLeaf);
+	}
+
+	private refreshFacts(manager: SessionManager, leaf: string | null): void {
+		if (!this.applyForwardDelta(manager, leaf)) {
+			this.reconcileFromEntries(manager, leaf);
+		}
 	}
 
 	private collectForwardDelta(
@@ -289,7 +292,7 @@ type ActiveCwd = {
 
 function activeExecutionCwd(pi: ExtensionAPI, ctx: ExtensionContext): ActiveCwd {
 	const sessionCwd = ctx.sessionManager.getCwd();
-	const hostExecutionCwd: unknown = Reflect.get(ctx, "executionCwd");
+	const hostExecutionCwd = "executionCwd" in ctx ? ctx.executionCwd : undefined;
 	if (typeof hostExecutionCwd === "string" && hostExecutionCwd !== "") {
 		return { cwd: hostExecutionCwd, sessionCwd, hasExecutionCwd: true };
 	}
@@ -348,10 +351,10 @@ function packItems(items: string[], width: number, theme: Theme): string[] {
 
 function modelLabels({ ctx, footerData }: FooterFrame): { short: string; full: string } {
 	const model = tui().replaceControlCharacters(ctx.model?.id.split("/").pop() ?? "no-model");
-	const persistent: unknown = Reflect.get(ctx, "persistent");
+	const persistent = "persistent" in ctx && ctx.persistent === true;
 	const thinking =
 		ctx.model?.reasoning === true
-			? ` • ${persistent === true ? "persistent" : tui().replaceControlCharacters(ctx.thinkingLevel ?? "off")}`
+			? ` • ${persistent ? "persistent" : tui().replaceControlCharacters(ctx.thinkingLevel ?? "off")}`
 			: "";
 	const provider =
 		footerData.getAvailableProviderCount() > 1 && ctx.model !== undefined
@@ -415,12 +418,12 @@ type RenderKey = {
 
 function buildModelKey(ctx: ExtensionContext, footerData: ReadonlyFooterDataProvider): string {
 	const model = ctx.model;
-	const persistent: unknown = Reflect.get(ctx, "persistent");
+	const persistent = "persistent" in ctx && ctx.persistent === true;
 	const modelPart =
 		model === undefined
 			? ""
 			: `${model.provider}\0${model.id}\0${String(model.reasoning)}\0${String(model.contextWindow)}`;
-	return `${modelPart}\0${ctx.thinkingLevel ?? ""}\0${String(persistent === true)}\0${String(footerData.getAvailableProviderCount() > 1)}`;
+	return `${modelPart}\0${ctx.thinkingLevel ?? ""}\0${String(persistent)}\0${String(footerData.getAvailableProviderCount() > 1)}`;
 }
 
 function buildScalarKey(

@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	fsyncSync,
+	mkdirSync,
+	openSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname } from "node:path";
 import { errnoCode } from "./errno.ts";
 
@@ -49,14 +58,65 @@ export function invalidateStateFileCache<T>(cache: StateFileCache<T>, path?: str
 	}
 }
 
-/** Atomically replace a state file via a same-directory temp file and rename. */
-export function writeStateFileAtomic(statePath: string, content: string, mode = 0o600): void {
-	mkdirSync(dirname(statePath), { recursive: true });
-	const temp = `${statePath}.${randomUUID()}.tmp`;
+const DIR_FSYNC_IGNORED = new Set(["EINVAL", "EPERM", "EBADF", "EISDIR"]);
+
+function syncDirectoryBestEffort(dir: string): void {
+	let dirFd: number | undefined;
 	try {
-		writeFileSync(temp, content, { flag: "wx", mode });
-		renameSync(temp, statePath);
-	} finally {
-		rmSync(temp, { force: true });
+		dirFd = openSync(dir, "r");
+		fsyncSync(dirFd);
+		const opened = dirFd;
+		dirFd = undefined;
+		closeSync(opened);
+	} catch (error) {
+		if (dirFd !== undefined) {
+			try {
+				closeSync(dirFd);
+			} catch {
+				// Preserve directory sync error handling.
+			}
+		}
+		const code = errnoCode(error);
+		if (code === undefined || !DIR_FSYNC_IGNORED.has(code)) {
+			throw error;
+		}
 	}
+}
+
+/** Atomically replace a state file via a same-directory temp file, fsync, and rename. */
+export function writeStateFileAtomic(statePath: string, content: string, mode = 0o600): void {
+	const dir = dirname(statePath);
+	mkdirSync(dir, { recursive: true });
+	const temp = `${statePath}.${randomUUID()}.tmp`;
+	let fd: number | undefined;
+	let created = false;
+	let renamed = false;
+	try {
+		fd = openSync(temp, "wx", mode);
+		created = true;
+		writeFileSync(fd, content, "utf8");
+		fsyncSync(fd);
+		const opened = fd;
+		fd = undefined;
+		closeSync(opened);
+		renameSync(temp, statePath);
+		renamed = true;
+	} catch (error) {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// Preserve primary write/sync error.
+			}
+		}
+		if (created && !renamed) {
+			try {
+				rmSync(temp, { force: true });
+			} catch {
+				// Preserve primary write/rename error.
+			}
+		}
+		throw error;
+	}
+	syncDirectoryBestEffort(dir);
 }

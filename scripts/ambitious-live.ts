@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { disposeSession, requireRecord } from "./test-harness.ts";
+import { disposeSession, requireRecord } from "../tests/support/test-harness.test-support.ts";
 import type {
 	createAgentSession as CreateAgentSessionFn,
 	DefaultResourceLoader,
@@ -28,11 +28,17 @@ const isHostSdk = (module: unknown): module is HostSdk =>
 	typeof module === "object" &&
 	module !== null &&
 	"DefaultResourceLoader" in module &&
+	typeof module.DefaultResourceLoader === "function" &&
 	"ModelRuntime" in module &&
+	typeof module.ModelRuntime === "function" &&
 	"SessionManager" in module &&
+	typeof module.SessionManager === "function" &&
 	"SettingsManager" in module &&
+	typeof module.SettingsManager === "function" &&
 	"createAgentSession" in module &&
-	"getAgentDir" in module;
+	typeof module.createAgentSession === "function" &&
+	"getAgentDir" in module &&
+	typeof module.getAgentDir === "function";
 
 /** One live writer-contract case. */
 type WriterCase = {
@@ -52,7 +58,7 @@ const host =
 		? resolve(process.argv[2])
 		: dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))));
 const modelRef =
-	process.argv[3] ?? `${process.env.PI_PROVIDER ?? ""}/${process.env.PI_MODEL ?? ""}`;
+	process.argv[3] ?? `${process.env["PI_PROVIDER"] ?? ""}/${process.env["PI_MODEL"] ?? ""}`;
 const repeats = Number(process.argv[4] ?? 1);
 const command = process.argv[5] ?? "ambitious";
 assert.ok(Number.isInteger(repeats) && repeats > 0 && repeats <= 5, "repeats must be 1–5");
@@ -449,9 +455,9 @@ try {
 	mkdirSync(agentDir);
 	mkdirSync(cwd);
 	// Native auth may refresh OAuth; never print/copy credentials or record payload traces.
-	delete process.env.PI_CACHE_TRACE_DIR;
-	process.env.PI_CODING_AGENT_DIR = agentDir;
-	process.env.PI_PACKAGE_DIR = host;
+	delete process.env["PI_CACHE_TRACE_DIR"];
+	process.env["PI_CODING_AGENT_DIR"] = agentDir;
+	process.env["PI_PACKAGE_DIR"] = host;
 	const runtime = await HostModelRuntime.create({
 		authPath: join(authDir, "auth.json"),
 		modelsPath: join(authDir, "models.json"),
@@ -801,7 +807,7 @@ Skip jargon, shorthand and cryptic tag chains.
 			version: requireRecord(
 				JSON.parse(readFileSync(join(host, "package.json"), "utf-8")),
 				"host package.json",
-			).version,
+			)["version"],
 			model: modelRef,
 			repeats,
 			failures,

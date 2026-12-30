@@ -1,7 +1,6 @@
 /** Publishes prompt state and processes cooperative remote answers on the shared bus. */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { QuestionObserver, Target } from "./question-observer.ts";
+import type { QuestionObserver, QuestionPi, Target } from "./question-observer.ts";
 import {
 	parseRemoteAnswerRequest,
 	validateRemoteAnswer,
@@ -24,7 +23,7 @@ export type ChannelHost = {
 
 /** Wiring the channel needs from the registering ask flow. */
 export type PromptChannelDeps = {
-	pi: ExtensionAPI;
+	pi: QuestionPi;
 	observer: QuestionObserver;
 	timeout: QuestionTimeout;
 	signal: AbortSignal | undefined;
@@ -132,7 +131,7 @@ export class PromptChannel {
 			return;
 		}
 		// Other live owners on the shared bus must not acknowledge this prompt.
-		if (request.promptId !== this.deps.promptId) {
+		if (request["promptId"] !== this.deps.promptId) {
 			return;
 		}
 		const receipt = (status: "answered" | "stale" | "invalid") =>
@@ -150,7 +149,7 @@ export class PromptChannel {
 			receipt("stale");
 			return;
 		}
-		const validated = validateRemoteAnswer(request.answer, question);
+		const validated = validateRemoteAnswer(request["answer"], question);
 		if (validated === undefined || this.acceptedRequests.size >= MAX_REMOTE_REQUESTS) {
 			receipt("invalid");
 			return;
@@ -164,8 +163,8 @@ export class PromptChannel {
 		question: NormalizedQuestion,
 	): boolean {
 		return (
-			request.questionId === question.id &&
-			request.revision === this.revision &&
+			request["questionId"] === question.id &&
+			request["revision"] === this.revision &&
 			!this.acceptedRequests.has(request.requestId) &&
 			this.deps.observer.matches(request, this.deps.timeout.deadline)
 		);

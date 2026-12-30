@@ -97,8 +97,8 @@ export function hasNativeImageBudgetHost(sdk?: object): boolean {
 	try {
 		const host = sdk ?? codingAgent();
 		return (
-			Reflect.get(host, "supportsNativeImageBudget") === true ||
-			typeof Reflect.get(host, "applyRequestImageBudget") === "function"
+			("supportsNativeImageBudget" in host && host.supportsNativeImageBudget === true) ||
+			("applyRequestImageBudget" in host && typeof host.applyRequestImageBudget === "function")
 		);
 	} catch {
 		return false;
@@ -116,9 +116,12 @@ export function detectHostCapabilities(): {
 		return {
 			// A standalone extension can replace the built-in in tool listings.
 			supportsBuiltinChangeWorkingDir:
-				typeof Reflect.get(host, "createChangeWorkingDirExtension") === "function",
-			supportsToolExposure: typeof Reflect.get(settings, "getToolExposure") === "function",
-			supportsCompactView: typeof Reflect.get(settings, "getCompactView") === "function",
+				"createChangeWorkingDirExtension" in host &&
+				typeof host.createChangeWorkingDirExtension === "function",
+			supportsToolExposure:
+				"getToolExposure" in settings && typeof settings.getToolExposure === "function",
+			supportsCompactView:
+				"getCompactView" in settings && typeof settings.getCompactView === "function",
 		};
 	} catch {
 		return {

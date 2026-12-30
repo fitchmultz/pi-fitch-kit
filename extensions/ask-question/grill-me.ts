@@ -127,7 +127,7 @@ export function registerGrillMe(pi: ExtensionAPI): void {
 		unsubscribePreview = pi.events.on(PREVIEW_SECTIONS_EVENT, (request) => {
 			if (grillMeMode && isPreviewSectionsRequest(request) && !isDelegatedSubagent(request.ctx)) {
 				const { sections } = request;
-				sections.grill_me = grillMePrompt(
+				sections["grill_me"] = grillMePrompt(
 					request.ctx.hasUI && pi.getActiveTools().includes("ask_question"),
 				);
 			}
@@ -161,7 +161,7 @@ export function registerGrillMe(pi: ExtensionAPI): void {
 			const guidance = grillMePrompt(useTool);
 			if (event.systemPromptOptions.forceSystemPrompt === undefined) {
 				const { sections } = event.systemPromptOptions;
-				sections.grill_me = guidance;
+				sections["grill_me"] = guidance;
 				return;
 			}
 			return { systemPrompt: `${event.systemPrompt}\n\n${guidance}` };

@@ -1,17 +1,15 @@
 import assert from "node:assert/strict";
 import { existsSync, rmSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { after, before, describe, it, type TestContext } from "node:test";
 import {
 	BACKGROUND_CONTEXT as context,
-	type Ctx,
 	idOf,
 	type InputOf,
 	type JsonObject,
 	type JsonValue,
-	type PiRoamPrincipal,
 	Request,
 	type RequestId,
 	RequestInbox,
@@ -50,7 +48,6 @@ import {
 	testServer,
 	within,
 } from "@earendil-works/pi-roam/v1/testing";
-import type { ConversationView, EntryRecord, LiveState } from "@earendil-works/pi-roam/v1/web";
 import {
 	fauxAssistantMessage,
 	fauxText,
@@ -100,7 +97,15 @@ async function stagePluginFixture(): Promise<string> {
 }
 
 const PLUGIN_ROOT = await stagePluginFixture();
-process.once("exit", () => rmSync(PLUGIN_ROOT, { recursive: true, force: true }));
+function removePluginFixture(): void {
+	rmSync(PLUGIN_ROOT, { recursive: true, force: true });
+}
+process.once("exit", removePluginFixture);
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+	process.once(signal, () => {
+		process.exit(128 + constants.signals[signal]);
+	});
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -141,14 +146,18 @@ function heldProviderType(ref: unknown): string {
 	if (!isRecord(ref)) {
 		throw new Error("Expected a held provider reference.");
 	}
-	const info = ref.info;
-	if (!isRecord(info) || !isRecord(info.value) || typeof info.value.providerType !== "string") {
+	const info = ref["info"];
+	if (
+		!isRecord(info) ||
+		!isRecord(info["value"]) ||
+		typeof info["value"]["providerType"] !== "string"
+	) {
 		throw new Error("Expected held provider info with a providerType.");
 	}
-	return info.value.providerType;
+	return info["value"]["providerType"];
 }
 
-function isView(value: unknown): value is ConversationView {
+function isView(value: unknown): value is { readonly entries: readonly unknown[] } {
 	return (
 		typeof value === "object" &&
 		value !== null &&
@@ -157,22 +166,55 @@ function isView(value: unknown): value is ConversationView {
 	);
 }
 
-function entryText(entry: EntryRecord): string {
-	const message = entry.model?.[0];
-	if (message === undefined) {
-		return "";
+type Transcript = NonNullable<ReturnType<typeof readView>>;
+
+function readView(value: unknown) {
+	if (!isView(value)) {
+		return;
 	}
-	if (typeof message.content === "string") {
-		return message.content;
-	}
-	return message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+	const entries = value.entries.map((entry) => {
+		assert.ok(isRecord(entry) && typeof entry["kind"] === "string");
+		const model = entry["model"];
+		const message: unknown = Array.isArray(model) ? model[0] : undefined;
+		return { kind: entry["kind"], message };
+	});
+	const docs = "docs" in value ? value.docs : undefined;
+	const live = isRecord(docs) ? docs["pi.live"] : undefined;
+	return { entries, live: isRecord(live) ? live : undefined };
 }
 
-function lastResult(view: ConversationView): unknown {
+function entryText({ message }: Transcript["entries"][number]): string {
+	if (!isRecord(message)) {
+		return "";
+	}
+	const content = message["content"];
+	if (typeof content === "string") {
+		return content;
+	}
+	assert.ok(Array.isArray(content));
+	return content
+		.map((part: unknown) => {
+			if (!isRecord(part) || part["type"] !== "text") {
+				return "";
+			}
+			assert.ok(typeof part["text"] === "string");
+			return part["text"];
+		})
+		.join("");
+}
+
+function isToolResult(
+	message: unknown,
+): message is { readonly role: "toolResult"; readonly isError: boolean } {
+	return (
+		isRecord(message) && message["role"] === "toolResult" && typeof message["isError"] === "boolean"
+	);
+}
+
+function lastResult(view: Transcript): unknown {
 	const entry = view.entries.findLast(({ kind }) => kind === "pi.tool-result");
 	assert.ok(entry);
-	const message = entry.model?.[0];
-	assert.ok(message?.role === "toolResult" && !message.isError, entryText(entry));
+	assert.ok(isToolResult(entry.message) && !entry.message.isError, entryText(entry));
 	const result: unknown = JSON.parse(entryText(entry));
 	return result;
 }
@@ -242,9 +284,20 @@ async function runTool(harness: TestHarness, tool: string, args: JsonObject) {
 }
 
 await describe("Fitch Kit session requests", async () => {
-	let server: TestServer;
+	let server: TestServer | undefined;
 	let by: PagePerson;
-	let probe: string;
+	let probe: string | undefined;
+	type RootCtx = Parameters<Parameters<TestServer["host"]["root"]>[0]>[0];
+
+	function runningServer(): TestServer {
+		assert.ok(server);
+		return server;
+	}
+
+	function probeDirectory(): string {
+		assert.ok(probe !== undefined);
+		return probe;
+	}
 
 	before(async () => {
 		// A later generation hook observes what the model receives, not the unmodified
@@ -389,20 +442,22 @@ await describe("Fitch Kit session requests", async () => {
 
 	after(async () => {
 		try {
-			await server.close(context);
+			await server?.close(context);
 		} finally {
-			await rm(probe, { recursive: true, force: true });
+			if (probe !== undefined) {
+				await rm(probe, { recursive: true, force: true });
+			}
 		}
 	});
 
-	function asOwner<T>(fn: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>) {
-		return server.host.root(fn, withAbortSignal(AbortSignal.timeout(15_000), context), {
+	function asOwner<T>(fn: (ctx: RootCtx) => Promise<T>) {
+		return runningServer().host.root(fn, withAbortSignal(AbortSignal.timeout(15_000), context), {
 			principal: by,
 		});
 	}
 
-	function asWorker<T>(session: SessionId, fn: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>) {
-		return server.host.root(fn, context, { principal: { kind: "worker", session } });
+	function asWorker<T>(session: SessionId, fn: (ctx: RootCtx) => Promise<T>) {
+		return runningServer().host.root(fn, context, { principal: { kind: "worker", session } });
 	}
 
 	async function sessionScript(
@@ -410,12 +465,13 @@ await describe("Fitch Kit session requests", async () => {
 		offline = false,
 		seen?: { provider?: string },
 	) {
-		const workspace = await server.host.root(
+		const current = runningServer();
+		const workspace = await current.host.root(
 			async (ctx) => (await ctx.get(Things, {})).pi({}, ctx),
 			context,
 		);
 		const provider = offline
-			? await server.host.root(
+			? await current.host.root(
 					async (ctx) =>
 						(
 							await makeThing(
@@ -433,7 +489,7 @@ await describe("Fitch Kit session requests", async () => {
 					context,
 				)
 			: await testModelProvider(
-					server,
+					current,
 					{
 						workspace,
 						by,
@@ -445,7 +501,7 @@ await describe("Fitch Kit session requests", async () => {
 		if (seen !== undefined) {
 			seen.provider = provider;
 		}
-		const session = await server.host.root(async (ctx) => {
+		const session = await current.host.root(async (ctx) => {
 			const made = await makeWorkspace(
 				await ctx.get(Things, {}),
 				SessionWorkspace,
@@ -484,19 +540,23 @@ await describe("Fitch Kit session requests", async () => {
 		});
 	}
 
-	function transcript(session: SessionId, done: (view: ConversationView) => boolean) {
+	function transcript(session: SessionId, done: (view: Transcript) => boolean) {
 		return asOwner(async (ctx) => {
 			const feed = withTicks(
 				await ctx.get(AgentConversation, { session, conversation: ROOT_CONVERSATION }),
 				"read",
 			);
 			assert.ok(feed);
-			const view = await until(
+			const currentView = await until(
 				feed.view,
-				(value) => isView(value) && done(value),
+				(value) => {
+					const view = readView(value);
+					return view !== undefined && done(view);
+				},
 				within("the conversation", ctx),
 			);
-			assert.ok(isView(view));
+			const view = readView(currentView);
+			assert.ok(view);
 			return view;
 		});
 	}
@@ -508,7 +568,7 @@ await describe("Fitch Kit session requests", async () => {
 	}
 
 	await it("applies the Google tier on the first request through a held provider", async () => {
-		const seed = await seededSettings(server);
+		const seed = await seededSettings(runningServer());
 		await asOwner(async (ctx) => {
 			const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, seed), "edit");
 			assert.ok(edit);
@@ -522,22 +582,22 @@ await describe("Fitch Kit session requests", async () => {
 		const reply = view.entries.find(({ kind }) => kind === "pi.assistant");
 		assert.ok(reply);
 		assert.equal(entryText(reply), '{"config":{"serviceTier":"flex"}}');
-		const model: unknown = JSON.parse(await readFile(join(probe, "model.json"), "utf8"));
+		const model: unknown = JSON.parse(await readFile(join(probeDirectory(), "model.json"), "utf8"));
 		assert.ok(isRecord(model));
-		assert.equal(model.provider, seen.provider);
+		assert.equal(model["provider"], seen.provider);
 		assert.equal("underlyingProvider" in model, false);
 	});
 
 	await it("resolves held provider info live and ignores stale info after withdrawal", async (t) => {
-		const seed = await seededSettings(server);
+		const seed = await seededSettings(runningServer());
 		await asOwner(async (ctx) => {
 			const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, seed), "edit");
 			assert.ok(edit);
 			await edit.configure({ googleTier: "flex" }, ctx);
 		});
 		const local = await testHarness(
-			server,
-			{ plugins: [PLUGIN_ROOT, TEST_MODEL_PROVIDER, probe] },
+			runningServer(),
+			{ plugins: [PLUGIN_ROOT, TEST_MODEL_PROVIDER, probeDirectory()] },
 			context,
 		);
 		t.after(() => local.close(context));
@@ -568,6 +628,7 @@ await describe("Fitch Kit session requests", async () => {
 					return held;
 				}
 			}
+			return;
 		};
 		await until(holding, () => heldProvider() !== undefined, within("held provider", context));
 		const saved = heldProvider();
@@ -583,7 +644,7 @@ await describe("Fitch Kit session requests", async () => {
 					{ conversationId: 1, taskId: 2 },
 				);
 				if (isRecord(changed) && "payload" in changed) {
-					payload = changed.payload;
+					payload = changed["payload"];
 				}
 			}
 			return payload;
@@ -725,7 +786,7 @@ await describe("Fitch Kit session requests", async () => {
 	});
 
 	await it("runs name_session in parallel batches while serializing naming calls", async () => {
-		await rm(join(probe, "naming-wait"), { force: true });
+		await rm(join(probeDirectory(), "naming-wait"), { force: true });
 		const parallel = await sessionScript([
 			callsAnswer([
 				{ tool: "name_session", args: { name: "wait-for-sibling" } },
@@ -734,7 +795,7 @@ await describe("Fitch Kit session requests", async () => {
 			"Done.",
 		]);
 		await finished(parallel);
-		assert.equal(await readFile(join(probe, "naming-wait"), "utf8"), "parallel");
+		assert.equal(await readFile(join(probeDirectory(), "naming-wait"), "utf8"), "parallel");
 
 		const workspaceName = (session: SessionId) =>
 			asOwner(async (ctx) => (await ctx.get(Workspace, { workspace: session })).info.value.name);
@@ -749,23 +810,25 @@ await describe("Fitch Kit session requests", async () => {
 		]);
 		const view = await finished(ordered);
 		assert.equal(await workspaceName(ordered), "alpha-coordinator");
-		const results = view.entries.flatMap((entry) =>
-			entry.kind === "pi.tool-result" ? [entry.model?.[0]] : [],
-		);
 		assert.equal(
-			results.filter((message) => message?.role === "toolResult" && message.isError).length,
+			view.entries.filter(
+				({ kind, message }) =>
+					kind === "pi.tool-result" && isToolResult(message) && message.isError,
+			).length,
 			1,
 		);
 	});
 
-	function live({ docs }: ConversationView): LiveState | undefined {
-		return docs["pi.live"];
+	function liveTool({ live }: Transcript): Record<string, unknown> | undefined {
+		const tools = live?.["tools"];
+		const tool: unknown = Array.isArray(tools) ? tools[0] : undefined;
+		return isRecord(tool) ? tool : undefined;
 	}
 
 	async function beforePark() {
 		const session = await sessionAsking({ ...choices, question: "Interrupt before park?" });
 		const { request } = await pending();
-		await transcript(session, (view) => live(view)?.tools?.[0]?.details === "before park");
+		await transcript(session, (view) => liveTool(view)?.["details"] === "before park");
 		return { session, request };
 	}
 
@@ -779,7 +842,7 @@ await describe("Fitch Kit session requests", async () => {
 			assert.ok(feed);
 			await feed.abort(ctx);
 		});
-		await transcript(session, (view) => live(view)?.run === undefined);
+		await transcript(session, (view) => view.live?.["run"] === undefined);
 		const outcome = await asWorker(session, async (ctx) =>
 			(await ctx.get(FitchAskQuestionOutcome, { session })).read({ request }, ctx),
 		);
@@ -789,8 +852,8 @@ await describe("Fitch Kit session requests", async () => {
 
 	await it("reattaches the same open question after a restart before the first park", async () => {
 		const { session, request } = await beforePark();
-		server = await server.restart(context);
-		await transcript(session, (view) => live(view)?.tools?.[0]?.status === "sleeping");
+		server = await runningServer().restart(context);
+		await transcript(session, (view) => liveTool(view)?.["status"] === "sleeping");
 		assert.ok((await pending()).request === request);
 		const reply = { mode: "questions", answers: [choice("question_1", ["Pear"])] };
 		await answer(request, reply);
@@ -819,7 +882,7 @@ await describe("Fitch Kit session requests", async () => {
 			now.entries.some(({ kind }) => kind === "pi.things.request"),
 		);
 		assert.ok(!view.entries.some(({ kind }) => kind === "pi.tool-result"));
-		server = await server.restart(context);
+		server = await runningServer().restart(context);
 		assert.ok((await pending()).request === row.request);
 		const second = choice("fruit_2", ["Pear"]);
 		const third = choice("question_3", [], "Thank you");
@@ -857,7 +920,7 @@ await describe("Fitch Kit session requests", async () => {
 	/** Change the script after the server has assigned the request ID. */
 	async function nextCall(session: SessionId, args: JsonObject) {
 		const provider = await testModelProvider(
-			server,
+			runningServer(),
 			{
 				workspace: session,
 				by,
@@ -891,12 +954,12 @@ await describe("Fitch Kit session requests", async () => {
 		});
 	}
 
-	async function assertNotices(view: ConversationView, replies: (typeof mixed)[]) {
+	async function assertNotices(view: Transcript, replies: (typeof mixed)[]) {
 		const notices = view.entries
 			.filter(({ kind }) => kind === "pi.things.request-status")
 			.map(entryText);
 		assert.ok(notices.length === replies.length);
-		const path = join(probe, "notices");
+		const path = join(probeDirectory(), "notices");
 		const received: unknown = JSON.parse(await readFile(path, "utf8"));
 		await rm(path);
 		assert.ok(Array.isArray(received));
@@ -936,7 +999,7 @@ await describe("Fitch Kit session requests", async () => {
 		await assertNotices(await finished(session, "Both answered."), [first, second]);
 		await send(session);
 		await assertNotices(await finished(session, "Next turn."), [first, second]);
-		server = await server.restart(context);
+		server = await runningServer().restart(context);
 		await send(session);
 		await assertNotices(await finished(session, "Restarted."), [first, second]);
 	});
@@ -957,7 +1020,7 @@ await describe("Fitch Kit session requests", async () => {
 			);
 		assert.deepEqual(await outcome(session, session), { status: "open" });
 		await nextCall(session, { readId: ` ${request} ` });
-		server = await server.restart(context);
+		server = await runningServer().restart(context);
 		await answer(request, mixed);
 		const result = await finished(session, "Looked up.");
 		assert.deepEqual(lastResult(result), { status: "resolved", requestId: request, answer: mixed });
@@ -975,7 +1038,7 @@ await describe("Fitch Kit session requests", async () => {
 	});
 
 	await it("leaves person-typed notices unchanged and still delivers the next answer", async (t) => {
-		const harness = await testHarness(server, { plugins: [PLUGIN_ROOT] }, context);
+		const harness = await testHarness(runningServer(), { plugins: [PLUGIN_ROOT] }, context);
 		t.after(() => harness.close(context));
 		const result = await runTool(harness, "ask_question", { ...choices, delivery: "steer" });
 		assert.equal(result.isError, false, result.text);
@@ -985,10 +1048,9 @@ await describe("Fitch Kit session requests", async () => {
 
 		// Use plain pi.user text so the hook sees strings without Roam's extra sender block.
 		const root = await (await harness.harness(context)).durable.root(context);
-		const notices = ["", "unknown-request", request].map(
-			(id) =>
-				`Request status update (JSON): ${JSON.stringify({ request: id, status: "resolved" })}`,
-		);
+		const notice = (id: string) =>
+			`Request status update (JSON): ${JSON.stringify({ request: id, status: "resolved" })}`;
+		const notices = [notice(""), notice("unknown-request"), notice(request)] as const;
 		const received: unknown[] = [];
 		for (const content of notices) {
 			harness.respond([
@@ -1008,7 +1070,7 @@ await describe("Fitch Kit session requests", async () => {
 	});
 
 	await it("commits independent configuration edits and keeps the settings across server restart", async () => {
-		const { thing, workspace } = await seededSettings(server);
+		const { thing, workspace } = await seededSettings(runningServer());
 		await asOwner(async (ctx) => {
 			const edit = withTicks(
 				await ctx.get(FitchKitSettingsKind.contract, { thing, workspace }),
@@ -1029,7 +1091,7 @@ await describe("Fitch Kit session requests", async () => {
 				ctx,
 			);
 		});
-		server = await server.restart(context);
+		server = await runningServer().restart(context);
 		await asOwner(async (ctx) => {
 			const read = withTicks(
 				await ctx.get(FitchKitSettingsKind.contract, { thing, workspace }),
@@ -1045,7 +1107,8 @@ await describe("Fitch Kit session requests", async () => {
 			assert.equal(read.localDate.value, false);
 			assert.equal(read.geminiTelemetry.value, false);
 		});
-		const worker = await guardHarness(server);
+		const activeServer = runningServer();
+		const worker = await guardHarness(activeServer);
 		try {
 			await worker.held(
 				thing,
@@ -1055,10 +1118,10 @@ await describe("Fitch Kit session requests", async () => {
 			const run = (command: string) => runTool(worker, "bash", { command });
 			const substitution = 'echo "`printf ok`"';
 			const stub = 'PATH="$PWD" tmux kill-server';
-			assert.ok((await run("pwd")).text.trim() === server.home);
+			assert.ok((await run("pwd")).text.trim() === activeServer.home);
 			assert.equal((await run(substitution)).text.trim(), "ok");
 			assert.equal((await run(stub)).isError, false);
-			const marker = join(server.home, "tmux-ran");
+			const marker = join(activeServer.home, "tmux-ran");
 			assert.ok(existsSync(marker));
 			await rm(marker);
 			await asOwner(async (ctx) => {
@@ -1544,8 +1607,8 @@ await describe("Fitch Kit", async () => {
 			);
 		await assert.rejects(removeSettings(editor), (error: unknown) => {
 			assert.ok(isRecord(error));
-			assert.equal(error.code, "forbidden");
-			assert.match(String(error.message), /admin/i);
+			assert.equal(error["code"], "forbidden");
+			assert.match(String(error["message"]), /admin/i);
 			return true;
 		});
 		await removeSettings(by);
@@ -1563,7 +1626,7 @@ await describe("Fitch Kit", async () => {
 			handler.beforeProviderRequest === undefined ? [] : [handler.beforeProviderRequest],
 		);
 		const applyBefore = async (native: Record<string, unknown>, payload: unknown) => {
-			const model = { ...native, provider: uuidv7(), underlyingProvider: native.provider };
+			const model = { ...native, provider: uuidv7(), underlyingProvider: native["provider"] };
 			let current = payload;
 			for (const handler of requestHandlers) {
 				const changed = await handler(
@@ -1571,7 +1634,7 @@ await describe("Fitch Kit", async () => {
 					{ conversationId: 1, taskId: 2 },
 				);
 				if (isRecord(changed) && "payload" in changed) {
-					current = changed.payload;
+					current = changed["payload"];
 				}
 			}
 			return current;
@@ -1586,7 +1649,7 @@ await describe("Fitch Kit", async () => {
 			{ model: "gpt-6.2-astra" },
 		);
 		assert.ok(isRecord(openAi));
-		assert.equal(openAi.service_tier, "priority");
+		assert.equal(openAi["service_tier"], "priority");
 		const xai = await applyBefore(
 			{
 				api: "openai-completions",
@@ -1597,13 +1660,13 @@ await describe("Fitch Kit", async () => {
 			{ model: "grok-4" },
 		);
 		assert.ok(isRecord(xai));
-		assert.equal(xai.service_tier, "priority");
+		assert.equal(xai["service_tier"], "priority");
 		const google = await applyBefore(
 			{ api: "google-generative-ai", provider: "google", id: "gemini-2.5-pro" },
 			{ config: {} },
 		);
-		assert.ok(isRecord(google) && isRecord(google.config));
-		assert.equal(google.config.serviceTier, "standard");
+		assert.ok(isRecord(google) && isRecord(google["config"]));
+		assert.equal(google["config"]["serviceTier"], "standard");
 		const claude = await applyBefore(
 			{
 				api: "anthropic-messages",
@@ -1629,15 +1692,15 @@ await describe("Fitch Kit", async () => {
 				],
 			},
 		);
-		assert.ok(isRecord(claude) && Array.isArray(claude.messages));
-		const claudeMessage: unknown = claude.messages[0];
-		assert.ok(isRecord(claudeMessage) && Array.isArray(claudeMessage.content));
-		const claudeBlock: unknown = claudeMessage.content[0];
+		assert.ok(isRecord(claude) && Array.isArray(claude["messages"]));
+		const claudeMessage: unknown = claude["messages"][0];
+		assert.ok(isRecord(claudeMessage) && Array.isArray(claudeMessage["content"]));
+		const claudeBlock: unknown = claudeMessage["content"][0];
 		assert.ok(isRecord(claudeBlock));
-		assert.notEqual(claudeBlock.type, "image");
-		assert.match(String(claudeBlock.text), /Image omitted|resize/);
-		assert.equal(claude.speed, "fast");
-		const betas = claude.betas;
+		assert.notEqual(claudeBlock["type"], "image");
+		assert.match(String(claudeBlock["text"]), /Image omitted|resize/);
+		assert.equal(claude["speed"], "fast");
+		const betas = claude["betas"];
 		assert.ok(Array.isArray(betas));
 		assert.ok(betas.includes("fast-mode-2026-02-01"));
 

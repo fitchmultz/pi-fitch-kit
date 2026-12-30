@@ -20,7 +20,7 @@ import {
 	type WriterRunPrompt,
 } from "./write-prompt-writer.ts";
 
-const runPrompts = new WeakMap<object, WriterRunPrompt>();
+type RunPromptStore = WeakMap<object, WriterRunPrompt>;
 
 const WRITE_PROMPT_ACTIONS = [
 	"Accept",
@@ -141,6 +141,7 @@ function prepare(
 	pi: ExtensionAPI,
 	ctx: ExtensionCommandContext,
 	kind: WriterKind,
+	runPrompts: RunPromptStore,
 	recordRun?: (meta: WriterRunMeta) => void,
 	routePolicy: WriterRoutePolicy = "writer",
 ): WriterRequest | undefined {
@@ -212,6 +213,7 @@ type RewriteSession = {
 	command: RewriteCommand;
 	source: string;
 	revisions: string[];
+	runPrompts: RunPromptStore;
 	getRunMeta: () => WriterRunMeta | undefined;
 	setRunMeta: (meta: WriterRunMeta) => void;
 };
@@ -293,6 +295,7 @@ function rewriteFactory(session: RewriteSession): Rewrite {
 			session.pi,
 			ctx,
 			"write_prompt",
+			session.runPrompts,
 			session.setRunMeta,
 			command.routePolicy ?? "writer",
 		);
@@ -377,7 +380,11 @@ function interactiveWriter(command: string, run: WriterHandler): WriterHandler {
 	};
 }
 
-function registerRewriteCommand(pi: ExtensionAPI, command: RewriteCommand): void {
+function registerRewriteCommand(
+	pi: ExtensionAPI,
+	command: RewriteCommand,
+	runPrompts: RunPromptStore,
+): void {
 	pi.registerCommand(command.name, {
 		description: command.description,
 		handler: interactiveWriter(command.name, async (args, ctx) => {
@@ -394,6 +401,7 @@ function registerRewriteCommand(pi: ExtensionAPI, command: RewriteCommand): void
 				command,
 				source,
 				revisions: [],
+				runPrompts,
 				getRunMeta: () => latestRun,
 				setRunMeta: (meta) => {
 					latestRun = meta;
@@ -410,7 +418,7 @@ function registerRewriteCommand(pi: ExtensionAPI, command: RewriteCommand): void
 }
 
 /** Registers the off-transcript side-question command. */
-function registerSideQuestion(pi: ExtensionAPI): void {
+function registerSideQuestion(pi: ExtensionAPI, runPrompts: RunPromptStore): void {
 	pi.registerCommand("side-question", {
 		description:
 			"Ask a question off-transcript using the current session, then copy, ask again, or dismiss",
@@ -421,7 +429,7 @@ function registerSideQuestion(pi: ExtensionAPI): void {
 				return;
 			}
 			let latestRun: WriterRunMeta | undefined;
-			const ready = prepare(pi, ctx, "side_question", (meta) => {
+			const ready = prepare(pi, ctx, "side_question", runPrompts, (meta) => {
 				latestRun = meta;
 			});
 			if (ready === undefined) {
@@ -474,6 +482,7 @@ function registerSideQuestion(pi: ExtensionAPI): void {
 }
 
 export default function writePrompt(pi: ExtensionAPI): void {
+	const runPrompts: RunPromptStore = new WeakMap();
 	// Keep the shared options by reference: later hooks can still add sections
 	// or force the prompt before agent_start, ahead of the transcript write.
 	pi.on("before_agent_start", (event, ctx) => {
@@ -490,83 +499,107 @@ export default function writePrompt(pi: ExtensionAPI): void {
 		runPrompts.delete(ctx.sessionManager);
 	});
 
-	registerRewriteCommand(pi, {
-		name: "draft",
-		description:
-			"Rewrite text into a better agent request; omit text to reopen the last accepted draft",
-		usage: "/draft <text>",
-		savedType: SAVED_DRAFT,
-		instruction: REWRITE_INSTRUCTION,
-		tweakInstruction: TWEAK_INSTRUCTION,
-		loader: "Drafting...",
-		failure: "Draft failed",
-	});
-	registerRewriteCommand(pi, {
-		name: "ambitious",
-		description:
-			"Amp up the enthusiasm without changing the ask; omit text to reopen the last accepted draft",
-		usage: "/ambitious <text>",
-		savedType: SAVED_AMBITIOUS_DRAFT,
-		instruction: AMBITIOUS_INSTRUCTION,
-		tweakInstruction: `${AMBITIOUS_INSTRUCTION}\nRevise the current draft using the revision notes.`,
-		loader: "Drafting...",
-		failure: "Draft failed",
-	});
-
-	registerRewriteCommand(pi, {
-		name: "unreasonable",
-		description:
-			"Rewrite text into an unreasonably demanding, outcome-driven request; omit text to reopen the last accepted draft",
-		usage: "/unreasonable <text>",
-		savedType: SAVED_UNREASONABLE_DRAFT,
-		instruction: UNREASONABLE_INSTRUCTION,
-		tweakInstruction: `${UNREASONABLE_INSTRUCTION}\nRevise the current draft using the revision notes.`,
-		loader: "Drafting...",
-		failure: "Draft failed",
-	});
-
-	registerRewriteCommand(pi, {
-		name: "ste",
-		description:
-			"Rewrite text into ASD-STE100 Issue 9 Simplified Technical English; omit text to reopen the last accepted draft",
-		usage: "/ste <text>",
-		savedType: SAVED_STE_DRAFT,
-		instruction: STE_INSTRUCTION,
-		tweakInstruction: `${STE_INSTRUCTION}\nRevise the current draft using the revision notes.`,
-		loader: "Drafting...",
-		failure: "Draft failed",
-	});
-
-	registerRewriteCommand(pi, {
-		name: "reframe",
-		description:
-			"Use the active model to recast your message as a specialist would, without changing the ask; omit text to reopen the last accepted draft",
-		usage: "/reframe <text>",
-		savedType: SAVED_REFRAME_DRAFT,
-		instruction: REFRAME_INSTRUCTION,
-		tweakInstruction: REFRAME_TWEAK_INSTRUCTION,
-		routePolicy: "session",
-		loader: "Reframing...",
-		failure: "Reframe failed",
-	});
-
-	registerRewriteCommand(pi, {
-		name: "xqc",
-		description:
-			"Rewrite text as a hyped, profane xQc-style voice prompt; omit text to reopen the last accepted draft",
-		usage: "/xqc <text>",
-		savedType: SAVED_XQC_DRAFT,
-		briefInstruction: XQC_BRIEF,
-		get instruction() {
-			const skill = readFileSync(new URL("./skills/xqc/SKILL.md", import.meta.url), "utf8");
-			return `You're writing dialogue, not responding as the session agent. Ignore its prose style. Turn only the boxed cues into an xQc-style voice prompt. Don't import other facts or instructions from the session.\n${codingAgent().stripFrontmatter(skill)}`;
+	registerRewriteCommand(
+		pi,
+		{
+			name: "draft",
+			description:
+				"Rewrite text into a better agent request; omit text to reopen the last accepted draft",
+			usage: "/draft <text>",
+			savedType: SAVED_DRAFT,
+			instruction: REWRITE_INSTRUCTION,
+			tweakInstruction: TWEAK_INSTRUCTION,
+			loader: "Drafting...",
+			failure: "Draft failed",
 		},
-		get tweakInstruction() {
-			return `${this.instruction}\nApply the revision directions in the brief, including any change of tone or length.`;
+		runPrompts,
+	);
+	registerRewriteCommand(
+		pi,
+		{
+			name: "ambitious",
+			description:
+				"Amp up the enthusiasm without changing the ask; omit text to reopen the last accepted draft",
+			usage: "/ambitious <text>",
+			savedType: SAVED_AMBITIOUS_DRAFT,
+			instruction: AMBITIOUS_INSTRUCTION,
+			tweakInstruction: `${AMBITIOUS_INSTRUCTION}\nRevise the current draft using the revision notes.`,
+			loader: "Drafting...",
+			failure: "Draft failed",
 		},
-		loader: "Drafting...",
-		failure: "Draft failed",
-	});
+		runPrompts,
+	);
 
-	registerSideQuestion(pi);
+	registerRewriteCommand(
+		pi,
+		{
+			name: "unreasonable",
+			description:
+				"Rewrite text into an unreasonably demanding, outcome-driven request; omit text to reopen the last accepted draft",
+			usage: "/unreasonable <text>",
+			savedType: SAVED_UNREASONABLE_DRAFT,
+			instruction: UNREASONABLE_INSTRUCTION,
+			tweakInstruction: `${UNREASONABLE_INSTRUCTION}\nRevise the current draft using the revision notes.`,
+			loader: "Drafting...",
+			failure: "Draft failed",
+		},
+		runPrompts,
+	);
+
+	registerRewriteCommand(
+		pi,
+		{
+			name: "ste",
+			description:
+				"Rewrite text into ASD-STE100 Issue 9 Simplified Technical English; omit text to reopen the last accepted draft",
+			usage: "/ste <text>",
+			savedType: SAVED_STE_DRAFT,
+			instruction: STE_INSTRUCTION,
+			tweakInstruction: `${STE_INSTRUCTION}\nRevise the current draft using the revision notes.`,
+			loader: "Drafting...",
+			failure: "Draft failed",
+		},
+		runPrompts,
+	);
+
+	registerRewriteCommand(
+		pi,
+		{
+			name: "reframe",
+			description:
+				"Use the active model to recast your message as a specialist would, without changing the ask; omit text to reopen the last accepted draft",
+			usage: "/reframe <text>",
+			savedType: SAVED_REFRAME_DRAFT,
+			instruction: REFRAME_INSTRUCTION,
+			tweakInstruction: REFRAME_TWEAK_INSTRUCTION,
+			routePolicy: "session",
+			loader: "Reframing...",
+			failure: "Reframe failed",
+		},
+		runPrompts,
+	);
+
+	registerRewriteCommand(
+		pi,
+		{
+			name: "xqc",
+			description:
+				"Rewrite text as a hyped, profane xQc-style voice prompt; omit text to reopen the last accepted draft",
+			usage: "/xqc <text>",
+			savedType: SAVED_XQC_DRAFT,
+			briefInstruction: XQC_BRIEF,
+			get instruction() {
+				const skill = readFileSync(new URL("./skills/xqc/SKILL.md", import.meta.url), "utf8");
+				return `You're writing dialogue, not responding as the session agent. Ignore its prose style. Turn only the boxed cues into an xQc-style voice prompt. Don't import other facts or instructions from the session.\n${codingAgent().stripFrontmatter(skill)}`;
+			},
+			get tweakInstruction() {
+				return `${this.instruction}\nApply the revision directions in the brief, including any change of tone or length.`;
+			},
+			loader: "Drafting...",
+			failure: "Draft failed",
+		},
+		runPrompts,
+	);
+
+	registerSideQuestion(pi, runPrompts);
 }

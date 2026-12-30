@@ -10,8 +10,8 @@ export function isAbortError(error: unknown): boolean {
 	if (typeof error !== "object" || error === null) {
 		return false;
 	}
-	if (Reflect.get(error, "name") === "AbortError") {
+	if ("name" in error && error.name === "AbortError") {
 		return true;
 	}
-	return Reflect.get(error, "code") === "ABORT_ERR";
+	return "code" in error && error.code === "ABORT_ERR";
 }

@@ -1,6 +1,7 @@
 import type * as piAi from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import { ai } from "./host-ai.ts";
+import { isRecord } from "./record.ts";
 import {
 	blockMediaModality,
 	type MediaModality,
@@ -9,9 +10,9 @@ import {
 } from "./write-prompt-config.ts";
 
 export const REWRITER_MAX_PREFIX_TOKENS = 24_000;
-export const REWRITER_MAX_ANCHOR_TOKENS = 4_000;
-export const REWRITER_MAX_TOOL_RESULT_CHARS = 2_000;
-export const REWRITER_MAX_TOOL_CALL_ARGS_CHARS = 500;
+const REWRITER_MAX_ANCHOR_TOKENS = 4_000;
+const REWRITER_MAX_TOOL_RESULT_CHARS = 2_000;
+const REWRITER_MAX_TOOL_CALL_ARGS_CHARS = 500;
 
 const MARKER_RESERVE_TOKENS = 200;
 const MIN_CLIPPED_BOUNDARY_TOKENS = 256;
@@ -19,14 +20,11 @@ const MAX_NOTE_POINTERS = 8;
 const MAX_NOTE_MARKER_CHARS = 600;
 const NOTE_PATH_PATTERN = /(?:^|[\s("'`])((?:[^\s"'`()]*\/)?\.pi\/notes\/[^\s)"'`,;:\]]+\.md)/g;
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
-
 const isUserMessage = (value: unknown): value is piAi.UserMessage =>
 	isRecord(value) &&
-	value.role === "user" &&
-	(typeof value.content === "string" || Array.isArray(value.content)) &&
-	typeof value.timestamp === "number";
+	value["role"] === "user" &&
+	(typeof value["content"] === "string" || Array.isArray(value["content"])) &&
+	typeof value["timestamp"] === "number";
 
 type StandInResolver = (messages: readonly piAi.Message[]) => unknown;
 
@@ -37,11 +35,14 @@ const isStandInResolver = (value: unknown): value is StandInResolver => typeof v
  * when the host exports `getProviderSummaryStandIn`.
  */
 function providerSummaryStandIn(messages: readonly piAi.Message[]): piAi.UserMessage | undefined {
-	const resolver: unknown = Reflect.get(ai(), "getProviderSummaryStandIn");
-	if (!isStandInResolver(resolver)) {
+	const host: object = ai();
+	if (
+		!("getProviderSummaryStandIn" in host) ||
+		!isStandInResolver(host.getProviderSummaryStandIn)
+	) {
 		return undefined;
 	}
-	const standIn = resolver(messages);
+	const standIn = host.getProviderSummaryStandIn(messages);
 	return isUserMessage(standIn) ? standIn : undefined;
 }
 

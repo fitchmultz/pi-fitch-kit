@@ -1,4 +1,20 @@
 {
-  "extends": "@earendil-works/pi-roam/tsconfig.plugin.json",
-  "include": ["**/*.ts", "**/*.tsx", "../extensions/expr-eval-fork.d.ts"]
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "target": "ES2025",
+    "lib": ["ES2025", "ES2026.TypedArrays", "DOM", "DOM.Iterable", "ESNext.Disposable"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "jsx": "react-jsx",
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": [
+    "**/*.ts",
+    "**/*.tsx",
+    "../extensions/expr-eval-fork.d.ts",
+    "node_modules/@earendil-works/pi-roam/src/api/v1/web/css.d.ts"
+  ]
 }

@@ -98,8 +98,13 @@ const isByteLengthHost = (value: unknown): value is ByteLengthHost =>
 	"byteLength" in value &&
 	typeof value.byteLength === "function";
 
+const readBufferHost = (globals: unknown): unknown =>
+	typeof globals === "object" && globals !== null && "Buffer" in globals
+		? globals.Buffer
+		: undefined;
+
 const nativeByteLength = ((): ((text: string) => number) | undefined => {
-	const host: unknown = Reflect.get(globalThis, "Buffer");
+	const host = readBufferHost(globalThis);
 	return isByteLengthHost(host) ? (text) => host.byteLength(text, "utf8") : undefined;
 })();
 

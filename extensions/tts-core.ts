@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import type * as Entities from "entities/decode";
 import type { marked, MarkedToken, Token, Tokens } from "marked";
 import { errnoCode } from "./errno.ts";
+import { isRecord } from "./record.ts";
 import { graphemeSegmenter, hasVisibleText, stripAnsi } from "./visible-text.ts";
 
 export const DEFAULT_TTS_VOICE = "Sulafat";
@@ -251,13 +252,26 @@ export interface AudioChunk {
 	format: PcmAudioFormat;
 }
 
+function isValidPcmFormat(sampleRate: number, channels: number): boolean {
+	return (
+		Number.isInteger(sampleRate) &&
+		Number.isInteger(channels) &&
+		sampleRate > 0 &&
+		sampleRate <= 0xffffffff &&
+		channels > 0 &&
+		channels <= 0xffff &&
+		channels * 2 <= 0xffff &&
+		sampleRate * channels * 2 <= 0xffffffff
+	);
+}
+
 export function parsePcmAudioFormat(mimeType: string): PcmAudioFormat | undefined {
 	if (!/^audio\/(?:l16|pcm)\b/i.test(mimeType)) {
 		return undefined;
 	}
 	const sampleRate = Number(/\brate\s*=\s*(\d+)/i.exec(mimeType)?.[1] ?? 24000);
 	const channels = Number(/\bchannels\s*=\s*(\d+)/i.exec(mimeType)?.[1] ?? 1);
-	return sampleRate > 0 && channels > 0 ? { sampleRate, channels } : undefined;
+	return isValidPcmFormat(sampleRate, channels) ? { sampleRate, channels } : undefined;
 }
 
 export function createWavHeader(
@@ -293,15 +307,15 @@ export interface SpeechRoute {
 	headers: Record<string, string>;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function decodeAudio(part: unknown): AudioChunk | undefined {
-	if (!isRecord(part) || !isRecord(part.inlineData)) {
+	if (!isRecord(part)) {
 		return undefined;
 	}
-	const { data, mimeType } = part.inlineData;
+	const inlineData = part["inlineData"];
+	if (!isRecord(inlineData)) {
+		return undefined;
+	}
+	const { data, mimeType } = inlineData;
 	if (typeof data !== "string") {
 		return undefined;
 	}
@@ -315,7 +329,7 @@ function decodeAudio(part: unknown): AudioChunk | undefined {
 
 // RIFF chunks can include metadata and an odd-length chunk has a padding byte.
 function decodeWav(wav: Buffer): AudioChunk | undefined {
-	if (wav.toString("latin1", 8, 12) !== "WAVE") {
+	if (wav.length < 12 || wav.toString("latin1", 8, 12) !== "WAVE") {
 		return undefined;
 	}
 	let format: PcmAudioFormat | undefined;
@@ -323,6 +337,13 @@ function decodeWav(wav: Buffer): AudioChunk | undefined {
 		const tag = wav.toString("latin1", offset, offset + 4);
 		const size = wav.readUInt32LE(offset + 4);
 		const start = offset + 8;
+		if (tag === "data" && size === 0xffffffff) {
+			const data = wav.subarray(start);
+			return format !== undefined && data.length > 0 ? { data, format } : undefined;
+		}
+		if (start + size > wav.length) {
+			return undefined;
+		}
 		const data = wav.subarray(start, start + size);
 		if (tag === "fmt ") {
 			format = wavFormat(data);
@@ -341,7 +362,7 @@ function wavFormat(fmt: Buffer): PcmAudioFormat | undefined {
 	}
 	const channels = fmt.readUInt16LE(2);
 	const sampleRate = fmt.readUInt32LE(4);
-	return channels > 0 && sampleRate > 0 ? { sampleRate, channels } : undefined;
+	return isValidPcmFormat(sampleRate, channels) ? { sampleRate, channels } : undefined;
 }
 
 function checkFinish(candidate: unknown): void {
@@ -365,16 +386,18 @@ function* responseAudio(body: unknown): Generator<AudioChunk> {
 	if (!isRecord(body)) {
 		return;
 	}
-	if (isRecord(body.error)) {
-		throw serviceError("Google TTS stream error", body.error.message);
+	const error = body["error"];
+	if (isRecord(error)) {
+		throw serviceError("Google TTS stream error", error["message"]);
 	}
-	const candidates: unknown[] = Array.isArray(body.candidates) ? body.candidates : [];
+	const rawCandidates = body["candidates"];
+	const candidates: unknown[] = Array.isArray(rawCandidates) ? rawCandidates : [];
 	for (const candidate of candidates) {
 		checkFinish(candidate);
 	}
 	const candidate = candidates[0];
-	const parts =
-		isRecord(candidate) && isRecord(candidate.content) ? candidate.content.parts : undefined;
+	const content = isRecord(candidate) ? candidate["content"] : undefined;
+	const parts = isRecord(content) ? content["parts"] : undefined;
 	if (!Array.isArray(parts)) {
 		return;
 	}
@@ -395,7 +418,8 @@ function serviceError(status: string, detail: unknown): Error {
 
 async function responseError(response: Response): Promise<Error> {
 	const body: unknown = await response.json().catch(() => undefined);
-	const detail = isRecord(body) && isRecord(body.error) ? body.error.message : undefined;
+	const error = isRecord(body) ? body["error"] : undefined;
+	const detail = isRecord(error) ? error["message"] : undefined;
 	return serviceError(`Google TTS HTTP ${response.status}`, detail);
 }
 
@@ -407,6 +431,10 @@ export interface SpeechRequest {
 	signal: AbortSignal;
 	fetchImpl?: typeof fetch;
 }
+
+const SECRET_HEADER_NAME =
+	/authorization|proxy-authorization|cookie|set-cookie|api-key|token|secret|key/i;
+
 // Don't retain a transport error as a cause: its message may itself contain credentials.
 function redactedError(error: unknown, headers: SpeechRoute["headers"]): Error {
 	let message = error instanceof Error ? error.message : "Google TTS stream failed";
@@ -414,13 +442,29 @@ function redactedError(error: unknown, headers: SpeechRoute["headers"]): Error {
 	if (causeCode !== undefined) {
 		message = `${message} (${causeCode})`;
 	}
-	for (const value of Object.values(headers)) {
+	for (const [name, value] of Object.entries(headers)) {
+		if (!SECRET_HEADER_NAME.test(name)) {
+			continue;
+		}
 		const secret = value.replace(/^Bearer\s+/i, "");
 		if (secret !== "") {
 			message = message.replaceAll(secret, "[redacted]");
 		}
 	}
 	return new Error(message);
+}
+
+function parseSseJson(data: string): unknown {
+	try {
+		return JSON.parse(data);
+	} catch (error) {
+		if (!(error instanceof SyntaxError)) {
+			throw error;
+		}
+		throw new Error(`Google TTS returned malformed SSE JSON: ${error.message}`, {
+			cause: error,
+		});
+	}
 }
 
 export async function* streamSpeech(request: SpeechRequest): AsyncGenerator<AudioChunk> {
@@ -469,7 +513,7 @@ async function* synthesize({
 			if (data === "[DONE]") {
 				break;
 			}
-			for (const audio of responseAudio(JSON.parse(data))) {
+			for (const audio of responseAudio(parseSseJson(data))) {
 				signal.throwIfAborted();
 				received = true;
 				yield audio;

@@ -5,6 +5,7 @@ type QuestionsAnswer = Extract<AskQuestionAnswer, { readonly mode: "questions" }
 type HandoffAnswer = Extract<AskQuestionAnswer, { readonly mode: "handoff" }>;
 type AnswerEntry = QuestionsAnswer["answers"][number];
 
+const MAX_FALLBACK_DRAFTS = 64;
 const fallbackDrafts = new Map<RequestId, AskQuestionAnswer>();
 
 function draftStorageKey(request: RequestId): string {
@@ -21,12 +22,19 @@ export function deleteDraft(request: RequestId): void {
 }
 
 export function rememberDraft(request: RequestId, value: AskQuestionAnswer): void {
+	const serialized = JSON.stringify(value);
+	fallbackDrafts.delete(request);
 	try {
-		sessionStorage.setItem(draftStorageKey(request), JSON.stringify(value));
-		fallbackDrafts.delete(request);
+		sessionStorage.setItem(draftStorageKey(request), serialized);
 	} catch {
 		// A failed write can leave an older value in storage. Prefer the latest edit.
 		fallbackDrafts.set(request, value);
+		if (fallbackDrafts.size > MAX_FALLBACK_DRAFTS) {
+			const oldest = fallbackDrafts.keys().next().value;
+			if (oldest !== undefined) {
+				fallbackDrafts.delete(oldest);
+			}
+		}
 	}
 }
 
@@ -39,13 +47,25 @@ export function recalledDraft(request: RequestId): AskQuestionAnswer | undefined
 	if (fallback !== undefined) {
 		return fallback;
 	}
+	let raw: string | null;
 	try {
-		const raw = sessionStorage.getItem(draftStorageKey(request));
-		const parsed: unknown = raw === null ? undefined : JSON.parse(raw);
-		return isDraft(parsed) ? parsed : undefined;
+		raw = sessionStorage.getItem(draftStorageKey(request));
 	} catch {
 		return undefined;
 	}
+	if (raw === null) {
+		return undefined;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch (error) {
+		if (error instanceof SyntaxError) {
+			return undefined;
+		}
+		throw error;
+	}
+	return isDraft(parsed) ? parsed : undefined;
 }
 
 export type DraftEntry = {
@@ -159,7 +179,7 @@ export function buildQuestionAnswerItem(
 			return undefined;
 		}
 		const chosen = entry.selectedOptions[0];
-		if (!choices.includes(chosen)) {
+		if (chosen === undefined || !choices.includes(chosen)) {
 			return undefined;
 		}
 		return {

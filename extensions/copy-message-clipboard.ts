@@ -41,13 +41,13 @@ function clipboardReaders(): Reader[] {
 		return [["pbpaste", []]];
 	}
 	const readers: Reader[] = [];
-	if (process.env.TERMUX_VERSION !== undefined) {
+	if (process.env["TERMUX_VERSION"] !== undefined) {
 		readers.push(["termux-clipboard-get", []]);
 	}
-	if (process.env.WAYLAND_DISPLAY !== undefined) {
+	if (process.env["WAYLAND_DISPLAY"] !== undefined) {
 		readers.push(["wl-paste", ["--no-newline", "--type", "text"]]);
 	}
-	if (process.env.DISPLAY !== undefined) {
+	if (process.env["DISPLAY"] !== undefined) {
 		readers.push(
 			["xclip", ["-selection", "clipboard", "-out"]],
 			["xsel", ["--clipboard", "--output"]],
@@ -130,7 +130,7 @@ export async function copySelectedMessage(
 			return;
 		}
 		const actual = await readCopiedText(text);
-		if (actual === undefined && process.env.TERMUX_VERSION !== undefined) {
+		if (actual === undefined && process.env["TERMUX_VERSION"] !== undefined) {
 			output.notify(
 				`Sent ${roleLabel(selected.role)} message to terminal clipboard; paste to verify.`,
 				"info",

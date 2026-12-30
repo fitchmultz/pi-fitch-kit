@@ -17,6 +17,7 @@
     "extensions/",
     "prompts/",
     "roam/",
+    "!roam/node_modules",
     "templates/",
     "themes/",
     "types/",
@@ -49,18 +50,20 @@
     "build": "node scripts/build.mjs",
     "prepare": "node scripts/prepare.mjs",
     "check": "npm run build && node scripts/run-gates.ts",
+    "check:static": "npm run build && node scripts/run-gates.ts static",
+    "check:runtime": "npm run build && node scripts/run-gates.ts runtime && npm run smoke",
     "check:compat": "npm run check && npm run smoke",
     "typecheck": "tsc --noEmit",
     "types:generate": "node scripts/emit-public-types.ts --write",
-    "regression:backtick-guard": "node scripts/backtick-guard-boundary.ts",
-    "regression:tmux-guard": "node scripts/tmux-guard-boundary.ts",
-    "regression:clean-footer": "node scripts/clean-footer-regression.ts",
-    "regression:fast-mode": "node scripts/fast-mode-regression.ts",
-    "regression:session-name": "node scripts/session-name-regression.ts",
-    "regression:write-prompt": "node scripts/write-prompt-regression.ts && node scripts/write-prompt-boundary.ts",
+    "regression:backtick-guard": "node --test tests/backtick-guard-boundary.test.ts",
+    "regression:tmux-guard": "node --test tests/tmux-guard-boundary.test.ts",
+    "regression:clean-footer": "node --test tests/clean-footer.test.ts tests/folded-clean-footer.test.ts",
+    "regression:fast-mode": "node --test tests/fast-mode-*.test.ts",
+    "regression:session-name": "node --test tests/session-name.test.ts tests/session-name-boundary.test.ts",
+    "regression:write-prompt": "node --test tests/write-prompt-*.test.ts",
     "check:ambitious:live": "node scripts/ambitious-live.ts",
-    "smoke": "node scripts/package-smoke.ts",
-    "smoke:lifecycle": "node scripts/setup-lifecycle-smoke.ts",
+    "smoke": "node tests/package-smoke.test.ts",
+    "smoke:lifecycle": "node --test tests/setup-lifecycle-smoke.test.ts",
     "lint": "oxlint --type-aware --deny-warnings .",
     "lint:agent": "oxlint --type-aware --deny-warnings --format=agent .",
     "lint:fix": "oxlint --fix .",
@@ -82,12 +85,13 @@
     "@types/node": "24.19.5",
     "@types/semver": "7.8.0",
     "esbuild": "0.28.2",
-    "oxfmt": "0.84.0",
-    "oxlint": "1.99.0",
+    "oxfmt": "0.85.0",
+    "oxlint": "1.100.0",
     "semver": "7.8.6",
     "tsrs": "7.1.0",
     "typebox": "1.4.10",
-    "typescript": "7.1.2"
+    "typescript": "7.1.2",
+    "yaml": "2.9.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -110,7 +114,7 @@
     }
   },
   "overrides": {
-    "minimatch": "11.0.15"
+    "minimatch": "11.0.31"
   },
   "engines": {
     "node": ">=24.22.3 <25 || >=26.13.1"

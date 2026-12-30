@@ -2,6 +2,7 @@ import { codingAgent } from "./host.ts";
 import { formatLocalDate, formatLocalDateMetadata } from "./local-date-metadata.ts";
 import { onReadOnlyContext, type ReadonlyContext } from "./hook-options.ts";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "./record.ts";
 import { getDeferredBranch, type DeferredImageOptions } from "./session-entries.ts";
 
 const TYPE = "fitch-kit-local-date";
@@ -36,16 +37,24 @@ const messageKey = (message: Messages[number]): string => {
 
 type Continuation = { date: string; after: string; occurrence: number };
 
-const isContinuation = (data: unknown): data is Continuation =>
-	typeof data === "object" &&
-	data !== null &&
-	"date" in data &&
-	typeof data.date === "string" &&
-	/^\d{4}-\d\d-\d\d$/.test(data.date) &&
-	"after" in data &&
-	typeof data.after === "string" &&
-	"occurrence" in data &&
-	typeof data.occurrence === "number";
+function isContinuation(data: unknown): data is Continuation {
+	if (!isRecord(data)) {
+		return false;
+	}
+	const { date, after, occurrence } = data;
+	if (
+		typeof date !== "string" ||
+		!/^\d{4}-\d\d-\d\d$/.test(date) ||
+		typeof after !== "string" ||
+		typeof occurrence !== "number" ||
+		!Number.isSafeInteger(occurrence) ||
+		occurrence < 1
+	) {
+		return false;
+	}
+	const parsed = new Date(date);
+	return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
+}
 
 /** Reconstruct only at branch changes and cuts. Ordinary turns inspect new entries only. */
 class Dates {

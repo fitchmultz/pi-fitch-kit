@@ -10,16 +10,14 @@ import {
 	prepareClaudeImages,
 	sharedImageCache,
 } from "./anthropic-image-guard.ts";
+import { isRecord } from "./record.ts";
 import { getDeferredSystemMessages } from "./session-entries.ts";
 import { hasVisibleText } from "./visible-text.ts";
 import type { MediaModality, WriterCandidate } from "./write-prompt-config.ts";
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
-
 export type WriterKind = "write_prompt" | "side_question";
 
-export type WriterRoute = WriterCandidate & {
+type WriterRoute = WriterCandidate & {
 	systemPrompt: string;
 	prefix: piAi.Message[];
 	omittedMedia: ReadonlySet<MediaModality>;
@@ -41,7 +39,7 @@ export type WriterRunMeta = {
 	warning?: string | undefined;
 };
 
-export const WRITER_TRUNCATION_WARNING =
+const WRITER_TRUNCATION_WARNING =
 	"Writer hit the output limit; this draft may be incomplete. Shorten the text or choose a writer model with more output room.";
 
 /** The session snapshot and private follow-up history for one command invocation. */
@@ -178,8 +176,8 @@ function transcriptWriterPrompt(
 	let sections = { ...system.sections };
 	// Refresh only to the active session model so replay matches after a model switch;
 	// never overwrite <model> with the off-transcript writer model.
-	if (sections.model !== undefined && current !== undefined) {
-		sections.model = current;
+	if (sections["model"] !== undefined && current !== undefined) {
+		sections["model"] = current;
 	}
 	if (getSystemMessageText({ ...system, sections }) !== prompt) {
 		const entries = Object.entries(sections).filter(
@@ -191,7 +189,7 @@ function transcriptWriterPrompt(
 		}
 		sections = Object.fromEntries(ordered);
 	}
-	delete sections.persistent_mode;
+	delete sections["persistent_mode"];
 	return { prompt: getSystemMessageText({ ...system, sections }), forced: false };
 }
 
@@ -215,19 +213,28 @@ export type WriterRunPrompt = {
 const isPromptBuilder = (value: unknown): value is (options: BuildSystemPromptOptions) => string =>
 	typeof value === "function";
 export function promptBuilder(): ((options: BuildSystemPromptOptions) => string) | undefined {
-	const hostBuilder: unknown = Reflect.get(codingAgent(), "buildSystemPrompt");
-	return isPromptBuilder(hostBuilder) ? hostBuilder : undefined;
+	const host: object = codingAgent();
+	return "buildSystemPrompt" in host && isPromptBuilder(host.buildSystemPrompt)
+		? host.buildSystemPrompt
+		: undefined;
 }
 
+const hasEffectiveSystemPromptOptions = (
+	value: object,
+): value is { getEffectiveSystemPromptOptions: () => unknown } =>
+	"getEffectiveSystemPromptOptions" in value &&
+	typeof value.getEffectiveSystemPromptOptions === "function";
+
 function effectiveOptions(ctx: WriterPromptContext): BuildSystemPromptOptions | undefined {
-	const get: unknown = Reflect.get(ctx, "getEffectiveSystemPromptOptions");
-	if (typeof get !== "function") {
+	if (!hasEffectiveSystemPromptOptions(ctx)) {
 		return undefined;
 	}
-	const options: unknown = Reflect.apply(get, ctx, []);
-	return isRecord(options) && typeof options.cwd === "string"
-		? { ...options, cwd: options.cwd }
-		: undefined;
+	const options = ctx.getEffectiveSystemPromptOptions();
+	if (!isRecord(options)) {
+		return undefined;
+	}
+	const cwd = options["cwd"];
+	return typeof cwd === "string" ? { ...options, cwd } : undefined;
 }
 
 function continuationOptions(
@@ -237,7 +244,7 @@ function continuationOptions(
 	const base = ctx.getSystemPromptOptions?.();
 	const { options } = run;
 	const sections = { ...options.sections };
-	delete sections.persistent_mode;
+	delete sections["persistent_mode"];
 	const tools = run.activeTools?.();
 	return {
 		...options,
@@ -332,7 +339,7 @@ function liveWriterPrompt(
 		options = refreshed;
 	}
 	const sections = { ...options.sections };
-	delete sections.persistent_mode;
+	delete sections["persistent_mode"];
 	// Preserve options.model (the active session model) inside <model>.
 	return { prompt: buildSystemPrompt({ ...options, sections }), forced: false };
 }
@@ -418,13 +425,16 @@ type CandidateCompletion = {
 };
 
 function reportedInputTokens(response: piAi.AssistantMessage): number {
-	const usage: unknown = Reflect.get(response, "usage");
+	const usage: unknown = response.usage;
 	if (!isRecord(usage)) {
 		return 0;
 	}
-	const input = typeof usage.input === "number" ? usage.input : 0;
-	const cacheRead = typeof usage.cacheRead === "number" ? usage.cacheRead : 0;
-	const cacheWrite = typeof usage.cacheWrite === "number" ? usage.cacheWrite : 0;
+	const rawInput = usage["input"];
+	const rawCacheRead = usage["cacheRead"];
+	const rawCacheWrite = usage["cacheWrite"];
+	const input = typeof rawInput === "number" ? rawInput : 0;
+	const cacheRead = typeof rawCacheRead === "number" ? rawCacheRead : 0;
+	const cacheWrite = typeof rawCacheWrite === "number" ? rawCacheWrite : 0;
 	return input + cacheRead + cacheWrite;
 }
 

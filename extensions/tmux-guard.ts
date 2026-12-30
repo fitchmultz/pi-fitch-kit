@@ -9,7 +9,7 @@ async function loadInspector() {
 	try {
 		return await import("./tmux-guard-inspect.ts");
 	} catch (error) {
-		const { ADVICE } = await import("./tmux-guard-argv.ts");
+		const { ADVICE } = await import("./tmux-guard-kill.ts");
 		const message = error instanceof Error ? error.message : String(error);
 		return `Blocked: bash parser unavailable (${message}), so tmux server termination cannot be ruled out. ${ADVICE}`;
 	}

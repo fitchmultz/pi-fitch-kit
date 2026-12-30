@@ -9,6 +9,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import { tui } from "../host.ts";
+import { isRecord } from "../record.ts";
 import type { Static } from "typebox";
 import { formatAnswer, normalize, summarize } from "./normalize.ts";
 import { registerPendingQuestions } from "./pending.ts";
@@ -30,7 +31,7 @@ import {
 	type QuestionResult,
 	type QuestionTimeout,
 } from "./types.ts";
-import { isRecord, isStringArray, validId } from "./validate.ts";
+import { isStringArray, validId } from "./validate.ts";
 
 const BLOCKING_PROMPT = "pi-fitch-kit:blocking-prompt";
 
@@ -79,7 +80,7 @@ function renderAskCall(args: unknown, theme: Theme): Component {
 	const { Text, replaceControlCharacters } = tui();
 	let text = theme.fg("toolTitle", theme.bold("ask_question "));
 	const input = readAskQuestionArguments(args);
-	if (isRecord(input) && input.dismissId !== undefined) {
+	if (isRecord(input) && input["dismissId"] !== undefined) {
 		return new Text(text + theme.fg("accent", "dismiss"), 0, 0);
 	}
 	const questions = normalize(input);
@@ -102,29 +103,29 @@ type RenderableDetails = {
 };
 
 function isRenderableQuestion(value: unknown): value is Pick<NormalizedQuestion, "id"> {
-	return isRecord(value) && typeof value.id === "string";
+	return isRecord(value) && typeof value["id"] === "string";
 }
 
 function isRenderableAnswer(value: unknown): value is Answer {
 	return (
 		isRecord(value) &&
-		typeof value.id === "string" &&
-		typeof value.question === "string" &&
-		typeof value.answer === "string" &&
-		typeof value.wasCustom === "boolean" &&
-		(value.selectedOptions === undefined || isStringArray(value.selectedOptions))
+		typeof value["id"] === "string" &&
+		typeof value["question"] === "string" &&
+		typeof value["answer"] === "string" &&
+		typeof value["wasCustom"] === "boolean" &&
+		(value["selectedOptions"] === undefined || isStringArray(value["selectedOptions"]))
 	);
 }
 
 function isRenderableDetails(value: unknown): value is RenderableDetails {
 	return (
 		isRecord(value) &&
-		Array.isArray(value.questions) &&
-		Array.isArray(value.answers) &&
-		Array.from(value.questions).every(isRenderableQuestion) &&
-		Array.from(value.answers).every(isRenderableAnswer) &&
-		(value.cancelled === undefined || typeof value.cancelled === "boolean") &&
-		(value.timedOut === undefined || typeof value.timedOut === "boolean")
+		Array.isArray(value["questions"]) &&
+		Array.isArray(value["answers"]) &&
+		Array.from(value["questions"]).every(isRenderableQuestion) &&
+		Array.from(value["answers"]).every(isRenderableAnswer) &&
+		(value["cancelled"] === undefined || typeof value["cancelled"] === "boolean") &&
+		(value["timedOut"] === undefined || typeof value["timedOut"] === "boolean")
 	);
 }
 
@@ -321,11 +322,15 @@ export function createAskQuestionTool(
 			}
 			const promptId = randomUUID();
 			const summary = promptSummary(questions);
-			pending.setBlocking(ctx, true);
-			const { timeout, signal: timeoutSignal, dispose } = createQuestionTimeout();
-			const questionSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+			let disposeTimeout: (() => void) | undefined;
+			let blockingEmitted = false;
 			try {
+				pending.setBlocking(ctx, true);
+				const { timeout, signal: timeoutSignal, dispose } = createQuestionTimeout();
+				disposeTimeout = dispose;
+				const questionSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 				// Unlike remote answer availability, blocking spans editing and reading context.
+				blockingEmitted = true;
 				pi.events.emit(BLOCKING_PROMPT, { active: true, id: promptId, summary, handoff });
 				const result =
 					ctx.mode === "tui"
@@ -347,9 +352,18 @@ export function createAskQuestionTool(
 					completed(questions, result, timeoutSignal.aborted && signal?.aborted !== true),
 				);
 			} finally {
-				dispose();
-				pi.events.emit(BLOCKING_PROMPT, { active: false, id: promptId });
-				pending.setBlocking(ctx, false);
+				disposeTimeout?.();
+				try {
+					if (blockingEmitted) {
+						pi.events.emit(BLOCKING_PROMPT, { active: false, id: promptId });
+					}
+				} finally {
+					try {
+						pending.setBlocking(ctx, false);
+					} catch {
+						// Teardown after UI invalidation leaves blocking cleared without masking errors.
+					}
+				}
 			}
 		},
 

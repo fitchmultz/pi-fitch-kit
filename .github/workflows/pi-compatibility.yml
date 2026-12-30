@@ -20,14 +20,37 @@ jobs:
   # Qualify the published SDK here until the fork ships a built Roam SDK.
   roam:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26.15.1"
       - name: Install root and Roam dependencies
         run: |
           npm ci --ignore-scripts
-          npm install --prefix roam --no-package-lock
+          npm ci --prefix roam --ignore-scripts
+      - name: Security audit
+        run: |
+          npm audit --audit-level=moderate
+          npm audit --prefix roam --audit-level=moderate
       - name: Roam checks
         run: node scripts/run-gates.ts roam
+  summary:
+    name: pi-fitch-kit / all checks
+    if: always()
+    needs: [compatibility, roam]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require all jobs to pass
+        env:
+          COMPAT_RESULT: ${{ needs.compatibility.result }}
+          ROAM_RESULT: ${{ needs.roam.result }}
+        run: |
+          echo "compatibility=${COMPAT_RESULT} roam=${ROAM_RESULT}"
+          test "$COMPAT_RESULT" = success
+          test "$ROAM_RESULT" = success
