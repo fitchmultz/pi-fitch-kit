@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { test } from "node:test";
 import type * as piAi from "@earendil-works/pi-ai";
 import {
 	compactRewriterPrefix,
@@ -87,191 +87,189 @@ const anthropicSummarySystem = {
 	timestamp: 1,
 };
 
-await describe("write-prompt history flattening and providerSummary layouts", async () => {
-	await test("preserves browser/MCP toolResult text and image order without mutating input", () => {
-		const resultContent = [
-			{ type: "text" as const, text: "before" },
-			{ type: "image" as const, data: "first-image", mimeType: "image/png" },
-			{ type: "text" as const, text: "between" },
-			{ type: "image" as const, data: "second-image", mimeType: "image/jpeg" },
-			{ type: "text" as const, text: "after" },
-		];
-		for (const isError of [false, true]) {
-			const imageResult = {
-				role: "toolResult" as const,
-				toolCallId: "images",
-				toolName: "browser",
-				content: resultContent,
-				isError,
-				timestamp: 7,
-			};
-			const before = structuredClone(imageResult);
-			assert.deepEqual(flattenToolHistory([imageResult]), [
-				{
-					role: "user",
-					content: [
-						{ type: "text", text: `[browser ${isError ? "error" : "result"}]` },
-						...resultContent,
-					],
-					timestamp: 7,
-				},
-			]);
-			assert.deepEqual(imageResult, before, "flattening must not mutate source history");
-		}
-	});
-
-	await test("drops thinking blocks and signatures from assistant turns without mutating input", () => {
-		const assistantSnapshot = structuredClone([
-			toolAssistant,
-			plainThinkingAssistant,
-			thinkingOnlyAssistant,
-		]);
-		assert.deepEqual(
-			flattenToolHistory([toolAssistant, plainThinkingAssistant, thinkingOnlyAssistant]),
-			[
-				{
-					...toolAssistant,
-					content: [
-						{ type: "text", text: "Checking the file." },
-						{ type: "text", text: '[called read {"path":"README.md"}]' },
-					],
-				},
-				{
-					...plainThinkingAssistant,
-					content: [{ type: "text", text: "Done." }],
-				},
-				{
-					...thinkingOnlyAssistant,
-					content: [{ type: "text", text: "[empty]" }],
-				},
-			],
-		);
-		assert.deepEqual(
-			[toolAssistant, plainThinkingAssistant, thinkingOnlyAssistant],
-			assistantSnapshot,
-			"assistant flattening must not mutate source history",
-		);
-	});
-
-	await test("prepends host providerSummary stand-in for Anthropic and OpenAI without duplicating", () => {
-		const anthropicSummaryInput = [anthropicSummarySystem, plainThinkingAssistant];
-		const anthropicSummarySnapshot = structuredClone(anthropicSummaryInput);
-		const anthropicFlattened = flattenToolHistory(anthropicSummaryInput);
-
-		if (hasProviderSummaryStandIn) {
-			assert.deepEqual(anthropicFlattened, [
-				{
-					role: "user",
-					content: "Summary of the earlier conversation:\n\nPrior architecture decisions.",
-					timestamp: 42,
-				},
-				flattenedPlainAssistant,
-			]);
-			assert.equal(anthropicFlattened[0]?.role, "user");
-			assert.deepEqual(
-				flattenToolHistory(anthropicFlattened),
-				anthropicFlattened,
-				"flattening a transcript that already starts with user must not duplicate the stand-in",
-			);
-		} else {
-			assert.deepEqual(anthropicFlattened, [flattenedPlainAssistant]);
-		}
-		assert.deepEqual(
-			anthropicSummaryInput,
-			anthropicSummarySnapshot,
-			"providerSummary flattening must not mutate source history",
-		);
-
-		const openaiSummarySystem = {
-			role: "system" as const,
-			content: "session system",
-			providerSummary: {
-				provider: "openai",
-				api: "openai-responses",
-				model: "gpt-6.2-sol",
-				block: { type: "compaction", encrypted_content: "SYNTHETIC_COMPACTION" },
-			},
-			timestamp: 12,
+await test("preserves browser/MCP toolResult text and image order without mutating input", () => {
+	const resultContent = [
+		{ type: "text" as const, text: "before" },
+		{ type: "image" as const, data: "first-image", mimeType: "image/png" },
+		{ type: "text" as const, text: "between" },
+		{ type: "image" as const, data: "second-image", mimeType: "image/jpeg" },
+		{ type: "text" as const, text: "after" },
+	];
+	for (const isError of [false, true]) {
+		const imageResult = {
+			role: "toolResult" as const,
+			toolCallId: "images",
+			toolName: "browser",
+			content: resultContent,
+			isError,
+			timestamp: 7,
 		};
-		const openaiFlattened = flattenToolHistory([openaiSummarySystem, plainThinkingAssistant]);
-		if (hasProviderSummaryStandIn) {
-			assert.deepEqual(openaiFlattened, [
-				{
-					role: "user",
-					content:
-						"The earlier conversation was summarized. Its summary is not available to this model.",
-					timestamp: 12,
-				},
-				flattenedPlainAssistant,
-			]);
-			assert.equal(openaiFlattened[0]?.role, "user");
-		} else {
-			assert.deepEqual(openaiFlattened, [flattenedPlainAssistant]);
-		}
+		const before = structuredClone(imageResult);
+		assert.deepEqual(flattenToolHistory([imageResult]), [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: `[browser ${isError ? "error" : "result"}]` },
+					...resultContent,
+				],
+				timestamp: 7,
+			},
+		]);
+		assert.deepEqual(imageResult, before, "flattening must not mutate source history");
+	}
+});
 
-		const plainSystemWithUser = [
-			{ role: "system" as const, content: "session system", timestamp: 1 },
-			{ role: "user" as const, content: "first real user turn", timestamp: 2 },
-			plainThinkingAssistant,
-		];
-		assert.deepEqual(flattenToolHistory(plainSystemWithUser), [
-			{ role: "user", content: "first real user turn", timestamp: 2 },
+await test("drops thinking blocks and signatures from assistant turns without mutating input", () => {
+	const assistantSnapshot = structuredClone([
+		toolAssistant,
+		plainThinkingAssistant,
+		thinkingOnlyAssistant,
+	]);
+	assert.deepEqual(
+		flattenToolHistory([toolAssistant, plainThinkingAssistant, thinkingOnlyAssistant]),
+		[
+			{
+				...toolAssistant,
+				content: [
+					{ type: "text", text: "Checking the file." },
+					{ type: "text", text: '[called read {"path":"README.md"}]' },
+				],
+			},
 			{
 				...plainThinkingAssistant,
 				content: [{ type: "text", text: "Done." }],
 			},
-		]);
-	});
-
-	await test("bounds ordinary and Fitch providerSummary compaction layouts within the 24k prefix budget", () => {
-		const anthropicFlattened = flattenToolHistory([anthropicSummarySystem, plainThinkingAssistant]);
-		const large = "x".repeat(110_000);
-		const kept: piAi.Message[] = [
-			{ role: "user", content: "kept question", timestamp: 43 },
-			toolAssistant,
 			{
-				role: "toolResult",
-				toolCallId: "call_1",
-				toolName: "read",
-				content: [{ type: "text", text: "kept result" }],
-				isError: false,
-				timestamp: 44,
+				...thinkingOnlyAssistant,
+				content: [{ type: "text", text: "[empty]" }],
 			},
-			plainThinkingAssistant,
-		];
-		const summary = { role: "user" as const, content: "typed summary", timestamp: 46 };
-		const ordinary: piAi.Message[] = [
-			{ role: "user", content: large, timestamp: 1 },
-			{ role: "user", content: "already summarized", timestamp: 2 },
-			summary,
-			...kept,
-		];
-		const bounded = compactRewriterPrefix(ordinary, undefined, 2);
-		assert.deepEqual(bounded[0], summary);
-		assert.deepEqual(bounded.slice(-kept.length), flattenToolHistory(kept));
-		assert.doesNotMatch(JSON.stringify(bounded), /already summarized/);
+		],
+	);
+	assert.deepEqual(
+		[toolAssistant, plainThinkingAssistant, thinkingOnlyAssistant],
+		assistantSnapshot,
+		"assistant flattening must not mutate source history",
+	);
+});
 
-		if (hasProviderSummaryStandIn) {
-			for (const oversized of ["early", "summary"]) {
-				const projection: piAi.Message[] = [
-					anthropicSummarySystem,
-					{
-						...plainThinkingAssistant,
-						timestamp: 41,
-						content: [{ type: "text", text: oversized === "early" ? large : "kept opening reply" }],
-					},
-					...kept,
-					{ ...summary, content: `typed summary ${oversized === "summary" ? large : ""}` },
-					{ role: "user", content: "after compaction", timestamp: 47 },
-				];
-				assert.ok(estimateContextTokens("", flattenToolHistory(projection)) > 24_000);
-				const compacted = compactRewriterPrefix(projection, undefined, projection.length - 2);
-				assert.ok(estimateContextTokens("", compacted) <= 24_000);
-				assert.deepEqual(compacted[0], anthropicFlattened[0]);
-				assert.deepEqual(compacted.slice(-kept.length - 2, -2), flattenToolHistory(kept));
-				assert.match(writerText(compacted.at(-2)), /typed summary/);
-				assert.equal(writerText(compacted.at(-1)), "after compaction");
-			}
+await test("prepends host providerSummary stand-in for Anthropic and OpenAI without duplicating", () => {
+	const anthropicSummaryInput = [anthropicSummarySystem, plainThinkingAssistant];
+	const anthropicSummarySnapshot = structuredClone(anthropicSummaryInput);
+	const anthropicFlattened = flattenToolHistory(anthropicSummaryInput);
+
+	if (hasProviderSummaryStandIn) {
+		assert.deepEqual(anthropicFlattened, [
+			{
+				role: "user",
+				content: "Summary of the earlier conversation:\n\nPrior architecture decisions.",
+				timestamp: 42,
+			},
+			flattenedPlainAssistant,
+		]);
+		assert.equal(anthropicFlattened[0]?.role, "user");
+		assert.deepEqual(
+			flattenToolHistory(anthropicFlattened),
+			anthropicFlattened,
+			"flattening a transcript that already starts with user must not duplicate the stand-in",
+		);
+	} else {
+		assert.deepEqual(anthropicFlattened, [flattenedPlainAssistant]);
+	}
+	assert.deepEqual(
+		anthropicSummaryInput,
+		anthropicSummarySnapshot,
+		"providerSummary flattening must not mutate source history",
+	);
+
+	const openaiSummarySystem = {
+		role: "system" as const,
+		content: "session system",
+		providerSummary: {
+			provider: "openai",
+			api: "openai-responses",
+			model: "gpt-6.2-sol",
+			block: { type: "compaction", encrypted_content: "SYNTHETIC_COMPACTION" },
+		},
+		timestamp: 12,
+	};
+	const openaiFlattened = flattenToolHistory([openaiSummarySystem, plainThinkingAssistant]);
+	if (hasProviderSummaryStandIn) {
+		assert.deepEqual(openaiFlattened, [
+			{
+				role: "user",
+				content:
+					"The earlier conversation was summarized. Its summary is not available to this model.",
+				timestamp: 12,
+			},
+			flattenedPlainAssistant,
+		]);
+		assert.equal(openaiFlattened[0]?.role, "user");
+	} else {
+		assert.deepEqual(openaiFlattened, [flattenedPlainAssistant]);
+	}
+
+	const plainSystemWithUser = [
+		{ role: "system" as const, content: "session system", timestamp: 1 },
+		{ role: "user" as const, content: "first real user turn", timestamp: 2 },
+		plainThinkingAssistant,
+	];
+	assert.deepEqual(flattenToolHistory(plainSystemWithUser), [
+		{ role: "user", content: "first real user turn", timestamp: 2 },
+		{
+			...plainThinkingAssistant,
+			content: [{ type: "text", text: "Done." }],
+		},
+	]);
+});
+
+await test("bounds ordinary and Fitch providerSummary compaction layouts within the 24k prefix budget", () => {
+	const anthropicFlattened = flattenToolHistory([anthropicSummarySystem, plainThinkingAssistant]);
+	const large = "x".repeat(110_000);
+	const kept: piAi.Message[] = [
+		{ role: "user", content: "kept question", timestamp: 43 },
+		toolAssistant,
+		{
+			role: "toolResult",
+			toolCallId: "call_1",
+			toolName: "read",
+			content: [{ type: "text", text: "kept result" }],
+			isError: false,
+			timestamp: 44,
+		},
+		plainThinkingAssistant,
+	];
+	const summary = { role: "user" as const, content: "typed summary", timestamp: 46 };
+	const ordinary: piAi.Message[] = [
+		{ role: "user", content: large, timestamp: 1 },
+		{ role: "user", content: "already summarized", timestamp: 2 },
+		summary,
+		...kept,
+	];
+	const bounded = compactRewriterPrefix(ordinary, undefined, 2);
+	assert.deepEqual(bounded[0], summary);
+	assert.deepEqual(bounded.slice(-kept.length), flattenToolHistory(kept));
+	assert.doesNotMatch(JSON.stringify(bounded), /already summarized/);
+
+	if (hasProviderSummaryStandIn) {
+		for (const oversized of ["early", "summary"]) {
+			const projection: piAi.Message[] = [
+				anthropicSummarySystem,
+				{
+					...plainThinkingAssistant,
+					timestamp: 41,
+					content: [{ type: "text", text: oversized === "early" ? large : "kept opening reply" }],
+				},
+				...kept,
+				{ ...summary, content: `typed summary ${oversized === "summary" ? large : ""}` },
+				{ role: "user", content: "after compaction", timestamp: 47 },
+			];
+			assert.ok(estimateContextTokens("", flattenToolHistory(projection)) > 24_000);
+			const compacted = compactRewriterPrefix(projection, undefined, projection.length - 2);
+			assert.ok(estimateContextTokens("", compacted) <= 24_000);
+			assert.deepEqual(compacted[0], anthropicFlattened[0]);
+			assert.deepEqual(compacted.slice(-kept.length - 2, -2), flattenToolHistory(kept));
+			assert.match(writerText(compacted.at(-2)), /typed summary/);
+			assert.equal(writerText(compacted.at(-1)), "after compaction");
 		}
-	});
+	}
 });

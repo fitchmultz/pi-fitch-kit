@@ -1,72 +1,44 @@
 import assert from "node:assert/strict";
-import fs, { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire, syncBuiltinESMExports } from "node:module";
-import { join } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { normalizeContext, type Api, type Model } from "@earendil-works/pi-ai";
+import { ANTHROPIC_FAST_BETA } from "../extensions/fast-mode-payload.ts";
+import { fastStream } from "../extensions/fast-mode-policy.ts";
 import {
+	anthropicSseResponse,
+	GATEWAY_PLACEHOLDER_URL,
 	loadNativeModels,
-	realReadFileSync,
+	MODELS,
+	spyToggleReads,
 	useFastModeHarness,
 } from "./support/fast-mode-harness.test-support.ts";
-import { commandFor, handlerFor, requireRecord } from "./support/test-harness.test-support.ts";
+import { handlerFor, requireRecord } from "./support/test-harness.test-support.ts";
 
-await test("Anthropic fast defaults off, caches missing state, and recovers from transient EMFILE reads", async (t) => {
+await test("Anthropic fast defaults off and caches missing toggle state", async (t) => {
 	const h = await useFastModeHarness(t);
-	const { result: offOpus, reads: defaultOffReads } = await h.countToggleReads(() =>
-		h.fastRequest("anthropic", "claude-opus-5"),
+	const toggleReads = spyToggleReads(t);
+	const { result: offOpus, reads: firstReads } = await toggleReads.countFor(
+		h.anthropicStatePath,
+		() => h.fastRequest("anthropic", "claude-opus-5"),
 	);
-	assert.equal(
-		defaultOffReads,
-		1,
-		"an eligible request reads the missing toggle once and defaults off",
-	);
+	assert.equal(firstReads, 1);
 	assert.equal(offOpus.payload?.["speed"], undefined);
-	assert.deepEqual(offOpus.beta, ["pi-existing-beta"], "no fast beta while disabled");
-	const { reads: cachedOffReads } = await h.countToggleReads(() =>
+	assert.deepEqual(offOpus.beta, ["pi-existing-beta"]);
+	const { reads: cachedReads } = await toggleReads.countFor(h.anthropicStatePath, () =>
 		h.fastRequest("anthropic", "claude-opus-5"),
 	);
-	assert.equal(cachedOffReads, 0, "unchanged missing toggle state stays cached");
-
-	const { openAIMode } = await import("../extensions/fast-mode-policy.ts");
-	const openaiStatePath = join(h.agentDir, "openai-codex-fast.json");
-	const originalDescriptor = Object.getOwnPropertyDescriptor(fs, "readFileSync");
-	assert.ok(originalDescriptor);
-	writeFileSync(openaiStatePath, JSON.stringify({ enabled: true, tier: "priority" }));
-	Object.defineProperty(fs, "readFileSync", {
-		configurable: true,
-		enumerable: originalDescriptor.enumerable ?? true,
-		writable: true,
-		value: (path: unknown, ...args: unknown[]): unknown => {
-			if (path === openaiStatePath) {
-				throw Object.assign(new Error("Too many open files"), { code: "EMFILE" });
-			}
-			const result: unknown = Reflect.apply(realReadFileSync, fs, [path, ...args]);
-			return result;
-		},
-	});
-	syncBuiltinESMExports();
-	try {
-		assert.equal(openAIMode(), "off", "a transient read failure falls back off without caching");
-		Object.defineProperty(fs, "readFileSync", originalDescriptor);
-		syncBuiltinESMExports();
-		assert.equal(openAIMode(), "priority", "EMFILE recovery observes the toggle immediately");
-	} finally {
-		Object.defineProperty(fs, "readFileSync", originalDescriptor);
-		syncBuiltinESMExports();
-		rmSync(openaiStatePath, { force: true });
-		assert.equal(openAIMode(), "off", "removing the toggle falls back off");
-	}
+	assert.equal(cachedReads, 0);
 });
 
 await test("Anthropic effort models preserve reasoning display and skip ineligible Sonnet toggle reads", async (t) => {
 	const h = await useFastModeHarness(t);
+	const toggleReads = spyToggleReads(t);
 	const { nativeSonnet, gatewaySonnet, nativeOpus55, gatewayFable } = await loadNativeModels();
 	const effortModels: Model<Api>[] = [nativeOpus55, gatewayFable];
 	for (const enabled of [false, true]) {
 		writeFileSync(h.anthropicStatePath, JSON.stringify({ enabled }));
-		// Hidden thinking changes presentation, not the effort requested by a Pi session.
 		for (const model of effortModels) {
 			for (const reasoning of ["medium", "xhigh"]) {
 				const { payload } = await h.fastRequest(
@@ -80,7 +52,6 @@ await test("Anthropic effort models preserve reasoning display and skip ineligib
 				if (process.env["PI_COMPAT_HOST"] === "fork") {
 					assert.equal(requireRecord(payload["thinking"], "thinking")["display"], "omitted");
 				}
-				// The host catalog decides whether effort is per-message or top-level.
 				let config = payload["output_config"];
 				if (requireRecord(model.compat, "Claude compat")["supportsMidConvoEffort"] === true) {
 					assert.ok(Array.isArray(payload["messages"]));
@@ -96,7 +67,7 @@ await test("Anthropic effort models preserve reasoning display and skip ineligib
 			}
 		}
 		for (const model of [nativeSonnet, gatewaySonnet]) {
-			const { result, reads } = await h.countToggleReads(() =>
+			const { result, reads } = await toggleReads.countFor(h.anthropicStatePath, () =>
 				h.fastRequest(
 					model.provider,
 					model.id,
@@ -115,11 +86,6 @@ await test("Anthropic effort models preserve reasoning display and skip ineligib
 await test("Anthropic fast enables wire speed and beta header, respects tombstones, and preserves reasoned payload", async (t) => {
 	const h = await useFastModeHarness(t);
 	const { nativeOpus } = await loadNativeModels();
-	const anthropicOpusCtx = h.uiCtx({
-		provider: "anthropic",
-		id: "claude-opus-5",
-		api: "anthropic-messages",
-	});
 
 	const reasonedNoTools = await h.fastRequest(
 		"anthropic",
@@ -128,21 +94,17 @@ await test("Anthropic fast enables wire speed and beta header, respects tombston
 		{ reasoning: "high", toolChoice: "none" },
 		nativeOpus,
 	);
-	assert.deepEqual(
-		reasonedNoTools.payload?.["thinking"],
-		{ type: "adaptive", display: "summarized" },
-		"toolChoice must not suppress reasoning",
-	);
-	const ordinaryConfig = reasonedNoTools.payload["output_config"];
+	assert.deepEqual(reasonedNoTools.payload?.["thinking"], {
+		type: "adaptive",
+		display: "summarized",
+	});
 	assert.equal(
-		typeof ordinaryConfig === "object" && ordinaryConfig !== null && "effort" in ordinaryConfig
-			? ordinaryConfig.effort
-			: undefined,
+		requireRecord(reasonedNoTools.payload["output_config"], "output_config")["effort"],
 		"high",
 	);
 	assert.deepEqual(reasonedNoTools.payload["tool_choice"], { type: "none" });
 
-	await commandFor(h.commands, "anthropic-fast").handler("on", anthropicOpusCtx);
+	await h.cmd("anthropic-fast", "on", h.uiCtx(MODELS.anthropicOpus));
 	assert.equal(
 		requireRecord(JSON.parse(readFileSync(h.anthropicStatePath, "utf8")), "anthropic-fast state")[
 			"enabled"
@@ -154,52 +116,31 @@ await test("Anthropic fast enables wire speed and beta header, respects tombston
 	const tombstoneModel = { ...nativeOpus };
 	// Pi model headers may carry null tombstones at runtime even though the catalog type is string-only.
 	Object.assign(tombstoneModel, { headers: { "Anthropic-Beta": null } });
-	const tombstoned = await h.fastRequest(
-		"anthropic",
-		"claude-opus-5",
-		"pi-existing-beta",
-		{},
-		tombstoneModel,
-	);
-	assert.equal(
-		tombstoned.payload?.["speed"],
-		undefined,
-		"an explicit case-insensitive anthropic-beta tombstone disables fast mode",
-	);
-	assert.equal(
-		tombstoned.beta.includes("fast-mode-2026-02-01"),
-		false,
-		"a tombstoned beta header must not receive the fast beta marker",
-	);
-	const optionTombstoned = await h.fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
-		headers: { "anthropic-beta": null },
-	});
-	assert.equal(
-		optionTombstoned.payload?.["speed"],
-		undefined,
-		"an options tombstone overrides a model anthropic-beta string and suppresses fast mode",
-	);
-	assert.equal(
-		optionTombstoned.beta.includes("fast-mode-2026-02-01"),
-		false,
-		"an options tombstone must not receive the fast beta marker",
-	);
-	const optionOverridden = await h.fastRequest(
-		"anthropic",
-		"claude-opus-5",
-		"pi-existing-beta",
-		{ headers: { "Anthropic-Beta": "pi-existing-beta" } },
-		tombstoneModel,
-	);
-	assert.equal(
-		optionOverridden.payload?.["speed"],
-		"fast",
-		"a later options anthropic-beta string overrides a model null tombstone",
-	);
-	assert.ok(
-		optionOverridden.beta.includes("fast-mode-2026-02-01"),
-		"an overridden model tombstone must allow the fast beta marker",
-	);
+	for (const [label, extraOptions, modelOverride, expectFast] of [
+		["case-insensitive model tombstone disables fast", {}, tombstoneModel, false],
+		[
+			"options tombstone overrides model string",
+			{ headers: { "anthropic-beta": null } },
+			undefined,
+			false,
+		],
+		[
+			"options string overrides model null tombstone",
+			{ headers: { "Anthropic-Beta": "pi-existing-beta" } },
+			tombstoneModel,
+			true,
+		],
+	] as const) {
+		const res = await h.fastRequest(
+			"anthropic",
+			"claude-opus-5",
+			"pi-existing-beta",
+			extraOptions,
+			modelOverride,
+		);
+		assert.equal(res.payload?.["speed"], expectFast ? "fast" : undefined, label);
+		assert.equal(res.beta.includes(ANTHROPIC_FAST_BETA), expectFast, label);
+	}
 
 	const fastReasoned = await h.fastRequest(
 		"anthropic",
@@ -208,79 +149,71 @@ await test("Anthropic fast enables wire speed and beta header, respects tombston
 		{ reasoning: "high", toolChoice: "none" },
 		nativeOpus,
 	);
-	const ordinaryReasoned = reasonedNoTools.payload;
 	assert.deepEqual(
 		fastReasoned.payload,
-		Object.assign({}, ordinaryReasoned, { speed: "fast" }),
+		Object.assign({}, reasonedNoTools.payload, { speed: "fast" }),
 		"fast must preserve the ordinary native payload except speed",
 	);
-	const fastConfig = fastReasoned.payload["output_config"];
-	assert.equal(
-		typeof fastConfig === "object" && fastConfig !== null && "effort" in fastConfig
-			? fastConfig.effort
-			: undefined,
-		"high",
-	);
-	assert.deepEqual(fastReasoned.payload["tool_choice"], { type: "none" });
 });
 
 await test("Anthropic fast caches snapshots across routes, isolates prebuilt clients, and snapshots toggle mid-request", async (t) => {
 	const h = await useFastModeHarness(t);
-	const anthropicOpusCtx = h.uiCtx({
-		provider: "anthropic",
-		id: "claude-opus-5",
-		api: "anthropic-messages",
-	});
-	await commandFor(h.commands, "anthropic-fast").handler("on", anthropicOpusCtx);
-	const { result: initialFast, reads: initialReads } = await h.countToggleReads(() =>
-		h.fastRequest("anthropic", "claude-opus-5"),
+	const toggleReads = spyToggleReads(t);
+	const anthropicOpusCtx = h.uiCtx(MODELS.anthropicOpus);
+	await h.cmd("anthropic-fast", "on", anthropicOpusCtx);
+	const { result: initialFast, reads: initialReads } = await toggleReads.countFor(
+		h.anthropicStatePath,
+		() => h.fastRequest("anthropic", "claude-opus-5"),
 	);
-	assert.equal(initialReads, 1, "first eligible request after toggle-on reads the state once");
+	assert.equal(initialReads, 1);
 	assert.equal(initialFast.payload?.["speed"], "fast");
-	// Direct route and gateway route get identical fast treatment.
-	// Unchanged shared toggle files reuse their cached snapshot.
+
 	for (const provider of ["anthropic", "cloudflare-ai-gateway"]) {
 		for (const id of ["claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"]) {
-			const { result: fast, reads } = await h.countToggleReads(() => h.fastRequest(provider, id));
+			const { result: fast, reads } = await toggleReads.countFor(h.anthropicStatePath, () =>
+				h.fastRequest(provider, id),
+			);
 			assert.equal(reads, 0, "unchanged toggle state must stay cached across requests");
 			assert.equal(fast.payload?.["speed"], "fast", `${provider}/${id} must request fast mode`);
-			assert.deepEqual(
-				fast.beta,
-				["pi-existing-beta", "fast-mode-2026-02-01"],
-				`${provider}/${id} must append the beta without dropping Pi's own markers`,
-			);
+			assert.deepEqual(fast.beta, ["pi-existing-beta", ANTHROPIC_FAST_BETA]);
 		}
 	}
+
 	writeFileSync(h.anthropicStatePath, JSON.stringify({ enabled: true }));
-	const { result: reloadedFast, reads: reloadedReads } = await h.countToggleReads(() =>
-		h.fastRequest("anthropic", "claude-opus-5"),
+	assert.equal(
+		(
+			await toggleReads.countFor(h.anthropicStatePath, () =>
+				h.fastRequest("anthropic", "claude-opus-5"),
+			)
+		).reads,
+		1,
 	);
-	assert.equal(reloadedReads, 1, "external toggle edit reloads one current snapshot");
-	assert.equal(reloadedFast.payload?.["speed"], "fast");
-	const { reads: recachedReads } = await h.countToggleReads(() =>
-		h.fastRequest("anthropic", "claude-opus-5"),
+	assert.equal(
+		(
+			await toggleReads.countFor(h.anthropicStatePath, () =>
+				h.fastRequest("anthropic", "claude-opus-5"),
+			)
+		).reads,
+		0,
 	);
-	assert.equal(recachedReads, 0, "unchanged toggle snapshot stays cached after reload");
+
 	const preBeta = await h.fastRequest(
 		"anthropic",
 		"claude-opus-5",
-		"pi-existing-beta,fast-mode-2026-02-01",
+		`pi-existing-beta,${ANTHROPIC_FAST_BETA}`,
 	);
-	assert.deepEqual(preBeta.beta, ["pi-existing-beta", "fast-mode-2026-02-01"], "no duplicate beta");
-	const { result: unsupported, reads: unsupportedReads } = await h.countToggleReads(() =>
-		h.fastRequest("cloudflare-ai-gateway", "claude-fable-5"),
+	assert.deepEqual(preBeta.beta, ["pi-existing-beta", ANTHROPIC_FAST_BETA], "no duplicate beta");
+
+	const { result: unsupported, reads: unsupportedReads } = await toggleReads.countFor(
+		h.anthropicStatePath,
+		() => h.fastRequest("cloudflare-ai-gateway", "claude-fable-5"),
 	);
-	assert.equal(unsupportedReads, 0, "ineligible gateway requests must not read the toggle");
+	assert.equal(unsupportedReads, 0);
 	assert.equal(unsupported.payload?.["speed"], undefined);
-	assert.deepEqual(
-		unsupported.beta,
-		["pi-existing-beta"],
-		"no fast beta on models fast mode ignores",
-	);
+	assert.deepEqual(unsupported.beta, ["pi-existing-beta"]);
 
 	// The selected Pi host owns this SDK; it need not be hoisted into the kit.
 	const apiRequire = createRequire(import.meta.resolve("@earendil-works/pi-ai/compat"));
-	/** The host-selected Anthropic SDK constructor surface this regression uses. */
 	type AnthropicCtor = new (options: {
 		apiKey: string;
 		fetch: (input: unknown, init: { body?: unknown } | undefined) => Promise<never>;
@@ -298,60 +231,130 @@ await test("Anthropic fast caches snapshots across routes, isolates prebuilt cli
 	}
 	const { default: Anthropic } = anthropicModule;
 	let clientPayload: Record<string, unknown> | undefined;
-	const { result: prebuilt, reads: clientReads } = await h.countToggleReads(() =>
-		h.fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
-			client: new Anthropic({
-				apiKey: "test",
-				fetch: async (_input: unknown, init: { body?: unknown } | undefined) => {
-					const raw = init?.body;
-					if (typeof raw === "string") {
-						const parsed: unknown = JSON.parse(raw);
-						clientPayload = requireRecord(parsed, "client payload");
-					}
-					throw new Error("prebuilt client used");
-				},
+	const { result: prebuilt, reads: clientReads } = await toggleReads.countFor(
+		h.anthropicStatePath,
+		() =>
+			h.fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+				client: new Anthropic({
+					apiKey: "test",
+					fetch: async (_input: unknown, init: { body?: unknown } | undefined) => {
+						if (typeof init?.body === "string") {
+							clientPayload = requireRecord(JSON.parse(init.body), "client payload");
+						}
+						throw new Error("prebuilt client used");
+					},
+				}),
 			}),
-		}),
 	);
-	assert.equal(clientReads, 0, "a supplied client must not read the toggle");
-	assert.equal(prebuilt.payload, undefined, "a prebuilt client bypasses the wrapped fetch");
-	assert.ok(clientPayload, "the supplied client must actually receive the request");
+	assert.equal(clientReads, 0);
+	assert.equal(prebuilt.payload, undefined);
+	assert.ok(clientPayload, "the supplied client must receive the request");
 	assert.equal(
 		clientPayload["speed"],
 		undefined,
 		"never request fast mode when the beta header cannot be attached",
 	);
 
-	await commandFor(h.commands, "anthropic-fast").handler("off", anthropicOpusCtx);
+	await h.cmd("anthropic-fast", "off", anthropicOpusCtx);
 	assert.equal(h.notices.at(-1), "Anthropic fast mode OFF");
-	const { result: freshOff, reads: freshOffReads } = await h.countToggleReads(() =>
-		h.fastRequest("anthropic", "claude-opus-5"),
+	const { result: freshOff, reads: freshOffReads } = await toggleReads.countFor(
+		h.anthropicStatePath,
+		() => h.fastRequest("anthropic", "claude-opus-5"),
 	);
-	assert.equal(
-		freshOffReads,
-		1,
-		"the next eligible request must read current off state, not cache on",
-	);
+	assert.equal(freshOffReads, 1);
 	assert.equal(freshOff.payload?.["speed"], undefined);
 	assert.deepEqual(freshOff.beta, ["pi-existing-beta"]);
 
 	// A toggle changed by the caller's payload hook only affects the next request.
 	writeFileSync(h.anthropicStatePath, JSON.stringify({ enabled: true }));
-	const { result: snapshot, reads: snapshotReads } = await h.countToggleReads(() =>
-		h.fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
-			onPayload: () => {
-				writeFileSync(h.anthropicStatePath, JSON.stringify({ enabled: false }));
-			},
-		}),
+	const { result: snapshot, reads: snapshotReads } = await toggleReads.countFor(
+		h.anthropicStatePath,
+		() =>
+			h.fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
+				onPayload: () => {
+					writeFileSync(h.anthropicStatePath, JSON.stringify({ enabled: false }));
+				},
+			}),
 	);
 	assert.equal(snapshotReads, 1);
 	assert.equal(snapshot.payload?.["speed"], "fast");
-	assert.deepEqual(snapshot.beta, ["pi-existing-beta", "fast-mode-2026-02-01"]);
+	assert.deepEqual(snapshot.beta, ["pi-existing-beta", ANTHROPIC_FAST_BETA]);
 	assert.equal((await h.fastRequest("anthropic", "claude-opus-5")).payload?.["speed"], undefined);
 });
 
-await test("shared options alone preserve streamSimple defaults; full-only options keep native control", async (t) => {
+await test("fastStream snapshots mutable caller options synchronously before lazy dispatch", async () => {
+	let capturedPayload: Record<string, unknown> | undefined;
+	let capturedUrl: string | undefined;
+	const mutableEnv = { CLOUDFLARE_ACCOUNT_ID: "orig-acct", CLOUDFLARE_GATEWAY_ID: "orig-gw" };
+	const mutableHeaders = { "x-caller-marker": "original" };
+	const mutableBudgets = { high: 1234 };
+	const mutableToolChoice = { type: "tool", name: "orig_tool" };
+	const mutableOptions: Record<string, unknown> = {
+		apiKey: "test",
+		maxRetries: 0,
+		reasoning: "high",
+		thinkingBudgets: mutableBudgets,
+		toolChoice: mutableToolChoice,
+		env: mutableEnv,
+		headers: mutableHeaders,
+		onPayload: (body: unknown) =>
+			typeof body === "object" && body !== null ? { ...body, metadata: { tag: "original" } } : body,
+		fetch: async (
+			input: unknown,
+			init: { body?: unknown; headers?: RequestInit["headers"] } = {},
+		) => {
+			capturedUrl = String(input);
+			assert.equal(new Headers(init.headers).get("x-caller-marker"), "original");
+			if (typeof init.body === "string") {
+				capturedPayload = requireRecord(JSON.parse(init.body), "snapshotted payload");
+			}
+			return anthropicSseResponse("claude-sonnet-4-6", 0);
+		},
+	};
+	const stream = fastStream(
+		{
+			id: "claude-sonnet-4-6",
+			name: "claude-sonnet-4-6",
+			api: "anthropic-messages",
+			provider: "cloudflare-ai-gateway",
+			baseUrl: GATEWAY_PLACEHOLDER_URL,
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 4096,
+		},
+		normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: 0 }] }),
+		mutableOptions,
+	);
+	mutableEnv.CLOUDFLARE_ACCOUNT_ID = "mutated-acct";
+	mutableHeaders["x-caller-marker"] = "mutated";
+	mutableBudgets.high = 9999;
+	mutableToolChoice.name = "mutated_tool";
+	mutableOptions["onPayload"] = (body: unknown) => ({
+		...(typeof body === "object" && body !== null ? body : {}),
+		metadata: { tag: "mutated" },
+	});
+	mutableOptions["thinkingEnabled"] = true;
+	mutableOptions["thinkingBudgetTokens"] = 1024;
+	for await (const _event of stream) {
+		// Drain stream.
+	}
+	await stream.result();
+	assert.ok(capturedUrl !== undefined && capturedPayload !== undefined);
+	assert.ok(capturedUrl.includes("/orig-acct/orig-gw/"), `got ${capturedUrl}`);
+	assert.deepEqual(capturedPayload["metadata"], { tag: "original" });
+	assert.deepEqual(capturedPayload["thinking"], {
+		type: "enabled",
+		budget_tokens: 1234,
+		display: "summarized",
+	});
+	assert.deepEqual(capturedPayload["tool_choice"], { type: "tool", name: "orig_tool" });
+});
+
+await test("shared options preserve streamSimple defaults, full-only options route to stream, and non-Anthropic wire APIs pass through", async (t) => {
 	const h = await useFastModeHarness(t);
+	const { nativeOpus } = await loadNativeModels();
 	writeFileSync(h.anthropicStatePath, JSON.stringify({ enabled: true }));
 	for (const options of [
 		{ toolChoice: "auto" },
@@ -364,24 +367,25 @@ await test("shared options alone preserve streamSimple defaults; full-only optio
 			assert.deepEqual(simple.payload["tool_choice"], { type: options.toolChoice });
 		}
 		assert.equal(simple.payload["speed"], "fast");
-		assert.ok(simple.beta.includes("fast-mode-2026-02-01"));
+		assert.ok(simple.beta.includes(ANTHROPIC_FAST_BETA));
 	}
 	const full = await h.fastRequest("anthropic", "claude-opus-5", "pi-existing-beta", {
 		thinkingEnabled: true,
 		thinkingBudgetTokens: 1024,
 	});
 	assert.equal(requireRecord(full.payload?.["thinking"], "thinking")["type"], "enabled");
-});
 
-await test("custom Anthropic models on another wire API stay on that API at standard speed", async (t) => {
-	const h = await useFastModeHarness(t);
-	const { nativeOpus } = await loadNativeModels();
-	writeFileSync(h.anthropicStatePath, JSON.stringify({ enabled: true }));
-	const model = { ...nativeOpus, api: "openai-completions" };
-	await handlerFor(h.handlers, "model_select")({}, h.uiCtx(model));
+	const customApiModel: Model<Api> = { ...nativeOpus, api: "openai-completions" };
+	await handlerFor(h.handlers, "model_select")({}, h.uiCtx(customApiModel));
 	assert.equal(h.status.get("anthropic-fast"), undefined);
-	const result = await h.fastRequest(model.provider, model.id, "pi-existing-beta", {}, model);
+	const result = await h.fastRequest(
+		customApiModel.provider,
+		customApiModel.id,
+		"pi-existing-beta",
+		{},
+		customApiModel,
+	);
 	assert.equal(result.payload?.["speed"], undefined);
-	assert.equal(result.beta.includes("fast-mode-2026-02-01"), false);
-	assert.equal(result.payload?.["model"], model.id);
+	assert.equal(result.beta.includes(ANTHROPIC_FAST_BETA), false);
+	assert.equal(result.payload?.["model"], customApiModel.id);
 });

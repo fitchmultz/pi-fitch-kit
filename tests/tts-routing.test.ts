@@ -21,7 +21,7 @@ function registry(
 	return { modelRegistry: { getAll: () => models, getApiKeyAndHeaders } };
 }
 
-await test("TTS playback cancelled before start does not read the catalog or credentials", async (t) => {
+await test("Cancellation before start or during credential lookup skips fallback auth", async (t) => {
 	const { ctx } = await fixture(t);
 	const catalog = t.mock.method(ctx.modelRegistry, "getAll");
 	const auth = t.mock.method(ctx.modelRegistry, "getApiKeyAndHeaders");
@@ -37,16 +37,12 @@ await test("TTS playback cancelled before start does not read the catalog or cre
 	);
 	assert.equal(catalog.mock.callCount(), 0);
 	assert.equal(auth.mock.callCount(), 0);
-});
 
-await test("TTS playback cancelled during credential lookup waits for it and skips fallback auth", async (t) => {
-	const { ctx } = await fixture(t);
 	for (const models of [
 		[viaGoogle, gateway, google],
 		[gateway, google],
 	]) {
 		const controller = new AbortController();
-		const reason = new Error("playback stopped");
 		const started = gate();
 		const lookup = gate();
 		const attempts: ReturnType<ModelRegistry["getAll"]> = [];
@@ -102,8 +98,8 @@ await test("Pi's native Cloudflare catalog supplies endpoint placeholders throug
 	assert.equal(route.headers["cf-aig-authorization"], "Bearer test-only");
 });
 
-await test("TTS prefers a Google gateway model and respects case-insensitive header tombstones", async () => {
-	const ctx = registry(
+await test("Automatic routing enforces gateway priority, header tombstones, URL encoding and auth baseUrl", async () => {
+	const tombstoneCtx = registry(
 		[google, gateway, { ...viaGoogle, api: "other" }, viaGoogle],
 		async (model) => {
 			assert.equal(model, viaGoogle);
@@ -114,7 +110,7 @@ await test("TTS prefers a Google gateway model and respects case-insensitive hea
 			};
 		},
 	);
-	assert.deepEqual(await resolveGoogleTtsRoute(ctx, { model: "audio/test" }), {
+	assert.deepEqual(await resolveGoogleTtsRoute(tombstoneCtx, { model: "audio/test" }), {
 		ok: true,
 		url: `${root}/google-ai-studio/v1beta/models/audio%2Ftest:streamGenerateContent?alt=sse`,
 		headers: {
@@ -122,9 +118,7 @@ await test("TTS prefers a Google gateway model and respects case-insensitive hea
 			"content-type": "application/json",
 		},
 	});
-});
 
-await test("Automatic routing skips unusable Google gateway models before trying Cloudflare and direct Google", async () => {
 	const placeholder = {
 		...viaGoogle,
 		baseUrl: "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/gw/google-ai-studio",
@@ -142,7 +136,7 @@ await test("Automatic routing skips unusable Google gateway models before trying
 			}
 			return model === gateway
 				? { ok: true, headers: gatewayHeaders }
-				: { ok: true, apiKey: "usable" };
+				: { ok: true, apiKey: "discard", headers: { "X-Goog-Api-Key": "kept" } };
 		});
 		const route = await resolveGoogleTtsRoute(ctx, { model: "speech" });
 		assert.ok(route.ok);
@@ -153,12 +147,26 @@ await test("Automatic routing skips unusable Google gateway models before trying
 		);
 		const base = available === google ? google.baseUrl : `${root}/google-ai-studio`;
 		assert.equal(route.url, `${base}/v1beta/models/speech:streamGenerateContent?alt=sse`);
+		if (available === google) {
+			assert.equal(route.headers["x-goog-api-key"], "kept");
+		}
 	}
+
+	const authBase = await resolveGoogleTtsRoute(
+		registry([google], async () => ({
+			ok: true,
+			apiKey: "fixture",
+			baseUrl: "https://auth.example/v1",
+		})),
+		{ model: "m" },
+	);
+	assert.ok(authBase.ok);
+	assert.equal(authBase.url, "https://auth.example/v1/models/m:streamGenerateContent?alt=sse");
 });
 
-await test("Explicit TTS routing tries only Google credentials and never replaces the configured destination", async () => {
+await test("Explicit baseUrl locks to Google credentials and overrides auth/model URLs", async () => {
 	const models = [viaGoogle, gateway, google];
-	const config = { model: "speech", baseUrl: "https://override.example/v1" };
+	const config = { model: "speech", baseUrl: "https://override.example/v1///" };
 	const ctx = registry(models, async (model) => {
 		assert.equal(model.provider, "google");
 		return model === google
@@ -171,6 +179,8 @@ await test("Explicit TTS routing tries only Google credentials and never replace
 		route.url,
 		"https://override.example/v1/models/speech:streamGenerateContent?alt=sse",
 	);
+	assert.equal(route.headers["x-goog-api-key"], "direct");
+
 	const unavailable = registry(models, async (model) => {
 		assert.equal(model.provider, "google");
 		return { ok: false, error: "missing" };
@@ -178,43 +188,7 @@ await test("Explicit TTS routing tries only Google credentials and never replace
 	assert.equal((await resolveGoogleTtsRoute(unavailable, config)).ok, false);
 });
 
-await test("Gateway BYOK fallback requires valid auth; explicit route overrides registry auth and model URLs", async () => {
-	const ctx = registry([google, gateway], async (model) =>
-		model === gateway
-			? { ok: true, headers: gatewayHeaders }
-			: { ok: true, apiKey: "fixture", baseUrl: "https://auth.example/v1" },
-	);
-	const fallback = await resolveGoogleTtsRoute(ctx, { model: "m" });
-	assert.ok(fallback.ok);
-	assert.equal(
-		fallback.url,
-		`${root}/google-ai-studio/v1beta/models/m:streamGenerateContent?alt=sse`,
-	);
-	assert.equal(fallback.headers["cf-aig-authorization"], "Bearer gateway-fixture");
-	const override = await resolveGoogleTtsRoute(ctx, {
-		model: "m",
-		baseUrl: "https://custom.example/beta///",
-	});
-	assert.ok(override.ok);
-	assert.equal(override.url, "https://custom.example/beta/models/m:streamGenerateContent?alt=sse");
-	assert.equal(override.headers["x-goog-api-key"], "fixture");
-	const authorized = await resolveGoogleTtsRoute(
-		registry([google], ctx.modelRegistry.getApiKeyAndHeaders),
-		{ model: "m" },
-	);
-	assert.ok(authorized.ok);
-	assert.equal(authorized.url, "https://auth.example/v1/models/m:streamGenerateContent?alt=sse");
-	const direct = await resolveGoogleTtsRoute(
-		registry([gateway, google], async (model) =>
-			model === google
-				? { ok: true, apiKey: "discard", headers: { "X-Goog-Api-Key": "kept" } }
-				: { ok: false, error: "missing" },
-		),
-		{ model: "m" },
-	);
-	assert.ok(direct.ok);
-	assert.equal(direct.url, `${google.baseUrl}/v1beta/models/m:streamGenerateContent?alt=sse`);
-	assert.equal(direct.headers["x-goog-api-key"], "kept");
+await test("Missing credentials and unresolved Cloudflare placeholders return distinct errors", async () => {
 	for (const models of [[], [google], [gateway]]) {
 		const missing = registry(models, async () => ({
 			ok: true,
@@ -227,20 +201,20 @@ await test("Gateway BYOK fallback requires valid auth; explicit route overrides 
 				"No Google or Cloudflare AI Gateway credentials configured. Configure Google or Cloudflare AI Gateway credentials in Pi.",
 		});
 	}
-});
 
-await test("Unresolved Cloudflare gateway placeholders return a distinct actionable error", async () => {
 	const placeholder = {
 		...viaGoogle,
 		baseUrl:
 			"https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/google-ai-studio",
 	};
-	const ctx = registry([placeholder], async () => ({ ok: true, apiKey: "unresolved" }));
-	const route = await resolveGoogleTtsRoute(ctx, { model: "speech" });
-	if (route.ok) {
+	const unresolved = await resolveGoogleTtsRoute(
+		registry([placeholder], async () => ({ ok: true, apiKey: "unresolved" })),
+		{ model: "speech" },
+	);
+	if (unresolved.ok) {
 		assert.fail("expected unresolved gateway error");
 	}
-	assert.match(route.error, /\{CLOUDFLARE_ACCOUNT_ID\}/);
-	assert.match(route.error, /\{CLOUDFLARE_GATEWAY_ID\}/);
-	assert.doesNotMatch(route.error, /No Google or Cloudflare AI Gateway credentials/);
+	assert.match(unresolved.error, /\{CLOUDFLARE_ACCOUNT_ID\}/);
+	assert.match(unresolved.error, /\{CLOUDFLARE_GATEWAY_ID\}/);
+	assert.doesNotMatch(unresolved.error, /No Google or Cloudflare AI Gateway credentials/);
 });

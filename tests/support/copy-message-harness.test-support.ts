@@ -1,17 +1,15 @@
-import { KeybindingsManager, TUI_KEYBINDINGS, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import {
-	type CopyableMessage,
-	collectCopyableMessages,
-} from "../../extensions/copy-message-content.ts";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { TestContext } from "node:test";
+import { getNativeClipboard, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { CopyMessageTheme } from "../../extensions/copy-message-view.ts";
 
 export const copyTheme: CopyMessageTheme = {
 	fg: (_color: string, text: string) => text,
 	bold: (text: string) => text,
 };
-export const copyKeys = new KeybindingsManager(TUI_KEYBINDINGS);
 export const altA = "\x1b[97;3u";
-export const altC = "\x1b[99;3u";
 
 export function mouse(
 	type: "press" | "release" | "click",
@@ -27,26 +25,72 @@ export function mouse(
 		screenX: x,
 		screenY: y,
 		width,
-		height: 20,
+		height: 24,
 		shift: false,
 		alt: false,
 		ctrl: false,
 	};
 }
 
-export function copyHistory(): CopyableMessage[] {
-	const entries = [
-		{ type: "message", message: { role: "user", content: "[tool] user text" } },
-		{ type: "message", message: { role: "system", content: "system" } },
-		{ type: "message", message: { role: "toolResult", content: "match tool" } },
-		{ type: "message", message: { role: "bashExecution", command: "pwd", output: "root" } },
-		{ type: "message", message: { role: "assistant", content: "reply" } },
-		{ type: "custom_message", display: false, content: "private" },
-		{ type: "custom_message", display: true, content: "match custom" },
-		{ type: "branch_summary", summary: "branch" },
-		{ type: "compaction", summary: "compacted" },
-		{ type: "message", message: { role: "future", content: "future" } },
-		{ type: "message", message: { content: "role missing" } },
-	];
-	return collectCopyableMessages({ sessionManager: { getBranch: () => entries } });
+type ClipboardFixture = {
+	cwd: string;
+	env: NodeJS.ProcessEnv;
+	text: () => string;
+	wasRead: () => boolean;
+	failWrites: () => void;
+};
+
+export function clipboardFixture(t: TestContext): ClipboardFixture {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-kit-copy-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const file = join(cwd, "clipboard");
+	const readLog = join(cwd, "readback");
+	const env: NodeJS.ProcessEnv = {
+		PATH: cwd,
+		PI_TEST_CLIPBOARD: file,
+		PI_TEST_CLIPBOARD_READ: readLog,
+	};
+	t.mock.property(process, "env", env);
+	const clipboard = process.platform === "linux" ? undefined : getNativeClipboard();
+	const darwin = process.platform === "darwin";
+	const android = process.platform === "android";
+	const shell = android ? "/system/bin/sh" : "/bin/sh";
+	const cat = android ? "/system/bin/cat" : "/bin/cat";
+	const writer = join(cwd, darwin ? "pbcopy" : "termux-clipboard-set");
+	const reader = join(cwd, darwin ? "pbpaste" : "termux-clipboard-get");
+	let nativeRead = false;
+	let fail = false;
+	writeFileSync(file, "");
+	if (clipboard === undefined || clipboard.setText === undefined) {
+		if (!darwin) {
+			env["TERMUX_VERSION"] = "fixture";
+		}
+		writeFileSync(writer, `#!${shell}\n${cat} > "$PI_TEST_CLIPBOARD"\n`, { mode: 0o700 });
+		writeFileSync(
+			reader,
+			`#!${shell}\nprintf read > "$PI_TEST_CLIPBOARD_READ"\nif [ -n "$PI_TEST_CLIPBOARD_READBACK" ]; then\n  printf '%s' "$PI_TEST_CLIPBOARD_READBACK"\nelse\n  ${cat} "$PI_TEST_CLIPBOARD"\nfi\n`,
+			{ mode: 0o700 },
+		);
+	} else {
+		t.mock.property(clipboard, "setText", async (value: string) => {
+			if (fail) {
+				throw new Error("fixture clipboard unavailable");
+			}
+			writeFileSync(file, value);
+		});
+		t.mock.method(clipboard, "getText", async () => {
+			nativeRead = true;
+			return env["PI_TEST_CLIPBOARD_READBACK"] ?? readFileSync(file, "utf8");
+		});
+	}
+	return {
+		cwd,
+		env,
+		text: () => readFileSync(file, "utf8"),
+		wasRead: () => nativeRead || existsSync(readLog),
+		failWrites: () => {
+			fail = true;
+			rmSync(writer, { force: true });
+		},
+	};
 }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -13,7 +14,9 @@ import {
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import tts from "../../extensions/tts.ts";
 import { ttsConfigFile } from "../../extensions/tts-config.ts";
+import { playWavBuffer } from "../../extensions/tts-player.ts";
 import type { PocketMuxIO } from "../../extensions/tts-pocketmux.ts";
+import { createWavHeader } from "../../extensions/tts-speech.ts";
 import {
 	commandFor,
 	drivenHandlers,
@@ -60,6 +63,10 @@ export function audioResponse(mimeType: string, data: Buffer): Response {
 }
 
 export const samples = Buffer.from([1, 2, 3, 4]);
+export const sampleWav = Buffer.concat([
+	createWavHeader({ sampleRate: 24000, channels: 1 }, samples.length),
+	samples,
+]);
 
 export function replaceEnv(t: TestContext, key: string, value: string): void {
 	const old = process.env[key];
@@ -73,7 +80,46 @@ export function replaceEnv(t: TestContext, key: string, value: string): void {
 	});
 }
 
-type TtsFixture = {
+export function overridePlatform(t: TestContext, platform: NodeJS.Platform): void {
+	const original = Object.getOwnPropertyDescriptor(process, "platform");
+	assert.ok(original !== undefined);
+	Object.defineProperty(process, "platform", {
+		configurable: true,
+		enumerable: original.enumerable ?? true,
+		writable: false,
+		value: platform,
+	});
+	t.after(() => {
+		Object.defineProperty(process, "platform", original);
+	});
+}
+
+export function interceptFsSync(
+	t: TestContext,
+	method: "readFileSync" | "statSync",
+	onCall: (path: unknown) => void,
+): void {
+	const original = method === "readFileSync" ? fs.readFileSync : fs.statSync;
+	const descriptor = Object.getOwnPropertyDescriptor(fs, method);
+	assert.ok(descriptor !== undefined);
+	Object.defineProperty(fs, method, {
+		configurable: true,
+		enumerable: descriptor.enumerable ?? true,
+		writable: true,
+		value: (path: unknown, ...args: unknown[]): unknown => {
+			onCall(path);
+			const result: unknown = Reflect.apply(original, fs, [path, ...args]);
+			return result;
+		},
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		Object.defineProperty(fs, method, descriptor);
+		syncBuiltinESMExports();
+	});
+}
+
+export type TtsFixture = {
 	dir: string;
 	extension: Extension;
 	ctx: ExtensionContext;
@@ -142,7 +188,7 @@ initTheme("dark", false);
 export const local = "/dev/ttys001\tattached\tghostty\t99";
 export const remote = "/dev/ttys002\tattached\txterm.js-256color\t100";
 
-type TmuxFixtureIO = {
+export type TmuxFixtureIO = {
 	frames: string[];
 	queries: string[][];
 	output: string;
@@ -169,7 +215,13 @@ export function tmuxIO(): TmuxFixtureIO {
 
 export function pendingResponse(init: RequestInit): Promise<Response> {
 	return new Promise<Response>((_resolve, reject) => {
-		init.signal?.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+		init.signal?.addEventListener(
+			"abort",
+			() => {
+				reject(new Error("cancelled"));
+			},
+			{ once: true },
+		);
 	});
 }
 
@@ -198,8 +250,159 @@ process.on("SIGTERM", () => {
   fs.writeFileSync(${JSON.stringify(stopped)}, "stopped");
   process.exit(0);
 });
-process.stdin.on("data", chunk => fs.appendFileSync(${JSON.stringify(marker)}, chunk));
+process.stdin.on("data", (chunk) => fs.appendFileSync(${JSON.stringify(marker)}, chunk));
+setTimeout(() => process.exit(1), 20_000);
 setInterval(() => {}, 1000);`,
 	);
 	return { marker, stopped };
+}
+
+export type TermuxMode =
+	| "normal"
+	| "stop-ok"
+	| "stop-hang"
+	| "info-hang"
+	| "poll-hang"
+	| "group-kill"
+	| "slow-info-stop-ok";
+
+export type TermuxRun = {
+	playback: Promise<void>;
+	stoppedFile: string;
+	cleanupStartedFile: string;
+	helperPidFile: string;
+	helperFiredFile: string;
+};
+
+/** Runs one isolated Termux playback scenario with deterministic poll synchronization and bounded child cleanup. */
+export async function runTermuxSubcase(
+	t: TestContext,
+	mode: TermuxMode,
+	abortAfterFirstPoll: boolean,
+): Promise<TermuxRun> {
+	const cleanup = new AsyncDisposableStack();
+	t.after(() => cleanup.disposeAsync());
+	const dir = temp(t);
+	const stateFile = join(dir, "state.json");
+	const stoppedFile = join(dir, "stopped");
+	const startedFile = join(dir, "started");
+	const cleanupStartedFile = join(dir, "cleanup-started");
+	const helperPidFile = join(dir, "helper.pid");
+	const helperFiredFile = join(dir, "helper-fired");
+	installPlayer(
+		t,
+		dir,
+		"termux-media-player",
+		`const fs = require("node:fs");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const mode = ${JSON.stringify(mode)};
+const stateFile = ${JSON.stringify(stateFile)};
+const stoppedFile = ${JSON.stringify(stoppedFile)};
+const startedFile = ${JSON.stringify(startedFile)};
+const cleanupStartedFile = ${JSON.stringify(cleanupStartedFile)};
+const helperPidFile = ${JSON.stringify(helperPidFile)};
+const helperFiredFile = ${JSON.stringify(helperFiredFile)};
+setTimeout(() => process.exit(1), 20_000);
+const cmd = process.argv[2];
+if (cmd === "play") {
+  const track = path.basename(process.argv[3] || "");
+  fs.writeFileSync(stateFile, JSON.stringify({ track, polls: 0 }));
+  fs.writeFileSync(startedFile, track);
+  process.stdout.write("Now Playing: " + process.argv[3] + "\\n");
+  process.exit(0);
+}
+if (cmd === "info") {
+  const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  state.polls += 1;
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+  if (mode === "normal" && state.polls >= 2) {
+    process.stdout.write("No track playing\\n");
+    process.exit(0);
+  }
+  if (mode === "poll-hang" && state.polls === 1) {
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+    return;
+  }
+  if (mode === "info-hang" && state.polls >= 2) {
+    fs.writeFileSync(cleanupStartedFile, "info");
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+    return;
+  }
+  if (mode === "slow-info-stop-ok" && state.polls >= 2) {
+    setTimeout(() => {
+      process.stdout.write("Track: " + state.track + "\\n");
+      process.exit(0);
+    }, 1600);
+    return;
+  }
+  process.stdout.write("Track: " + state.track + "\\n");
+  fs.writeFileSync(startedFile, "polled:" + state.polls);
+  process.exit(0);
+}
+if (cmd === "stop") {
+  if (mode === "group-kill") {
+    const helper = spawn(
+      process.execPath,
+      [
+        "-e",
+        "const fs = require('node:fs'); process.on('SIGTERM', () => {}); setTimeout(() => fs.writeFileSync(" +
+          JSON.stringify(helperFiredFile) +
+          ", 'fired'), 3000);",
+      ],
+      { stdio: "ignore" },
+    );
+    fs.writeFileSync(helperPidFile, String(helper.pid));
+    fs.writeFileSync(cleanupStartedFile, "stop");
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+    return;
+  }
+  if (mode === "stop-hang") {
+    fs.writeFileSync(cleanupStartedFile, "stop");
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+    return;
+  }
+  if (mode === "slow-info-stop-ok") {
+    setTimeout(() => {
+      fs.writeFileSync(stoppedFile, "stopped");
+      process.exit(0);
+    }, 800);
+    return;
+  }
+  fs.writeFileSync(stoppedFile, "stopped");
+  process.exit(0);
+}`,
+	);
+	const controller = new AbortController();
+	const playback = playWavBuffer(sampleWav, 1, controller.signal);
+	const settled = Promise.allSettled([playback]);
+	cleanup.defer(async () => {
+		controller.abort();
+		await settled;
+		if (existsSync(helperPidFile)) {
+			const pid = Number(readFileSync(helperPidFile, "utf8"));
+			if (Number.isInteger(pid) && pid > 0) {
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+		}
+	});
+	if (abortAfterFirstPoll) {
+		await t.waitFor(
+			() =>
+				assert.ok(
+					existsSync(startedFile) && readFileSync(startedFile, "utf8").startsWith("polled:"),
+				),
+			{ timeout: 5_000 },
+		);
+		controller.abort();
+	}
+	return { playback, stoppedFile, cleanupStartedFile, helperPidFile, helperFiredFile };
 }

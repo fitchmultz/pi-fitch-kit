@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -18,36 +19,12 @@ import {
 } from "./support/test-harness.test-support.ts";
 
 const root = resolve(import.meta.dirname, "..");
-const manifest: Record<string, unknown> = requireRecord(
-	JSON.parse(readFileSync(join(root, "setup-manifest.json"), "utf8")),
-	"setup-manifest.json",
-);
-const runtimePi = jsonString(
-	jsonField(manifest, "runtime", "manifest runtime")["pi"],
-	"runtime.pi",
-);
-const temp = mkdtempSync(join(tmpdir(), "pi-fitch-kit-lifecycle-"));
-try {
-	const agentDir = join(temp, "agent");
-	const home = join(temp, "home");
-	const cwd = join(temp, "project");
-	const settingsPath = join(agentDir, "settings.json");
-	mkdirSync(agentDir, { recursive: true });
-	mkdirSync(home);
-	mkdirSync(cwd);
 
+function resolveAndVerifyHostCli(): { packageDir: string; cli: string } {
 	const packageDir = fileURLToPath(
 		new URL("..", import.meta.resolve("@earendil-works/pi-coding-agent")),
 	);
-	const env = {
-		...process.env,
-		HOME: home,
-		USERPROFILE: home,
-		PI_CODING_AGENT_DIR: agentDir,
-		PI_PACKAGE_DIR: packageDir,
-		PI_OFFLINE: "1",
-	};
-	const hostPackage: Record<string, unknown> = requireRecord(
+	const hostPackage = requireRecord(
 		JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")),
 		"host package.json",
 	);
@@ -84,26 +61,59 @@ try {
 			cli,
 		}),
 	);
-	const pi = (...args: string[]) =>
+	return { packageDir, cli };
+}
+
+await test("kit CLI install, duplicate removal, host cwd retirement, and reload lifecycle", async (t) => {
+	const manifest = requireRecord(
+		JSON.parse(readFileSync(join(root, "setup-manifest.json"), "utf8")),
+		"setup-manifest.json",
+	);
+	const runtimePi = jsonString(
+		jsonField(manifest, "runtime", "manifest runtime")["pi"],
+		"runtime.pi",
+	);
+	const temp = mkdtempSync(join(tmpdir(), "pi-fitch-kit-lifecycle-"));
+	t.after(() => rmSync(temp, { recursive: true, force: true }));
+
+	const agentDir = join(temp, "agent");
+	const home = join(temp, "home");
+	const cwd = join(temp, "project");
+	const settingsPath = join(agentDir, "settings.json");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(home);
+	mkdirSync(cwd);
+
+	const { packageDir, cli } = resolveAndVerifyHostCli();
+	const env = {
+		...process.env,
+		HOME: home,
+		USERPROFILE: home,
+		PI_CODING_AGENT_DIR: agentDir,
+		PI_PACKAGE_DIR: packageDir,
+		PI_OFFLINE: "1",
+		PI_SKIP_VERSION_CHECK: "1",
+	};
+	const pi = (...args: string[]): string =>
 		execFileSync(process.execPath, [cli, ...args, "--no-approve"], {
 			cwd,
 			encoding: "utf8",
 			env,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
+	const readSettings = (): Record<string, unknown> =>
+		requireRecord(JSON.parse(readFileSync(settingsPath, "utf8")), "settings.json");
 
 	const piVersion = pi("--version").trim();
 	assert.ok(semver.satisfies(piVersion, runtimePi), `Pi ${piVersion} must satisfy ${runtimePi}`);
+
 	pi("install", root);
 	assert.ok(
 		pi("list").includes(root),
 		"installed package list must include the resolved checkout path",
 	);
 
-	const filtered: Record<string, unknown> = requireRecord(
-		JSON.parse(readFileSync(settingsPath, "utf8")),
-		"settings.json",
-	);
+	const filtered = readSettings();
 	assert.equal(
 		filtered["compactView"],
 		undefined,
@@ -113,10 +123,8 @@ try {
 	filtered["packages"] = [{ source: root, prompts: [] }];
 	writeFileSync(settingsPath, `${JSON.stringify(filtered, null, 2)}\n`);
 
-	const settingsManager = SettingsManager.create(cwd, agentDir, {
-		projectTrusted: false,
-	});
-	// The package smoke test owns full extension and theme loading; reload prompts/skills only here.
+	const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+	// Package smoke owns full extension and theme loading; reload prompts only here.
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir,
@@ -127,20 +135,17 @@ try {
 	});
 	await loader.reload();
 	assert.equal(loader.getPrompts().prompts.length, 0, "the stale filter fixture must hide prompts");
-	assert.ok(
-		!loader.getSkills().skills.some(({ name }) => name === "xqc"),
-		"filtered installs must not expose the writer skill as a chat command",
-	);
 
 	const canonicalSource = "https://github.com/fitchmultz/pi-fitch-kit";
 	filtered["packages"] = [{ source: canonicalSource, prompts: [] }, `${canonicalSource}#v0.4.3`];
 	writeFileSync(settingsPath, `${JSON.stringify(filtered, null, 2)}\n`);
 	pi("remove", canonicalSource);
 	assert.deepEqual(
-		requireRecord(JSON.parse(readFileSync(settingsPath, "utf8")), "settings.json")["packages"],
+		readSettings()["packages"],
 		[],
 		"one identity-aware remove must clear filtered canonical and pinned duplicates",
 	);
+
 	const cwdAliases = jsonStrings(
 		manifest["retiredPackageSourcesWithBuiltinChangeWorkingDir"],
 		"retiredPackageSourcesWithBuiltinChangeWorkingDir",
@@ -162,7 +167,7 @@ try {
 			pi("remove", source);
 		}
 		assert.deepEqual(
-			requireRecord(JSON.parse(readFileSync(settingsPath, "utf8")), "settings.json")["packages"],
+			readSettings()["packages"],
 			[keepSource],
 			"hosts with built-in change_dir must clear standalone cwd aliases while preserving unrelated packages",
 		);
@@ -174,32 +179,28 @@ try {
 		);
 		pi("remove", canonicalSource);
 		assert.deepEqual(
-			requireRecord(JSON.parse(readFileSync(settingsPath, "utf8")), "settings.json")["packages"],
+			readSettings()["packages"],
 			cwdAliases,
 			"hosts without built-in change_dir must preserve standalone cwd aliases",
 		);
 	}
-	// Leave only the kit for the reinstall and resource check.
+
 	writeFileSync(settingsPath, JSON.stringify({ ...filtered, packages: [] }));
 	pi("install", root);
 	await settingsManager.reload();
 	await loader.reload();
 
-	const normalized: Record<string, unknown> = requireRecord(
-		JSON.parse(readFileSync(settingsPath, "utf8")),
-		"settings.json",
-	);
+	const normalized = readSettings();
 	assert.equal(
 		normalized["compactView"],
 		false,
 		"kit reinstall and reload must preserve an explicit compact-view opt-out",
 	);
-	assert.equal(jsonList(normalized["packages"], "settings packages").length, 1);
-	const packageSource = jsonList(normalized["packages"], "settings packages").at(0);
-	if (typeof packageSource !== "string") {
-		throw new Error("reinstall must remove stale package filters");
-	}
-	assert.equal(resolve(dirname(settingsPath), packageSource), root);
+	const packages = jsonList(normalized["packages"], "settings packages");
+	assert.equal(packages.length, 1);
+	const packageSource = packages.at(0);
+	assert.equal(typeof packageSource, "string", "reinstall must remove stale package filters");
+	assert.equal(resolve(dirname(settingsPath), jsonString(packageSource, "package source")), root);
 	assert.deepEqual(
 		loader
 			.getPrompts()
@@ -207,8 +208,4 @@ try {
 			.sort(),
 		discoveredPromptNames(root),
 	);
-
-	console.log("pi kit install, duplicate normalization, and reload smoke passed");
-} finally {
-	rmSync(temp, { recursive: true, force: true });
-}
+});

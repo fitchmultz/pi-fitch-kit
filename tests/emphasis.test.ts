@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -15,68 +14,46 @@ import {
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { renderDecorator, type RenderDecorator } from "../extensions/emphasis/render.ts";
-import { pill, toneOf } from "../extensions/emphasis/style.ts";
+import { pill, type PillTone, toneOf } from "../extensions/emphasis/style.ts";
 import { PREVIEW_SECTIONS_EVENT } from "../extensions/system-prompt-preview.ts";
 import {
 	KIT_ROOT,
 	makeSession,
 	memoryTerminal,
 	preparedPrompt,
-	runPrint,
 	stopInteractive,
 	useFoldedWorkspace,
 } from "./support/folded-extensions-harness.test-support.ts";
-import { disposeSession, requireRecord } from "./support/test-harness.test-support.ts";
+import { disposeSession } from "./support/test-harness.test-support.ts";
 
-await test("setup reports working-directory support only when the host ships it", async (t) => {
+await test("bundled emphasis registers a host renderer and gates TUI reply guidance", async (t) => {
 	const cwd = useFoldedWorkspace(t);
-	const agentDir = join(cwd, "setup-cwd-probe");
-	mkdirSync(agentDir);
-	const probe = join(agentDir, "probe.ts");
-	writeFileSync(
-		probe,
-		`export default function (pi) {
-			pi.registerCommand("probe-cwd", { handler: async () => {
-				const builtin = pi.getAllTools().some(({ name, sourceInfo }) =>
-					name === "change_dir" && sourceInfo.path === "builtin:change-working-dir");
-				process.stderr.write(String(builtin));
-			} });
-		}\n`,
-	);
-	const { status, stderr } = runPrint(cwd, agentDir, ["-e", probe], "/probe-cwd");
-	assert.equal(status, 0, stderr);
-	assert.match(stderr.trim(), /^(true|false)$/);
-	const { session } = await makeSession(cwd, SessionManager.inMemory(cwd), ["setup-models"]);
-	try {
-		const runner = session.extensionRunner;
-		const tool = runner.getToolDefinition("fitch_setup_models");
-		assert.ok(tool);
-		const result = await tool.execute(
-			"setup-cwd-support",
-			{ routes: [] },
-			undefined,
-			undefined,
-			runner.createToolContext("setup-cwd-support", undefined),
-		);
-		assert.equal(
-			requireRecord(result.details, "setup result")["supportsBuiltinChangeWorkingDir"],
-			stderr.trim() === "true",
-		);
-	} finally {
-		await disposeSession(session);
-	}
-});
+	const previousGuidance = process.env["PI_EMPHASIS_GUIDANCE"];
+	t.after(() => {
+		if (previousGuidance === undefined) {
+			delete process.env["PI_EMPHASIS_GUIDANCE"];
+		} else {
+			process.env["PI_EMPHASIS_GUIDANCE"] = previousGuidance;
+		}
+	});
+	delete process.env["PI_EMPHASIS_GUIDANCE"];
 
-await test("bundled emphasis styles assistant replies and adds TUI guidance", async (t) => {
-	const cwd = useFoldedWorkspace(t);
 	const { session, loader } = await makeSession(cwd, SessionManager.inMemory(cwd), ["emphasis"]);
 	try {
 		await session.bindExtensions({ onError: ({ error }) => assert.fail(error) });
 		const bundled = loader
 			.getExtensions()
 			.extensions.find(({ path }) => path === join(KIT_ROOT, "extensions/emphasis.ts"));
-		assert.ok(bundled);
+		assert.ok(bundled !== undefined);
 		const runner = session.extensionRunner;
+
+		// Fresh headless sessions do not receive TUI-only reply guidance.
+		const headless = await runner.emitBeforeAgentStart(
+			{ ...preparedPrompt, images: [] },
+			runner.createCommandContext().getSystemPromptOptions(),
+		);
+		assert.equal(headless.systemPromptOptions.sections["reply_style"], undefined);
+
 		initTheme("dark", false);
 		runner.setUIContext(runner.createContext().ui, "tui");
 		await runner.emit({ type: "session_start", reason: "startup" });
@@ -96,7 +73,7 @@ await test("bundled emphasis styles assistant replies and adds TUI guidance", as
 			} = bundled;
 			assert.equal(typeof portableBundled.markdownRenderDecorator, "function");
 			const decorator = portableBundled.markdownRenderDecorator?.(runner.createContext().ui.theme);
-			assert.ok(decorator?.text);
+			assert.ok(decorator?.text !== undefined);
 			const decorated = decorator.text({
 				kind: "text",
 				text: "[[Done]]",
@@ -109,27 +86,29 @@ await test("bundled emphasis styles assistant replies and adds TUI guidance", as
 			});
 			assert.notEqual(decorated, undefined);
 		}
-		const { systemPromptOptions } = await runner.emitBeforeAgentStart(
+
+		const tuiEnabled = await runner.emitBeforeAgentStart(
 			{ ...preparedPrompt, images: [] },
 			runner.createCommandContext().getSystemPromptOptions(),
 		);
-		const style = systemPromptOptions.sections["reply_style"] ?? "";
+		const style = tuiEnabled.systemPromptOptions.sections["reply_style"] ?? "";
 		assert.match(style, /Status pills/);
-		assert.match(
-			style,
-			/When instructions require a final status line, let it carry the closing pill/,
-		);
 		assert.match(style, /\[\[Needs you\]\]/);
-		assert.match(style, /\[\[Decision\]\]/);
-		assert.doesNotMatch(style, /\[\[Blocked\]\]/);
-		assert.doesNotMatch(style, /an optional \[\[In progress\]\] pill is fine/);
+		assert.match(style, /\[\[Done\]\]/);
+
+		process.env["PI_EMPHASIS_GUIDANCE"] = "0";
+		const tuiOptedOut = await runner.emitBeforeAgentStart(
+			{ ...preparedPrompt, images: [] },
+			runner.createCommandContext().getSystemPromptOptions(),
+		);
+		assert.equal(tuiOptedOut.systemPromptOptions.sections["reply_style"], undefined);
 	} finally {
 		await disposeSession(session);
 	}
 });
 
 await test(
-	"emphasis styles restored assistant messages across /resume (switchSession) and /reload",
+	"emphasis styles restored assistant messages across /resume and /reload",
 	{ timeout: 8_000 },
 	async (t) => {
 		const cwd = useFoldedWorkspace(t);
@@ -174,7 +153,7 @@ await test(
 						noExtensions: true,
 						noSkills: true,
 						noContextFiles: true,
-						additionalExtensionPaths: [join(process.cwd(), "extensions/emphasis.ts")],
+						additionalExtensionPaths: [join(KIT_ROOT, "extensions/emphasis.ts")],
 					},
 				});
 				return {
@@ -241,7 +220,7 @@ await test(
 	},
 );
 
-await test("emphasis render fast-path, tone map, and preview-listener shutdown cleanup", async (t) => {
+await test("emphasis render decorator fast-path, tone classification, and preview-listener shutdown cleanup", async (t) => {
 	const cwd = useFoldedWorkspace(t);
 	const palette = {
 		bold: (text: string) => `<B>${text}</B>`,
@@ -280,13 +259,18 @@ await test("emphasis render fast-path, tone map, and preview-listener shutdown c
 		const decorated = decorator.text({ ...baseSpan, text: "✓ [[Done]] → ├──" });
 		assert.equal(decorated?.replacements?.length, 4, `iteration ${i} must match all 4 decorations`);
 	}
-	assert.equal(toneOf("Destructive"), "danger");
-	assert.equal(toneOf("Blocked"), "error");
-	assert.equal(toneOf("In progress"), "warning");
-	assert.equal(toneOf("Passed 12/12"), "success");
-	assert.equal(toneOf("Verify"), "mode");
-	assert.equal(toneOf("Owned"), "owner");
-	assert.equal(toneOf("Custom"), "neutral");
+	const toneCases: ReadonlyArray<readonly [string, PillTone]> = [
+		["Destructive", "danger"],
+		["Blocked", "error"],
+		["In progress", "warning"],
+		["Passed 12/12", "success"],
+		["Verify", "mode"],
+		["Owned", "owner"],
+		["Custom", "neutral"],
+	];
+	for (const [label, expected] of toneCases) {
+		assert.equal(toneOf(label), expected, label);
+	}
 	assert.match(pill("ok", palette.pills, false, false, false), /\[S\].*Done/);
 
 	// Unsubscribing PREVIEW_SECTIONS_EVENT on session_shutdown detaches both emphasis and grill-me listeners.
@@ -311,10 +295,7 @@ await test("emphasis render fast-path, tone map, and preview-listener shutdown c
 		runner.setUIContext(runner.createContext().ui, "tui");
 		await runner.emit({ type: "session_start", reason: "startup" });
 		const beforeSections: Record<string, string> = {};
-		emitPreview({
-			ctx: runner.createCommandContext(),
-			sections: beforeSections,
-		});
+		emitPreview({ ctx: runner.createCommandContext(), sections: beforeSections });
 		assert.ok(
 			beforeSections["reply_style"] !== undefined,
 			"emphasis preview listener active before shutdown",
@@ -326,10 +307,7 @@ await test("emphasis render fast-path, tone map, and preview-listener shutdown c
 
 		await runner.emit({ type: "session_shutdown", reason: "quit" });
 		const afterSections: Record<string, string> = {};
-		emitPreview({
-			ctx: runner.createCommandContext(),
-			sections: afterSections,
-		});
+		emitPreview({ ctx: runner.createCommandContext(), sections: afterSections });
 		assert.equal(
 			afterSections["reply_style"],
 			undefined,

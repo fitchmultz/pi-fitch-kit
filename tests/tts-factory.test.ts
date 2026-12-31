@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import fs, { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
-
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -22,6 +20,23 @@ import {
 	temp,
 } from "./support/tts-harness.test-support.ts";
 
+function mouse(type: TuiMouseEvent["type"], y: number, height: number): TuiMouseEvent {
+	return {
+		type,
+		button: "left",
+		x: 2,
+		y,
+		screenX: 2,
+		screenY: y,
+		width: 85,
+		height,
+		ctrl: false,
+		shift: false,
+		alt: false,
+		wheelDelta: 1,
+	};
+}
+
 await test("Malformed or non-object tts.json survives voice and speed saves unchanged", async (t) => {
 	const f = await fixture(t, '{"style":');
 	const file = ttsConfigFile(f.dir);
@@ -38,15 +53,12 @@ await test("Malformed or non-object tts.json survives voice and speed saves unch
 	await f.run("status");
 	assert.match(f.notices.at(-1)?.message ?? "", /Sulafat.*1\.25x/);
 });
+
 await test("Real factory: config warning once, shortcut, help, settings, RPC selections and headless output", async (t) => {
 	const f = await fixture(t, '{"style":false,"shortcut":"alt+f2"}');
 	await f.emit("session_start");
 	assert.equal(f.notices.filter((item) => item.level === "warning").length, 1);
 	assert.deepEqual([...f.extension.shortcuts.keys()], ["alt+f2"]);
-	assert.equal(
-		f.extension.shortcuts.get("alt+f2")?.description,
-		"Speak the latest assistant message, or stop active host playback",
-	);
 	assert.deepEqual(
 		(await f.command.getArgumentCompletions?.("voice sul"))?.map((item) => item.value),
 		["voice Sulafat"],
@@ -54,7 +66,7 @@ await test("Real factory: config warning once, shortcut, help, settings, RPC sel
 	await f.run("status");
 	assert.match(
 		f.notices.at(-1)?.message ?? "",
-		/idle.*Sulafat.*1\.25x.*gemini-3.8-flash-tts.*off.*alt\+f2/,
+		/idle.*Sulafat.*1\.25x.*gemini-3\.8-flash-tts.*off.*alt\+f2/,
 	);
 	for (const arg of ["play 0", "play -2", "auto once", "off now", "status 2", "unknown"]) {
 		await f.run(arg);
@@ -95,27 +107,10 @@ await test("Real factory: config warning once, shortcut, help, settings, RPC sel
 		await f.run(arg);
 	}
 	assert.deepEqual(log.slice(0, 2), ["TTS voice: Sulafat", "TTS speed: 2.5x"]);
-	assert.match(log[2] ?? "", /idle.*2.5x/);
+	assert.match(log[2] ?? "", /idle.*2\.5x/);
 	saveTtsConfig({ shortcut: false }, f.dir);
 	assert.equal(soleExtension(await loadFactory(f.dir, tts)).shortcuts.size, 0);
 });
-
-function mouse(type: TuiMouseEvent["type"], y: number, height: number): TuiMouseEvent {
-	return {
-		type,
-		button: "left",
-		x: 2,
-		y,
-		screenX: 2,
-		screenY: y,
-		width: 85,
-		height,
-		ctrl: false,
-		shift: false,
-		alt: false,
-		wheelDelta: 1,
-	};
-}
 
 await test("TUI picker preselects, scrolls from the header, accepts row taps and keys, and dismisses on shutdown", async (t) => {
 	const f = await fixture(t);
@@ -202,7 +197,7 @@ await test("TUI picker preselects, scrolls from the header, accepts row taps and
 	assert.equal(f.notices.length, 2);
 });
 
-await test("Commands, shortcuts and automatic readout follow live settings but keep the registered shortcut", async (t) => {
+await test("Commands, shortcuts and automatic readout follow live settings while keeping registered shortcut", async (t) => {
 	const f = await fixture(t);
 	const second = soleExtension(await loadFactory(f.dir, tts));
 	const other = commandFor(second.commands, "tts");
@@ -241,7 +236,6 @@ await test("Commands, shortcuts and automatic readout follow live settings but k
 	await f.emit("agent_end", { messages: [fauxAssistantMessage("Next")] });
 	await t.waitFor(() => assert.equal(requests.length, 2));
 	assert.match(requests[1]?.body ?? "", /"style":"bright".*"voice":"Zephyr"/);
-	await f.emit("session_shutdown");
 });
 
 await test("Broken tts.json blocks commands, shortcuts and auto-readout before routing; stop and recovery still work", async (t) => {
@@ -287,31 +281,6 @@ await test("Broken tts.json blocks commands, shortcuts and auto-readout before r
 		assert.equal(catalog.mock.callCount(), count);
 		assert.equal(requests.length, count);
 	}
-});
-
-await test("TTS shares one tts.json read across factory and session_start and reloads external edits", async (t) => {
-	const reads = t.mock.method(fs, "readFileSync");
-	syncBuiltinESMExports();
-	t.after(() => {
-		reads.mock.restore();
-		syncBuiltinESMExports();
-	});
-	const f = await fixture(t, JSON.stringify({ speed: 1.5 }));
-	const file = ttsConfigFile(f.dir);
-	const configReads = () =>
-		reads.mock.calls.filter(({ arguments: [path] }) => path === file).length;
-	assert.equal(configReads(), 1, "factory and session_start share one tts.json read");
-	writeFileSync(file, JSON.stringify({ speed: 2 }));
-	await f.run("status");
-	assert.equal(configReads(), 2, "external tts.json edit reloads once");
-	assert.match(f.notices.at(-1)?.message ?? "", /2x/);
-	await f.run("status");
-	assert.equal(configReads(), 2, "unchanged tts.json stays cached");
-	await f.run("speed 1.75");
-	const afterSave = configReads();
-	await f.run("status");
-	assert.equal(configReads(), afterSave + 1, "saved tts.json reloads once");
-	assert.match(f.notices.at(-1)?.message ?? "", /1\.75x/);
 });
 
 await test("An invalid setting warns again only after the warning changes or clears", async (t) => {

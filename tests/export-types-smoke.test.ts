@@ -4,20 +4,20 @@ import {
 	copyFileSync,
 	existsSync,
 	mkdirSync,
-	mkdtempSync,
+	mkdtempDisposableSync,
 	readdirSync,
 	readFileSync,
-	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { test } from "node:test";
 import type * as Durable from "../durable/index.ts";
 import type * as Tts from "../extensions/tts-core.ts";
 import manifest from "../package.json" with { type: "json" };
+import { emitPublicTypes } from "../scripts/emit-public-types.ts";
 import type * as PublicDurable from "../types/durable/index.d.ts";
 import type * as PublicTts from "../types/tts.d.ts";
-import { emitPublicTypes } from "../scripts/emit-public-types.ts";
 
 // Compare both directions so a new implementation export also requires a declaration.
 type Assert<T extends true> = T;
@@ -26,24 +26,7 @@ export type DurableMatches = Assert<Agree<typeof Durable, typeof PublicDurable>>
 export type TtsMatches = Assert<Agree<typeof Tts, typeof PublicTts>>;
 
 const root = join(import.meta.dirname, "..");
-const consumer = mkdtempSync(join(tmpdir(), "pi-kit-exports-"));
-const packDir = join(consumer, "pack");
-const installed = join(consumer, "node_modules", manifest.name);
 const tsc = join(root, "node_modules/typescript/bin/tsc");
-const flags = [
-	"--strict",
-	"--exactOptionalPropertyTypes",
-	"--skipLibCheck",
-	"false",
-	"--noEmit",
-	"--module",
-	"NodeNext",
-	"--moduleResolution",
-	"NodeNext",
-	"--lib",
-	"ES2025,ESNext.Disposable",
-];
-const options = { cwd: consumer, stdio: "inherit" } as const;
 
 function runNpm(cwd: string, args: string[]): void {
 	const npm = process.env["npm_execpath"];
@@ -54,17 +37,9 @@ function runNpm(cwd: string, args: string[]): void {
 	}
 }
 
-const packTarball = (sourceRoot: string, destination: string): string => {
-	runNpm(sourceRoot, ["pack", "--ignore-scripts", "--pack-destination", destination]);
-	const tarballs = readdirSync(destination).filter((entry) => entry.endsWith(".tgz"));
-	assert.equal(tarballs.length, 1, `expected one packed tarball, found ${tarballs.join(", ")}`);
-	const [tarball] = tarballs;
-	assert.ok(tarball !== undefined, "packed tarball filename missing");
-	return join(destination, tarball);
-};
-
-try {
-	const generated = join(consumer, "generated");
+await test("published Durable and TTS declarations match the implementation with full library checking", () => {
+	using fixture = mkdtempDisposableSync(join(tmpdir(), "pi-kit-types-"));
+	const generated = join(fixture.path, "generated");
 	emitPublicTypes(generated);
 	const types = join(root, "types");
 	const list = (dir: string): string[] =>
@@ -85,10 +60,30 @@ try {
 		}
 	}
 
-	// Pack the real package tarball and install it into an isolated consumer so
-	// package.json#files, exports, and declarations are verified from the shipped artifact.
-	mkdirSync(packDir, { recursive: true });
-	const tarball = packTarball(root, packDir);
+	const agreement = join(fixture.path, "agreement.json");
+	writeFileSync(
+		agreement,
+		JSON.stringify({
+			extends: join(root, "tsconfig.json"),
+			compilerOptions: { skipLibCheck: false },
+			include: [import.meta.filename, join(root, "extensions/**/*.d.ts")],
+		}),
+	);
+	execFileSync(process.execPath, [tsc, "--project", agreement], {
+		cwd: fixture.path,
+		stdio: "inherit",
+	});
+});
+
+await test("an isolated npm consumer can compile and run both packaged subpath exports", () => {
+	using fixture = mkdtempDisposableSync(join(tmpdir(), "pi-kit-exports-"));
+	const consumer = fixture.path;
+	const packDir = join(consumer, "pack");
+	mkdirSync(packDir);
+	runNpm(root, ["pack", "--ignore-scripts", "--pack-destination", packDir]);
+	const [tarball, ...extra] = readdirSync(packDir).filter((entry) => entry.endsWith(".tgz"));
+	assert.ok(tarball !== undefined && extra.length === 0, "expected one packed tarball");
+
 	// Seed npm with the locked resolutions from CI, not the checkout's installed modules.
 	copyFileSync(join(root, "package-lock.json"), join(consumer, "package-lock.json"));
 	writeFileSync(
@@ -105,32 +100,16 @@ try {
 		"--ignore-scripts",
 		"--no-audit",
 		"--no-fund",
-		tarball,
+		join(packDir, tarball),
 	]);
-	assert.equal(
-		existsSync(join(installed, "package.json")),
-		true,
-		"packed tarball must include package.json",
-	);
-	assert.equal(
-		existsSync(join(installed, "types/durable/index.d.ts")),
-		true,
-		"packed tarball must include types/durable/index.d.ts",
-	);
-	assert.equal(
-		existsSync(join(installed, "types/tts.d.ts")),
-		true,
-		"packed tarball must include types/tts.d.ts",
-	);
-	assert.equal(
-		existsSync(join(installed, "roam/node_modules")),
-		false,
+	assert.ok(
+		!existsSync(join(consumer, "node_modules", manifest.name, "roam/node_modules")),
 		"packed tarball must not include roam/node_modules",
 	);
 
 	writeFileSync(
 		join(consumer, "durable.mts"),
-		`import { createFitchKitDurableExtension, type FitchKitDurableExtension } from "@fitchmultz/pi-fitch-kit/durable";
+		`import { createFitchKitDurableExtension, type FitchKitDurableExtension } from "${manifest.name}/durable";
 const extension: FitchKitDurableExtension = createFitchKitDurableExtension({
   calculator: true, fastMode: { anthropicFast: true },
 });
@@ -139,35 +118,34 @@ if (!result || !("structuredOutput" in result) || result.structuredOutput?.value
   throw new Error("Packed calculator failed");
 }`,
 	);
-	execFileSync(process.execPath, [tsc, ...flags, "--types", "", "durable.mts"], options);
-
 	writeFileSync(
 		join(consumer, "tts.mts"),
-		`import { createWavHeader, prepareSpeechText, type AudioChunk } from "@fitchmultz/pi-fitch-kit/tts";
+		`import { createWavHeader, prepareSpeechText, type AudioChunk } from "${manifest.name}/tts";
 const text: string = prepareSpeechText("**Hello**");
 const format = { sampleRate: 24000, channels: 1 };
 const audio: AudioChunk = { data: createWavHeader(format), format };
 if (text !== "Hello" || audio.data.length !== 44) throw new Error("Packed speech helpers failed");`,
 	);
+	const flags = [
+		"--strict",
+		"--exactOptionalPropertyTypes",
+		"--skipLibCheck",
+		"false",
+		"--noEmit",
+		"--module",
+		"NodeNext",
+		"--moduleResolution",
+		"NodeNext",
+		"--lib",
+		"ES2025,ESNext.Disposable",
+	];
+	const options = { cwd: consumer, stdio: "inherit" } as const;
+	execFileSync(process.execPath, [tsc, ...flags, "--types", "", "durable.mts"], options);
 	execFileSync(
 		process.execPath,
 		[tsc, ...flags, "--types", "node", "durable.mts", "tts.mts"],
 		options,
 	);
-
 	execFileSync(process.execPath, ["durable.mts"], options);
 	execFileSync(process.execPath, ["tts.mts"], options);
-
-	// Check the source-to-declaration agreement without the host project's library skip.
-	writeFileSync(
-		join(consumer, "agreement.json"),
-		JSON.stringify({
-			extends: join(root, "tsconfig.json"),
-			compilerOptions: { skipLibCheck: false },
-			include: [import.meta.filename, join(root, "extensions/**/*.d.ts")],
-		}),
-	);
-	execFileSync(process.execPath, [tsc, "--project", "agreement.json"], options);
-} finally {
-	rmSync(consumer, { recursive: true, force: true });
-}
+});

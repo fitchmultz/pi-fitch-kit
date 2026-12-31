@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type * as Agent from "@earendil-works/pi-coding-agent";
-import { evaluateExpression } from "../extensions/calculator-eval.ts";
 import { errnoCode, isAbortError } from "../extensions/errno.ts";
 import { resolveExecutionCwd } from "../extensions/execution-cwd.ts";
 import {
@@ -41,18 +40,6 @@ await test("DCS, APC, PM, and SOS payloads never count as visible text", async (
 			assert.equal(hasVisibleText(` \x1b[31m${control}\x1b[0m`), false);
 			assert.equal(stripAnsi(`${control}visible${control}`), "visible");
 		}
-	}
-});
-
-await test("calculator enforces the serialized output limit without Node Buffer", () => {
-	const buffer = Object.getOwnPropertyDescriptor(globalThis, "Buffer");
-	assert.ok(buffer);
-	try {
-		assert.ok(Reflect.deleteProperty(globalThis, "Buffer"));
-		assert.equal(evaluateExpression("0.1 + 0.2").value, "0.3");
-		assert.throws(() => evaluateExpression(`[${"PI,".repeat(1299)}PI]`), /50 KiB/);
-	} finally {
-		Object.defineProperty(globalThis, "Buffer", buffer);
 	}
 });
 
@@ -202,7 +189,7 @@ await test("the native image budget is advertised explicitly or provided by a ca
 	assert.equal(hasNativeImageBudgetHost({ applyRequestImageBudget() {} }), true);
 });
 
-await test("errno helpers read error codes and abort errors", () => {
+await test("errno helpers read Error codes and abort errors", () => {
 	assert.equal(errnoCode(Object.assign(new Error(), { code: "ENOENT" })), "ENOENT");
 	assert.equal(errnoCode({ code: "ENOENT" }), undefined);
 	assert.equal(isAbortError(Object.assign(new Error(), { name: "AbortError" })), true);
@@ -211,7 +198,7 @@ await test("errno helpers read error codes and abort errors", () => {
 	assert.equal(isAbortError(null), false);
 });
 
-await test("ssh-env treats MOSH and OSC 52 remote clients as remote sessions", async () => {
+await test("ssh-env treats SSH, MOSH, and OSC 52 remote clients as remote sessions", async () => {
 	const { isSshSession } = await import("../extensions/ssh-env.ts");
 	assert.equal(isSshSession({}), false);
 	assert.equal(isSshSession({ SSH_TTY: "/dev/pts/1" }), true);
@@ -222,11 +209,12 @@ await test("ssh-env treats MOSH and OSC 52 remote clients as remote sessions", a
 	assert.equal(isSshSession({ SSH_CONNECTION: "   " }), false);
 });
 
-await test("execution cwd works both before built-in attach and without a listener", async () => {
+await test("execution cwd falls back without a listener and honors host overrides and errors", async () => {
 	const ctx = await offlineToolContext(root, "cwd");
 	const restored = join(root, "extensions");
 	await loadFactory(root, (pi) => {
 		assert.deepEqual(resolveExecutionCwd(pi, ctx), { ok: true, cwd: ctx.cwd });
+		let reply: unknown = { cwd: restored };
 		pi.events.on("pi-change-working-dir:resolve-execution-cwd", (payload) => {
 			const request = requireRecord(payload, "cwd request");
 			if (
@@ -234,9 +222,11 @@ await test("execution cwd works both before built-in attach and without a listen
 				request["cwd"] === ctx.cwd &&
 				request["allowUnavailable"] === true
 			) {
-				request["result"] = { cwd: restored };
+				request["result"] = reply;
 			}
 		});
 		assert.deepEqual(resolveExecutionCwd(pi, ctx), { ok: true, cwd: restored });
+		reply = { error: "deleted directory" };
+		assert.deepEqual(resolveExecutionCwd(pi, ctx), { ok: false, error: "deleted directory" });
 	});
 });

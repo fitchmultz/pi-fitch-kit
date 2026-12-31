@@ -3,7 +3,7 @@
 // so one failing gate cannot hide the outcome of the others.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, globSync } from "node:fs";
 import { resolve } from "node:path";
 
 /** One acceptance gate and the command that runs it. */
@@ -28,6 +28,18 @@ const parseMode = (arg: string | undefined): Mode => {
 };
 
 const mode = parseMode(process.argv[2]);
+
+const matchTests = (
+	pattern: string,
+	options?: { cwd?: string; exclude?: readonly string[] },
+): string[] => {
+	const files = globSync(pattern, options ?? {}).sort((a, b) => a.localeCompare(b));
+	assert(
+		files.length > 0,
+		`No test suites found matching ${options?.cwd === undefined ? pattern : `${options.cwd}/${pattern}`}`,
+	);
+	return files;
+};
 const tsc = resolve("node_modules/typescript/bin/tsc");
 const oxlint = resolve("node_modules/oxlint/bin/oxlint");
 const oxfmt = resolve("node_modules/oxfmt/bin/oxfmt");
@@ -81,6 +93,8 @@ if (mode === "all" || mode === "roam") {
 			"@earendil-works/pi-roam/v1/testing/register",
 			"--test",
 		] as const;
+		const roamWorkerTests = matchTests("test/*.test.ts", { cwd: "roam" });
+		const roamComponentTests = matchTests("test/*.test.tsx", { cwd: "roam" });
 		gates.push(
 			{
 				name: "roam typecheck",
@@ -92,12 +106,12 @@ if (mode === "all" || mode === "roam") {
 			},
 			{
 				name: "roam worker tests",
-				command: [...roamNode, "test/worker.test.ts"],
+				command: [...roamNode, ...roamWorkerTests],
 				cwd: "roam",
 			},
 			{
 				name: "roam component tests",
-				command: [...roamNode, "--test-force-exit", "test/web.component.test.tsx"],
+				command: [...roamNode, "--test-force-exit", ...roamComponentTests],
 				cwd: "roam",
 				requireNonZeroPass: inCi,
 			},
@@ -110,11 +124,7 @@ if (mode === "all" || mode === "roam") {
 }
 
 if (mode === "all" || mode === "runtime") {
-	const testFiles = readdirSync("tests")
-		.filter((name) => name.endsWith(".test.ts") && name !== "package-smoke.test.ts")
-		.sort((a, b) => a.localeCompare(b))
-		.map((name) => `tests/${name}`);
-	assert(testFiles.length > 0, "No runtime test suites found in tests/*.test.ts");
+	const testFiles = matchTests("tests/*.test.ts", { exclude: ["tests/package-smoke.test.ts"] });
 	gates.push({ name: "tests", command: [process.execPath, "--test", ...testFiles] });
 }
 
