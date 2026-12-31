@@ -114,7 +114,7 @@ await test("preserves dialog on synchronous send failure and restores saved orig
 		);
 	});
 });
-await test("handles Tweak revisions, failed /unreasonable Tweak retention, and /xqc aborts", async (t) => {
+await test("accepting a draft after Tweak sends the revised draft", async (t) => {
 	const harness = await createWritePromptHarness(t);
 	const seen: number[] = [];
 	let step = 0;
@@ -152,7 +152,10 @@ await test("handles Tweak revisions, failed /unreasonable Tweak retention, and /
 	);
 	assert.deepEqual(seen, [1, 3]);
 	assert.equal(harness.getSent(), "v2");
+});
 
+await test("a failed /unreasonable Tweak keeps the original draft in review without sending it", async (t) => {
+	const harness = await createWritePromptHarness(t);
 	let revisionCalls = 0;
 	let reviewCalls = 0;
 	await harness.writerCommand("unreasonable").handler(
@@ -188,10 +191,15 @@ await test("handles Tweak revisions, failed /unreasonable Tweak retention, and /
 	assert.equal(reviewCalls, 2);
 	assert.ok(harness.notices.includes("revision unavailable"));
 	assert.equal(harness.getSent(), undefined);
+});
 
-	for (const stopAt of [1, 2]) {
+for (const [stage, stopAt] of [
+	["extraction", 1],
+	["composition", 2],
+] as const) {
+	await test(`aborting /xqc during ${stage} never opens review or sends a draft`, async (t) => {
+		const harness = await createWritePromptHarness(t);
 		let calls = 0;
-		harness.resetState();
 		await harness.writerCommand("xqc").handler(
 			"make this obvious",
 			harness.ctx({
@@ -209,8 +217,8 @@ await test("handles Tweak revisions, failed /unreasonable Tweak retention, and /
 		);
 		assert.equal(calls, stopAt);
 		assert.equal(harness.getSent(), undefined);
-	}
-});
+	});
+}
 
 await test("replaces unsupported BMP images and attaches onPayload guard without mutating history", async (t) => {
 	const harness = await createWritePromptHarness(t);

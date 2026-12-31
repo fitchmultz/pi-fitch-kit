@@ -19,10 +19,9 @@ import {
 	stubTmux,
 } from "./worker-support.ts";
 
-const kit = await stageKit();
-
 await it("exposes interaction tools directly in the main conversation and calculator only in code mode", async () => {
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const server = await startServer(cleanup, { plugins: [kit, TEST_MODEL_PROVIDER] });
 	const harness = await startHarness(cleanup, server, { plugins: [kit] });
 	const plugins = await harness.host.registry(HarnessPlugins, context);
@@ -47,6 +46,7 @@ await it("exposes interaction tools directly in the main conversation and calcul
 
 await it("blocks unsafe shell commands and reads scripts from the session's execution environment", async () => {
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const server = await startServer(cleanup, { plugins: [kit, TEST_MODEL_PROVIDER] });
 	const marker = await stubTmux(server);
 	await writeFile(join(server.home, "cleanup.sh"), "PATH=.\ntmux kill-server\n");
@@ -70,6 +70,7 @@ await it("blocks unsafe shell commands and reads scripts from the session's exec
 
 await it("preserves coordinator and exact numbered subagent tokens until removal is confirmed", async () => {
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const server = await startServer(cleanup, { plugins: [kit, TEST_MODEL_PROVIDER] });
 	const harness = await startHarness(cleanup, server, { plugins: [kit] });
 	const name = () =>
@@ -95,6 +96,7 @@ await it("preserves coordinator and exact numbered subagent tokens until removal
 await it("runs unrelated tools alongside naming and serializes competing names", async () => {
 	await using capture = await mkdtempDisposable(join(tmpdir(), "fitchkit-naming-"));
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const path = join(capture.path, "sibling-ran");
 	const probe = await stageProbe(cleanup, "test.fitch-kit-naming", {
 		"worker.ts": `
@@ -172,6 +174,7 @@ await it("runs unrelated tools alongside naming and serializes competing names",
 
 await it("refreshes the worker's local date across midnight", async (t) => {
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const server = await startServer(cleanup, { plugins: [kit, TEST_MODEL_PROVIDER] });
 	const harness = await startHarness(cleanup, server, { plugins: [kit] });
 	t.mock.timers.enable({ apis: ["Date"], now: new Date(2031, 11, 31, 23, 50).getTime() });
@@ -183,8 +186,9 @@ await it("refreshes the worker's local date across midnight", async (t) => {
 			t.mock.timers.setTime(now.getTime());
 			harness.respond([fauxAssistantMessage([fauxText("Done.")])]);
 			assert.equal((await harness.ask(`Check the date for ${expected}`, context)).status, "done");
-			assert.ok(
+			assert.equal(
 				harness.sections().get("fitch_kit_local_date")?.includes(`Local date: ${expected}`),
+				true,
 			);
 		}
 	} finally {

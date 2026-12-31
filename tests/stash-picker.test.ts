@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { test } from "node:test";
-import { initTheme } from "@earendil-works/pi-coding-agent";
 import {
 	getKeybindings,
 	KeybindingsManager,
@@ -12,8 +11,6 @@ import {
 } from "@earendil-works/pi-tui";
 import { stripAnsi } from "../extensions/visible-text.ts";
 import { readStoredDrafts, stashHarness } from "./support/stash-harness.test-support.ts";
-
-initTheme("dark", false);
 
 type Picker = {
 	capturesViewportInput: boolean;

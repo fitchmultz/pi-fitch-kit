@@ -53,7 +53,6 @@ import {
 	type Transcript,
 } from "./worker-support.ts";
 
-const kit = await stageKit();
 const choices = { question: "Which fruit?", options: ["Apple", "Pear"] };
 
 function choice(id: string, selectedOptions: string[], customText?: string) {
@@ -77,7 +76,7 @@ function lastResult(view: Transcript): unknown {
 	return JSON.parse(entryText(entry));
 }
 
-function requestServer(cleanup: AsyncDisposableStack, probe?: string) {
+function requestServer(cleanup: AsyncDisposableStack, kit: string, probe?: string) {
 	return startServer(cleanup, {
 		plugins: [kit, TEST_MODEL_PROVIDER, ...(probe === undefined ? [] : [probe])],
 	});
@@ -151,7 +150,8 @@ async function settled(server: TestServer, session: SessionId, expected: JsonVal
 
 await it("returns multi-select with Other and manual handoff replies from parked requests", async () => {
 	await using cleanup = new AsyncDisposableStack();
-	const server = await requestServer(cleanup);
+	const kit = await stageKit(cleanup);
+	const server = await requestServer(cleanup, kit);
 	for (const [args, value] of [
 		[{ ...choices, multiSelect: true }, reply(choice("question_1", ["Apple", "Pear"], "Plum"))],
 		[
@@ -173,7 +173,8 @@ await it("returns multi-select with Other and manual handoff replies from parked
 
 await it("repairs encoded choice lists and batches before validating tool arguments", async () => {
 	await using cleanup = new AsyncDisposableStack();
-	const server = await requestServer(cleanup);
+	const kit = await stageKit(cleanup);
+	const server = await requestServer(cleanup, kit);
 	const options = JSON.stringify(choices.options);
 	for (const [args, id] of [
 		[{ question: choices.question, options }, "question_1"],
@@ -242,10 +243,11 @@ const beforeParkWorker = `
 for (const action of ["stop", "restart"] as const) {
 	await it(`${action} before the first park commits ${action === "stop" ? "withdraws the request" : "reattaches the existing request"}`, async () => {
 		await using cleanup = new AsyncDisposableStack();
+		const kit = await stageKit(cleanup);
 		const probe = await stageProbe(cleanup, "test.fitch-kit-park", {
 			"worker.ts": beforeParkWorker,
 		});
-		const server = await requestServer(cleanup, probe);
+		const server = await requestServer(cleanup, kit, probe);
 		const session = await ask(server, { ...choices, question: "Interrupt before park?" });
 		const { request } = await pending(server);
 		await transcript(server, session, (view) => liveTool(view)?.["details"] === "before park");
@@ -278,7 +280,8 @@ for (const action of ["stop", "restart"] as const) {
 
 await it("validates every batch answer and resumes the same parked request after restart", async () => {
 	await using cleanup = new AsyncDisposableStack();
-	const server = await requestServer(cleanup);
+	const kit = await stageKit(cleanup);
+	const server = await requestServer(cleanup, kit);
 	const session = await ask(server, {
 		questions: [
 			{ ...choices, id: "fruit" },
@@ -331,7 +334,8 @@ await it("validates every batch answer and resumes the same parked request after
 
 await it("returns a decline without failing the tool", async () => {
 	await using cleanup = new AsyncDisposableStack();
-	const server = await requestServer(cleanup);
+	const kit = await stageKit(cleanup);
+	const server = await requestServer(cleanup, kit);
 	const session = await ask(server, choices);
 	const { request } = await pending(server);
 	await asOwner(server, async (ctx) => {
@@ -382,6 +386,7 @@ async function nextCall(server: TestServer, session: SessionId, args: JsonObject
 await it("hydrates all steered answers for the model on later turns and after restart, without rewriting the transcript", async () => {
 	await using capture = await mkdtempDisposable(join(tmpdir(), "fitchkit-steer-"));
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const path = join(capture.path, "model-notices.json");
 	const probe = await stageProbe(cleanup, "test.fitch-kit-steer", {
 		"worker.ts": `
@@ -401,7 +406,7 @@ await it("hydrates all steered answers for the model on later turns and after re
 		}]));
 	`,
 	});
-	const server = await requestServer(cleanup, probe);
+	const server = await requestServer(cleanup, kit, probe);
 	const args = { ...choices, delivery: "steer" };
 	const session = await ask(server, args, [
 		callAnswer("ask_question", args),
@@ -423,10 +428,10 @@ await it("hydrates all steered answers for the model on later turns and after re
 		assert.equal(received.length, expected.length);
 		assert.equal(notices.length, expected.length);
 		for (const [index, notice] of notices.entries()) {
-			const answer = JSON.stringify(expected[index]);
+			const serialized = JSON.stringify(expected[index]);
 			const content: unknown = received[index];
 			assert.ok(typeof content === "string" && content.startsWith(notice));
-			assert.ok(content.includes(answer), "the model sees the structured answer");
+			assert.ok(content.includes(serialized), "the model sees the structured answer");
 			assert.ok(!notice.includes("Answer (JSON):"));
 			for (const value of expected.flatMap(({ answers }) => answers)) {
 				assert.ok(
@@ -451,7 +456,8 @@ await it("hydrates all steered answers for the model on later turns and after re
 
 await it("looks up and dismisses steered requests by trimmed ID without exposing another session's answer", async () => {
 	await using cleanup = new AsyncDisposableStack();
-	const server = await requestServer(cleanup);
+	const kit = await stageKit(cleanup);
+	const server = await requestServer(cleanup, kit);
 	const session = await ask(server, { ...choices, multiSelect: true, delivery: "steer" });
 	const view = await finished(server, session);
 	const { request, type } = await pending(server);
@@ -489,7 +495,8 @@ await it("looks up and dismisses steered requests by trimmed ID without exposing
 
 await it("leaves malformed and unknown notices unchanged and still hydrates the next real answer", async () => {
 	await using cleanup = new AsyncDisposableStack();
-	const server = await requestServer(cleanup);
+	const kit = await stageKit(cleanup);
+	const server = await requestServer(cleanup, kit);
 	const harness = await startHarness(cleanup, server, { plugins: [kit] });
 	const result = await runTool(harness, "ask_question", { ...choices, delivery: "steer" });
 	assert.equal(result.isError, false, result.text);

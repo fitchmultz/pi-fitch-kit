@@ -181,29 +181,24 @@ await test("copy-message verifies locally but never reads back a clipboard in RP
 	const { clipboard, copy, ctx, notices, sessionManager } = await commandFixture(t);
 	const { env } = clipboard;
 	sessionManager.appendMessage({ role: "user", content: "copied text", timestamp: 1 });
-	const output = t.mock.method(process.stdout, "write", () => true);
-	try {
-		for (const [mode, remoteKey, value, message] of [
-			["rpc", undefined, "", /RPC mode cannot verify/],
-			["tui", "SSH_TTY", "/dev/pts/1", /SSH session cannot verify/],
-			["tui", "SSH_CLIENT", "10.0.0.1 54321 22", /SSH session cannot verify/],
-			["tui", "MOSH_CONNECTION", "mosh", /SSH session cannot verify/],
-			["tui", "PI_CLIPBOARD_OSC52", "1", /SSH session cannot verify/],
-		] as const) {
-			if (remoteKey !== undefined) {
-				env[remoteKey] = value;
-			}
-			const remoteCtx = { ...ctx, mode };
-			await copy.handler("latest", remoteCtx);
-			if (remoteKey !== undefined) {
-				delete env[remoteKey];
-			}
-			assert.equal(clipboard.wasRead(), false, remoteKey ?? mode);
-			assert.equal(notices.at(-1)?.level, "warning");
-			assert.match(notices.at(-1)?.message ?? "", message);
+	for (const [mode, remoteKey, value, message] of [
+		["rpc", undefined, "", /RPC mode cannot verify/],
+		["tui", "SSH_TTY", "/dev/pts/1", /SSH session cannot verify/],
+		["tui", "SSH_CLIENT", "10.0.0.1 54321 22", /SSH session cannot verify/],
+		["tui", "MOSH_CONNECTION", "mosh", /SSH session cannot verify/],
+		["tui", "PI_CLIPBOARD_OSC52", "1", /SSH session cannot verify/],
+	] as const) {
+		if (remoteKey !== undefined) {
+			env[remoteKey] = value;
 		}
-	} finally {
-		output.mock.restore();
+		const remoteCtx = { ...ctx, mode };
+		await copy.handler("latest", remoteCtx);
+		if (remoteKey !== undefined) {
+			delete env[remoteKey];
+		}
+		assert.equal(clipboard.wasRead(), false, remoteKey ?? mode);
+		assert.equal(notices.at(-1)?.level, "warning");
+		assert.match(notices.at(-1)?.message ?? "", message);
 	}
 	const stderr: string[] = [];
 	const stderrMock = t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => {

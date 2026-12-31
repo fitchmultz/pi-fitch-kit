@@ -35,8 +35,6 @@ import {
 	transcript,
 } from "./worker-support.ts";
 
-const kit = await stageKit();
-
 type GenerationHandlers = {
 	readonly beforeProviderRequest?: (
 		request: { readonly model: unknown; readonly payload: unknown },
@@ -74,12 +72,31 @@ async function configuredKit(harness: TestHarness) {
 	const plugins = await harness.host.registry(HarnessPlugins, context);
 	const extension = plugins.value.get(fitchKitPlugin.id("agent"))?.value;
 	assert.ok(extension);
-	return extension;
+	return generationHandlers(extension);
+}
+
+async function requestPayload(
+	handlers: readonly GenerationHandlers[],
+	model: unknown,
+	payload: unknown,
+) {
+	let current = payload;
+	for (const { beforeProviderRequest } of handlers) {
+		const changed = await beforeProviderRequest?.(
+			{ model, payload: current },
+			{ conversationId: 1, taskId: 2 },
+		);
+		if (isRecord(changed) && "payload" in changed) {
+			current = changed["payload"];
+		}
+	}
+	return current;
 }
 
 await it("applies the configured Google tier on the first held-provider request and stops after withdrawal", async () => {
 	await using capture = await mkdtempDisposable(join(tmpdir(), "fitchkit-provider-"));
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const modelPath = join(capture.path, "model.json");
 	const probe = await stageProbe(cleanup, "test.fitch-kit-probe", {
 		"provider.ts": await readFile(join(import.meta.dirname, "provider.ts"), "utf8"),
@@ -182,20 +199,8 @@ await it("applies the configured Google tier on the first held-provider request 
 	await until(holding, () => heldProvider() !== undefined, within("held provider", context));
 	const saved = heldProvider();
 	assert.ok(saved);
-	const handlers = generationHandlers(await configuredKit(local));
-	const apply = async () => {
-		let payload: unknown = { config: {} };
-		for (const { beforeProviderRequest } of handlers) {
-			const changed = await beforeProviderRequest?.(
-				{ model, payload },
-				{ conversationId: 1, taskId: 2 },
-			);
-			if (isRecord(changed) && "payload" in changed) {
-				payload = changed["payload"];
-			}
-		}
-		return payload;
-	};
+	const handlers = await configuredKit(local);
+	const apply = () => requestPayload(handlers, model, { config: {} });
 	assert.deepEqual(await apply(), { config: { serviceTier: "flex" } });
 
 	// Once withdrawn this provider cannot be selected for a real request. Reuse the
@@ -213,6 +218,7 @@ await it("applies the configured Google tier on the first held-provider request 
 		});
 	await setAgentRole("none");
 	await until(holding, () => heldProvider() === undefined, within("provider withdrawn", context));
+	assert.notEqual(saved.ref.state.value.kind, "live");
 	assert.deepEqual(await apply(), { config: {} });
 	await setAgentRole(undefined);
 	await until(holding, () => heldProvider() !== undefined, within("provider restored", context));
@@ -221,67 +227,57 @@ await it("applies the configured Google tier on the first held-provider request 
 
 await it("wires configured fast tiers and default-on image guard and Gemini telemetry", async (t) => {
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const server = await startServer(cleanup, { plugins: [kit, TEST_MODEL_PROVIDER] });
 	const localHarness = await startHarness(cleanup, server, { plugins: [kit] });
 	const settings = await seededSettings(server);
 	await asOwner(server, async (ctx) => {
 		const edit = withTicks(await ctx.get(FitchKitSettingsKind.contract, settings), "edit");
 		assert.ok(edit);
-		await edit.configure({
-			openaiTier: "priority",
-			googleTier: "standard",
-			xaiFast: true,
-			anthropicFast: true,
-		});
+		await edit.configure(
+			{
+				openaiTier: "priority",
+				googleTier: "standard",
+				xaiFast: true,
+				anthropicFast: true,
+			},
+			ctx,
+		);
 	});
 	await localHarness.held(
 		settings.thing,
 		(held) => held.granted.has("read"),
 		within("configured provider settings", context),
 	);
-	const handlers = generationHandlers(await configuredKit(localHarness));
-	const requestHandlers = handlers.flatMap((handler) =>
-		handler.beforeProviderRequest === undefined ? [] : [handler.beforeProviderRequest],
-	);
-	const applyBefore = async (native: Record<string, unknown>, payload: unknown) => {
+	const handlers = await configuredKit(localHarness);
+	const applyBefore = (native: Record<string, unknown>, payload: unknown) => {
 		const model = { ...native, provider: uuidv7(), underlyingProvider: native["provider"] };
-		let current = payload;
-		for (const handler of requestHandlers) {
-			const changed = await handler({ model, payload: current }, { conversationId: 1, taskId: 2 });
-			if (isRecord(changed) && "payload" in changed) {
-				current = changed["payload"];
-			}
-		}
-		return current;
+		return requestPayload(handlers, model, payload);
 	};
-	const openAi = await applyBefore(
+	for (const native of [
 		{
 			api: "openai-responses",
 			provider: "openai",
 			id: "gpt-6.2-astra",
 			baseUrl: "https://api.openai.com/v1",
 		},
-		{ model: "gpt-6.2-astra" },
-	);
-	assert.ok(isRecord(openAi));
-	assert.equal(openAi["service_tier"], "priority");
-	const xai = await applyBefore(
 		{
 			api: "openai-completions",
 			provider: "xai",
 			id: "grok-4",
 			baseUrl: "https://api.x.ai/v1",
 		},
-		{ model: "grok-4" },
+	]) {
+		const payload = await applyBefore(native, { model: native.id });
+		assert.partialDeepStrictEqual(payload, { service_tier: "priority" }, native.provider);
+	}
+	assert.deepEqual(
+		await applyBefore(
+			{ api: "google-generative-ai", provider: "google", id: "gemini-2.5-pro" },
+			{ config: {} },
+		),
+		{ config: { serviceTier: "standard" } },
 	);
-	assert.ok(isRecord(xai));
-	assert.equal(xai["service_tier"], "priority");
-	const google = await applyBefore(
-		{ api: "google-generative-ai", provider: "google", id: "gemini-2.5-pro" },
-		{ config: {} },
-	);
-	assert.ok(isRecord(google) && isRecord(google["config"]));
-	assert.equal(google["config"]["serviceTier"], "standard");
 	const claude = await applyBefore(
 		{
 			api: "anthropic-messages",

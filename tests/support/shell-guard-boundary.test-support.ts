@@ -34,60 +34,51 @@ export async function shellGuardSession(
 	guard: "backtick-guard" | "tmux-guard",
 	fixtures: readonly sdk.ExtensionFactory[] = [],
 ): Promise<ShellGuardSession> {
-	const workspace = mkdtempDisposableSync(join(tmpdir(), "pi-shell-guard-"));
-	const cwd = workspace.path;
+	const cleanup = new AsyncDisposableStack();
+	t.after(() => cleanup.disposeAsync());
+	const { path: cwd } = cleanup.use(mkdtempDisposableSync(join(tmpdir(), "pi-shell-guard-")));
 	const background = detachedShellFactory(sdk);
 	const faux = fauxProvider();
 	const journal = sdk.SessionManager.inMemory(cwd);
-	const active = (async () => {
-		const runtime = await sdk.ModelRuntime.create({
-			credentials: new InMemoryCredentialStore(),
-			modelsPath: null,
-			allowModelNetwork: false,
-			refreshOnCreate: false,
-		});
-		const settingsManager = sdk.SettingsManager.inMemory({
-			compaction: { enabled: false },
-			retry: { enabled: false },
-		});
-		const loader = new sdk.DefaultResourceLoader({
-			cwd,
-			agentDir: cwd,
-			settingsManager,
-			additionalExtensionPaths: [join(import.meta.dirname, `../../extensions/${guard}.ts`)],
-			extensionFactories: [
-				sdk.createCodemodeExtension(),
-				...(background === undefined ? [] : [background]),
-				(pi) => pi.registerProvider(faux.provider),
-				...fixtures,
-			],
-			noExtensions: true,
-			noSkills: true,
-			noPromptTemplates: true,
-			noThemes: true,
-			noContextFiles: true,
-		});
-		await loader.reload();
-		assert.deepEqual(loader.getExtensions().errors, []);
-		return sdk.createAgentSession({
-			cwd,
-			agentDir: cwd,
-			modelRuntime: runtime,
-			resourceLoader: loader,
-			settingsManager,
-			sessionManager: journal,
-			tools: ["bash", "codemode", ...(background === undefined ? [] : ["background_command"])],
-		});
-	})();
-	t.after(async () => {
-		try {
-			const result = await active.catch(() => undefined);
-			await disposeSession(result?.session);
-		} finally {
-			workspace.remove();
-		}
+	const runtime = await sdk.ModelRuntime.create({
+		credentials: new InMemoryCredentialStore(),
+		modelsPath: null,
+		allowModelNetwork: false,
+		refreshOnCreate: false,
 	});
-	const { session } = await active;
+	const settingsManager = sdk.SettingsManager.inMemory({
+		compaction: { enabled: false },
+		retry: { enabled: false },
+	});
+	const loader = new sdk.DefaultResourceLoader({
+		cwd,
+		agentDir: cwd,
+		settingsManager,
+		additionalExtensionPaths: [join(import.meta.dirname, `../../extensions/${guard}.ts`)],
+		extensionFactories: [
+			sdk.createCodemodeExtension(),
+			...(background === undefined ? [] : [background]),
+			(pi) => pi.registerProvider(faux.provider),
+			...fixtures,
+		],
+		noExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await loader.reload();
+	assert.deepEqual(loader.getExtensions().errors, []);
+	const { session } = await sdk.createAgentSession({
+		cwd,
+		agentDir: cwd,
+		modelRuntime: runtime,
+		resourceLoader: loader,
+		settingsManager,
+		sessionManager: journal,
+		tools: ["bash", "codemode", ...(background === undefined ? [] : ["background_command"])],
+	});
+	cleanup.defer(() => disposeSession(session));
 	await session.bindExtensions({ onError: ({ error }) => assert.fail(error) });
 	await session.setModel(faux.getModel());
 

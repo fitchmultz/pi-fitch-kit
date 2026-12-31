@@ -175,15 +175,14 @@ await test("reloading a rewritten journal refreshes the footer even when its pat
 	assert.ok(path !== undefined);
 	const sessionId = journal.getSessionId();
 	const leafId = journal.getLeafId();
-	const replacement = journal.getEntries().map((entry) => {
+	const replacement = structuredClone(journal.getEntries());
+	for (const entry of replacement) {
 		if (entry.type === "session_info") {
-			return { ...entry, name: "Rewritten" };
+			entry.name = "Rewritten";
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			entry.message.usage = cacheReply(50, 150).usage;
 		}
-		if (entry.type === "message" && entry.message.role === "assistant") {
-			return { ...entry, message: { ...entry.message, usage: cacheReply(50, 150).usage } };
-		}
-		return entry;
-	});
+	}
 	fs.writeFileSync(
 		path,
 		`${[journal.getHeader(), ...replacement].map((entry) => JSON.stringify(entry)).join("\n")}\n`,

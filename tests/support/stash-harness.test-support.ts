@@ -7,6 +7,7 @@ import {
 	type Extension,
 	type ExtensionAPI,
 	type ExtensionToolContext,
+	initTheme,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import stash from "../../extensions/stash.ts";
@@ -19,6 +20,8 @@ import {
 	requireRecord,
 	soleExtension,
 } from "./test-harness.test-support.ts";
+
+initTheme("dark", false);
 
 // The hash is part of standalone pi-stash's on-disk format, shared by both writers.
 export const stashPath = (agentDir: string, cwd: string): string =>

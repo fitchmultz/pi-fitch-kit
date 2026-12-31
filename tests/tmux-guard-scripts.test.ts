@@ -18,7 +18,7 @@ await test("follows scripts from the effective shell directory, including symlin
 	writeFileSync(join(scripts, "outer.sh"), "bash cleanup.sh\n");
 	writeFileSync(
 		join(scripts, "outer.mjs"),
-		"import { execSync } from 'node:child_process';\nexecSync('bash cleanup.sh');\n",
+		`import { execSync } from 'node:child_process';\nexecSync('echo "tmux kill-server"; bash cleanup.sh');\n`,
 	);
 	writeFileSync(join(cwd, "no-extension"), "tmux kill-server\n", { mode: 0o700 });
 	writeFileSync(join(cwd, "shell-with-js-extension.mjs"), "#!/bin/sh\ntmux kill-server\n");
@@ -112,9 +112,14 @@ await test("Node runner options distinguish executed preloads and reporters from
 		"import { execSync } from 'node:child_process'; execSync('kill $(pgrep tmux)');\n",
 	);
 	writeFileSync(join(cwd, "safe.mjs"), "console.log('safe');\n");
+	writeFileSync(
+		join(cwd, "data.json"),
+		JSON.stringify({ example: "execSync('tmux kill-server')" }),
+	);
 	for (const command of [
 		"node --openssl-config ./safe.mjs - arg < danger.mjs",
 		"node --disable-warning DEP0040 - < danger.mjs",
+		"node --test --test-reporter ./danger.mjs safe.mjs",
 		"node --test --test-reporter=./danger.mjs safe.mjs",
 		"node --require ./danger.mjs -e 'console.log(1)'",
 	]) {
@@ -124,10 +129,12 @@ await test("Node runner options distinguish executed preloads and reporters from
 			command,
 		);
 	}
-	assert.equal(
-		await inspectShellCommand("node --enable-source-maps safe.mjs danger.mjs", cwd),
-		undefined,
-	);
+	for (const command of [
+		"node --enable-source-maps safe.mjs data.json",
+		"node safe.mjs - < data.json",
+	]) {
+		assert.equal(await inspectShellCommand(command, cwd), undefined, command);
+	}
 });
 
 await test("portable inspection follows remote working directories and keeps pre-existing content on append", async () => {

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { cp, mkdir, mkdtempDisposable, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
-import { after } from "node:test";
 import {
 	BACKGROUND_CONTEXT as context,
 	type IdOf,
@@ -40,10 +39,10 @@ import { FitchKitSettingsKind } from "../own.ts";
 const REPO_ROOT = join(import.meta.dirname, "../..");
 
 // Chord builds a packaged copy without the checkout's other dependencies or tests.
-export async function stageKit(): Promise<string> {
-	const directory = await mkdtempDisposable(join(tmpdir(), "zzz-fitchkit-plugin-"));
-	after(() => directory.remove());
-	const { path } = directory;
+export async function stageKit(cleanup: AsyncDisposableStack): Promise<string> {
+	const fixture = await mkdtempDisposable(join(tmpdir(), "zzz-fitchkit-plugin-"));
+	cleanup.defer(() => fixture.remove());
+	const { path } = fixture;
 	await cp(join(REPO_ROOT, "package.json"), join(path, "package.json"));
 	for (const directory of ["extensions", "durable"]) {
 		await cp(join(REPO_ROOT, directory), join(path, directory), { recursive: true });

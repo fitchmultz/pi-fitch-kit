@@ -46,7 +46,7 @@ interface FooterFixture {
 	cwd: string;
 	journal: SessionManager;
 	session: AgentSession;
-	model: ReturnType<Faux["getModel"]>;
+	model: NonNullable<ReturnType<Faux["getModel"]>>;
 	faux: Faux;
 	redraws: Mock<TuiMainScreen["requestRender"]>;
 	statuses: Map<string, string>;

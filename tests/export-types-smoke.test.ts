@@ -65,7 +65,7 @@ await test("published Durable and TTS declarations match the implementation with
 		agreement,
 		JSON.stringify({
 			extends: join(root, "tsconfig.json"),
-			compilerOptions: { skipLibCheck: false },
+			compilerOptions: { skipLibCheck: false, typeRoots: [join(root, "node_modules/@types")] },
 			include: [import.meta.filename, join(root, "extensions/**/*.d.ts")],
 		}),
 	);

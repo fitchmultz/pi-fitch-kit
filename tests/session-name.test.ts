@@ -61,7 +61,6 @@ await test("naming trims surrounding whitespace and reapplying the name leaves t
 });
 
 await test("invalid names never change the display name", async (t) => {
-	const f = await nameFixture("auth-refresh");
 	const cases = [
 		{ label: "blank", name: "   ", error: /blank/ },
 		{ label: "control character", name: "auth\nrefresh", error: /control or formatting/ },
@@ -73,11 +72,16 @@ await test("invalid names never change the display name", async (t) => {
 	];
 	for (const { label, name, error } of cases) {
 		await t.test(label, async () => {
+			const f = await nameFixture("auth-refresh");
 			await assert.rejects(f.rename(name), error);
 			assert.equal(f.currentName(), "auth-refresh");
+			assert.deepEqual(f.writes, []);
 		});
 	}
-	assert.deepEqual(f.writes, []);
+});
+
+await test("the naming tool rejects undeclared arguments", async () => {
+	const f = await nameFixture();
 	assert.throws(
 		() =>
 			validateToolArguments(f.tool, {

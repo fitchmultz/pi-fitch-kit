@@ -18,6 +18,7 @@ import type {
 	AgentSession,
 	createAgentSession as CreateAgentSessionFn,
 	DefaultResourceLoader,
+	ExtensionError,
 	ExtensionFactory,
 	ModelRegistry,
 	ModelRuntime,
@@ -127,7 +128,7 @@ type WriterBoundary = {
 	previews: string[];
 	revisionNotes: string[];
 	notices: Array<{ text: string; level: string | undefined }>;
-	sendErrors: unknown[];
+	expectSendError: () => Promise<ExtensionError>;
 	uiState: { editorText: string };
 };
 
@@ -270,7 +271,13 @@ export async function createWriterBoundary(
 	const previews: string[] = [];
 	const revisionNotes: string[] = [];
 	const notices: Array<{ text: string; level: string | undefined }> = [];
-	const sendErrors: unknown[] = [];
+	let receiveSendError: ((error: ExtensionError) => void) | undefined;
+	const expectSendError = (): Promise<ExtensionError> => {
+		assert.equal(receiveSendError, undefined, "a send error is already expected");
+		const { promise, resolve: receive } = Promise.withResolvers<ExtensionError>();
+		receiveSendError = receive;
+		return promise;
+	};
 	const uiState = { editorText: "" };
 	t.mock.property(globalThis, "WebSocket", undefined);
 	// Exercise the native serializers without allowing any network request.
@@ -440,8 +447,10 @@ export async function createWriterBoundary(
 				getEditorText: () => uiState.editorText,
 			},
 			onError: (error) => {
-				if (error.event === "send_user_message") {
-					sendErrors.push(error);
+				if (error.event === "send_user_message" && receiveSendError !== undefined) {
+					const receive = receiveSendError;
+					receiveSendError = undefined;
+					receive(error);
 				} else {
 					throw new Error(error.error);
 				}
@@ -522,7 +531,7 @@ export async function createWriterBoundary(
 		previews,
 		revisionNotes,
 		notices,
-		sendErrors,
+		expectSendError,
 		uiState,
 	};
 }

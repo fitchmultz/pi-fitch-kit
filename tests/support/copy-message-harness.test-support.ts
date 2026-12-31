@@ -51,6 +51,12 @@ export function clipboardFixture(t: TestContext): ClipboardFixture {
 		PI_TEST_CLIPBOARD_READ: readLog,
 	};
 	t.mock.property(process, "env", env);
+	const write = process.stdout.write.bind(process.stdout);
+	t.mock.method(process.stdout, "write", (...args: Parameters<typeof write>) => {
+		const [chunk]: readonly unknown[] = args;
+		// Suppress terminal control strings without swallowing node:test's worker output.
+		return typeof chunk === "string" && chunk.includes("\x1b]") ? true : write(...args);
+	});
 	const clipboard = process.platform === "linux" ? undefined : getNativeClipboard();
 	const darwin = process.platform === "darwin";
 	const android = process.platform === "android";
@@ -61,6 +67,12 @@ export function clipboardFixture(t: TestContext): ClipboardFixture {
 	let nativeRead = false;
 	let fail = false;
 	writeFileSync(file, "");
+	if (clipboard !== undefined) {
+		t.mock.method(clipboard, "getText", async () => {
+			nativeRead = true;
+			return env["PI_TEST_CLIPBOARD_READBACK"] ?? readFileSync(file, "utf8");
+		});
+	}
 	if (clipboard === undefined || clipboard.setText === undefined) {
 		if (!darwin) {
 			env["TERMUX_VERSION"] = "fixture";
@@ -78,10 +90,6 @@ export function clipboardFixture(t: TestContext): ClipboardFixture {
 			}
 			writeFileSync(file, value);
 		});
-		t.mock.method(clipboard, "getText", async () => {
-			nativeRead = true;
-			return env["PI_TEST_CLIPBOARD_READBACK"] ?? readFileSync(file, "utf8");
-		});
 	}
 	return {
 		cwd,
@@ -91,6 +99,9 @@ export function clipboardFixture(t: TestContext): ClipboardFixture {
 		failWrites: () => {
 			fail = true;
 			rmSync(writer, { force: true });
+			// Fitch Pi falls back to OSC 52 in Termux or on display-less Linux.
+			delete env["TERMUX_VERSION"];
+			env["DISPLAY"] = ":clipboard-fixture";
 		},
 	};
 }

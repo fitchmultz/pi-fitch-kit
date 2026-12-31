@@ -42,10 +42,9 @@ import {
 	stubTmux,
 } from "./worker-support.ts";
 
-const kit = await stageKit();
-
 await it("upgrades a persisted v1 settings document without resetting existing choices", async () => {
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const legacy = {
 		calculator: false,
 		backtickGuard: true,
@@ -138,6 +137,7 @@ await it("upgrades a persisted v1 settings document without resetting existing c
 
 await it("seeds context and telemetry on, then applies and locks pi.json opt-outs", async () => {
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const server = await startServer(cleanup, { plugins: [kit, TEST_MODEL_PROVIDER] });
 	const seed = await seededSettings(server);
 	const principal = await owner(server, context);
@@ -210,6 +210,7 @@ await it("seeds context and telemetry on, then applies and locks pi.json opt-out
 
 await it("requires Admin to remove settings things", async () => {
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const activeServer = await startServer(cleanup, { plugins: [kit] });
 	const by = await owner(activeServer, context);
 	const workspace = await activeServer.host.root(async (ctx) => {
@@ -261,6 +262,7 @@ await it("requires Admin to remove settings things", async () => {
 
 await it("persists independent settings patches and reapplies shell guards live", async () => {
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const server = await startServer(cleanup, { plugins: [kit, TEST_MODEL_PROVIDER] });
 	const seed = await seededSettings(server);
 	const guards = { backtickGuard: false, tmuxGuard: false, searchGuard: false };
@@ -323,6 +325,7 @@ await it("persists independent settings patches and reapplies shell guards live"
 
 await it("uses the nearest readable settings and withdraws hidden or revoked settings before the next turn", async () => {
 	await using cleanup = new AsyncDisposableStack();
+	const kit = await stageKit(cleanup);
 	const server = await startServer(cleanup, { plugins: [kit, TEST_MODEL_PROVIDER] });
 	const harness = await shellHarness(cleanup, server, kit);
 	const parent = await seededSettings(server);

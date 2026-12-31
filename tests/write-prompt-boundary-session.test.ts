@@ -147,9 +147,6 @@ await test("accepted drafts survive an asynchronous send failure and reopen by c
 	const f = await createWriterBoundary(t, "openai-responses");
 	const manager = f.sdk.SessionManager.inMemory(f.cwd);
 	const session = await f.open(manager);
-	const send = t.mock.method(session, "sendUserMessage", async () => {
-		throw new Error("Synthetic delivery failure");
-	});
 	f.uiState.editorText = "unrelated editor input";
 	const recovery = [
 		["draft", "IDLE_ORIGINAL"],
@@ -160,11 +157,18 @@ await test("accepted drafts survive an asynchronous send failure and reopen by c
 		["xqc", "XQC_ORIGINAL"],
 	] as const;
 	for (const [command, source] of recovery) {
-		f.actions.push("Accept");
+		const failed = f.expectSendError();
+		f.actions.push(async () => {
+			// Revoke auth after writing so Pi's actual send preflight rejects the draft.
+			f.registry.unregisterProvider(f.model.provider);
+			await f.runtime.refresh({ allowNetwork: false });
+			return "Accept";
+		});
 		await session.prompt(`/${command} ${source}`);
+		assert.match((await failed).error, /No API key found/);
+		f.registry.registerProvider(f.model.provider, f.providerConfig);
+		await f.runtime.refresh({ allowNetwork: false });
 	}
-	assert.equal(send.mock.callCount(), recovery.length);
-	assert.equal(f.sendErrors.length, recovery.length);
 	assert.equal(f.uiState.editorText, "unrelated editor input");
 	assert.deepEqual(manager.buildSessionContext().messages, []);
 	const file = f.persist(manager, "recovery.jsonl");
@@ -184,13 +188,22 @@ await test("accepted drafts survive an asynchronous send failure and reopen by c
 		before,
 		"reopening never calls a writer, even with broken config",
 	);
-	const retry = t.mock.method(reopening, "sendUserMessage", async () => {});
+	const delivery = f.holdRequest();
 	f.actions.push("Accept");
-	await reopening.prompt("/unreasonable");
+	try {
+		await reopening.prompt("/unreasonable");
+		await delivery.started.promise;
+		assert.equal(f.requests.length, before + 1, "retry starts the main turn without a new rewrite");
+		assert.equal(f.wireTask(), writerReply);
+	} finally {
+		delivery.release.open();
+		await reopening.waitForIdle();
+	}
+	const submitted = resumed
+		.buildSessionContext()
+		.messages.filter((message) => message.role === "user");
 	assert.deepEqual(
-		retry.mock.calls.map((call) => call.arguments),
-		[[writerReply, undefined]],
+		submitted.map((message) => f.ai.contentText(message.content)),
+		[writerReply],
 	);
-	assert.equal(f.requests.length, before);
-	assert.deepEqual(resumed.buildSessionContext().messages, []);
 });

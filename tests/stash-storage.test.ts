@@ -52,7 +52,8 @@ await test(
 		});
 		await Promise.all(
 			writers.map(async ({ ready, writer }) => {
-				assert.deepEqual(await ready, ["ready"], `${writer} exited before it was ready`);
+				const [message]: readonly unknown[] = await ready;
+				assert.equal(message, "ready", `${writer} did not signal readiness`);
 			}),
 		);
 		await Promise.all(
