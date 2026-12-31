@@ -35,12 +35,12 @@ npm run check
 
 This adds `tsc --noEmit -p roam/tsconfig.json`, `oxlint --type-aware --deny-warnings -c .oxlintrc.roam.jsonc roam`, and the worker and component tests to the check. The [root lint profile](../.oxlintrc.jsonc) excludes only the Roam SDK-dependent sources and still checks the SDK-free `roam/math.ts`, `roam/unbash.ts`, and `roam/ask-question-arguments.ts`. The [Roam profile](../.oxlintrc.roam.jsonc) checks all Roam sources and adds React and accessibility rules for the web UI.
 
-From `roam/`, check the plugin and run the worker and component tests separately. Both use Pi Roam's `register` hook; component tests need Chrome or Chromium, and `register` selects one via `CHROMIUM_BIN`, `PATH`, an installed app, or Playwright's download, skipping them when none is available.
+From `roam/`, check the plugin and run the worker and component tests separately. Both use Pi Roam's `register` hook; component tests need Chrome or Chromium, and `register` selects one via `CHROMIUM_BIN`, `PATH`, an installed app, or Playwright's download, skipping them when none is available. `scripts/run-gates.ts` discovers `roam/test/*.test.ts` and `roam/test/*.test.tsx` automatically and runs both with Node's default per-file process isolation and parallel concurrency.
 
 ```bash
 node_modules/.bin/pi-roam plugin check .. --json
-node --disable-warning=ExperimentalWarning --import @earendil-works/pi-roam/v1/testing/register --test test/worker.test.ts
-node --disable-warning=ExperimentalWarning --import @earendil-works/pi-roam/v1/testing/register --test --test-force-exit test/web.component.test.tsx
+node --disable-warning=ExperimentalWarning --import @earendil-works/pi-roam/v1/testing/register --test "test/*.test.ts"
+node --disable-warning=ExperimentalWarning --import @earendil-works/pi-roam/v1/testing/register --test --test-force-exit "test/*.test.tsx"
 ```
 
 ## Source coverage
@@ -49,7 +49,7 @@ Inventory tracked sources with `git ls-files -z` and include new files under rev
 
 Keep generated artifact ownership synchronized across [`.ignore`](../.ignore) for search, [`.gitattributes`](../.gitattributes) for Git and the size gate, and the lint and format profiles. npm owns both lockfiles. Generated `types/` are hidden from search but still linted, formatted, checked for freshness, and [strictly compiled](engineering-records.md#host-declarations).
 
-Put root suites in `tests/*.test.ts` and shared test-only modules in `tests/support/*.test-support.ts`. The runtime gate discovers root suites automatically, except `package-smoke.test.ts`, which runs via `npm run smoke`. Keep test-only lint overrides aligned with the layout. Await test registration directly or as a group, and always await nested subtests.
+Put root suites in `tests/*.test.ts` and shared test-only modules in `tests/support/*.test-support.ts`. `scripts/run-gates.ts` discovers root suites automatically, except `package-smoke.test.ts` (which runs via `npm run smoke`), and runs them with `node --test` using Node's default per-file process isolation and parallel concurrency. Keep test-only lint overrides aligned with the layout. Await test registration directly or as a group, and always await nested subtests.
 
 ## Live writer quality checks (opt-in)
 

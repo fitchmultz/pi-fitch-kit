@@ -35,44 +35,23 @@ export const preparedPrompt: {
 	images: [],
 };
 
-export type FoldedWorkspace = {
-	cwd: string;
-	cleanup: () => void;
-};
-
 /** Creates an isolated temp directory, sets PI_CODING_AGENT_DIR for the test, and cleans up via t.after. */
 export function useFoldedWorkspace(t: TestContext): string {
-	const workspace = createFoldedWorkspace();
-	t.after(() => {
-		workspace.cleanup();
-	});
-	return workspace.cwd;
-}
-
-/** Creates an isolated temp directory and binds PI_CODING_AGENT_DIR until cleanup(). */
-export function createFoldedWorkspace(): FoldedWorkspace {
 	const cwd = mkdtempSync(join(tmpdir(), "pi-kit-folded-"));
 	const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
 	process.env["PI_CODING_AGENT_DIR"] = cwd;
-	let cleaned = false;
-	return {
-		cwd,
-		cleanup: () => {
-			if (cleaned) {
-				return;
-			}
-			cleaned = true;
-			if (previousAgentDir === undefined) {
-				delete process.env["PI_CODING_AGENT_DIR"];
-			} else {
-				process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
-			}
-			rmSync(cwd, { recursive: true, force: true });
-		},
-	};
+	t.after(() => {
+		if (previousAgentDir === undefined) {
+			delete process.env["PI_CODING_AGENT_DIR"];
+		} else {
+			process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
+		}
+		rmSync(cwd, { recursive: true, force: true });
+	});
+	return cwd;
 }
 
-export function posthorseFixture(pi: ExtensionAPI): void {
+function posthorseFixture(pi: ExtensionAPI): void {
 	pi.events.on(PREVIEW_SECTIONS_EVENT, (request) => {
 		if (isPreviewSectionsRequest(request)) {
 			const { sections } = request;
@@ -109,7 +88,7 @@ export async function makeSession(
 		noPromptTemplates: true,
 		noThemes: true,
 		additionalExtensionPaths: [
-			...extensions.map((name) => join(process.cwd(), `extensions/${name}.ts`)),
+			...extensions.map((name) => join(KIT_ROOT, `extensions/${name}.ts`)),
 			"builtin:codemode",
 		],
 		extensionFactories: [

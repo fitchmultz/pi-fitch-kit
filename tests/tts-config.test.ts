@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import fs, { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-
+import { type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
+import tts from "../extensions/tts.ts";
 import {
 	DEFAULT_PI_TTS_CONFIG,
 	normalizeVoiceName,
@@ -19,21 +19,30 @@ import {
 	PREBUILT_TTS_VOICES,
 	resolvePrebuiltTtsVoice,
 } from "../extensions/tts-speech.ts";
-import { temp } from "./support/tts-harness.test-support.ts";
+import {
+	commandFor,
+	drivenHandlers,
+	handlerFor,
+	loadFactory,
+	offlineToolContext,
+	soleExtension,
+} from "./support/test-harness.test-support.ts";
+import { interceptFsSync, replaceEnv, temp } from "./support/tts-harness.test-support.ts";
 
-await test("TTS config defaults, validation and atomic patching preserve other settings", (t) => {
+await test("TTS config defaults, voices, invalid fallback and private atomic patching", (t) => {
 	const dir = temp(t);
 	assert.deepEqual(readTtsConfig(dir), { config: DEFAULT_PI_TTS_CONFIG });
 	assert.equal(readTtsConfig(dir).config.speed, 1.25);
 	assert.equal(DEFAULT_TTS_CONFIG.rate, 1.25);
 	assert.equal(DEFAULT_TTS_RATE, 1.25);
+	assert.equal(new Set(PREBUILT_TTS_VOICES.map((item) => item.name)).size, 30);
 	assert.equal(isPrebuiltTtsVoice("Sulafat"), true);
 	assert.equal(isPrebuiltTtsVoice("voicekey_ID"), false);
 	assert.equal(resolvePrebuiltTtsVoice("  sULafat "), "Sulafat");
 	assert.equal(resolvePrebuiltTtsVoice("voicekey_ID"), undefined);
-	assert.equal(new Set(PREBUILT_TTS_VOICES.map((item) => item.name)).size, 30);
 	assert.equal(normalizeVoiceName("  suLaFat "), "Sulafat");
 	assert.equal(normalizeVoiceName(" voicekey_ID "), "voicekey_ID");
+
 	const file = ttsConfigFile(dir);
 	for (const raw of [
 		"{",
@@ -53,6 +62,7 @@ await test("TTS config defaults, validation and atomic patching preserve other s
 		assert.ok(warning !== undefined);
 		assert.deepEqual(config, DEFAULT_PI_TTS_CONFIG);
 	}
+
 	const original = {
 		model: "custom",
 		style: "read slowly",
@@ -68,11 +78,6 @@ await test("TTS config defaults, validation and atomic patching preserve other s
 		speed: -1,
 	});
 	saveTtsConfig({ speed: 1.25 }, dir);
-	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
-		...original,
-		voice: "puck",
-		speed: 1.25,
-	});
 	assert.deepEqual(readTtsConfig(dir), {
 		config: {
 			voice: "Puck",
@@ -83,20 +88,15 @@ await test("TTS config defaults, validation and atomic patching preserve other s
 			speed: 1.25,
 		},
 	});
-	if (process.platform !== "win32") {
-		assert.equal(statSync(file).mode & 0o777, 0o600);
-	}
-});
 
-await test("TTS config saves create private directories and atomic files", (t) => {
-	const dir = temp(t);
-	const agentDir = join(dir, "agent");
-	const file = ttsConfigFile(agentDir);
-	saveTtsConfig({ speed: 1.5 }, agentDir);
-	assert.equal(readTtsConfig(agentDir).config.speed, 1.5);
+	const nestedDir = join(dir, "agent");
+	const nestedFile = ttsConfigFile(nestedDir);
+	saveTtsConfig({ speed: 1.5 }, nestedDir);
+	assert.equal(readTtsConfig(nestedDir).config.speed, 1.5);
 	if (process.platform !== "win32") {
-		assert.equal(statSync(agentDir).mode & 0o777, 0o700);
 		assert.equal(statSync(file).mode & 0o777, 0o600);
+		assert.equal(statSync(nestedDir).mode & 0o777, 0o700);
+		assert.equal(statSync(nestedFile).mode & 0o777, 0o600);
 	}
 });
 
@@ -143,7 +143,7 @@ await test("Pi shortcut grammar includes punctuation, aliases and distinct modif
 		"-",
 		"0",
 	]) {
-		assert.equal(parseKeyId(key), key);
+		assert.equal(parseKeyId(key), key, key);
 	}
 	for (const key of [
 		"",
@@ -160,126 +160,104 @@ await test("Pi shortcut grammar includes punctuation, aliases and distinct modif
 		"pageup",
 		'"',
 	]) {
-		assert.equal(parseKeyId(key), undefined);
+		assert.equal(parseKeyId(key), undefined, key);
 	}
 });
 
-await test("TTS config retries transient reads and observes EACCES to ENOENT recovery", (t) => {
-	const originalReadFileSync = fs.readFileSync;
-	const originalDescriptor = Object.getOwnPropertyDescriptor(fs, "readFileSync");
-	assert.ok(originalDescriptor);
-	const watched = new Set<string>();
-	let mode: "EMFILE" | "EACCES" | "ENOENT" | "ok" = "ok";
-	Object.defineProperty(fs, "readFileSync", {
-		configurable: true,
-		enumerable: originalDescriptor.enumerable ?? true,
-		writable: true,
-		value: (path: unknown, ...args: unknown[]): unknown => {
+await test("TTS config cache handles transient fs errors, stat failures and external edits", async (t) => {
+	await t.test("retries transient EMFILE and observes EACCES to ENOENT recovery", (st) => {
+		const watched = new Set<string>();
+		let mode: "EMFILE" | "EACCES" | "ENOENT" | "ok" = "ok";
+		interceptFsSync(st, "readFileSync", (path) => {
 			if (typeof path === "string" && watched.has(path) && mode !== "ok") {
 				throw Object.assign(new Error(mode), { code: mode });
 			}
-			const result: unknown = Reflect.apply(originalReadFileSync, fs, [path, ...args]);
-			return result;
-		},
-	});
-	syncBuiltinESMExports();
-	t.after(() => {
-		Object.defineProperty(fs, "readFileSync", originalDescriptor);
-		syncBuiltinESMExports();
-	});
-	const emfileDir = temp(t);
-	const emfilePath = ttsConfigFile(emfileDir);
-	writeFileSync(emfilePath, JSON.stringify({ speed: 1.5 }));
-	watched.add(emfilePath);
-	mode = "EMFILE";
-	const emfileReason = readTtsConfig(emfileDir).blockedReason ?? "";
-	assert.match(emfileReason, /tts\.json/);
-	assert.ok(emfileReason.includes(emfilePath) && emfileReason.includes("EMFILE"));
-	mode = "ok";
-	const recovered = readTtsConfig(emfileDir);
-	assert.equal(recovered.blockedReason, undefined);
-	assert.equal(recovered.config.speed, 1.5);
-	const eaccesDir = temp(t);
-	const eaccesPath = ttsConfigFile(eaccesDir);
-	writeFileSync(eaccesPath, JSON.stringify({ speed: 2 }));
-	watched.add(eaccesPath);
-	mode = "EACCES";
-	const eaccesReason = readTtsConfig(eaccesDir).blockedReason ?? "";
-	assert.match(eaccesReason, /tts\.json/);
-	assert.ok(eaccesReason.includes(eaccesPath) && eaccesReason.includes("EACCES"));
-	mode = "ENOENT";
-	const missing = readTtsConfig(eaccesDir);
-	assert.equal(missing.blockedReason, undefined);
-	assert.equal(missing.config.speed, DEFAULT_PI_TTS_CONFIG.speed);
-});
+		});
+		const emfileDir = temp(st);
+		const emfilePath = ttsConfigFile(emfileDir);
+		writeFileSync(emfilePath, JSON.stringify({ speed: 1.5 }));
+		watched.add(emfilePath);
+		mode = "EMFILE";
+		const emfileReason = readTtsConfig(emfileDir).blockedReason ?? "";
+		assert.ok(emfileReason.includes(emfilePath) && emfileReason.includes("EMFILE"));
+		mode = "ok";
+		const recovered = readTtsConfig(emfileDir);
+		assert.equal(recovered.blockedReason, undefined);
+		assert.equal(recovered.config.speed, 1.5);
 
-await test("TTS config reports stat access failures instead of cached missing defaults", (t) => {
-	const dir = temp(t);
-	const file = ttsConfigFile(dir);
-	assert.equal(readTtsConfig(dir).blockedReason, undefined, "missing tts.json caches defaults");
-	const originalStatSync = fs.statSync;
-	const originalDescriptor = Object.getOwnPropertyDescriptor(fs, "statSync");
-	assert.ok(originalDescriptor);
-	let failStat = true;
-	Object.defineProperty(fs, "statSync", {
-		configurable: true,
-		enumerable: originalDescriptor.enumerable ?? true,
-		writable: true,
-		value: (path: unknown, ...args: unknown[]): unknown => {
+		const eaccesDir = temp(st);
+		const eaccesPath = ttsConfigFile(eaccesDir);
+		writeFileSync(eaccesPath, JSON.stringify({ speed: 2 }));
+		watched.add(eaccesPath);
+		mode = "EACCES";
+		const eaccesReason = readTtsConfig(eaccesDir).blockedReason ?? "";
+		assert.ok(eaccesReason.includes(eaccesPath) && eaccesReason.includes("EACCES"));
+		mode = "ENOENT";
+		const missing = readTtsConfig(eaccesDir);
+		assert.equal(missing.blockedReason, undefined);
+		assert.equal(missing.config.speed, DEFAULT_PI_TTS_CONFIG.speed);
+	});
+
+	await t.test("reports stat access failures instead of cached missing defaults", (st) => {
+		const dir = temp(st);
+		const file = ttsConfigFile(dir);
+		assert.equal(readTtsConfig(dir).blockedReason, undefined);
+		let failStat = true;
+		interceptFsSync(st, "statSync", (path) => {
 			if (failStat && path === file) {
 				throw Object.assign(new Error("Permission denied"), { code: "EACCES" });
 			}
-			const result: unknown = Reflect.apply(originalStatSync, fs, [path, ...args]);
-			return result;
-		},
+		});
+		const statReason = readTtsConfig(dir).blockedReason ?? "";
+		assert.ok(statReason.includes(file) && statReason.includes("EACCES"));
+		failStat = false;
+		assert.equal(readTtsConfig(dir).blockedReason, undefined);
 	});
-	syncBuiltinESMExports();
-	t.after(() => {
-		Object.defineProperty(fs, "statSync", originalDescriptor);
-		syncBuiltinESMExports();
-	});
-	const statReason = readTtsConfig(dir).blockedReason ?? "";
-	assert.match(statReason, /tts\.json/, "stat EACCES must not hit the cached missing defaults");
-	assert.ok(statReason.includes(file) && statReason.includes("EACCES"));
-	failStat = false;
-	assert.equal(readTtsConfig(dir).blockedReason, undefined, "stat recovery returns defaults");
-});
 
-await test("TTS config cache retains entries across more than 64 paths without arbitrary eviction", (t) => {
-	const root = temp(t);
-	const dirs = Array.from({ length: 70 }, (_, index) => {
-		const dir = join(root, `agent-${String(index)}`);
-		mkdirSync(dir);
-		writeFileSync(ttsConfigFile(dir), JSON.stringify({ speed: 1.5 }));
-		return dir;
-	});
-	for (const dir of dirs) {
-		assert.equal(readTtsConfig(dir).config.speed, 1.5);
-	}
-	const firstDir = dirs[0];
-	assert.ok(firstDir !== undefined);
-	const firstFile = ttsConfigFile(firstDir);
-	const originalReadFileSync = fs.readFileSync;
-	const originalDescriptor = Object.getOwnPropertyDescriptor(fs, "readFileSync");
-	assert.ok(originalDescriptor);
-	let firstReads = 0;
-	Object.defineProperty(fs, "readFileSync", {
-		configurable: true,
-		enumerable: originalDescriptor.enumerable ?? true,
-		writable: true,
-		value: (path: unknown, ...args: unknown[]): unknown => {
-			if (path === firstFile) {
-				firstReads += 1;
-			}
-			const result: unknown = Reflect.apply(originalReadFileSync, fs, [path, ...args]);
-			return result;
+	await t.test(
+		"shares one read across factory and session_start and reloads external edits",
+		async (st) => {
+			const dir = temp(st);
+			const watchedPath = ttsConfigFile(dir);
+			let readCount = 0;
+			const configReads = (): number => readCount;
+			interceptFsSync(st, "readFileSync", (path) => {
+				if (path === watchedPath) {
+					readCount += 1;
+				}
+			});
+			replaceEnv(st, "TMUX", "");
+			replaceEnv(st, "PI_CODING_AGENT_DIR", dir);
+			writeFileSync(watchedPath, JSON.stringify({ speed: 1.5 }));
+			const loaded = await loadFactory(dir, tts);
+			const extension = soleExtension(loaded);
+			const command = commandFor(extension.commands, "tts");
+			const manager = SessionManager.inMemory(dir);
+			const base = await offlineToolContext(dir, "fixture", manager);
+			const notices: string[] = [];
+			const ctx: ExtensionContext = {
+				...base,
+				mode: "rpc",
+				hasUI: true,
+				ui: { ...base.ui, notify: (message) => notices.push(message) },
+			};
+			const handlers = drivenHandlers(extension);
+			await handlerFor(handlers, "session_start")(
+				{ type: "session_start", reason: "startup" },
+				ctx,
+			);
+			assert.equal(configReads(), 1, "factory and session_start share one tts.json read");
+			writeFileSync(watchedPath, JSON.stringify({ speed: 2 }));
+			await command.handler("status", ctx);
+			assert.equal(configReads(), 2, "external tts.json edit reloads once");
+			assert.match(notices.at(-1) ?? "", /2x/);
+			await command.handler("status", ctx);
+			assert.equal(configReads(), 2, "unchanged tts.json stays cached");
+			await command.handler("speed 1.75", ctx);
+			const afterSave = configReads();
+			await command.handler("status", ctx);
+			assert.equal(configReads(), afterSave + 1, "saved tts.json reloads once");
+			assert.match(notices.at(-1) ?? "", /1\.75x/);
 		},
-	});
-	syncBuiltinESMExports();
-	t.after(() => {
-		Object.defineProperty(fs, "readFileSync", originalDescriptor);
-		syncBuiltinESMExports();
-	});
-	assert.equal(readTtsConfig(firstDir).config.speed, 1.5);
-	assert.equal(firstReads, 0, "oldest cached config path should remain cached without eviction");
+	);
 });

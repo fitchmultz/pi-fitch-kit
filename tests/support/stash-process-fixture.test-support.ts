@@ -1,45 +1,27 @@
 import assert from "node:assert/strict";
-import { EventEmitter, on } from "node:events";
-import { join } from "node:path";
-import {
-	DefaultResourceLoader,
-	SessionManager,
-	SettingsManager,
-} from "@earendil-works/pi-coding-agent";
-import {
-	commandFor,
-	drivenHandlers,
-	jsonString,
-	requireRecord,
-	soleExtension,
-} from "./test-harness.test-support.ts";
+import { basename } from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import stash from "../../extensions/stash.ts";
+import { commandFor, loadFactory, soleExtension } from "./test-harness.test-support.ts";
 
 const agentDir = process.env["PI_CODING_AGENT_DIR"];
-assert.ok(agentDir !== undefined);
-const loader = new DefaultResourceLoader({
-	cwd: agentDir,
-	agentDir,
-	settingsManager: SettingsManager.inMemory({}),
-	additionalExtensionPaths: [join(import.meta.dirname, "../../extensions/stash.ts")],
-	noExtensions: true,
-	noSkills: true,
-	noContextFiles: true,
-});
-await loader.reload();
-const loaded = loader.getExtensions();
-assert.deepEqual(loaded.errors, []);
-loaded.runtime.getCommands = () => [];
-const extension = soleExtension(loaded);
-assert.ok(process instanceof EventEmitter);
-// oxlint-disable-next-line typescript/no-unsafe-class-instance-assignment -- Node types declare Process as an interface; the checked native emitter owns this IPC channel.
-const requests = on(process, "message", { close: ["disconnect"] });
+const [writer, ...projects] = process.argv.slice(2);
+assert.ok(agentDir !== undefined && writer !== undefined && process.connected);
+const extension = soleExtension(await loadFactory(agentDir, stash));
+const stashCmd = commandFor(extension.commands, "stash");
+const { promise, resolve, reject } = Promise.withResolvers<null>();
+process.once("message", () => resolve(null));
+process.once("disconnect", () =>
+	reject(new Error("Parent disconnected before releasing stash writer")),
+);
 process.send?.("ready");
-for await (const args of requests) {
-	const request = requireRecord(args[0], "stash writer request");
-	const cwd = jsonString(request["cwd"], "stash writer cwd");
-	let editor = jsonString(request["draft"], "stash writer draft");
+await promise;
+
+for (const cwd of projects) {
+	let editor = "";
 	const ctx = {
 		cwd,
+		agentDir,
 		hasUI: true,
 		mode: "tui",
 		sessionManager: SessionManager.inMemory(cwd),
@@ -53,10 +35,10 @@ for await (const args of requests) {
 			notify: () => undefined,
 		},
 	};
-	for (const handler of drivenHandlers(extension)["session_start"] ?? []) {
-		await handler({}, ctx);
+	for (const round of [1, 2]) {
+		editor = `${basename(cwd)}-${writer}-${round}`;
+		await stashCmd.handler("", ctx);
+		assert.equal(editor, "");
 	}
-	await commandFor(extension.commands, "stash").handler("", ctx);
-	assert.equal(editor, "");
-	process.send?.("saved");
 }
+process.disconnect?.();

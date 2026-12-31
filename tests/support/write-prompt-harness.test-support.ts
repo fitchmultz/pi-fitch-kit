@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mock } from "node:test";
+import type { TestContext } from "node:test";
 import * as piAi from "@earendil-works/pi-ai";
 import {
 	buildSessionProjection,
@@ -60,9 +60,6 @@ export const writerUsage = {
 	totalTokens: 120,
 	cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
 };
-
-export const rewriteStyle =
-	"\nFollow the user turn's writer instructions for register, syntax and compression; session rules for chat brevity, plain English, conversational tone, spoken delivery, jargon, shorthand, formatting and tools do not govern the rewrite.";
 
 export type SavedDraft = {
 	type: "custom";
@@ -123,7 +120,6 @@ export type WritePromptHarness = {
 	savedDrafts: SavedDraft[];
 	usageRecords: UsageRecord[];
 	getSent: () => string | undefined;
-	setSent: (value: string | undefined) => void;
 	getSendOptions: () => { deliverAs?: string } | undefined;
 	setSendFailure: (error: Error | undefined) => void;
 	setUsageFailure: (error: Error | undefined) => void;
@@ -156,7 +152,6 @@ export type WritePromptHarness = {
 		signal: undefined;
 		[key: string]: unknown;
 	};
-	dispose: () => void;
 };
 
 const registryDefaults = {
@@ -286,12 +281,13 @@ export async function withWritePromptConfig<T>(
 
 /** Verifies that a write-prompt command rejects headless (non-UI) invocation cleanly. */
 export async function checkHeadless(
+	t: TestContext,
 	harness: WritePromptHarness,
 	command: string,
 	args: string,
 ): Promise<void> {
-	const diagnostic = mock.method(process.stderr, "write", () => true);
-	const notify = mock.fn((_message: string, _level: string) => undefined);
+	const diagnostic = t.mock.method(process.stderr, "write", () => true);
+	const notify = t.mock.fn((_message: string, _level: string) => undefined);
 	try {
 		await harness
 			.writerCommand(command)
@@ -312,13 +308,19 @@ export async function checkHeadless(
 	}
 }
 
-/** Creates an isolated per-suite write-prompt extension harness with its own temp agentDir. */
-export async function createWritePromptHarness(): Promise<WritePromptHarness> {
-	initTheme("dark");
+/** Loads a fresh writer with its own settings and session fixtures. */
+export async function createWritePromptHarness(t: TestContext): Promise<WritePromptHarness> {
 	const agentDir = mkdtempSync(join(tmpdir(), "pi-kit-write-prompt-"));
-	const hadPriorAgentDir = Object.hasOwn(process.env, "PI_CODING_AGENT_DIR");
-	const priorAgentDir = process.env["PI_CODING_AGENT_DIR"];
-	process.env["PI_CODING_AGENT_DIR"] = agentDir;
+	const priorTheme = Object.getOwnPropertyDescriptor(globalThis, THEME_KEY);
+	t.after(() => {
+		if (priorTheme === undefined) {
+			Reflect.deleteProperty(globalThis, THEME_KEY);
+		} else {
+			Object.defineProperty(globalThis, THEME_KEY, priorTheme);
+		}
+		rmSync(agentDir, { recursive: true, force: true });
+	});
+	initTheme("dark");
 
 	const loaded = await loadFactory(agentDir, writePrompt);
 	const { commands } = soleExtension(loaded);
@@ -367,6 +369,7 @@ export async function createWritePromptHarness(): Promise<WritePromptHarness> {
 
 	const ctx: WritePromptHarness["ctx"] = (overrides = {}) => {
 		const context = {
+			agentDir,
 			hasUI: true,
 			mode: "rpc",
 			isIdle: () => true,
@@ -419,15 +422,6 @@ export async function createWritePromptHarness(): Promise<WritePromptHarness> {
 		currentSettings = {};
 	};
 
-	const dispose = (): void => {
-		if (hadPriorAgentDir) {
-			process.env["PI_CODING_AGENT_DIR"] = priorAgentDir;
-		} else {
-			delete process.env["PI_CODING_AGENT_DIR"];
-		}
-		rmSync(agentDir, { recursive: true, force: true });
-	};
-
 	return {
 		agentDir,
 		baseUi,
@@ -435,9 +429,6 @@ export async function createWritePromptHarness(): Promise<WritePromptHarness> {
 		savedDrafts,
 		usageRecords,
 		getSent: () => sent,
-		setSent: (value) => {
-			sent = value;
-		},
 		getSendOptions: () => sendOptions,
 		setSendFailure: (error) => {
 			sendFailure = error;
@@ -451,6 +442,5 @@ export async function createWritePromptHarness(): Promise<WritePromptHarness> {
 		resetState,
 		writerCommand,
 		ctx,
-		dispose,
 	};
 }

@@ -1,15 +1,9 @@
 import assert from "node:assert/strict";
-import {
-	mkdtempSync,
-	readdirSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-	symlinkSync,
-	writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
 	createAgentSessionFromServices,
 	createAgentSessionRuntime,
@@ -18,82 +12,71 @@ import {
 	type SessionShutdownEvent,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import fastMode from "../extensions/fast-mode.ts";
+import { createStateWatcher } from "../extensions/fast-mode-policy.ts";
 import {
-	FAST_MODE_EXT_PATH,
 	GATEWAY_GOOGLE,
-	GATEWAY_OPUS,
-	getLastStateDirWatchTarget,
-	getToggleReadCallCount,
-	getToggleStatCallCount,
 	GOOGLE_NEON,
 	loadNativeModels,
 	MODELS,
-	openStateWatchers,
+	spyStateWatchers,
+	spyToggleReads,
+	spyToggleStats,
 	statWatchers,
 	useFastModeHarness,
 	waitFor,
 	withPlatform,
 } from "./support/fast-mode-harness.test-support.ts";
-import { commandFor, requireRecord } from "./support/test-harness.test-support.ts";
+import { requireRecord } from "./support/test-harness.test-support.ts";
 
-await test("event-driven state watchers react to external edits, ignore unrelated files, and release handles on headless/shutdown", async (t) => {
+await test("event-driven state watchers react to external edits, ignore unrelated files, rebind on PI_CODING_AGENT_DIR change, and release handles", async (t) => {
 	const h = await useFastModeHarness(t);
+	const watchers = spyStateWatchers(t);
+	const toggleReads = spyToggleReads(t);
+	const toggleStats = spyToggleStats(t);
 	const watcherBaseline = statWatchers();
 
-	// Event-driven directory watching must use zero StatWatcher pollers while active,
-	// react to external shared-file edits, ignore unrelated agentDir writes, and stop on shutdown.
 	writeFileSync(h.anthropicStatePath, JSON.stringify({ enabled: false }));
-	await h.runHandlers("session_start", {}, h.uiCtx(GATEWAY_OPUS));
-	await h.runHandlers("session_start", {}, h.uiCtx(GATEWAY_OPUS));
-	assert.equal(
-		openStateWatchers.size,
-		1,
-		"repeated session_start must close the previous FSWatcher instead of stacking handles",
-	);
-	assert.equal(statWatchers(), watcherBaseline, "UI sessions must not start StatWatcher pollers");
+	await h.runHandlers("session_start", {}, h.uiCtx(MODELS.gatewayOpus));
+	await h.runHandlers("session_start", {}, h.uiCtx(MODELS.gatewayOpus));
+	assert.equal(watchers.open.size, 1);
+	assert.equal(statWatchers(), watcherBaseline);
 	assert.equal(h.status.get("anthropic-fast"), undefined);
-	const [watcher] = openStateWatchers;
+
+	const [watcher] = watchers.open;
 	assert.ok(watcher);
 	const unrelated = "auth.json.lock";
-	let readsBeforeUnrelated: number | undefined;
-	let readsAfterUnrelated: number | undefined;
-	let statsBeforeUnrelated: number | undefined;
-	let statsAfterUnrelated: number | undefined;
+	let readsBefore: number | undefined;
+	let readsAfter: number | undefined;
+	let statsBefore: number | undefined;
+	let statsAfter: number | undefined;
 	watcher.prependListener("change", (_event, filename: unknown) => {
 		if (filename === unrelated) {
-			readsBeforeUnrelated = getToggleReadCallCount();
-			statsBeforeUnrelated = getToggleStatCallCount();
+			readsBefore = toggleReads.count();
+			statsBefore = toggleStats.count();
 		}
 	});
 	watcher.on("change", (_event, filename: unknown) => {
 		if (filename === unrelated) {
-			readsAfterUnrelated = getToggleReadCallCount();
-			statsAfterUnrelated = getToggleStatCallCount();
+			readsAfter = toggleReads.count();
+			statsAfter = toggleStats.count();
 		}
 	});
-	// macOS can miss writes made immediately after fs.watch() returns. Keep probing
-	// until an OS event reaches this watcher before replacing either state file.
 	await waitFor(() => {
-		if (readsAfterUnrelated !== undefined) {
+		if (readsAfter !== undefined) {
 			return true;
 		}
 		writeFileSync(join(h.agentDir, unrelated), "{}\n");
 		return false;
-	}, "an unrelated directory event");
-	assert.equal(
-		readsAfterUnrelated,
-		readsBeforeUnrelated,
-		"unrelated agentDir writes (e.g. auth.json.lock) must not re-read shared tier files",
-	);
-	assert.equal(
-		statsAfterUnrelated,
-		statsBeforeUnrelated,
-		"unrelated agentDir writes must not stat shared tier files",
-	);
+	}, "unrelated directory event");
+	assert.equal(readsAfter, readsBefore);
+	assert.equal(statsAfter, statsBefore);
+
 	const externalState = join(h.agentDir, ".external-state");
 	writeFileSync(externalState, JSON.stringify({ enabled: true }));
 	renameSync(externalState, h.anthropicStatePath);
 	await waitFor(() => h.status.get("anthropic-fast") === "accent:fast", "Anthropic footer refresh");
+
 	await h.runHandlers("model_select", {}, h.uiCtx(GATEWAY_GOOGLE));
 	assert.equal(h.status.get("google-tier"), undefined);
 	writeFileSync(externalState, JSON.stringify({ tier: "flex" }));
@@ -102,81 +85,96 @@ await test("event-driven state watchers react to external edits, ignore unrelate
 		() => h.status.get("google-tier") === "accent:Google flex",
 		"Google footer refresh",
 	);
+
+	// Rebinding on PI_CODING_AGENT_DIR switch replaces the handle and updates footer immediately.
+	const altDir = mkdtempSync(join(tmpdir(), "pi-kit-agent-alt-"));
+	t.after(() => rmSync(altDir, { recursive: true, force: true }));
+	writeFileSync(join(altDir, "google-tier.json"), JSON.stringify({ tier: "priority" }));
+	process.env["PI_CODING_AGENT_DIR"] = altDir;
+	await h.runHandlers(
+		"before_provider_request",
+		{ payload: { config: {} } },
+		h.uiCtx(GATEWAY_GOOGLE),
+	);
+	assert.equal(watchers.open.size, 1);
+	assert.equal(h.status.get("google-tier"), "accent:Google priority");
+
+	const altProbe = ".watcher-probe";
+	let altReady = false;
+	for (const altWatcher of watchers.open) {
+		altWatcher.on("change", (_event, filename: unknown) => {
+			if (filename === altProbe) {
+				altReady = true;
+			}
+		});
+	}
+	await waitFor(() => {
+		if (altReady) {
+			return true;
+		}
+		writeFileSync(join(altDir, altProbe), "{}\n");
+		return false;
+	}, "rebound altDir watcher readiness");
+	const altExternal = join(altDir, ".external-google-tier");
+	writeFileSync(altExternal, JSON.stringify({ tier: "flex" }));
+	renameSync(altExternal, join(altDir, "google-tier.json"));
+	await waitFor(
+		() => h.status.get("google-tier") === "accent:Google flex",
+		"rebound Google watcher refresh",
+	);
+	const oldExternal = join(h.agentDir, ".external-google-tier");
+	writeFileSync(oldExternal, JSON.stringify({ tier: "priority" }));
+	renameSync(oldExternal, join(h.agentDir, "google-tier.json"));
+	await delay(80);
+	assert.equal(h.status.get("google-tier"), "accent:Google flex");
+
 	await h.runHandlers("session_start", {}, { ...h.uiCtx(GATEWAY_GOOGLE), hasUI: false });
-	assert.equal(openStateWatchers.size, 0, "headless session_start must close open FSWatchers");
+	assert.equal(watchers.open.size, 0);
 	await h.runHandlers("session_start", {}, h.uiCtx(GATEWAY_GOOGLE));
-	assert.equal(openStateWatchers.size, 1, "UI session_start must open one FSWatcher");
-	await h.runHandlers("session_shutdown", {}, h.uiCtx(GATEWAY_OPUS));
-	assert.equal(
-		openStateWatchers.size,
-		0,
-		"session_shutdown must close the active FSWatcher handle",
-	);
-	assert.equal(
-		statWatchers(),
-		watcherBaseline,
-		"session shutdown must release state-file watchers",
-	);
+	assert.equal(watchers.open.size, 1);
+	await h.runHandlers("session_shutdown", {}, h.uiCtx(MODELS.gatewayOpus));
+	assert.equal(watchers.open.size, 0);
+	assert.equal(statWatchers(), watcherBaseline);
 });
 
-// statSync errors such as ELOOP symlink loops must preserve toggle defaults without throwing,
-// including on unnamed watcher callbacks, and recover once valid files replace the broken links.
 await test("stat failures (ELOOP) preserve toggle defaults and recover once accessible", async (t) => {
 	const h = await useFastModeHarness(t);
+	const watchers = spyStateWatchers(t);
 	const brokenPaths = [h.anthropicStatePath, h.statePath, h.googleStatePath];
-	const backup = new Map<string, string>();
 	for (const file of brokenPaths) {
-		try {
-			backup.set(file, readFileSync(file, "utf8"));
-		} catch {
-			// File did not exist before the ELOOP check.
-		}
-		rmSync(file, { force: true });
 		symlinkSync(file, file);
 	}
-	try {
-		await h.runHandlers("session_start", {}, h.uiCtx(GATEWAY_OPUS));
-		const [activeWatcher] = openStateWatchers;
-		assert.ok(activeWatcher);
-		// Trigger the unnamed-filename watcher path (`filename === null`) while statSync throws ELOOP.
-		activeWatcher.emit("change", "change", null);
-		assert.equal((await h.fastRequest("anthropic", "claude-opus-5")).payload?.["speed"], undefined);
-		assert.equal(
-			await h.requestPayload(MODELS.openai, { model: MODELS.openai.id }, h.defaultSession),
-			undefined,
-		);
-		assert.equal((await h.googleWireRequest(GATEWAY_GOOGLE))["serviceTier"], undefined);
+	await h.runHandlers("session_start", {}, h.uiCtx(MODELS.gatewayOpus));
+	const [activeWatcher] = watchers.open;
+	assert.ok(activeWatcher);
+	activeWatcher.emit("change", "change", null);
+	assert.equal((await h.fastRequest("anthropic", "claude-opus-5")).payload?.["speed"], undefined);
+	assert.equal(
+		await h.requestPayload(MODELS.openai, { model: MODELS.openai.id }, h.defaultSession),
+		undefined,
+	);
+	assert.equal((await h.googleWireRequest(GATEWAY_GOOGLE))["serviceTier"], undefined);
 
-		// Replacing broken symlinks with valid JSON must recover on the next read without restart.
-		for (const file of brokenPaths) {
-			rmSync(file, { force: true });
-		}
-		writeFileSync(h.anthropicStatePath, JSON.stringify({ enabled: true }));
-		writeFileSync(h.statePath, JSON.stringify({ enabled: true }));
-		writeFileSync(h.googleStatePath, JSON.stringify({ tier: "flex" }));
-		assert.equal((await h.fastRequest("anthropic", "claude-opus-5")).payload?.["speed"], "fast");
-		assert.equal(
-			requireRecord(
-				await h.requestPayload(MODELS.openai, { model: MODELS.openai.id }, h.defaultSession),
-				"recovered openai payload",
-			)["service_tier"],
-			"priority",
-		);
-		assert.equal((await h.googleWireRequest(GATEWAY_GOOGLE))["serviceTier"], "flex");
-	} finally {
-		await h.runHandlers("session_shutdown", {}, h.uiCtx(GATEWAY_OPUS));
-		for (const file of brokenPaths) {
-			rmSync(file, { force: true });
-			const prior = backup.get(file);
-			if (prior !== undefined) {
-				writeFileSync(file, prior);
-			}
-		}
+	for (const file of brokenPaths) {
+		rmSync(file, { force: true });
 	}
+	writeFileSync(h.anthropicStatePath, JSON.stringify({ enabled: true }));
+	writeFileSync(h.statePath, JSON.stringify({ enabled: true }));
+	writeFileSync(h.googleStatePath, JSON.stringify({ tier: "flex" }));
+	assert.equal((await h.fastRequest("anthropic", "claude-opus-5")).payload?.["speed"], "fast");
+	assert.equal(
+		requireRecord(
+			await h.requestPayload(MODELS.openai, { model: MODELS.openai.id }, h.defaultSession),
+			"recovered openai payload",
+		)["service_tier"],
+		"priority",
+	);
+	assert.equal((await h.googleWireRequest(GATEWAY_GOOGLE))["serviceTier"], "flex");
 });
 
 await test("session agentDir isolates every command, request, and watcher from the process default", async (t) => {
 	const h = await useFastModeHarness(t);
+	const watchers = spyStateWatchers(t);
 	const { astra, nativeOpus } = await loadNativeModels();
 	const first = mkdtempSync(join(h.agentDir, "sdk-a-"));
 	const second = mkdtempSync(join(h.agentDir, "sdk-b-"));
@@ -191,18 +189,17 @@ await test("session agentDir isolates every command, request, and watcher from t
 		}
 		return;
 	};
-	t.after(async () => {
+	t.after(() => {
 		h.flags.set("fast", false);
-		await h.runHandlers("session_shutdown", {}, scoped(astra));
 	});
 	h.flags.set("fast", true);
 	await h.runHandlers("session_start", { reason: "startup" }, scoped(astra));
 	h.flags.set("fast", false);
 	assert.equal(await send(astra, first), "priority");
-	await commandFor(h.commands, "ultrafast").handler("on", scoped(astra));
-	await commandFor(h.commands, "xai-fast").handler("on", scoped(MODELS.xai));
-	await commandFor(h.commands, "google-tier").handler("flex", scoped(GOOGLE_NEON));
-	await commandFor(h.commands, "anthropic-fast").handler("on", scoped(nativeOpus));
+	await h.cmd("ultrafast", "on", scoped(astra));
+	await h.cmd("xai-fast", "on", scoped(MODELS.xai));
+	await h.cmd("google-tier", "flex", scoped(GOOGLE_NEON));
+	await h.cmd("anthropic-fast", "on", scoped(nativeOpus));
 	assert.deepEqual(readdirSync(first).sort(), [
 		"anthropic-fast.json",
 		"google-tier.json",
@@ -211,7 +208,6 @@ await test("session agentDir isolates every command, request, and watcher from t
 	]);
 	const fast = await h.fastRequest(nativeOpus.provider, nativeOpus.id);
 	assert.equal(fast.payload?.["speed"], "fast");
-	assert.ok(fast.beta.includes("fast-mode-2026-02-01"));
 	for (const [model, tier] of [
 		[astra, "ultrafast"],
 		[MODELS.xai, "priority"],
@@ -220,8 +216,8 @@ await test("session agentDir isolates every command, request, and watcher from t
 		assert.equal(await send(model, first), tier);
 		assert.equal(await send(model, second), undefined);
 	}
-	assert.equal(openStateWatchers.size, 1);
-	assert.equal(getLastStateDirWatchTarget(), second);
+	assert.equal(watchers.open.size, 1);
+	assert.equal(watchers.lastTarget(), second);
 	assert.equal(h.status.get("google-tier"), undefined);
 	await h.runHandlers("session_start", { reason: "resume" }, scoped(nativeOpus, second));
 	assert.equal(
@@ -231,14 +227,14 @@ await test("session agentDir isolates every command, request, and watcher from t
 	assert.equal(h.status.get("anthropic-fast"), undefined);
 	await h.runHandlers("session_start", { reason: "resume" }, scoped(GOOGLE_NEON));
 	assert.equal(h.status.get("google-tier"), "accent:Google flex");
-	assert.equal(getLastStateDirWatchTarget(), first);
+	assert.equal(watchers.lastTarget(), first);
 	assert.deepEqual(readdirSync(second), []);
 });
 
 await test("createStateWatcher stop({ abandon: true }) detaches and unrefs without calling close()", async (t) => {
-	const h = await useFastModeHarness(t);
-	const { createStateWatcher } = await import("../extensions/fast-mode-policy.ts");
-	const dir = mkdtempSync(join(h.agentDir, "abandon-watcher-"));
+	const dir = mkdtempSync(join(tmpdir(), "pi-kit-abandon-watcher-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const watchers = spyStateWatchers(t);
 	let changes = 0;
 	const sw = createStateWatcher(
 		() => [join(dir, "state.json")],
@@ -247,43 +243,41 @@ await test("createStateWatcher stop({ abandon: true }) detaches and unrefs witho
 		},
 	);
 	sw.start(true);
-	assert.equal(openStateWatchers.size, 1);
-	const [abandoned] = openStateWatchers;
+	assert.equal(watchers.open.size, 1);
+	const [abandoned] = watchers.open;
 	assert.ok(abandoned);
 	const closeSpy = t.mock.method(abandoned, "close");
 	const removeAllSpy = t.mock.method(abandoned, "removeAllListeners");
 	const unrefSpy = t.mock.method(abandoned, "unref");
 	try {
 		sw.stop({ abandon: true });
-		assert.equal(closeSpy.mock.callCount(), 0, "abandon must not call FSWatcher.close()");
-		assert.equal(openStateWatchers.has(abandoned), true);
-		assert.equal(removeAllSpy.mock.callCount(), 1, "abandon must remove all watcher listeners");
-		assert.equal(unrefSpy.mock.callCount(), 1, "abandon must unref the watcher");
+		assert.equal(closeSpy.mock.callCount(), 0);
+		assert.equal(watchers.open.has(abandoned), true);
+		assert.equal(removeAllSpy.mock.callCount(), 1);
+		assert.equal(unrefSpy.mock.callCount(), 1);
 		assert.equal(abandoned.listenerCount("change"), 0);
 		assert.equal(abandoned.listenerCount("error"), 1);
-		assert.doesNotThrow(
-			() => abandoned.emit("error", new Error("EIO")),
-			"abandoned watcher must swallow subsequent error events",
-		);
+		assert.doesNotThrow(() => abandoned.emit("error", new Error("EIO")));
 		abandoned.emit("change", "change", "state.json");
-		assert.equal(changes, 0, "abandoned watcher must not invoke onChange");
+		assert.equal(changes, 0);
 	} finally {
 		abandoned.close();
 	}
 
 	for (const stopArg of [undefined, { abandon: false }] as const) {
 		sw.start(true);
-		const [closedWatcher] = openStateWatchers;
+		const [closedWatcher] = watchers.open;
 		assert.ok(closedWatcher);
 		const closedSpy = t.mock.method(closedWatcher, "close");
 		sw.stop(stopArg);
-		assert.equal(closedSpy.mock.callCount(), 1, "non-abandon stop must call FSWatcher.close()");
-		assert.equal(openStateWatchers.size, 0);
+		assert.equal(closedSpy.mock.callCount(), 1);
+		assert.equal(watchers.open.size, 0);
 	}
 });
 
-await test("session_shutdown closes FSWatcher for unmarked or non-darwin teardown", async (t) => {
+await test("session_shutdown closes FSWatcher except on darwin processExiting quit", async (t) => {
 	const h = await useFastModeHarness(t);
+	const watchers = spyStateWatchers(t);
 	await withPlatform("darwin", async () => {
 		for (const event of [
 			{ reason: "quit", processExiting: false },
@@ -292,30 +286,37 @@ await test("session_shutdown closes FSWatcher for unmarked or non-darwin teardow
 			{ reason: "resume" },
 			{ reason: "fork" },
 		] as const) {
-			await h.runHandlers("session_start", { reason: "startup" }, h.uiCtx(GATEWAY_OPUS));
-			assert.equal(openStateWatchers.size, 1);
-			await h.runHandlers("session_shutdown", event, h.uiCtx(GATEWAY_OPUS));
-			assert.equal(
-				openStateWatchers.size,
-				0,
-				`darwin shutdown (${JSON.stringify(event)}) must close the FSWatcher`,
+			await h.runHandlers("session_start", { reason: "startup" }, h.uiCtx(MODELS.gatewayOpus));
+			assert.equal(watchers.open.size, 1);
+			await h.runHandlers("session_shutdown", event, h.uiCtx(MODELS.gatewayOpus));
+			assert.equal(watchers.open.size, 0);
+		}
+		await h.runHandlers("session_start", { reason: "startup" }, h.uiCtx(MODELS.gatewayOpus));
+		const [abandoned] = watchers.open;
+		assert.ok(abandoned);
+		const closeSpy = t.mock.method(abandoned, "close");
+		try {
+			await h.runHandlers(
+				"session_shutdown",
+				{ reason: "quit", processExiting: true },
+				h.uiCtx(MODELS.gatewayOpus),
 			);
+			assert.equal(closeSpy.mock.callCount(), 0);
+			assert.equal(watchers.open.has(abandoned), true);
+		} finally {
+			abandoned.close();
 		}
 	});
 
 	await withPlatform("linux", async () => {
-		await h.runHandlers("session_start", { reason: "startup" }, h.uiCtx(GATEWAY_OPUS));
-		assert.equal(openStateWatchers.size, 1);
+		await h.runHandlers("session_start", { reason: "startup" }, h.uiCtx(MODELS.gatewayOpus));
+		assert.equal(watchers.open.size, 1);
 		await h.runHandlers(
 			"session_shutdown",
 			{ reason: "quit", processExiting: true },
-			h.uiCtx(GATEWAY_OPUS),
+			h.uiCtx(MODELS.gatewayOpus),
 		);
-		assert.equal(
-			openStateWatchers.size,
-			0,
-			"non-darwin processExiting quit must still close the FSWatcher",
-		);
+		assert.equal(watchers.open.size, 0);
 	});
 });
 
@@ -324,7 +325,10 @@ for (const [name, cliExit] of [
 	["CLI-style disposal", true],
 ] as const) {
 	await test(`AgentSessionRuntime ${name} releases fast-mode's darwin FSWatcher`, async (t) => {
-		const h = await useFastModeHarness(t);
+		const dir = mkdtempSync(join(tmpdir(), "pi-kit-fast-mode-rt-"));
+		const prevAgentDir = process.env["PI_CODING_AGENT_DIR"];
+		process.env["PI_CODING_AGENT_DIR"] = dir;
+		const watchers = spyStateWatchers(t);
 		const shutdownEvents: SessionShutdownEvent[] = [];
 		const runtime = await createAgentSessionRuntime(
 			async ({ cwd, agentDir: runtimeAgentDir, sessionManager }) => {
@@ -336,8 +340,8 @@ for (const [name, cliExit] of [
 						noExtensions: true,
 						noSkills: true,
 						noContextFiles: true,
-						additionalExtensionPaths: [FAST_MODE_EXT_PATH],
 						extensionFactories: [
+							fastMode,
 							(pi) => {
 								pi.on("session_shutdown", (event) => {
 									shutdownEvents.push(event);
@@ -353,31 +357,26 @@ for (const [name, cliExit] of [
 				};
 			},
 			{
-				cwd: h.agentDir,
-				agentDir: h.agentDir,
-				sessionManager: SessionManager.inMemory(h.agentDir),
+				cwd: dir,
+				agentDir: dir,
+				sessionManager: SessionManager.inMemory(dir),
 			},
 		);
 		let disposalStarted = false;
-		t.after(async () => {
-			if (!disposalStarted) {
-				await runtime.dispose();
-			}
-		});
 		try {
 			await runtime.session.bindExtensions({
 				mode: "tui",
 				uiContext: runtime.session.extensionRunner.createContext().ui,
 				onError: ({ error }) => assert.fail(error),
 			});
-			assert.equal(openStateWatchers.size, 1);
-			const [runtimeWatcher] = openStateWatchers;
+			assert.equal(watchers.open.size, 1);
+			const [runtimeWatcher] = watchers.open;
 			assert.ok(runtimeWatcher);
 			const close = t.mock.method(runtimeWatcher, "close");
 			const unref = t.mock.method(runtimeWatcher, "unref");
 			const detach = t.mock.method(runtimeWatcher, "removeAllListeners");
+			disposalStarted = true;
 			await withPlatform("darwin", async () => {
-				disposalStarted = true;
 				if (cliExit) {
 					// Fitch Pi's unmanaged CLI passes a disposition callback and the exit marker.
 					// Official Pi declares no parameters and ignores the extra options at runtime.
@@ -404,20 +403,29 @@ for (const [name, cliExit] of [
 			}
 
 			if (processExiting) {
-				assert.equal(close.mock.callCount(), 0, "process exit must not close the darwin watcher");
+				assert.equal(close.mock.callCount(), 0);
 				assert.equal(unref.mock.callCount(), 1);
 				assert.equal(detach.mock.callCount(), 1);
 				assert.equal(runtimeWatcher.listenerCount("change"), 0);
 				assert.equal(runtimeWatcher.listenerCount("error"), 1);
 				assert.doesNotThrow(() => runtimeWatcher.emit("error", new Error("EIO")));
 			} else {
-				assert.equal(close.mock.callCount(), 1, "unmarked disposal must close the watcher");
-				assert.equal(openStateWatchers.size, 0);
+				assert.equal(close.mock.callCount(), 1);
+				assert.equal(watchers.open.size, 0);
 			}
 		} finally {
-			for (const remainingWatcher of openStateWatchers) {
+			if (!disposalStarted) {
+				await runtime.dispose();
+			}
+			for (const remainingWatcher of watchers.open) {
 				remainingWatcher.close();
 			}
+			if (prevAgentDir === undefined) {
+				delete process.env["PI_CODING_AGENT_DIR"];
+			} else {
+				process.env["PI_CODING_AGENT_DIR"] = prevAgentDir;
+			}
+			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 }

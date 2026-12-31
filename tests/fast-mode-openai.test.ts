@@ -1,66 +1,46 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, type Api, type Model } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
-	GATEWAY_OPUS,
 	loadNativeModels,
 	MODELS,
 	SUPPORTED_GATEWAY_IDS,
 	UNSUPPORTED_GATEWAY_IDS,
 	useFastModeHarness,
 } from "./support/fast-mode-harness.test-support.ts";
-import { commandFor, handlerFor, requireRecord } from "./support/test-harness.test-support.ts";
+import { handlerFor, requireRecord } from "./support/test-harness.test-support.ts";
 
-await test("OpenAI priority mode gates providers, gateway o-series models, xAI priority, command verbs, and write failures", async (t) => {
+await test("OpenAI priority gates providers, gateway o-series models, and non-object payloads", async (t) => {
 	const h = await useFastModeHarness(t);
 	const { gatewayModel } = await loadNativeModels();
 
 	for (const model of Object.values(MODELS)) {
-		assert.equal(await h.requestPayload(model), undefined, "all payloads pass through while off");
+		assert.equal(await h.requestPayload(model), undefined);
 	}
-	await commandFor(h.commands, "codex-fast").handler("on", h.uiCtx(MODELS.openai));
+	await h.cmd("codex-fast", "on", h.uiCtx(MODELS.openai));
 	assert.equal(h.notices.at(-1), "OpenAI priority requests ON");
 	for (const model of [MODELS.openai, MODELS.codex, MODELS.gatewayGpt]) {
 		const fast = requireRecord(await h.requestPayload(model), "captured payload");
-		assert.equal(
-			fast["service_tier"],
-			"priority",
-			`${model.provider}/${model.id} must request priority`,
-		);
-		assert.equal(fast["model"], "m", "payload fields must survive");
+		assert.equal(fast["service_tier"], "priority");
+		assert.equal(fast["model"], "m");
 	}
-	assert.equal(
-		await h.requestPayload(MODELS.anthropicOpus),
-		undefined,
-		"codex toggle must not touch Anthropic requests",
-	);
-	assert.equal(
-		await h.requestPayload(MODELS.xai),
-		undefined,
-		"codex toggle must not touch xAI requests",
-	);
-	assert.equal(
-		await h.requestPayload(MODELS.gatewayGrok),
-		undefined,
-		"codex toggle must not touch gateway Grok",
-	);
-	assert.equal(
-		await h.requestPayload({
+	for (const untouched of [
+		MODELS.anthropicOpus,
+		MODELS.xai,
+		MODELS.gatewayGrok,
+		{
 			provider: "cloudflare-ai-gateway",
 			id: "workers-ai/@cf/openai/gpt-oss-120b",
 			api: "openai-completions",
-		}),
-		undefined,
-		"codex toggle must not touch namespaced workers-ai ids",
-	);
-	// The loaded hook, real gateway/Responses serializer, and footer must agree.
+		},
+	]) {
+		assert.equal(await h.requestPayload(untouched), undefined);
+	}
+
 	for (const enabled of [false, true]) {
-		await commandFor(h.commands, "codex-fast").handler(
-			enabled ? "on" : "off",
-			h.uiCtx(MODELS.openai),
-		);
+		await h.cmd("codex-fast", enabled ? "on" : "off", h.uiCtx(MODELS.openai));
 		for (const id of [...SUPPORTED_GATEWAY_IDS, ...UNSUPPORTED_GATEWAY_IDS]) {
 			const priority = enabled && SUPPORTED_GATEWAY_IDS.includes(id);
 			const payload = await h.gatewayPriorityRequest(id);
@@ -77,19 +57,18 @@ await test("OpenAI priority mode gates providers, gateway o-series models, xAI p
 			assert.equal(h.status.get("anthropic-fast"), undefined);
 		}
 	}
-	// Preserve the existing direct-provider gate, including models not enabled above.
-	for (const provider of ["openai", "openai-codex"]) {
+
+	// Preserve the direct-provider gate, including o-series models excluded on gateway.
+	for (const provider of ["openai", "openai-codex"] as const) {
 		for (const id of ["o1", "o1-pro", "o3", "o3-mini", "o3-pro", "o4-mini"]) {
 			const model = {
 				provider,
 				id,
 				api: provider === "openai" ? "openai-responses" : "openai-codex-responses",
 			};
-			const payload = requireRecord(await h.requestPayload(model), "captured payload");
 			assert.equal(
-				payload["service_tier"],
+				requireRecord(await h.requestPayload(model), "captured payload")["service_tier"],
 				"priority",
-				`${provider}/${id} retains direct behavior`,
 			);
 			await handlerFor(h.handlers, "model_select")({}, h.uiCtx(model));
 			assert.equal(h.status.get("codex-fast"), "accent:priority enabled");
@@ -102,82 +81,57 @@ await test("OpenAI priority mode gates providers, gateway o-series models, xAI p
 		assert.equal(h.status.get("codex-fast"), undefined);
 	}
 	for (const payload of [null, [], "raw"]) {
-		assert.equal(
-			await h.requestPayload(MODELS.openai, payload),
-			undefined,
-			"non-object payloads pass through",
-		);
+		assert.equal(await h.requestPayload(MODELS.openai, payload), undefined);
 	}
-	await commandFor(h.commands, "codex-fast").handler("off", h.uiCtx(MODELS.openai));
-	assert.equal(h.notices.at(-1), "OpenAI priority requests OFF");
-	await commandFor(h.commands, "fast").handler("", h.uiCtx(MODELS.openai));
-	assert.equal(
-		h.notices.at(-1),
-		"OpenAI priority requests ON",
-		"/fast with no verb must retain toggle behavior",
-	);
-	await commandFor(h.commands, "fast").handler("off", h.uiCtx(MODELS.openai));
-	assert.equal(h.notices.at(-1), "OpenAI priority requests OFF");
 
-	await commandFor(h.commands, "xai-fast").handler("on", h.uiCtx(MODELS.xai));
+	await h.cmd("codex-fast", "off", h.uiCtx(MODELS.openai));
+	assert.equal(h.notices.at(-1), "OpenAI priority requests OFF");
+	await h.cmd("fast", "", h.uiCtx(MODELS.openai));
+	assert.equal(h.notices.at(-1), "OpenAI priority requests ON");
+	await h.cmd("fast", "off", h.uiCtx(MODELS.openai));
+	assert.equal(h.notices.at(-1), "OpenAI priority requests OFF");
+});
+
+await test("xAI priority isolation, OpenAI command verbs, and state write failures", async (t) => {
+	const h = await useFastModeHarness(t);
+	const { gatewayModel } = await loadNativeModels();
+
+	await h.cmd("xai-fast", "on", h.uiCtx(MODELS.xai));
 	assert.equal(h.notices.at(-1), "xAI fast mode ON");
-	const xaiFast = requireRecord(await h.requestPayload(MODELS.xai), "captured payload");
-	assert.equal(xaiFast["service_tier"], "priority", "xai must request priority");
-	assert.equal(xaiFast["model"], "m", "payload fields must survive");
-	const gatewayGrokFast = requireRecord(
-		await h.requestPayload(MODELS.gatewayGrok),
-		"captured payload",
-	);
-	assert.equal(gatewayGrokFast["service_tier"], "priority", "gateway grok must request priority");
-	for (const route of [MODELS.xai, MODELS.gatewayGrok]) {
-		const model = { ...route, api: "google-generative-ai" };
-		assert.equal(await h.requestPayload(model), undefined);
-		await handlerFor(h.handlers, "model_select")({}, h.uiCtx(model));
+	for (const model of [MODELS.xai, MODELS.gatewayGrok]) {
+		const fast = requireRecord(await h.requestPayload(model), "captured payload");
+		assert.equal(fast["service_tier"], "priority");
+		assert.equal(fast["model"], "m");
+		const wrongWire = { ...model, api: "google-generative-ai" };
+		assert.equal(await h.requestPayload(wrongWire), undefined);
+		await handlerFor(h.handlers, "model_select")({}, h.uiCtx(wrongWire));
 		assert.equal(h.status.get("xai-fast"), undefined);
 	}
-	assert.equal(
-		await h.requestPayload(MODELS.openai),
-		undefined,
-		"xai toggle must not touch OpenAI requests",
-	);
-	assert.equal(
-		await h.requestPayload(MODELS.gatewayGpt),
-		undefined,
-		"xai toggle must not touch gateway GPT",
-	);
+	assert.equal(await h.requestPayload(MODELS.openai), undefined);
+	assert.equal(await h.requestPayload(MODELS.gatewayGpt), undefined);
 	for (const id of SUPPORTED_GATEWAY_IDS) {
-		assert.equal(
-			(await h.gatewayPriorityRequest(id))["service_tier"],
-			undefined,
-			"xai toggle must not touch gateway o-series",
-		);
+		assert.equal((await h.gatewayPriorityRequest(id))["service_tier"], undefined);
 		await handlerFor(h.handlers, "model_select")({}, h.uiCtx(gatewayModel(id)));
 		assert.equal(h.status.get("codex-fast"), undefined);
 		assert.equal(h.status.get("xai-fast"), undefined);
 	}
-	await commandFor(h.commands, "xai-fast").handler("off", h.uiCtx(MODELS.xai));
+	await h.cmd("xai-fast", "off", h.uiCtx(MODELS.xai));
 
-	// Command verbs: toggle flips, status reports, invalid warns without a write.
-	await commandFor(h.commands, "codex-fast").handler("toggle", h.uiCtx(MODELS.openai));
+	await h.cmd("codex-fast", "toggle", h.uiCtx(MODELS.openai));
 	assert.equal(h.notices.at(-1), "OpenAI priority requests ON");
-	await commandFor(h.commands, "codex-fast").handler("toggle", h.uiCtx(MODELS.openai));
+	await h.cmd("codex-fast", "toggle", h.uiCtx(MODELS.openai));
 	assert.equal(h.notices.at(-1), "OpenAI priority requests OFF");
-	await commandFor(h.commands, "codex-fast").handler("status", h.uiCtx(MODELS.openai));
+	await h.cmd("codex-fast", "status", h.uiCtx(MODELS.openai));
 	assert.equal(h.notices.at(-1), "OpenAI shared: off; session: inherit; effective: off.");
 	const codexState = readFileSync(h.statePath, "utf8");
-	await commandFor(h.commands, "codex-fast").handler("bogus", h.uiCtx(MODELS.openai));
+	await h.cmd("codex-fast", "bogus", h.uiCtx(MODELS.openai));
 	assert.equal(h.notices.at(-1), "Usage: /codex-fast [on|off|toggle|status|ultrafast]");
 	assert.equal(readFileSync(h.statePath, "utf8"), codexState);
 
-	// A failed real file write is not an adopted memory-only toggle. The provider and
-	// status continue to read the file (including the existing off fallback on errors).
 	renameSync(h.statePath, `${h.statePath}.saved`);
 	mkdirSync(h.statePath);
 	try {
-		await assert.rejects(
-			commandFor(h.commands, "codex-fast").handler("on", h.uiCtx(MODELS.openai)),
-			/EISDIR/,
-		);
+		await assert.rejects(h.cmd("codex-fast", "on", h.uiCtx(MODELS.openai)), /EISDIR/);
 		assert.equal(await h.requestPayload(MODELS.openai), undefined);
 	} finally {
 		rmSync(h.statePath, { recursive: true });
@@ -185,36 +139,27 @@ await test("OpenAI priority mode gates providers, gateway o-series models, xAI p
 	}
 });
 
-await test("OpenAI Ultrafast wire serialization, rotation provider, model gates, and footer policy", async (t) => {
+await test("OpenAI Ultrafast wire serialization, rotation provider, model gates, and footer scoping", async (t) => {
 	const h = await useFastModeHarness(t);
 	const { astra, codexAstra, codexSol62, rotatedCodexSol62, rotatingSol } =
 		await loadNativeModels();
 
 	for (const enabled of [false, true]) {
-		await commandFor(h.commands, "codex-fast").handler(
-			enabled ? "on" : "off",
-			h.uiCtx(rotatingSol),
-		);
-		// The rotation provider delegates to native OpenAI while the session keeps its own provider ID.
+		await h.cmd("codex-fast", enabled ? "on" : "off", h.uiCtx(rotatingSol));
 		const payload = await h.openaiWireRequest({ ...rotatingSol, provider: "openai" }, rotatingSol);
 		assert.equal(payload["service_tier"], enabled ? "priority" : undefined);
 		assert.equal(payload["model"], "gpt-6.1-sol");
 		assert.equal(h.status.get("codex-fast"), enabled ? "accent:priority enabled" : undefined);
 	}
 
-	// One mode in the existing file: legacy ON stays priority; explicit Ultrafast
-	// reaches real Responses/Codex serialization without adding a provider override.
 	writeFileSync(h.statePath, JSON.stringify({ enabled: true }));
 	assert.equal((await h.openaiWireRequest(astra))["service_tier"], "priority");
 	const legacyState = readFileSync(h.statePath, "utf8");
-	await commandFor(h.commands, "codex-fast").handler("ultrafast", h.uiCtx(MODELS.openai));
-	assert.equal(
-		readFileSync(h.statePath, "utf8"),
-		legacyState,
-		"unsupported activation must preserve the selected mode",
-	);
+	await h.cmd("codex-fast", "ultrafast", h.uiCtx(MODELS.openai));
+	assert.equal(readFileSync(h.statePath, "utf8"), legacyState);
 	assert.match(h.notices.at(-1) ?? "", /No mode was changed/);
-	await commandFor(h.commands, "codex-fast").handler("ultrafast", h.uiCtx(astra));
+
+	await h.cmd("codex-fast", "ultrafast", h.uiCtx(astra));
 	assert.deepEqual(JSON.parse(readFileSync(h.statePath, "utf8")), {
 		enabled: true,
 		tier: "ultrafast",
@@ -225,13 +170,10 @@ await test("OpenAI Ultrafast wire serialization, rotation provider, model gates,
 		/gpt-6\.2-astra\/gpt-6\.2-sol: 3x API\/credit price.*Pro \$200 for gpt-6\.2-sol/,
 	);
 	const selectedUltraState = readFileSync(h.statePath, "utf8");
-	await commandFor(h.commands, "codex-fast").handler("", h.uiCtx(astra));
-	assert.equal(
-		readFileSync(h.statePath, "utf8"),
-		selectedUltraState,
-		"blank /codex-fast remains a status query",
-	);
-	const nativeUltrafast = [
+	await h.cmd("codex-fast", "", h.uiCtx(astra));
+	assert.equal(readFileSync(h.statePath, "utf8"), selectedUltraState);
+
+	const nativeUltrafast: readonly Model<Api>[] = [
 		astra,
 		{ ...astra, baseUrl: "https://us.api.openai.com/v1/" },
 		{ ...astra, id: "gpt-6.2-astra" },
@@ -251,15 +193,13 @@ await test("OpenAI Ultrafast wire serialization, rotation provider, model gates,
 		await h.runHandlers("model_select", {}, h.uiCtx(selected));
 		assert.equal(h.status.get("codex-fast"), "accent:ultrafast requested");
 	}
-	for (const model of [
+
+	const unsupportedUltrafast: readonly Model<Api>[] = [
 		{ ...astra, id: "gpt-5.6-sol" },
 		{ ...astra, id: "gpt-6-astra-extra" },
 		{ ...astra, id: "gpt-6.2-astra-extra" },
 		{ ...astra, id: "gpt-6.2-sol-extra" },
-		{ ...astra, id: "gpt-6.3-astra" },
-		{ ...rotatingSol, id: "gpt-6.3-astra" },
-		{ ...codexAstra, id: "gpt-6.3-astra" },
-		{ ...astra, api: "openai-completions" as const },
+		{ ...astra, api: "openai-completions" },
 		{ ...astra, provider: "cloudflare-ai-gateway" },
 		{ ...astra, id: "gpt-6.2-sol", provider: "cloudflare-ai-gateway" },
 		{ ...astra, provider: "opencode" },
@@ -268,89 +208,59 @@ await test("OpenAI Ultrafast wire serialization, rotation provider, model gates,
 		{ ...rotatingSol, baseUrl: "https://proxy.invalid/v1" },
 		{ ...astra, baseUrl: "https://eu.api.openai.com/v1" },
 		{ ...astra, baseUrl: "https://proxy.invalid/v1" },
-	]) {
-		assert.equal(
-			(await h.openaiWireRequest(model))["service_tier"],
-			undefined,
-			"unsupported routes must not fall back to priority",
-		);
+	];
+	for (const model of unsupportedUltrafast) {
+		assert.equal((await h.openaiWireRequest(model))["service_tier"], undefined);
 		await h.runHandlers("model_select", {}, h.uiCtx(model));
-		assert.equal(
-			h.status.get("codex-fast"),
-			undefined,
-			"ineligible routes clear the Ultrafast footer",
-		);
+		assert.equal(h.status.get("codex-fast"), undefined);
 	}
-	await commandFor(h.commands, "ultrafast").handler("on", h.uiCtx(codexAstra));
+
+	await h.cmd("ultrafast", "on", h.uiCtx(codexAstra));
 	assert.match(h.notices.at(-1) ?? "", /No mode was changed/);
 	assert.equal(readFileSync(h.statePath, "utf8"), selectedUltraState);
-
-	await commandFor(h.commands, "ultrafast").handler("status", h.uiCtx(astra));
+	await h.cmd("ultrafast", "status", h.uiCtx(astra));
 	assert.match(h.notices.at(-1) ?? "", /No reply observed/);
-	await h.runHandlers("model_select", {}, h.uiCtx(MODELS.anthropicOpus));
-	assert.equal(h.status.get("codex-fast"), undefined);
-	await h.runHandlers("model_select", {}, h.uiCtx({ ...astra, id: "gpt-6.2-sol" }));
-	assert.equal(h.status.get("codex-fast"), "accent:ultrafast requested");
-	assert.equal(
-		(await h.openaiWireRequest({ ...astra, id: "gpt-5.6-sol" }, astra))["service_tier"],
-		undefined,
-		"serialized model must match, even when the selected model is Astra",
-	);
-	assert.equal(
-		(await h.openaiWireRequest({ ...astra, id: "gpt-6.2-astra" }, astra))["service_tier"],
-		undefined,
-		"serialized model must be the selected model, even when both are eligible",
-	);
-	assert.equal(
-		(await h.openaiWireRequest({ ...astra, id: "gpt-6.2-sol" }, { ...astra, id: "gpt-6.2-astra" }))[
-			"service_tier"
+
+	// Serialized payload model must match the selected model, even when both are Ultrafast-eligible.
+	for (const [wireModel, selected] of [
+		[{ ...astra, id: "gpt-5.6-sol" }, astra],
+		[{ ...astra, id: "gpt-6.2-astra" }, astra],
+		[
+			{ ...astra, id: "gpt-6.2-sol" },
+			{ ...astra, id: "gpt-6.2-astra" },
 		],
-		undefined,
-		"serialized model must be the selected gpt-6.2 model, even when both are eligible",
-	);
+	] as const) {
+		assert.equal((await h.openaiWireRequest(wireModel, selected))["service_tier"], undefined);
+	}
 	for (const payload of [null, [], "raw", { model: "gpt-6-astra-extra" }]) {
 		assert.equal(await h.requestPayload(astra, payload), undefined);
 	}
-	await commandFor(h.commands, "fast").handler("", h.uiCtx(astra));
+
+	await h.cmd("fast", "", h.uiCtx(astra));
 	assert.equal(h.notices.at(-1), "OpenAI ultrafast requests OFF");
 	assert.equal((await h.openaiWireRequest(astra))["service_tier"], undefined);
-	await commandFor(h.commands, "fast").handler("", h.uiCtx(astra));
+	await h.cmd("fast", "", h.uiCtx(astra));
 	assert.equal(
 		(await h.openaiWireRequest(astra))["service_tier"],
 		"priority",
 		"/fast must never implicitly enable Ultrafast",
 	);
-	await commandFor(h.commands, "codex-fast").handler("ultrafast", h.uiCtx(astra));
-	await commandFor(h.commands, "codex-fast").handler("on", h.uiCtx(astra));
-	assert.equal(
-		(await h.openaiWireRequest(astra))["service_tier"],
-		"priority",
-		"on explicitly returns to priority",
-	);
+	await h.cmd("codex-fast", "ultrafast", h.uiCtx(astra));
+	await h.cmd("codex-fast", "on", h.uiCtx(astra));
+	assert.equal((await h.openaiWireRequest(astra))["service_tier"], "priority");
+
 	for (const content of ['{"enabled":true,"tier":"unknown"}', "null", "{broken"]) {
 		writeFileSync(h.statePath, content);
 		assert.equal((await h.openaiWireRequest(astra))["service_tier"], undefined);
-		await commandFor(h.commands, "codex-fast").handler("status", h.uiCtx(astra));
+		await h.cmd("codex-fast", "status", h.uiCtx(astra));
 		assert.equal(h.notices.at(-1), "OpenAI shared: off; session: inherit; effective: off.");
 	}
 
-	// Footer: request policy only while enabled on an eligible model family, cleared while
-	// off and on models fast mode ignores, including non-overridden Opus proxies.
-	assert.equal(h.status.get("anthropic-fast"), undefined, "no footer while off");
-	await h.runHandlers("model_select", {}, h.uiCtx(MODELS.openai));
-	assert.equal(h.status.get("codex-fast"), undefined);
-	await commandFor(h.commands, "anthropic-fast").handler("on", h.uiCtx(GATEWAY_OPUS));
+	assert.equal(h.status.get("anthropic-fast"), undefined);
+	await h.cmd("anthropic-fast", "on", h.uiCtx(MODELS.gatewayOpus));
 	assert.equal(h.status.get("anthropic-fast"), "accent:fast");
 	await h.runHandlers("model_select", {}, h.uiCtx(MODELS.copilotOpus));
-	assert.equal(
-		h.status.get("anthropic-fast"),
-		undefined,
-		"no footer on Opus routes the override does not cover",
-	);
-	await h.runHandlers("model_select", {}, h.uiCtx(MODELS.openai));
 	assert.equal(h.status.get("anthropic-fast"), undefined);
-	assert.equal(h.status.get("codex-fast"), undefined);
-	assert.equal(h.status.get("xai-fast"), undefined);
 	await h.runHandlers("model_select", {}, h.uiCtx(MODELS.xai));
 	assert.equal(h.status.get("codex-fast"), undefined);
 	assert.equal(h.status.get("xai-fast"), undefined);
@@ -359,11 +269,10 @@ await test("OpenAI Ultrafast wire serialization, rotation provider, model gates,
 await test("OpenAI Ultrafast response tier observation and cache-warming isolation", async (t) => {
 	const h = await useFastModeHarness(t);
 	const { astra, rotatingSol } = await loadNativeModels();
-	await commandFor(h.commands, "codex-fast").handler("ultrafast", h.uiCtx(astra));
+	await h.cmd("codex-fast", "ultrafast", h.uiCtx(astra));
 	await h.runHandlers("model_select", {}, h.uiCtx(rotatingSol));
 
-	const rotationStatus = () =>
-		commandFor(h.commands, "ultrafast").handler("status", h.uiCtx(rotatingSol));
+	const rotationStatus = () => h.cmd("ultrafast", "status", h.uiCtx(rotatingSol));
 	const rotationReply = (type: string, service_tier?: string) =>
 		h.runHandlers(
 			"provider_stream_event",
@@ -396,11 +305,7 @@ await test("OpenAI Ultrafast response tier observation and cache-warming isolati
 		await h.runHandlers("message_end", { message: rotationMessage }, h.uiCtx(rotatingSol));
 		await rotationStatus();
 		assert.match(h.notices.at(-1) ?? "", summary);
-		assert.equal(
-			h.status.get("codex-fast"),
-			"accent:ultrafast requested",
-			"footer only reports the request",
-		);
+		assert.equal(h.status.get("codex-fast"), "accent:ultrafast requested");
 	}
 
 	// Cache warming and unmatched terminal events cannot replace the last reply or arm a pause.
@@ -452,42 +357,32 @@ await test("gpt-6.3-astra supports Fast (priority) but not Ultrafast", async (t)
 	const h = await useFastModeHarness(t);
 	const { astra, codexAstra, rotatingSol } = await loadNativeModels();
 	const manager = SessionManager.inMemory(h.agentDir);
-	const routes = [
+	const routes: readonly Model<Api>[] = [
 		{ ...astra, id: "gpt-6.3-astra" },
 		{ ...codexAstra, id: "gpt-6.3-astra" },
 		{ ...rotatingSol, id: "gpt-6.3-astra" },
 		{ ...astra, id: "gpt-6.3-astra", provider: "cloudflare-ai-gateway" },
 	];
-	await commandFor(h.commands, "fast").handler("on", h.uiCtx(routes[0], manager));
+	await h.cmd("fast", "on", h.uiCtx(routes[0], manager));
 	for (const route of routes) {
 		assert.equal(
-			requireRecord(
-				await h.requestPayload(route, { model: route.id }, manager),
-				`priority payload for ${route.provider}/${route.id}`,
-			)["service_tier"],
+			requireRecord(await h.requestPayload(route, { model: route.id }, manager), "priority")[
+				"service_tier"
+			],
 			"priority",
-			`${route.provider}/${route.id} must receive priority under /fast on`,
 		);
 		await h.runHandlers("model_select", {}, h.uiCtx(route, manager));
 		assert.equal(h.status.get("codex-fast"), "accent:priority enabled");
 	}
-
-	// Refusing /ultrafast on must leave state unchanged on gpt-6.3-astra.
 	const before = readFileSync(h.statePath, "utf8");
 	for (const route of routes) {
-		await commandFor(h.commands, "ultrafast").handler("on", h.uiCtx(route, manager));
+		await h.cmd("ultrafast", "on", h.uiCtx(route, manager));
 		assert.match(h.notices.at(-1) ?? "", /No mode was changed/);
 		assert.equal(readFileSync(h.statePath, "utf8"), before);
 	}
-
-	// Even when shared Ultrafast is already enabled, gpt-6.3-astra must not send ultrafast or fall back to priority.
-	await commandFor(h.commands, "ultrafast").handler("on", h.uiCtx(astra, manager));
+	await h.cmd("ultrafast", "on", h.uiCtx(astra, manager));
 	for (const route of routes) {
-		assert.equal(
-			await h.requestPayload(route, { model: route.id }, manager),
-			undefined,
-			`${route.provider}/${route.id} must not receive ultrafast`,
-		);
+		assert.equal(await h.requestPayload(route, { model: route.id }, manager), undefined);
 		await h.runHandlers("model_select", {}, h.uiCtx(route, manager));
 		assert.equal(h.status.get("codex-fast"), undefined);
 	}

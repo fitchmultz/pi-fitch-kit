@@ -1,69 +1,106 @@
 import { hash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import {
 	type Extension,
+	type ExtensionAPI,
 	type ExtensionToolContext,
+	initTheme,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import stash from "../../extensions/stash.ts";
 import {
 	commandFor,
 	drivenHandlers,
+	handlerFor,
 	loadFactory,
 	offlineToolContext,
 	requireRecord,
 	soleExtension,
 } from "./test-harness.test-support.ts";
 
+initTheme("dark", false);
+
+// The hash is part of standalone pi-stash's on-disk format, shared by both writers.
+export const stashPath = (agentDir: string, cwd: string): string =>
+	join(agentDir, "pi-stash", `${hash("sha256", cwd, "hex").slice(0, 16)}.json`);
+
 export const readStoredDrafts = (file: string): unknown =>
 	requireRecord(JSON.parse(readFileSync(file, "utf8")), "stored stash")["drafts"];
 
-type StashCtxOptions = {
+type ContextOptions = {
 	hasUI?: boolean;
 	mode?: "tui" | "rpc" | "print";
 	ui?: object;
 };
 
+type StashToolContext = ExtensionToolContext & { agentDir: string };
+
 type StashHarnessOptions = {
-	prefix: string;
-	cwdName?: string;
+	configure?: (pi: ExtensionAPI) => void;
+	config?: string;
 	ui?: object;
 };
 
 type StashHarness = {
 	cwd: string;
+	agentDir: string;
+	configDir: string;
+	manager: SessionManager;
+	extension: Extension;
+	editor: { text: string };
 	file: string;
-	stashExt: Extension;
 	stashCmd: ReturnType<typeof commandFor>;
 	stashListCmd: ReturnType<typeof commandFor>;
 	notices: Array<{ message: string; level: string | undefined }>;
-	makeCtx: (options?: StashCtxOptions) => ExtensionToolContext;
+	statuses: Map<string, string | undefined>;
+	emit: (name: string, event?: object) => Promise<void>;
+	makeCtx: (options?: ContextOptions) => StashToolContext;
 };
+
+async function loadStash(
+	t: TestContext,
+	agentDir: string,
+	configure: StashHarnessOptions["configure"],
+): Promise<Extension> {
+	const env = t.mock.property(process, "env", { ...process.env, PI_CODING_AGENT_DIR: agentDir });
+	try {
+		const loaded = await loadFactory(agentDir, (pi) => {
+			configure?.(pi);
+			stash(pi);
+		});
+		return soleExtension(loaded);
+	} finally {
+		env.mock.restore();
+	}
+}
 
 export async function stashHarness(
 	t: TestContext,
-	options: StashHarnessOptions,
+	options: StashHarnessOptions = {},
 ): Promise<StashHarness> {
-	const temp = mkdtempSync(join(tmpdir(), options.prefix));
+	const temp = mkdtempSync(join(tmpdir(), "pi-kit-stash-"));
 	const cleanup = new AsyncDisposableStack();
 	t.after(() => cleanup.disposeAsync());
 	cleanup.defer(() => rmSync(temp, { recursive: true, force: true }));
-	const agentDir = join(temp, "agent");
-	const cwd = join(temp, options.cwdName ?? "project");
-	mkdirSync(agentDir, { recursive: true });
-	mkdirSync(cwd, { recursive: true });
-	const loaded = await loadFactory(agentDir, stash);
-	const stashExt = soleExtension(loaded);
-	const stashCmd = commandFor(stashExt.commands, "stash");
-	const stashListCmd = commandFor(stashExt.commands, "stash-list");
-	const file = join(agentDir, "pi-stash", `${hash("sha256", cwd, "hex").slice(0, 16)}.json`);
+	const agentDir = join(temp, "session-agent");
+	const configDir = join(temp, "config-agent");
+	const cwd = join(temp, "project");
+	mkdirSync(configDir);
+	mkdirSync(agentDir);
+	mkdirSync(cwd);
+	if (options.config !== undefined) {
+		writeFileSync(join(configDir, "pi-stash.json"), options.config);
+	}
+	const extension = await loadStash(t, configDir, options.configure);
 	const manager = SessionManager.inMemory(cwd);
-	const baseCtx = await offlineToolContext(cwd, "fixture", manager);
-	const notices: StashHarness["notices"] = [];
-	const makeCtx = (ctxOptions: StashCtxOptions = {}) => ({
+	const baseCtx = await offlineToolContext(cwd, "stash", manager);
+	const notices: Array<{ message: string; level: string | undefined }> = [];
+	const statuses = new Map<string, string | undefined>();
+	const editor = { text: "" };
+	const makeCtx = (ctxOptions: ContextOptions = {}): StashToolContext => ({
 		...baseCtx,
 		cwd,
 		agentDir,
@@ -72,11 +109,16 @@ export async function stashHarness(
 		sessionManager: manager,
 		ui: {
 			...baseCtx.ui,
-			theme: baseCtx.ui.theme,
-			getEditorText: () => "",
-			setEditorText: () => undefined,
-			pasteToEditor: () => undefined,
-			setStatus: () => undefined,
+			getEditorText: () => editor.text,
+			setEditorText: (text: string) => {
+				editor.text = text;
+			},
+			pasteToEditor: (text: string) => {
+				editor.text += text;
+			},
+			setStatus: (key: string, value: string | undefined) => {
+				statuses.set(key, value);
+			},
 			notify: (message: string, level?: string) => {
 				notices.push({ message, level });
 			},
@@ -85,14 +127,25 @@ export async function stashHarness(
 			...ctxOptions.ui,
 		},
 	});
-	const handlers = drivenHandlers(stashExt);
-	cleanup.defer(async () => {
-		for (const handler of handlers["session_shutdown"] ?? []) {
-			await handler({}, makeCtx());
-		}
-	});
-	for (const handler of handlers["session_start"] ?? []) {
-		await handler({}, makeCtx());
-	}
-	return { cwd, file, stashExt, stashCmd, stashListCmd, notices, makeCtx };
+	const handlers = drivenHandlers(extension);
+	const emit = async (name: string, event: object = {}): Promise<void> => {
+		await handlerFor(handlers, name)(event, makeCtx());
+	};
+	cleanup.defer(() => emit("session_shutdown"));
+	await emit("session_start");
+	return {
+		cwd,
+		agentDir,
+		configDir,
+		manager,
+		extension,
+		editor,
+		file: stashPath(agentDir, cwd),
+		stashCmd: commandFor(extension.commands, "stash"),
+		stashListCmd: commandFor(extension.commands, "stash-list"),
+		notices,
+		statuses,
+		emit,
+		makeCtx,
+	};
 }
