@@ -3,38 +3,15 @@
   "standards": [
     {
       "slug": "agent-baseline",
-      "version": "v1.8",
-      "url": "https://fitchhub.com/standards/agent-baseline/v1.8.md"
+      "version": "v1.9",
+      "url": "https://fitchhub.com/standards/agent-baseline/v1.9.md"
     },
     {
       "slug": "oxlint-oxfmt",
-      "version": "v6.4",
-      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md"
+      "version": "v6.5",
+      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.5.md"
     }
   ],
-  "waivers": [
-    {
-      "id": "W-ROOT-SKIPLIBCHECK",
-      "rule": "oxlint-oxfmt/v6.4#4.2:skipLibCheck",
-      "scope": "tsconfig.json",
-      "approvedBy": "standards-audit-primitives-update",
-      "approvedAt": "2026-12-30",
-      "reason": "@earendil-works/pi-ai@1.12.0 pins @google/genai@3.6.1, whose node.d.ts references browser DOM globals (RequestInfo, ErrorEvent, HeadersInit) absent from the Node-only [ES2025, ESNext.Disposable] lib.",
-      "compensatingCheck": "tsconfig.declarations.json checks all maintained declarations (extensions/**/*.d.ts and types/**/*.d.ts) with skipLibCheck: false, durable/tsconfig.json checks durable/ with skipLibCheck: false, and the packed-tarball export-types smoke checks shipped entrypoints with skipLibCheck: false and exactOptionalPropertyTypes: true.",
-      "expiresOn": "2027-06-30",
-      "removalCommand": "node scripts/probe-skiplibcheck-waiver.ts tsconfig.json"
-    },
-    {
-      "id": "W-ROAM-SKIPLIBCHECK",
-      "rule": "oxlint-oxfmt/v6.4#4.2:skipLibCheck",
-      "scope": "roam/tsconfig.json",
-      "approvedBy": "standards-audit-primitives-update",
-      "approvedAt": "2026-12-30",
-      "reason": "@earendil-works/pi-roam@1.12.0 and its transitive @earendil-works/chord and @earendil-works/pi-env declarations fail skipLibCheck: false (missing ws types, missing node:path PlatformPath, and Principal under exactOptionalPropertyTypes).",
-      "compensatingCheck": "roam/ contains zero maintained .d.ts files, ../extensions/expr-eval-fork.d.ts is checked under tsconfig.declarations.json with skipLibCheck: false, and all 14 other tsconfig.base.json strict options remain enabled in roam/tsconfig.json.",
-      "expiresOn": "2027-06-30",
-      "removalCommand": "node scripts/probe-skiplibcheck-waiver.ts roam/tsconfig.json --require roam/node_modules/@earendil-works/pi-roam"
-    }
-  ],
+  "waivers": [],
   "sizeOverrides": []
 }

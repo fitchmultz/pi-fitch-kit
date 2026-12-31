@@ -88,15 +88,77 @@ await test("accepts pinned targets and ignores lookalike fields in env and with"
 		"    steps:",
 		`      - { uses: actions/checkout@${sha}, with: { container: foo, uses: my-label } }`,
 		"      - uses: ./.github/actions/local",
+		"      - uses: $/.github/actions/local",
 		`      - uses: docker://alpine@${digest}`,
+		`      - uses: DOCKER://alpine@${digest}`,
 	].join("\n");
 	assert.deepEqual(checkWorkflowText(file, source), []);
 });
 
-await test("restricts first-party reusable workflows on main to read-only callers without secrets", () => {
+await test("rejects unpinned docker uses regardless of scheme casing", () => {
+	const source = "jobs:\n  check:\n    steps:\n      - uses: DOCKER://alpine:3\n";
+	assert.deepEqual(checkWorkflowText(file, source), [
+		{
+			file,
+			line: 4,
+			message: "docker uses target must be pinned to a @sha256 digest: DOCKER://alpine:3",
+		},
+	]);
+});
+
+await test("allows same-repo reusable workflow calls and rejects @ref suffixes", () => {
+	const allowed = [
+		"permissions: write-all",
+		"jobs:",
+		"  rel:",
+		"    secrets: inherit",
+		"    uses: ./.github/workflows/local.yml",
+		"  self:",
+		"    permissions: { id-token: write }",
+		"    uses: $/.github/workflows/local.yaml",
+	].join("\n");
+	assert.deepEqual(checkWorkflowText(file, allowed), []);
+
+	const rejected = [
+		"permissions: {}",
+		"jobs:",
+		"  rel_ref:",
+		"    uses: ./.github/workflows/local.yml@main",
+		"  self_ref:",
+		"    uses: $/.github/workflows/local.yml@main",
+		"  third_party:",
+		"    uses: other-org/.github/.github/workflows/example.yml@main",
+		"  other_repo:",
+		"    uses: fitchmultz/other-repo/.github/workflows/example.yml@main",
+	].join("\n");
+	assert.deepEqual(
+		checkWorkflowText(file, rejected).map(({ line }) => line),
+		[4, 6, 8, 10],
+	);
+});
+
+await test("restricts floating first-party workflows to read-only without secrets or OIDC", () => {
 	const cases = [
 		{ top: "permissions: { contents: read, actions: none }\n", job: "", ref: "main", safe: true },
+		{ top: "permissions: { contents: read, id-token: none }\n", job: "", ref: "main", safe: true },
 		{ top: "permissions: read-all\n", job: "    secrets: {}\n", ref: "main", safe: true },
+		{ top: "permissions: write-all\n", job: "", ref: "main", safe: false },
+		{ top: "permissions: { id-token: write }\n", job: "", ref: "main", safe: false },
+		{
+			top: "permissions: { contents: read }\n",
+			job: "    permissions: { id-token: write }\n",
+			ref: "main",
+			safe: false,
+		},
+		{
+			top: "permissions: { id-token: write }\n",
+			job: "    permissions: { contents: read }\n",
+			ref: "main",
+			safe: true,
+		},
+		{ top: "permissions: { id-token: read }\n", job: "", ref: "main", safe: false },
+		{ top: "permissions: { ID-TOKEN: read }\n", job: "", ref: "main", safe: false },
+		{ top: "permissions: { 123: read }\n", job: "", ref: "main", safe: false },
 		{ top: "permissions: {}\n", job: "", ref: "evil-branch", safe: false },
 		{ top: "permissions: {}\n", job: "    secrets: inherit\n", ref: "main", safe: false },
 		{ top: "permissions: {}\n", job: "    secrets: { key: secret }\n", ref: "main", safe: false },
@@ -117,6 +179,12 @@ await test("restricts first-party reusable workflows on main to read-only caller
 		{ top: "permissions:\n", job: "", ref: "main", safe: false },
 		{ top: "", job: "", ref: "main", safe: false },
 		{ top: "", job: "", ref: sha, safe: true },
+		{
+			top: "permissions: { id-token: write }\n",
+			job: "    secrets: inherit\n",
+			ref: sha,
+			safe: true,
+		},
 	];
 	for (const { top, job, ref, safe } of cases) {
 		const source = `${top}jobs:\n  check:\n${job}    uses: ${firstParty}@${ref}\n`;

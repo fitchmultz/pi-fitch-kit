@@ -8,9 +8,7 @@
     "reportUnusedDisableDirectives": "error",
     "respectEslintDisableDirectives": false,
   },
-  // Exclude only the 13 Roam-SDK-dependent files from root lint (root CI runs without roam/node_modules).
-  // The 3 SDK-free shared modules (roam/math.ts, roam/unbash.ts, roam/ask-question-arguments.ts) stay covered here;
-  // all 16 roam/ files are semantically linted via .oxlintrc.roam.jsonc whenever roam/node_modules is installed.
+  // Root CI has no Roam SDK. The required Roam job checks these paths and the shared modules.
   "ignorePatterns": [
     "roam/ask-question-actions.tsx",
     "roam/ask-question-drafts.ts",
@@ -20,7 +18,9 @@
     "roam/plugin.ts",
     "roam/server.ts",
     "roam/settings-ui.tsx",
-    "roam/test/**",
+    "roam/test/provider.ts",
+    "roam/test/web.component.test.tsx",
+    "roam/test/worker.test.ts",
     "roam/web.tsx",
     "roam/worker.ts",
   ],

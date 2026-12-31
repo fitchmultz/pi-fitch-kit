@@ -7,6 +7,8 @@ const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 const VERSION_RE = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?$/u;
 const WAIVER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
 const DATE_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/u;
+const WORKFLOW_PIN_RULE = "agent-baseline/workflow-pin";
+const WORKFLOW_SCOPE_RE = /^\.github\/workflows\/[^/]+\.ya?ml$/u;
 
 const TOP_LEVEL_KEYS = new Set(["$schema", "standards", "waivers", "sizeOverrides"]);
 const STANDARD_KEYS = new Set(["slug", "version", "url"]);
@@ -15,6 +17,9 @@ const WAIVER_KEYS = new Set([
 	"rule",
 	"scope",
 	"approvedBy",
+	"decisionRef",
+	"decidedBy",
+	"program",
 	"approvedAt",
 	"reason",
 	"compensatingCheck",
@@ -29,7 +34,6 @@ const SIZE_OVERRIDE_KEYS = new Set(["path", "maxBytes", "maxLines", "reason"]);
  *   rootDir: string | undefined;
  *   today: string;
  *   probe: boolean;
- *   skipProbeScopes: string[];
  *   help: boolean;
  * }} CliOptions
  */
@@ -141,28 +145,6 @@ function checkAllowedKeys(obj, allowed, label, errors) {
 }
 
 /**
- * @param {string} flag
- * @param {string} value
- * @param {CliOptions} options
- * @param {string[]} errors
- */
-function applyOptionValue(flag, value, options, errors) {
-	if (flag === "--file") {
-		options.filePath = value;
-	} else if (flag === "--root") {
-		options.rootDir = value;
-	} else if (flag === "--today") {
-		options.today = value;
-	} else if (!isSafeRelativePath(value, false)) {
-		errors.push(`Invalid --skip-probe-scope "${value}" (expected safe relative POSIX path).`);
-	} else {
-		options.skipProbeScopes.push(value.replace(/\/+$/u, ""));
-	}
-}
-
-const VALUE_OPTIONS = new Set(["--file", "--root", "--today", "--skip-probe-scope"]);
-
-/**
  * @param {string[]} argv
  * @returns {{ options: CliOptions; errors: string[] }}
  */
@@ -173,7 +155,6 @@ function parseArgs(argv) {
 		rootDir: undefined,
 		today: new Date().toISOString().slice(0, 10),
 		probe: false,
-		skipProbeScopes: [],
 		help: false,
 	};
 	/** @type {string[]} */
@@ -185,13 +166,19 @@ function parseArgs(argv) {
 			options.help = true;
 		} else if (arg === "--probe") {
 			options.probe = true;
-		} else if (arg !== undefined && VALUE_OPTIONS.has(arg)) {
+		} else if (arg === "--file" || arg === "--root" || arg === "--today") {
 			const next = argv[i + 1];
 			if (next === undefined || next.startsWith("-")) {
 				errors.push(`Option ${arg} requires a value.`);
 			} else {
 				i += 1;
-				applyOptionValue(arg, next, options, errors);
+				if (arg === "--file") {
+					options.filePath = next;
+				} else if (arg === "--root") {
+					options.rootDir = next;
+				} else {
+					options.today = next;
+				}
 			}
 		} else {
 			errors.push(`Unknown argument: ${arg ?? ""}`);
@@ -248,18 +235,21 @@ function listTrackedFiles(repoRoot, errors) {
 /**
  * @param {string} scope
  * @param {readonly string[]} trackedFiles
- * @returns {boolean}
+ * @param {boolean} exactScope
+ * @returns {string | undefined}
  */
-function scopeMatchesTracked(scope, trackedFiles) {
-	if (scope === ".") {
-		return trackedFiles.length > 0;
+function untrackedScopeReason(scope, trackedFiles, exactScope) {
+	if (exactScope) {
+		return trackedFiles.includes(scope) ? undefined : "is not a Git-tracked workflow file.";
 	}
 	const normalized = scope.replace(/\/+$/u, "");
-	if (normalized.length === 0) {
-		return false;
-	}
 	const prefix = `${normalized}/`;
-	return trackedFiles.some((file) => file === normalized || file.startsWith(prefix));
+	const matches =
+		scope === "."
+			? trackedFiles.length > 0
+			: normalized.length > 0 &&
+				trackedFiles.some((file) => file === normalized || file.startsWith(prefix));
+	return matches ? undefined : "matches zero tracked files.";
 }
 
 /**
@@ -308,8 +298,7 @@ function validateStandards(rawStandards, errors) {
  * }}
  */
 function validateWaiverLifecycle(entry, label, errors) {
-	const rawExpiresOn = entry["expiresOn"];
-	const rawRemovalCommand = entry["removalCommand"];
+	const { expiresOn: rawExpiresOn, removalCommand: rawRemovalCommand } = entry;
 	/** @type {string | undefined} */
 	let expiresOn;
 	if (rawExpiresOn !== undefined) {
@@ -340,11 +329,33 @@ function validateWaiverLifecycle(entry, label, errors) {
 /**
  * @param {Record<string, unknown>} entry
  * @param {string} label
+ * @param {string[]} errors
+ */
+function validateWaiverMetadata(entry, label, errors) {
+	const { decisionRef, decidedBy, program } = entry;
+	for (const [field, value] of Object.entries({
+		decisionRef,
+		decidedBy,
+		program,
+	})) {
+		if (value !== undefined && !isNonEmptyString(value)) {
+			errors.push(`${label}.${field}: must be a non-empty string.`);
+		}
+	}
+	if (decidedBy !== undefined && decisionRef === undefined) {
+		errors.push(`${label}.decisionRef: required when decidedBy is present.`);
+	}
+}
+
+/**
+ * @param {Record<string, unknown>} entry
+ * @param {string} label
  * @param {Set<string>} seenIds
  * @param {string[]} errors
  * @returns {{
  *   id: string;
  *   scope: string | undefined;
+ *   exactScope: boolean;
  *   expiresOn: string | undefined;
  *   removalCommand: string | undefined;
  * }}
@@ -352,7 +363,8 @@ function validateWaiverLifecycle(entry, label, errors) {
 function validateWaiverFields(entry, label, seenIds, errors) {
 	checkAllowedKeys(entry, WAIVER_KEYS, label, errors);
 
-	const rawId = entry["id"];
+	const { id: rawId, rule, approvedAt, scope: rawScope } = entry;
+	const exactScope = rule === WORKFLOW_PIN_RULE;
 	const id = typeof rawId === "string" ? rawId : label;
 	if (typeof rawId !== "string" || !WAIVER_ID_RE.test(rawId)) {
 		errors.push(`${label}.id: must match ^[A-Za-z0-9][A-Za-z0-9._-]*$.`);
@@ -368,61 +380,26 @@ function validateWaiverFields(entry, label, seenIds, errors) {
 		}
 	}
 
-	const approvedAt = entry["approvedAt"];
+	validateWaiverMetadata(entry, label, errors);
+
 	if (typeof approvedAt !== "string" || !isValidDateString(approvedAt)) {
 		errors.push(`${label}.approvedAt: must be a valid YYYY-MM-DD date.`);
 	}
 
 	/** @type {string | undefined} */
 	let scope;
-	const rawScope = entry["scope"];
 	if (typeof rawScope !== "string" || !isSafeRelativePath(rawScope, true)) {
 		errors.push(`${label}.scope: must be a safe relative POSIX path or ".".`);
+	} else if (exactScope && !WORKFLOW_SCOPE_RE.test(rawScope)) {
+		errors.push(
+			`${label}.scope: ${WORKFLOW_PIN_RULE} requires an exact .github/workflows/<filename>.yml or .yaml path.`,
+		);
 	} else {
 		scope = rawScope;
 	}
 
 	const lifecycle = validateWaiverLifecycle(entry, label, errors);
-	return { id, scope, ...lifecycle };
-}
-
-/**
- * @param {string | undefined} scope
- * @param {readonly string[]} skipProbeScopes
- * @returns {boolean}
- */
-function shouldSkipProbe(scope, skipProbeScopes) {
-	if (scope === undefined || skipProbeScopes.length === 0) {
-		return false;
-	}
-	const normalized = scope.replace(/\/+$/u, "");
-	return skipProbeScopes.some(
-		(prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`),
-	);
-}
-
-/**
- * @param {string} id
- * @param {string} removalCommand
- * @param {string} repoRoot
- * @param {string[]} errors
- */
-function runRemovalProbe(id, removalCommand, repoRoot, errors) {
-	const probeResult = spawnSync("sh", ["-c", removalCommand], {
-		cwd: repoRoot,
-		stdio: "ignore",
-	});
-	if (probeResult.error !== undefined) {
-		errors.push(`Waiver ${id}: failed to execute removalCommand: ${probeResult.error.message}`);
-	} else if (probeResult.status === 0) {
-		errors.push(`Waiver ${id} is stale: removalCommand exited 0.`);
-	} else if (probeResult.status !== 1) {
-		const detail =
-			probeResult.signal !== null
-				? `was terminated by ${probeResult.signal}`
-				: `exited ${String(probeResult.status)}`;
-		errors.push(`Waiver ${id}: broken removalCommand ${detail}; expected exit 1 while active.`);
-	}
+	return { id, scope, exactScope, ...lifecycle };
 }
 
 /**
@@ -430,19 +407,10 @@ function runRemovalProbe(id, removalCommand, repoRoot, errors) {
  * @param {string} repoRoot
  * @param {string} today
  * @param {boolean} probe
- * @param {readonly string[]} skipProbeScopes
  * @param {readonly string[] | undefined} trackedFiles
  * @param {string[]} errors
  */
-function validateWaivers(
-	rawWaivers,
-	repoRoot,
-	today,
-	probe,
-	skipProbeScopes,
-	trackedFiles,
-	errors,
-) {
+function validateWaivers(rawWaivers, repoRoot, today, probe, trackedFiles, errors) {
 	if (!isUnknownArray(rawWaivers)) {
 		errors.push("waivers: must be an array.");
 		return;
@@ -463,22 +431,33 @@ function validateWaivers(
 			errors.push(`Waiver ${waiver.id} expired on ${waiver.expiresOn} (today UTC: ${today}).`);
 		}
 
-		if (
-			waiver.scope !== undefined &&
-			trackedFiles !== undefined &&
-			!scopeMatchesTracked(waiver.scope, trackedFiles)
-		) {
-			errors.push(
-				`Waiver ${waiver.id} is stale/orphaned: scope "${waiver.scope}" matches zero tracked files.`,
-			);
+		if (waiver.scope !== undefined && trackedFiles !== undefined) {
+			const detail = untrackedScopeReason(waiver.scope, trackedFiles, waiver.exactScope);
+			if (detail !== undefined) {
+				errors.push(`Waiver ${waiver.id} is stale/orphaned: scope "${waiver.scope}" ${detail}`);
+			}
 		}
 
-		if (
-			probe &&
-			waiver.removalCommand !== undefined &&
-			!shouldSkipProbe(waiver.scope, skipProbeScopes)
-		) {
-			runRemovalProbe(waiver.id, waiver.removalCommand, repoRoot, errors);
+		if (probe && waiver.removalCommand !== undefined) {
+			const probeResult = spawnSync("sh", ["-c", waiver.removalCommand], {
+				cwd: repoRoot,
+				stdio: "ignore",
+			});
+			if (probeResult.error !== undefined) {
+				errors.push(
+					`Waiver ${waiver.id}: failed to execute removalCommand: ${probeResult.error.message}`,
+				);
+			} else if (probeResult.status === 0) {
+				errors.push(`Waiver ${waiver.id} is stale: removalCommand exited 0.`);
+			} else if (probeResult.status !== 1) {
+				const detail =
+					probeResult.signal !== null
+						? `was terminated by ${probeResult.signal}`
+						: `exited ${String(probeResult.status)}`;
+				errors.push(
+					`Waiver ${waiver.id}: broken removalCommand ${detail}; expected exit 1 while active.`,
+				);
+			}
 		}
 	}
 }
@@ -493,7 +472,7 @@ function validateWaivers(
 function validateSizeOverrideEntry(entry, label, seenPaths, trackedFiles, errors) {
 	checkAllowedKeys(entry, SIZE_OVERRIDE_KEYS, label, errors);
 
-	const filePath = entry["path"];
+	const { path: filePath, maxBytes, maxLines, reason } = entry;
 	if (typeof filePath !== "string" || !isSafeRelativePath(filePath, false)) {
 		errors.push(`${label}.path: must be a safe relative POSIX file path.`);
 	} else if (seenPaths.has(filePath)) {
@@ -505,16 +484,15 @@ function validateSizeOverrideEntry(entry, label, seenPaths, trackedFiles, errors
 		}
 	}
 
-	if (!isPositiveSafeInt(entry["maxBytes"])) {
+	if (!isPositiveSafeInt(maxBytes)) {
 		errors.push(`${label}.maxBytes: must be a positive integer.`);
 	}
 
-	const maxLines = entry["maxLines"];
 	if (maxLines !== undefined && !isPositiveSafeInt(maxLines)) {
 		errors.push(`${label}.maxLines: must be a positive integer.`);
 	}
 
-	if (!isNonEmptyString(entry["reason"])) {
+	if (!isNonEmptyString(reason)) {
 		errors.push(`${label}.reason: must be a non-empty string.`);
 	}
 }
@@ -554,7 +532,7 @@ function main() {
 	const { options, errors } = parseArgs(process.argv.slice(2));
 	if (options.help) {
 		process.stderr.write(
-			"Usage: check-waivers.mjs [--file <path>] [--root <dir>] [--today YYYY-MM-DD] [--probe] [--skip-probe-scope <path>]\n",
+			"Usage: check-waivers.mjs [--file <path>] [--root <dir>] [--today YYYY-MM-DD] [--probe]\n",
 		);
 		return 0;
 	}
@@ -600,15 +578,7 @@ function main() {
 	)
 		? listTrackedFiles(repoRoot, errors)
 		: undefined;
-	validateWaivers(
-		waivers,
-		repoRoot,
-		options.today,
-		options.probe,
-		options.skipProbeScopes,
-		trackedFiles,
-		errors,
-	);
+	validateWaivers(waivers, repoRoot, options.today, options.probe, trackedFiles, errors);
 	validateSizeOverrides(sizeOverrides, trackedFiles, errors);
 
 	if (errors.length > 0) {

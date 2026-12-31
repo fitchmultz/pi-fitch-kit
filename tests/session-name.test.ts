@@ -803,6 +803,8 @@ assert.ok(contextHook);
 		runtime.sendMessage = previousSendMessage;
 	}
 }
+const treeHook = extension.handlers.get("session_tree")?.[0];
+assert.ok(treeHook);
 for (const count of [781, 43_000]) {
 	const boundaryManager = SessionManager.inMemory(process.cwd());
 	for (let i = 0; i < count; i++) {
@@ -816,8 +818,6 @@ for (const count of [781, 43_000]) {
 	};
 	const event = { messages: [{ role: "assistant" }] };
 	const ctx = { sessionManager: boundaryManager };
-	const treeHook = extension.handlers.get("session_tree")?.[0];
-	assert.ok(treeHook);
 	await treeHook({}, ctx);
 	await contextHook(event, ctx);
 	assert.equal(visits, count, "Cold absence walks ancestry once");

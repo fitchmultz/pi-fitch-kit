@@ -2,7 +2,16 @@
 
 ## Standards adoption
 
-[`.fitchhub/standards-record.json`](../.fitchhub/standards-record.json) pins Agentic Engineering Baseline v1.8 and Strict Oxlint and Oxfmt v6.4 and records the active standing waivers. Narrow lint exceptions carry their rationale inline. See [development and validation](development.md) for the checks.
+[`.fitchhub/standards-record.json`](../.fitchhub/standards-record.json) pins Agentic Engineering Baseline v1.9 and Strict Oxlint and Oxfmt v6.5. Narrow lint exceptions carry their rationale inline. See [development and validation](development.md) for the checks.
+
+### Host declarations
+
+Only the two host projects set `skipLibCheck: true`. On SDK or Node type updates, run `tsc --noEmit --skipLibCheck false -p tsconfig.json` and repeat with `-p roam/tsconfig.json` after installing both dependency sets. Remove the setting independently as each host clears. The published Pi 1.12.0 projects currently fail on:
+
+- `tsconfig.json`: Node has no DOM. `@google/genai/dist/node/node.d.ts` uses `RequestInfo` (TS2552) and `HeadersInit` (TS2304). `@earendil-works/pi-coding-agent/dist/core/tools/find.d.ts` references `path.PlatformPath`, removed from Node 26 types (TS2694).
+- `roam/tsconfig.json`: `@earendil-works/pi-env/dist/remote-env.d.ts` imports the same removed `PlatformPath` (TS2305). With exact optional properties, `chord/dist/contracts/evolve.d.ts` fails `MembersShape` constraints, and `pi-roam/dist/src/app.d.ts` and `things/jobs.d.ts` produce optional fields admitting `undefined` where `Principal` and `JsonObject` require JSON values (TS2344).
+
+CI checks every handwritten and generated declaration under `tsconfig.declarations.json` with library checking enabled. The Roam plugin has no declarations of its own and shares `extensions/expr-eval-fork.d.ts`. Durable and the external packed consumers also compile with library checking enabled.
 
 ## Package and build boundaries
 

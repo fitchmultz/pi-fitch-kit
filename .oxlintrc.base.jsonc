@@ -1,6 +1,7 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "plugins": ["eslint", "typescript", "unicorn", "oxc", "import", "promise"],
+  "jsPlugins": ["./scripts/compiler-comments.mjs"],
   "categories": {
     "correctness": "error",
     "suspicious": "error",
@@ -67,6 +68,7 @@
         "ts-nocheck": true,
       },
     ],
+    "compiler-comments/ban-ts-comment": "error",
     "typescript/strict-boolean-expressions": [
       "error",
       {
@@ -300,6 +302,19 @@
   },
   "overrides": [
     {
+      // Live node:assert tests still need deepEqual for values of the same static type.
+      "files": ["scripts/ambitious-live.ts"],
+      "rules": {
+        "typescript/no-unnecessary-condition": [
+          "error",
+          {
+            "checkTypePredicates": false,
+            "allowConstantLoopConditions": "only-allowed-literals",
+          },
+        ],
+      },
+    },
+    {
       "files": [
         "**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
         "**/*.spec.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
@@ -310,7 +325,6 @@
         "**/test-fixtures/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
         "**/*.test-fixtures.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
         "**/*.test-support.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
-        "scripts/ambitious-live.ts",
       ],
       "rules": {
         "no-empty-function": "off",

@@ -215,7 +215,7 @@ function deferredAssistantStream(
 	signal: AbortSignal | undefined,
 ): AssistantMessageEventStream {
 	const startedAt = Date.now();
-	const outer = new DeferredAssistantMessageEventStream();
+	const outer: PublicAssistantMessageEventStream = new DeferredAssistantMessageEventStream();
 	void setup()
 		.then(async (inner) => {
 			for await (const event of inner) {
@@ -230,7 +230,7 @@ function deferredAssistantStream(
 			outer.end(message);
 		});
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The deferred stream implements the public stream contract without loading pi-ai/compat at startup; private fields prevent structural assignment.
-	return outer as unknown as AssistantMessageEventStream;
+	return outer as AssistantMessageEventStream;
 }
 
 function clonePlainRecord<T extends Record<string, unknown>>(value: T): T {

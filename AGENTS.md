@@ -36,7 +36,7 @@ Git-only package for official Pi and Fitch Pi. Pi loads the session extensions, 
 
 - Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) and [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md).
 - Docs: `npm run format:check`.
-- Default gate: `npm run check:compat` combines `check:static`, `check:runtime`, and Pi package smoke. The static gate includes `sh tools/check-size.sh`, `node tools/check-waivers.mjs --probe`, `node scripts/check-directives.ts`, and `node scripts/check-workflow-pins.ts`.
+- Default gate: `npm run check:compat` combines static checks, runtime tests, and Pi package smoke. Both lint profiles load `scripts/compiler-comments.mjs`. On SDK updates, [recheck the host declaration conflicts](docs/engineering-records.md#host-declarations).
 - When adding scripts, extensions, or fixtures, check [source coverage](docs/development.md#source-coverage). The runtime gate discovers `tests/*.test.ts` automatically, except `package-smoke.test.ts`, which runs via `npm run smoke`. Prefer Pi's factory loader and native runner contexts.
 - Start a fresh Pi process for live verification after changing extension code or dependencies.
 - Offline HTTP fixtures own writer transport/isolation; `npm run check:ambitious:live` (see [`docs/development.md`](docs/development.md)) is opt-in real-model quality verification.

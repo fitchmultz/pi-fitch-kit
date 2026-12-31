@@ -74,6 +74,7 @@ async function gatewayRoute(
 	registry: Registry,
 	models: Catalog,
 	modelId: string,
+	signal: AbortSignal | undefined,
 ): Promise<RouteResult> {
 	let unresolved: RouteResult | undefined;
 	for (const model of models) {
@@ -84,11 +85,10 @@ async function gatewayRoute(
 		if (root === undefined) {
 			continue;
 		}
-		const route = makeRoute(
-			`${root}/google-ai-studio`,
-			modelId,
-			await registry.getApiKeyAndHeaders(model),
-		);
+		signal?.throwIfAborted();
+		const auth = await registry.getApiKeyAndHeaders(model);
+		signal?.throwIfAborted();
+		const route = makeRoute(`${root}/google-ai-studio`, modelId, auth);
 		if (route.ok) {
 			return route;
 		}
@@ -111,10 +111,13 @@ async function googleRoute(
 	registry: Registry,
 	models: Catalog,
 	config: RouteConfig,
+	signal: AbortSignal | undefined,
 ): Promise<RouteResult> {
 	let unresolved: RouteResult | undefined;
 	for (const model of models) {
+		signal?.throwIfAborted();
 		const auth = await registry.getApiKeyAndHeaders(model);
+		signal?.throwIfAborted();
 		if (!auth.ok) {
 			continue;
 		}
@@ -132,24 +135,26 @@ async function googleRoute(
 export async function resolveGoogleTtsRoute(
 	{ modelRegistry }: { modelRegistry: Registry },
 	config: RouteConfig,
+	signal?: AbortSignal,
 ): Promise<RouteResult> {
+	signal?.throwIfAborted();
 	const models = modelRegistry.getAll();
 	const google = models
 		.filter((model) => model.provider === "google")
 		.sort((a, b) => apiPriority(a) - apiPriority(b));
 	if (config.baseUrl !== undefined) {
-		return googleRoute(modelRegistry, google, config);
+		return googleRoute(modelRegistry, google, config, signal);
 	}
-	const routed = await googleRoute(modelRegistry, google.filter(usesGateway), config);
+	const routed = await googleRoute(modelRegistry, google.filter(usesGateway), config, signal);
 	if (routed.ok) {
 		return routed;
 	}
-	const fallback = await gatewayRoute(modelRegistry, models, config.model);
+	const fallback = await gatewayRoute(modelRegistry, models, config.model, signal);
 	if (fallback.ok) {
 		return fallback;
 	}
 	const direct = google.filter((model) => !usesGateway(model));
-	const directRoute = await googleRoute(modelRegistry, direct, config);
+	const directRoute = await googleRoute(modelRegistry, direct, config, signal);
 	if (directRoute.ok) {
 		return directRoute;
 	}
@@ -173,7 +178,7 @@ export async function playSpeech(
 	chunks: readonly string[],
 	{ ctx, config, signal, phase }: Readout,
 ): Promise<void> {
-	const route = await resolveGoogleTtsRoute(ctx, config);
+	const route = await resolveGoogleTtsRoute(ctx, config, signal);
 	signal.throwIfAborted();
 	if (!route.ok) {
 		throw new Error(route.error);

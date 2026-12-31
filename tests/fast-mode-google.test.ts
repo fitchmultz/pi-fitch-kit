@@ -101,12 +101,8 @@ await test("Google Generative AI and Interactions tiers serialize over native SD
 	}
 });
 
-await test("Google Interactions SDK serializes Flex and Priority at top-level service_tier", async (t) => {
+await test("Gemini 4 serializes Flex and Priority using the host's native Google route", async (t) => {
 	const { googleInteractions, googleProviderModels } = await loadNativeModels();
-	if (googleInteractions === undefined) {
-		t.skip("Pi host has no ordinary Gemini Developer API google-interactions route");
-		return;
-	}
 	const h = await useFastModeHarness(t);
 	const catalogModels = googleProviderModels();
 	for (const id of [
@@ -117,13 +113,18 @@ await test("Google Interactions SDK serializes Flex and Priority at top-level se
 	] as const) {
 		const model = catalogModels.find((entry) => entry.id === id);
 		assert.ok(model, `expected ${id} in googleProvider().getModels()`);
-		assert.equal(model.api, "google-interactions");
+		const interactions = googleInteractions !== undefined;
+		assert.equal(model.api, interactions ? "google-interactions" : "google-generative-ai");
 		for (const tier of ["flex", "priority"]) {
 			await commandFor(h.commands, "google-tier").handler(tier, h.uiCtx(model));
 			const payload = await h.googleWireRequest(model, googleInteractions);
-			assert.equal(payload["model"], model.id);
-			assert.equal(payload["service_tier"], tier);
-			assert.equal(payload["serviceTier"], undefined);
+			if (interactions) {
+				assert.equal(payload["model"], model.id);
+			} else {
+				assert.deepEqual(payload["contents"], [{ parts: [{ text: "test" }], role: "user" }]);
+			}
+			assert.equal(payload["service_tier"], interactions ? tier : undefined);
+			assert.equal(payload["serviceTier"], interactions ? undefined : tier);
 			assert.equal(payload["config"], undefined);
 		}
 	}
