@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { on } from "node:events";
+import { EventEmitter, on } from "node:events";
 import { join } from "node:path";
 import {
 	DefaultResourceLoader,
@@ -30,6 +30,8 @@ const loaded = loader.getExtensions();
 assert.deepEqual(loaded.errors, []);
 loaded.runtime.getCommands = () => [];
 const extension = soleExtension(loaded);
+assert.ok(process instanceof EventEmitter);
+// oxlint-disable-next-line typescript/no-unsafe-class-instance-assignment -- Node types declare Process as an interface; the checked native emitter owns this IPC channel.
 const requests = on(process, "message", { close: ["disconnect"] });
 process.send?.("ready");
 for await (const args of requests) {

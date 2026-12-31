@@ -13,6 +13,8 @@ Only the two host projects set `skipLibCheck: true`. On SDK or Node type updates
 
 CI checks every handwritten and generated declaration under `tsconfig.declarations.json` with library checking enabled. The Roam plugin has no declarations of its own and shares `extensions/expr-eval-fork.d.ts`. Durable and the external packed consumers also compile with library checking enabled.
 
+The two development installs override vulnerable exact dependency pins in the official SDKs: `minimatch` under `pi-coding-agent` and `ws` under `pi-roam`. Retire each override on an SDK update once the corresponding `npm audit --audit-level=moderate` and host checks pass without it.
+
 ## Package and build boundaries
 
 - The kit is a Git-only Pi package. Git installs run `prepare`, which uses esbuild to bundle extensions and the `./durable` and `./tts` entrypoints under untracked `dist/` and copies the writer skill. `extensions/setup-models.ts` ships as raw TypeScript at its original path so existing Pi package filters keep working.
