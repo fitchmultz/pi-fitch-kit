@@ -495,18 +495,14 @@ function fastMode(pi: ExtensionAPI): void {
 	// The state files are shared by every session, so watch them rather than
 	// only redrawing after local toggles.
 	pi.on("session_start", (event, ctx) => {
-		handleSessionStart(pi, session, event, ctx);
 		stateWatcher.start(ctx.hasUI, ctx);
+		handleSessionStart(pi, session, event, ctx);
 	});
 	pi.on("session_shutdown", (event, ctx) => {
 		if (event.reason === "reload" && session.startupError !== undefined) {
 			reloadErrors.set(ctx.sessionManager, session.startupError);
 		}
-		// On macOS, FSWatcher.close() blocks the main thread in libuv's uv__fsevents_close()
-		// (FSEventStreamStop) for seconds under sibling-agent FS load. Only abandon when
-		// the host explicitly signals process exit so embedded SDK disposals still close handles.
-		const processExiting: unknown = "processExiting" in event ? event.processExiting : undefined;
-		stateWatcher.stop({ abandon: process.platform === "darwin" && processExiting === true });
+		stateWatcher.stop();
 		session.release();
 	});
 	pi.on("session_tree", (_event, ctx) => {
