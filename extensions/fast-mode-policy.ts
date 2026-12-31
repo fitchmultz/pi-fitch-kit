@@ -1,5 +1,5 @@
-import { type FSWatcher, mkdirSync, readFileSync, watch } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type {
 	AnthropicOptions,
 	Api,
@@ -32,6 +32,7 @@ import {
 	writeStateFileAtomic,
 	type StateFileCache,
 } from "./state-file.ts";
+import { createFileStateWatcher, type StateWatcher } from "./state-watcher.ts";
 
 // Pi's provider composer routes both APIs to extension.streamSimple without
 // identifying the caller. Require every native-only option here until it does.
@@ -349,11 +350,7 @@ export function completeCommandOptions(
 	return matches.length > 0 ? matches : null;
 }
 
-export type StateWatcher = {
-	start: (active: boolean, ctx?: ExtensionContext) => void;
-	sync: (ctx?: ExtensionContext) => void;
-	stop: (options?: { abandon?: boolean }) => void;
-};
+export type { StateWatcher } from "./state-watcher.ts";
 
 const stateJsonCache: StateFileCache<unknown> = new Map();
 
@@ -387,90 +384,12 @@ export function invalidateToggleState(statePath?: string): void {
 	invalidateStateFileCache(stateJsonCache, statePath);
 }
 
-/** Watches shared state files in the agent directory with one non-persistent OS FSWatcher instead of stat() polling. */
+/** Watches shared state files across sessions without triggering recursive macOS FSEvents. */
 export function createStateWatcher(
 	getStatePaths: (ctx?: ExtensionContext) => readonly string[],
 	onChange: (ctx?: ExtensionContext) => void,
 ): StateWatcher {
-	let watcher: FSWatcher | undefined;
-	let watchedKey: string | undefined;
-	let isActive = false;
-	const closeWatcher = (): void => {
-		watcher?.close();
-		watcher = undefined;
-		watchedKey = undefined;
-	};
-	const abandonWatcher = (): void => {
-		const active = watcher;
-		watcher = undefined;
-		watchedKey = undefined;
-		if (active === undefined) {
-			return;
-		}
-		active.removeAllListeners();
-		active.on("error", () => undefined);
-		active.unref();
-	};
-	const sync = (ctx?: ExtensionContext): void => {
-		if (!isActive) {
-			return;
-		}
-		const statePaths = getStatePaths(ctx);
-		const names = new Set(statePaths.map((statePath) => basename(statePath)));
-		const dir = statePaths[0] === undefined ? resolveAgentDir(ctx) : dirname(statePaths[0]);
-		const key = `${dir}\0${[...names].sort().join("\0")}`;
-		if (watcher !== undefined && watchedKey === key) {
-			return;
-		}
-		const changed = watchedKey !== undefined && watchedKey !== key;
-		closeWatcher();
-		try {
-			mkdirSync(dir, { recursive: true });
-			watchedKey = key;
-			const current = watch(dir, { persistent: false }, (_eventType, filename) => {
-				if (watcher !== current) {
-					return;
-				}
-				if (filename === null) {
-					invalidateToggleState();
-					onChange();
-				} else if (names.has(filename)) {
-					invalidateToggleState(join(dir, filename));
-					onChange();
-				}
-			});
-			watcher = current;
-			current.on("error", () => {
-				if (watcher === current) {
-					closeWatcher();
-				}
-			});
-		} catch {
-			closeWatcher();
-		}
-		if (changed) {
-			onChange(ctx);
-		}
-	};
-	return {
-		start(active: boolean, ctx?: ExtensionContext): void {
-			isActive = active;
-			if (!active) {
-				closeWatcher();
-				return;
-			}
-			sync(ctx);
-		},
-		sync,
-		stop(options?: { abandon?: boolean }): void {
-			isActive = false;
-			if (options?.abandon === true) {
-				abandonWatcher();
-			} else {
-				closeWatcher();
-			}
-		},
-	};
+	return createFileStateWatcher(getStatePaths, onChange, invalidateToggleState, resolveAgentDir);
 }
 
 export function openAIMode(ctx?: ExtensionContext): OpenAIMode {

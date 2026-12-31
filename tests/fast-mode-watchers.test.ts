@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import fs, {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { test, type TestContext } from "node:test";
+import { setImmediate as nextCheck, setTimeout as delay } from "node:timers/promises";
 import {
 	createAgentSessionFromServices,
 	createAgentSessionRuntime,
@@ -29,157 +40,340 @@ import {
 } from "./support/fast-mode-harness.test-support.ts";
 import { requireRecord } from "./support/test-harness.test-support.ts";
 
-await test("event-driven state watchers react to external edits, ignore unrelated files, rebind on PI_CODING_AGENT_DIR change, and release handles", async (t) => {
-	const h = await useFastModeHarness(t);
-	const watchers = spyStateWatchers(t);
-	const toggleReads = spyToggleReads(t);
-	const toggleStats = spyToggleStats(t);
-	const watcherBaseline = statWatchers();
+function fixture(t: TestContext): string {
+	const dir = mkdtempSync(join(tmpdir(), "pi-kit-state-watch-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
 
-	writeFileSync(h.anthropicStatePath, JSON.stringify({ enabled: false }));
-	await h.runHandlers("session_start", {}, h.uiCtx(MODELS.gatewayOpus));
-	await h.runHandlers("session_start", {}, h.uiCtx(MODELS.gatewayOpus));
-	assert.equal(watchers.open.size, 1);
-	assert.equal(statWatchers(), watcherBaseline);
-	assert.equal(h.status.get("anthropic-fast"), undefined);
+function atomicWrite(path: string, state: object): void {
+	const temp = `${path}.tmp`;
+	writeFileSync(temp, JSON.stringify(state));
+	renameSync(temp, path);
+}
 
-	const [watcher] = watchers.open;
-	assert.ok(watcher);
-	const unrelated = "auth.json.lock";
-	let readsBefore: number | undefined;
-	let readsAfter: number | undefined;
-	let statsBefore: number | undefined;
-	let statsAfter: number | undefined;
-	watcher.prependListener("change", (_event, filename: unknown) => {
-		if (filename === unrelated) {
-			readsBefore = toggleReads.count();
-			statsBefore = toggleStats.count();
-		}
-	});
-	watcher.on("change", (_event, filename: unknown) => {
-		if (filename === unrelated) {
-			readsAfter = toggleReads.count();
-			statsAfter = toggleStats.count();
-		}
-	});
-	await waitFor(() => {
-		if (readsAfter !== undefined) {
-			return true;
-		}
-		writeFileSync(join(h.agentDir, unrelated), "{}\n");
-		return false;
-	}, "unrelated directory event");
-	assert.equal(readsAfter, readsBefore);
-	assert.equal(statsAfter, statsBefore);
+for (const platform of ["darwin", "linux"] as const) {
+	await test(`${platform}: external saves refresh footers, rebind, and stop with the UI`, async (t) => {
+		const h = await useFastModeHarness(t);
+		const watches = spyStateWatchers(t);
+		const anthropic = h.uiCtx(MODELS.gatewayOpus);
+		const google = h.uiCtx(GATEWAY_GOOGLE);
+		const nativeFileWatch = platform === "darwin";
+		await withPlatform(platform, async () => {
+			atomicWrite(h.anthropicStatePath, { enabled: false });
+			await h.runHandlers("session_start", {}, anthropic);
+			await h.runHandlers("session_start", {}, anthropic);
+			assert.deepEqual(watches.targets(), [nativeFileWatch ? h.anthropicStatePath : h.agentDir]);
+			assert.equal(h.status.get("anthropic-fast"), undefined);
 
-	const externalState = join(h.agentDir, ".external-state");
-	writeFileSync(externalState, JSON.stringify({ enabled: true }));
-	renameSync(externalState, h.anthropicStatePath);
-	await waitFor(() => h.status.get("anthropic-fast") === "accent:fast", "Anthropic footer refresh");
-
-	await h.runHandlers("model_select", {}, h.uiCtx(GATEWAY_GOOGLE));
-	assert.equal(h.status.get("google-tier"), undefined);
-	writeFileSync(externalState, JSON.stringify({ tier: "flex" }));
-	renameSync(externalState, h.googleStatePath);
-	await waitFor(
-		() => h.status.get("google-tier") === "accent:Google flex",
-		"Google footer refresh",
-	);
-
-	// Rebinding on PI_CODING_AGENT_DIR switch replaces the handle and updates footer immediately.
-	const altDir = mkdtempSync(join(tmpdir(), "pi-kit-agent-alt-"));
-	t.after(() => rmSync(altDir, { recursive: true, force: true }));
-	writeFileSync(join(altDir, "google-tier.json"), JSON.stringify({ tier: "priority" }));
-	process.env["PI_CODING_AGENT_DIR"] = altDir;
-	await h.runHandlers(
-		"before_provider_request",
-		{ payload: { config: {} } },
-		h.uiCtx(GATEWAY_GOOGLE),
-	);
-	assert.equal(watchers.open.size, 1);
-	assert.equal(h.status.get("google-tier"), "accent:Google priority");
-
-	const altProbe = ".watcher-probe";
-	let altReady = false;
-	for (const altWatcher of watchers.open) {
-		altWatcher.on("change", (_event, filename: unknown) => {
-			if (filename === altProbe) {
-				altReady = true;
+			if (!nativeFileWatch) {
+				// Wait for asynchronous FSEvents registration when exercising the directory path on macOS.
+				let unrelated = false;
+				const reads = spyToggleReads(t);
+				const stats = spyToggleStats(t);
+				const [watcher] = watches.open.keys();
+				assert.ok(watcher);
+				let before: number[] = [];
+				watcher.prependListener("change", (_event, name) => {
+					if (name === "unrelated") {
+						before = [reads.count(), stats.count()];
+					}
+				});
+				watcher.on("change", (_event, name) => {
+					if (name === "unrelated") {
+						assert.deepEqual([reads.count(), stats.count()], before);
+						unrelated = true;
+					}
+				});
+				await waitFor(() => {
+					if (!unrelated) {
+						writeFileSync(join(h.agentDir, "unrelated"), "");
+					}
+					return unrelated;
+				}, "unrelated directory event");
 			}
-		});
-	}
-	await waitFor(() => {
-		if (altReady) {
-			return true;
-		}
-		writeFileSync(join(altDir, altProbe), "{}\n");
-		return false;
-	}, "rebound altDir watcher readiness");
-	const altExternal = join(altDir, ".external-google-tier");
-	writeFileSync(altExternal, JSON.stringify({ tier: "flex" }));
-	renameSync(altExternal, join(altDir, "google-tier.json"));
-	await waitFor(
-		() => h.status.get("google-tier") === "accent:Google flex",
-		"rebound Google watcher refresh",
-	);
-	const oldExternal = join(h.agentDir, ".external-google-tier");
-	writeFileSync(oldExternal, JSON.stringify({ tier: "priority" }));
-	renameSync(oldExternal, join(h.agentDir, "google-tier.json"));
-	await delay(80);
-	assert.equal(h.status.get("google-tier"), "accent:Google flex");
 
-	await h.runHandlers("session_start", {}, { ...h.uiCtx(GATEWAY_GOOGLE), hasUI: false });
-	assert.equal(watchers.open.size, 0);
-	await h.runHandlers("session_start", {}, h.uiCtx(GATEWAY_GOOGLE));
-	assert.equal(watchers.open.size, 1);
-	await h.runHandlers("session_shutdown", {}, h.uiCtx(MODELS.gatewayOpus));
-	assert.equal(watchers.open.size, 0);
-	assert.equal(statWatchers(), watcherBaseline);
+			atomicWrite(h.anthropicStatePath, { enabled: true });
+			await waitFor(() => h.status.get("anthropic-fast") === "accent:fast", "atomic save");
+			rmSync(h.anthropicStatePath);
+			await waitFor(() => h.status.get("anthropic-fast") === undefined, "removal");
+			atomicWrite(h.anthropicStatePath, { enabled: true });
+			await waitFor(() => h.status.get("anthropic-fast") === "accent:fast", "recreation");
+
+			await h.runHandlers("model_select", {}, google);
+			atomicWrite(h.googleStatePath, { tier: "flex" });
+			await waitFor(() => h.status.get("google-tier") === "accent:Google flex", "initial creation");
+			writeFileSync(h.googleStatePath, '{"tier":"priority"}');
+			await waitFor(
+				() => h.status.get("google-tier") === "accent:Google priority",
+				"in-place edit",
+			);
+
+			const alt = fixture(t);
+			const altGoogle = join(alt, "google-tier.json");
+			atomicWrite(altGoogle, { tier: "flex" });
+			process.env["PI_CODING_AGENT_DIR"] = alt;
+			await h.runHandlers("before_provider_request", { payload: { config: {} } }, google);
+			assert.deepEqual([...watches.open.values()], [nativeFileWatch ? altGoogle : alt]);
+			assert.equal(h.status.get("google-tier"), "accent:Google flex");
+
+			await h.runHandlers("session_start", {}, { ...google, hasUI: false });
+			assert.equal(watches.open.size, 0);
+			await h.runHandlers("session_start", {}, google);
+			await h.runHandlers("session_shutdown", { reason: "reload" }, google);
+			assert.equal(watches.open.size, 0);
+		});
+	});
+}
+
+await test("Darwin: idle parent replacement and symlink retarget follow new files, ignore siblings, and stop polling on rebind or shutdown", async (t) => {
+	const h = await useFastModeHarness(t);
+	const root = fixture(t);
+	const watches = spyStateWatchers(t);
+	const stat = t.mock.method(fs, "statSync");
+	const lstat = t.mock.method(fs, "lstatSync");
+	syncBuiltinESMExports();
+	t.after(() => {
+		stat.mock.restore();
+		lstat.mock.restore();
+		syncBuiltinESMExports();
+	});
+	const target = join(h.agentDir, "google-tier.json");
+	for (const path of [h.anthropicStatePath, h.statePath, h.xaiStatePath, target]) {
+		atomicWrite(path, {});
+	}
+	const google = h.uiCtx(GATEWAY_GOOGLE);
+	const statuses = t.mock.method(google.ui, "setStatus");
+	const parentChecks = (path: string) =>
+		stat.mock.calls.filter(({ arguments: [arg] }) => arg === path).length;
+	const waitForParentTick = async (path: string) => {
+		const before = parentChecks(path);
+		await waitFor(() => parentChecks(path) > before, "parent stat tick");
+	};
+
+	await withPlatform("darwin", async () => {
+		const statWatcherBaseline = statWatchers();
+		await h.runHandlers("session_start", { reason: "startup" }, google);
+		await waitForParentTick(h.agentDir); // Settle the one-time arm checks first.
+		const beforeSibling = statuses.mock.callCount();
+		const beforeFileStats = lstat.mock.callCount();
+		writeFileSync(join(h.agentDir, "unrelated"), "");
+		await waitForParentTick(h.agentDir);
+		assert.equal(statuses.mock.callCount(), beforeSibling);
+		assert.equal(lstat.mock.callCount(), beforeFileStats, "healthy files are not polled");
+
+		renameSync(h.agentDir, join(root, "moved"));
+		mkdirSync(h.agentDir);
+		atomicWrite(target, { tier: "flex" });
+		await waitFor(
+			() => h.status.get("google-tier") === "accent:Google flex",
+			"idle parent replacement",
+		);
+		atomicWrite(target, { tier: "priority" });
+		await waitFor(
+			() => h.status.get("google-tier") === "accent:Google priority",
+			"edit after idle replacement",
+		);
+
+		const next = join(root, "next");
+		mkdirSync(next);
+		atomicWrite(join(next, "google-tier.json"), { tier: "flex" });
+		renameSync(h.agentDir, join(root, "second"));
+		await waitFor(() => h.status.get("google-tier") === undefined, "idle parent removal");
+		symlinkSync(next, h.agentDir);
+		await waitFor(
+			() => h.status.get("google-tier") === "accent:Google flex",
+			"idle parent recovery",
+		);
+		const link = join(root, "link");
+		symlinkSync(join(root, "second"), link);
+		renameSync(link, h.agentDir);
+		await waitFor(
+			() => h.status.get("google-tier") === "accent:Google priority",
+			"idle symlink retarget",
+		);
+
+		process.env["PI_CODING_AGENT_DIR"] = next;
+		await h.runHandlers("model_select", {}, google);
+		const oldChecks = parentChecks(h.agentDir);
+		await waitForParentTick(next);
+		assert.equal(parentChecks(h.agentDir), oldChecks, "old parent timer cleared on rebind");
+		assert.deepEqual([...watches.open.values()], [join(next, "google-tier.json")]);
+		await h.runHandlers("session_shutdown", { reason: "quit" }, google);
+		const newChecks = parentChecks(next);
+		await delay(550);
+		assert.equal(parentChecks(next), newChecks, "timer cleared on shutdown");
+		assert.equal(watches.open.size, 0);
+		assert.equal(watches.targets().includes(h.agentDir), false);
+		assert.equal(watches.targets().includes(next), false);
+		assert.equal(statWatchers(), statWatcherBaseline);
+	});
 });
 
-await test("stat failures (ELOOP) preserve toggle defaults and recover once accessible", async (t) => {
+await test(
+	"Darwin: startup and re-arm catch same-turn replacements without another referenced handle",
+	{
+		skip: process.platform !== "darwin",
+	},
+	(t) => {
+		const path = join(fixture(t), "state.json");
+		atomicWrite(path, { step: 0 });
+		execFileSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`
+		import assert from 'node:assert/strict';
+		import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+		const { createStateWatcher } = await import(process.argv[1]);
+		const path = process.argv[2];
+		const seen = [];
+		function replace(step) {
+			writeFileSync(path + '.tmp', JSON.stringify({ step }));
+			renameSync(path + '.tmp', path);
+		}
+		const watcher = createStateWatcher(() => [path], () => {
+			const { step } = JSON.parse(readFileSync(path, 'utf8'));
+			seen.push(step);
+			if (step === 1) replace(2); // New inode before the re-attached watch arms.
+		});
+		watcher.start(true);
+		replace(1); // New inode before the first watch arms.
+		process.once('beforeExit', () => {
+			watcher.stop();
+			assert.deepEqual([...new Set(seen)], [1, 2]);
+		});
+	`,
+				new URL("../extensions/fast-mode-policy.ts", import.meta.url).href,
+				path,
+			],
+			{ timeout: 5000 },
+		);
+	},
+);
+
+await test("Darwin: rebinding between ticks remembers which parent the file follows", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	const dir = fixture(t);
+	const agent = join(dir, "agent");
+	const original = join(dir, "original");
+	const path = join(agent, "state.json");
+	mkdirSync(agent);
+	writeFileSync(path, "original");
+	const observed: string[] = [];
+	const watcher = createStateWatcher(
+		() => [path],
+		() => {
+			observed.push(readFileSync(path, "utf8"));
+		},
+	);
+	await withPlatform("darwin", async () => {
+		try {
+			watcher.start(true);
+			renameSync(agent, original);
+			mkdirSync(agent);
+			writeFileSync(path, "replacement");
+			await waitFor(
+				() => observed.includes("replacement"),
+				"post-arm check before the first timer tick",
+			);
+			await nextCheck();
+			await nextCheck();
+			renameSync(agent, join(dir, "replacement"));
+			symlinkSync(original, agent);
+			t.mock.timers.tick(500);
+			assert.equal(observed.at(-1), "original");
+		} finally {
+			watcher.stop();
+		}
+	});
+});
+
+await test("Darwin: unavailable and symlinked paths recover without watching directories", async (t) => {
+	const dir = fixture(t);
+	const path = join(dir, "state.json");
+	const link = join(dir, "link.json");
+	const blocked = join(dir, "blocked.json");
+	const targetDir = join(dir, "target");
+	mkdirSync(path);
+	mkdirSync(targetDir);
+	symlinkSync(targetDir, link);
+	atomicWrite(blocked, {});
+	let attempts = 0;
+	let blockedWatch = true;
+	const watches = spyStateWatchers(t, (watched) => {
+		if (watched === blocked) {
+			attempts++;
+			if (blockedWatch) {
+				const error: NodeJS.ErrnoException = new Error("watch: EACCES");
+				error.code = "EACCES";
+				throw error;
+			}
+		}
+	});
+	let changes = 0;
+	const watcher = createStateWatcher(
+		() => [path, link, blocked],
+		() => {
+			changes++;
+		},
+	);
+	await withPlatform("darwin", async () => {
+		try {
+			watcher.start(true);
+			await waitFor(() => attempts >= 2, "retry blocked file");
+			assert.equal(changes, 0, "unchanged EACCES path must not refresh");
+			assert.deepEqual(new Set(watches.targets()), new Set([blocked]));
+			rmSync(path, { recursive: true });
+			rmSync(link);
+			atomicWrite(path, {});
+			symlinkSync(path, link);
+			blockedWatch = false;
+			await waitFor(() => watches.open.size === 3, "recovery to regular files");
+			const beforeRetarget = changes;
+			symlinkSync(blocked, `${link}.tmp`);
+			renameSync(`${link}.tmp`, link);
+			await waitFor(() => changes > beforeRetarget, "state file symlink retarget");
+		} finally {
+			watcher.stop();
+		}
+		assert.equal(watches.open.size, 0);
+	});
+});
+
+await test("ELOOP preserves request defaults and recovers without poisoning state", async (t) => {
 	const h = await useFastModeHarness(t);
-	const watchers = spyStateWatchers(t);
-	const brokenPaths = [h.anthropicStatePath, h.statePath, h.googleStatePath];
-	for (const file of brokenPaths) {
-		symlinkSync(file, file);
+	const broken = [h.anthropicStatePath, h.statePath, h.googleStatePath];
+	for (const path of broken) {
+		symlinkSync(path, path);
 	}
 	await h.runHandlers("session_start", {}, h.uiCtx(MODELS.gatewayOpus));
-	const [activeWatcher] = watchers.open;
-	assert.ok(activeWatcher);
-	activeWatcher.emit("change", "change", null);
-	assert.equal((await h.fastRequest("anthropic", "claude-opus-5")).payload?.["speed"], undefined);
-	assert.equal(
-		await h.requestPayload(MODELS.openai, { model: MODELS.openai.id }, h.defaultSession),
-		undefined,
-	);
-	assert.equal((await h.googleWireRequest(GATEWAY_GOOGLE))["serviceTier"], undefined);
-
-	for (const file of brokenPaths) {
-		rmSync(file, { force: true });
+	const openAI = () =>
+		h.requestPayload(MODELS.openai, { model: MODELS.openai.id }, h.defaultSession);
+	const anthropic = async () =>
+		(await h.fastRequest("anthropic", "claude-opus-5")).payload?.["speed"];
+	const google = async () => (await h.googleWireRequest(GATEWAY_GOOGLE))["serviceTier"];
+	assert.equal(await anthropic(), undefined);
+	assert.equal(await openAI(), undefined);
+	assert.equal(await google(), undefined);
+	for (const path of broken) {
+		rmSync(path);
+		atomicWrite(path, { enabled: true, tier: path === h.googleStatePath ? "flex" : "priority" });
 	}
-	writeFileSync(h.anthropicStatePath, JSON.stringify({ enabled: true }));
-	writeFileSync(h.statePath, JSON.stringify({ enabled: true }));
-	writeFileSync(h.googleStatePath, JSON.stringify({ tier: "flex" }));
-	assert.equal((await h.fastRequest("anthropic", "claude-opus-5")).payload?.["speed"], "fast");
-	assert.equal(
-		requireRecord(
-			await h.requestPayload(MODELS.openai, { model: MODELS.openai.id }, h.defaultSession),
-			"recovered openai payload",
-		)["service_tier"],
-		"priority",
-	);
-	assert.equal((await h.googleWireRequest(GATEWAY_GOOGLE))["serviceTier"], "flex");
+	assert.equal(await anthropic(), "fast");
+	assert.equal(requireRecord(await openAI(), "recovered policy")["service_tier"], "priority");
+	assert.equal(await google(), "flex");
 });
 
-await test("session agentDir isolates every command, request, and watcher from the process default", async (t) => {
+await test("SDK agentDir scopes commands, requests, and watches away from the process default", async (t) => {
 	const h = await useFastModeHarness(t);
-	const watchers = spyStateWatchers(t);
+	const watches = spyStateWatchers(t);
 	const { astra, nativeOpus } = await loadNativeModels();
-	const first = mkdtempSync(join(h.agentDir, "sdk-a-"));
-	const second = mkdtempSync(join(h.agentDir, "sdk-b-"));
+	const first = fixture(t);
+	const second = fixture(t);
 	const manager = SessionManager.inMemory(first);
-	const scoped = (model: unknown, dir = first) => ({ ...h.uiCtx(model, manager), agentDir: dir });
+	const scoped = (model: unknown, agentDir = first) => ({ ...h.uiCtx(model, manager), agentDir });
 	const send = async (model: unknown, dir: string) => {
 		for (const handler of h.handlers["before_provider_request"] ?? []) {
 			const result = await handler({ payload: { model: astra.id } }, scoped(model, dir));
@@ -189,9 +383,6 @@ await test("session agentDir isolates every command, request, and watcher from t
 		}
 		return;
 	};
-	t.after(() => {
-		h.flags.set("fast", false);
-	});
 	h.flags.set("fast", true);
 	await h.runHandlers("session_start", { reason: "startup" }, scoped(astra));
 	h.flags.set("fast", false);
@@ -206,8 +397,10 @@ await test("session agentDir isolates every command, request, and watcher from t
 		"openai-codex-fast.json",
 		"xai-fast.json",
 	]);
-	const fast = await h.fastRequest(nativeOpus.provider, nativeOpus.id);
-	assert.equal(fast.payload?.["speed"], "fast");
+	assert.equal(
+		(await h.fastRequest(nativeOpus.provider, nativeOpus.id)).payload?.["speed"],
+		"fast",
+	);
 	for (const [model, tier] of [
 		[astra, "ultrafast"],
 		[MODELS.xai, "priority"],
@@ -216,125 +409,38 @@ await test("session agentDir isolates every command, request, and watcher from t
 		assert.equal(await send(model, first), tier);
 		assert.equal(await send(model, second), undefined);
 	}
-	assert.equal(watchers.open.size, 1);
-	assert.equal(watchers.lastTarget(), second);
-	assert.equal(h.status.get("google-tier"), undefined);
+	assert.deepEqual([...watches.open.values()], process.platform === "darwin" ? [] : [second]);
 	await h.runHandlers("session_start", { reason: "resume" }, scoped(nativeOpus, second));
 	assert.equal(
 		(await h.fastRequest(nativeOpus.provider, nativeOpus.id)).payload?.["speed"],
 		undefined,
 	);
-	assert.equal(h.status.get("anthropic-fast"), undefined);
 	await h.runHandlers("session_start", { reason: "resume" }, scoped(GOOGLE_NEON));
 	assert.equal(h.status.get("google-tier"), "accent:Google flex");
-	assert.equal(watchers.lastTarget(), first);
 	assert.deepEqual(readdirSync(second), []);
 });
 
-await test("createStateWatcher stop({ abandon: true }) detaches and unrefs without calling close()", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-kit-abandon-watcher-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
-	const watchers = spyStateWatchers(t);
-	let changes = 0;
-	const sw = createStateWatcher(
-		() => [join(dir, "state.json")],
-		() => {
-			changes += 1;
-		},
-	);
-	sw.start(true);
-	assert.equal(watchers.open.size, 1);
-	const [abandoned] = watchers.open;
-	assert.ok(abandoned);
-	const closeSpy = t.mock.method(abandoned, "close");
-	const removeAllSpy = t.mock.method(abandoned, "removeAllListeners");
-	const unrefSpy = t.mock.method(abandoned, "unref");
-	try {
-		sw.stop({ abandon: true });
-		assert.equal(closeSpy.mock.callCount(), 0);
-		assert.equal(watchers.open.has(abandoned), true);
-		assert.equal(removeAllSpy.mock.callCount(), 1);
-		assert.equal(unrefSpy.mock.callCount(), 1);
-		assert.equal(abandoned.listenerCount("change"), 0);
-		assert.equal(abandoned.listenerCount("error"), 1);
-		assert.doesNotThrow(() => abandoned.emit("error", new Error("EIO")));
-		abandoned.emit("change", "change", "state.json");
-		assert.equal(changes, 0);
-	} finally {
-		abandoned.close();
-	}
-
-	for (const stopArg of [undefined, { abandon: false }] as const) {
-		sw.start(true);
-		const [closedWatcher] = watchers.open;
-		assert.ok(closedWatcher);
-		const closedSpy = t.mock.method(closedWatcher, "close");
-		sw.stop(stopArg);
-		assert.equal(closedSpy.mock.callCount(), 1);
-		assert.equal(watchers.open.size, 0);
-	}
-});
-
-await test("session_shutdown closes FSWatcher except on darwin processExiting quit", async (t) => {
-	const h = await useFastModeHarness(t);
-	const watchers = spyStateWatchers(t);
-	await withPlatform("darwin", async () => {
-		for (const event of [
-			{ reason: "quit", processExiting: false },
-			{ reason: "reload" },
-			{ reason: "new" },
-			{ reason: "resume" },
-			{ reason: "fork" },
-		] as const) {
-			await h.runHandlers("session_start", { reason: "startup" }, h.uiCtx(MODELS.gatewayOpus));
-			assert.equal(watchers.open.size, 1);
-			await h.runHandlers("session_shutdown", event, h.uiCtx(MODELS.gatewayOpus));
-			assert.equal(watchers.open.size, 0);
-		}
-		await h.runHandlers("session_start", { reason: "startup" }, h.uiCtx(MODELS.gatewayOpus));
-		const [abandoned] = watchers.open;
-		assert.ok(abandoned);
-		const closeSpy = t.mock.method(abandoned, "close");
-		try {
-			await h.runHandlers(
-				"session_shutdown",
-				{ reason: "quit", processExiting: true },
-				h.uiCtx(MODELS.gatewayOpus),
-			);
-			assert.equal(closeSpy.mock.callCount(), 0);
-			assert.equal(watchers.open.has(abandoned), true);
-		} finally {
-			abandoned.close();
-		}
-	});
-
-	await withPlatform("linux", async () => {
-		await h.runHandlers("session_start", { reason: "startup" }, h.uiCtx(MODELS.gatewayOpus));
-		assert.equal(watchers.open.size, 1);
-		await h.runHandlers(
-			"session_shutdown",
-			{ reason: "quit", processExiting: true },
-			h.uiCtx(MODELS.gatewayOpus),
-		);
-		assert.equal(watchers.open.size, 0);
-	});
-});
-
-for (const [name, cliExit] of [
-	["SDK disposal", false],
-	["CLI-style disposal", true],
-] as const) {
-	await test(`AgentSessionRuntime ${name} releases fast-mode's darwin FSWatcher`, async (t) => {
-		const dir = mkdtempSync(join(tmpdir(), "pi-kit-fast-mode-rt-"));
-		const prevAgentDir = process.env["PI_CODING_AGENT_DIR"];
+for (const processExiting of [false, true]) {
+	await test(`AgentSessionRuntime closes state watches at ${processExiting ? "CLI exit" : "SDK disposal"}`, async (t) => {
+		const dir = fixture(t);
+		const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
 		process.env["PI_CODING_AGENT_DIR"] = dir;
-		const watchers = spyStateWatchers(t);
-		const shutdownEvents: SessionShutdownEvent[] = [];
+		t.after(() => {
+			if (previousAgentDir === undefined) {
+				delete process.env["PI_CODING_AGENT_DIR"];
+			} else {
+				process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
+			}
+		});
+		const path = join(dir, "anthropic-fast.json");
+		atomicWrite(path, { enabled: true });
+		const watches = spyStateWatchers(t);
+		const events: SessionShutdownEvent[] = [];
 		const runtime = await createAgentSessionRuntime(
-			async ({ cwd, agentDir: runtimeAgentDir, sessionManager }) => {
+			async ({ cwd, agentDir, sessionManager }) => {
 				const services = await createAgentSessionServices({
 					cwd,
-					agentDir: runtimeAgentDir,
+					agentDir,
 					settingsManager: SettingsManager.inMemory(),
 					resourceLoaderOptions: {
 						noExtensions: true,
@@ -344,7 +450,7 @@ for (const [name, cliExit] of [
 							fastMode,
 							(pi) => {
 								pi.on("session_shutdown", (event) => {
-									shutdownEvents.push(event);
+									events.push(event);
 								});
 							},
 						],
@@ -356,76 +462,27 @@ for (const [name, cliExit] of [
 					diagnostics: services.diagnostics,
 				};
 			},
-			{
-				cwd: dir,
-				agentDir: dir,
-				sessionManager: SessionManager.inMemory(dir),
-			},
+			{ cwd: dir, agentDir: dir, sessionManager: SessionManager.inMemory(dir) },
 		);
-		let disposalStarted = false;
 		try {
 			await runtime.session.bindExtensions({
 				mode: "tui",
 				uiContext: runtime.session.extensionRunner.createContext().ui,
 				onError: ({ error }) => assert.fail(error),
 			});
-			assert.equal(watchers.open.size, 1);
-			const [runtimeWatcher] = watchers.open;
-			assert.ok(runtimeWatcher);
-			const close = t.mock.method(runtimeWatcher, "close");
-			const unref = t.mock.method(runtimeWatcher, "unref");
-			const detach = t.mock.method(runtimeWatcher, "removeAllListeners");
-			disposalStarted = true;
-			await withPlatform("darwin", async () => {
-				if (cliExit) {
-					// Fitch Pi's unmanaged CLI passes a disposition callback and the exit marker.
-					// Official Pi declares no parameters and ignores the extra options at runtime.
-					const dispose: (options: {
-						disposition: () => undefined;
-						processExiting: true;
-					}) => Promise<void> = runtime.dispose.bind(runtime);
-					await dispose({ disposition: () => undefined, processExiting: true });
-				} else {
-					await runtime.dispose();
-				}
-			});
-
-			assert.equal(shutdownEvents.length, 1);
-			const [observed] = shutdownEvents;
-			assert.ok(observed);
-			assert.equal(observed.reason, "quit");
-			const marker: unknown = "processExiting" in observed ? observed.processExiting : undefined;
-			const processExiting = marker === true;
-			if (!cliExit) {
-				assert.equal(processExiting, false, "SDK disposal must not mark process exit");
-			} else if (process.env["PI_COMPAT_HOST"] === "fork") {
-				assert.equal(processExiting, true, "Fitch Pi must emit the process exit marker");
-			}
-
-			if (processExiting) {
-				assert.equal(close.mock.callCount(), 0);
-				assert.equal(unref.mock.callCount(), 1);
-				assert.equal(detach.mock.callCount(), 1);
-				assert.equal(runtimeWatcher.listenerCount("change"), 0);
-				assert.equal(runtimeWatcher.listenerCount("error"), 1);
-				assert.doesNotThrow(() => runtimeWatcher.emit("error", new Error("EIO")));
-			} else {
-				assert.equal(close.mock.callCount(), 1);
-				assert.equal(watchers.open.size, 0);
-			}
+			assert.deepEqual([...watches.open.values()], [process.platform === "darwin" ? path : dir]);
 		} finally {
-			if (!disposalStarted) {
-				await runtime.dispose();
-			}
-			for (const remainingWatcher of watchers.open) {
-				remainingWatcher.close();
-			}
-			if (prevAgentDir === undefined) {
-				delete process.env["PI_CODING_AGENT_DIR"];
-			} else {
-				process.env["PI_CODING_AGENT_DIR"] = prevAgentDir;
-			}
-			rmSync(dir, { recursive: true, force: true });
+			// Official Pi ignores exit options. Fitch Pi emits its CLI process-exit marker.
+			const dispose: (options?: {
+				disposition: () => undefined;
+				processExiting: true;
+			}) => Promise<void> = runtime.dispose.bind(runtime);
+			await dispose(
+				processExiting ? { disposition: () => undefined, processExiting: true } : undefined,
+			);
 		}
+		assert.equal(watches.open.size, 0);
+		assert.equal(events.length, 1);
+		assert.equal(events[0]?.reason, "quit");
 	});
 }

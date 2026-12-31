@@ -25,3 +25,11 @@ The two development installs override vulnerable exact dependency pins in the of
 ## Stash locking
 
 An atomic `mkdir` of the adjacent lock directory grants exclusive ownership of the read, modify, and write cycle. Stash replaces the data file atomically and releases the lock when the operation finishes. It never reclaims a lock by age: another Pi process may be paused. When retries run out, leave the lock intact and report how to recover after closing all Pi processes that share the agent directory.
+
+## Fast-mode state watching
+
+The four fast-mode and Google tier JSON files stay in the agent directory. Existing sessions and external writers use the same files without migration or placeholders.
+
+On macOS, [the state watcher](../extensions/state-watcher.ts) uses Node's [kqueue file watches](https://nodejs.org/api/fs.html#fswatchfilename-options-listener) instead of subscribing to the agent tree with FSEvents. It skips non-regular targets before opening a watch and closes the handle if the post-open check finds that the target changed. A check after kqueue arms catches saves that landed between the initial stat and registration.
+
+One unref'd 500 ms timer checks the agent directory's device and inode, following symlinks. It rechecks all four file paths if the parent disappears or changes identity; otherwise it checks only unwatched or symlinked state files. Ordinary sibling writes don't trigger a refresh or poll healthy regular files. Headless sessions start no watcher. Rebinding and shutdown clear the timer, pending arm checks, and file handles. Other platforms keep the existing non-recursive directory watch.

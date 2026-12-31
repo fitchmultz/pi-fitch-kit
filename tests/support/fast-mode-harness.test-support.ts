@@ -68,13 +68,16 @@ export function spyToggleStats(t: TestContext): { count: () => number } {
 }
 
 export type StateWatcherSpy = {
-	open: Set<fs.FSWatcher>;
-	lastTarget: () => unknown;
+	open: ReadonlyMap<fs.FSWatcher, string>;
+	targets: () => string[];
 };
 
-export function spyStateWatchers(t: TestContext): StateWatcherSpy {
+export function spyStateWatchers(
+	t: TestContext,
+	beforeOpen?: (path: string) => void,
+): StateWatcherSpy {
 	const realWatch = fs.watch.bind(fs);
-	const open = new Set<fs.FSWatcher>();
+	const open = new Map<fs.FSWatcher, string>();
 	const spy = mock.method(
 		fs,
 		"watch",
@@ -84,10 +87,11 @@ export function spyStateWatchers(t: TestContext): StateWatcherSpy {
 			listener?: fs.WatchListener<string>,
 		): fs.FSWatcher => {
 			assert(typeof options === "object" && options !== null && listener !== undefined);
+			beforeOpen?.(String(filename));
 			const watcher = realWatch(filename, options, (eventType, changed) => {
 				listener(eventType, typeof changed === "string" ? changed : (changed?.toString() ?? null));
 			});
-			open.add(watcher);
+			open.set(watcher, String(filename));
 			const realClose = watcher.close.bind(watcher);
 			watcher.close = (): void => {
 				open.delete(watcher);
@@ -98,7 +102,7 @@ export function spyStateWatchers(t: TestContext): StateWatcherSpy {
 	);
 	syncBuiltinESMExports();
 	t.after(() => {
-		for (const watcher of open) {
+		for (const watcher of open.keys()) {
 			watcher.close();
 		}
 		spy.mock.restore();
@@ -106,7 +110,7 @@ export function spyStateWatchers(t: TestContext): StateWatcherSpy {
 	});
 	return {
 		open,
-		lastTarget: () => spy.mock.calls.at(-1)?.arguments[0],
+		targets: () => spy.mock.calls.map(({ arguments: [target] }) => String(target)),
 	};
 }
 
