@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { resolveGoogleTtsRoute } from "../extensions/tts-speech.ts";
-import { gateway, google, root, viaGoogle } from "./support/tts-harness.test-support.ts";
+import { DEFAULT_PI_TTS_CONFIG } from "../extensions/tts-config.ts";
+import { playSpeech, resolveGoogleTtsRoute } from "../extensions/tts-speech.ts";
+import { gate } from "./support/test-harness.test-support.ts";
+import { fixture, gateway, google, root, viaGoogle } from "./support/tts-harness.test-support.ts";
 
 const gatewayHeaders = {
 	"cf-aig-authorization": "Bearer gateway-fixture",
@@ -17,6 +20,64 @@ function registry(
 ) {
 	return { modelRegistry: { getAll: () => models, getApiKeyAndHeaders } };
 }
+
+await test("TTS playback cancelled before start does not read the catalog or credentials", async (t) => {
+	const { ctx } = await fixture(t);
+	const catalog = t.mock.method(ctx.modelRegistry, "getAll");
+	const auth = t.mock.method(ctx.modelRegistry, "getApiKeyAndHeaders");
+	const reason = new Error("playback stopped");
+	await assert.rejects(
+		playSpeech(["First"], {
+			ctx,
+			config: DEFAULT_PI_TTS_CONFIG,
+			signal: AbortSignal.abort(reason),
+			phase: () => assert.fail("playback started"),
+		}),
+		(error) => error === reason,
+	);
+	assert.equal(catalog.mock.callCount(), 0);
+	assert.equal(auth.mock.callCount(), 0);
+});
+
+await test("TTS playback cancelled during credential lookup waits for it and skips fallback auth", async (t) => {
+	const { ctx } = await fixture(t);
+	for (const models of [
+		[viaGoogle, gateway, google],
+		[gateway, google],
+	]) {
+		const controller = new AbortController();
+		const reason = new Error("playback stopped");
+		const started = gate();
+		const lookup = gate();
+		const attempts: ReturnType<ModelRegistry["getAll"]> = [];
+		ctx.modelRegistry.getAll = () => models;
+		ctx.modelRegistry.getApiKeyAndHeaders = async (model) => {
+			attempts.push(model);
+			started.open();
+			await lookup.promise;
+			return { ok: false, error: "unavailable" };
+		};
+		const playback = playSpeech(["First"], {
+			ctx,
+			config: DEFAULT_PI_TTS_CONFIG,
+			signal: controller.signal,
+			phase: () => assert.fail("playback started"),
+		});
+		await started.promise;
+		controller.abort(reason);
+		const settledBeforeLookup = await Promise.race([
+			playback.then(
+				() => true,
+				() => true,
+			),
+			setImmediate(false),
+		]);
+		lookup.open();
+		await assert.rejects(playback, (error) => error === reason);
+		assert.equal(settledBeforeLookup, false);
+		assert.deepEqual(attempts, models.slice(0, 1));
+	}
+});
 
 await test("Pi's native Cloudflare catalog supplies endpoint placeholders through resolved auth", async () => {
 	const credentials = new InMemoryCredentialStore();

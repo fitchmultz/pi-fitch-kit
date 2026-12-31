@@ -50,7 +50,8 @@
       },
     },
     {
-      "files": ["roam/test/**/*.test.{ts,tsx}"],
+      // The component harness registers suites synchronously. Worker tests await registration.
+      "files": ["roam/test/web.component.test.tsx"],
       "rules": {
         "typescript/no-floating-promises": [
           "error",

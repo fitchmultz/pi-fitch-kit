@@ -71,6 +71,7 @@ async function readViaReader(reader: Reader, expected: string): Promise<string |
 		const { stdout } = await runClipboardReader(command, args, {
 			encoding: "utf8",
 			timeout: READER_TIMEOUT_MS,
+			killSignal: "SIGKILL",
 			maxBuffer: Math.max(1024 * 1024, Buffer.byteLength(expected) + 4096),
 		});
 		return stdout === "" ? null : stdout;

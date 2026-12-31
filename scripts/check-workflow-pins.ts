@@ -25,7 +25,9 @@ export type WorkflowPinViolation = {
 };
 
 const FULL_COMMIT_SHA_USES = /^[^@\s]+@[0-9a-fA-F]{40}$/;
-const FIRST_PARTY_REUSABLE = /^fitchmultz\/\.github\/\.github\/workflows\/[^\s@]+@main$/;
+const FIRST_PARTY_REUSABLE = /^fitchmultz\/\.github\/\.github\/workflows\/[^/\s@]+\.ya?ml@main$/;
+const SAME_REPO_REUSABLE = /^[.$]\/\.github\/workflows\/[^/\s@]+\.ya?ml$/;
+const DOCKER_USES_PREFIX = /^docker:\/\//i;
 const SHA256_DIGEST = /^[^@\s]+@sha256:[0-9a-f]{64}$/;
 
 /** Checks one GitHub Actions workflow file for SHA-pinned actions and digest-pinned images. */
@@ -73,13 +75,20 @@ export function checkWorkflowText(file: string, source: string): WorkflowPinViol
 	const field = (node: unknown, name: string): unknown =>
 		fields(node).find(({ key }) => stringValue(key) === name)?.value;
 
-	const isReadOnly = (node: unknown): boolean => {
+	const isReadOnlyWithoutOidc = (node: unknown): boolean => {
 		const value = dereference(node);
 		return (
 			stringValue(value) === "read-all" ||
 			(isMap(value) &&
-				value.items.every(({ value: level }) => {
+				value.items.every(({ key, value: level }) => {
+					const scope = stringValue(key);
 					const access = stringValue(level);
+					if (scope === undefined || access === undefined) {
+						return false;
+					}
+					if (scope.toLowerCase() === "id-token") {
+						return access === "none";
+					}
 					return access === "read" || access === "none";
 				}))
 		);
@@ -100,11 +109,11 @@ export function checkWorkflowText(file: string, source: string): WorkflowPinViol
 	};
 	const checkStepUses = (node: unknown): void => {
 		const target = stringValue(node) ?? "(expected a string)";
-		if (target.startsWith("docker://")) {
+		if (DOCKER_USES_PREFIX.test(target)) {
 			if (!SHA256_DIGEST.test(target.slice("docker://".length))) {
 				report(node, `docker uses target must be pinned to a @sha256 digest: ${target}`);
 			}
-		} else if (!target.startsWith("./")) {
+		} else if (!target.startsWith("./") && !target.startsWith("$/")) {
 			checkCommit(node, target);
 		}
 	};
@@ -123,21 +132,28 @@ export function checkWorkflowText(file: string, source: string): WorkflowPinViol
 	};
 
 	const topPermissions = field(doc.contents, "permissions");
+	const checkJobUses = (job: unknown, uses: unknown): void => {
+		const target = stringValue(uses) ?? "(expected a string)";
+		if (FIRST_PARTY_REUSABLE.test(target)) {
+			const permissions = field(job, "permissions");
+			if (
+				!isReadOnlyWithoutOidc(permissions ?? topPermissions) ||
+				!hasNoSecrets(field(job, "secrets"))
+			) {
+				report(
+					uses,
+					`first-party reusable workflow "${target}" requires explicit read-only or empty permissions, no secrets, and no OIDC (or pin to a 40-hex SHA)`,
+				);
+			}
+		} else if (!SAME_REPO_REUSABLE.test(target)) {
+			checkCommit(uses, target);
+		}
+	};
+
 	for (const { value: job } of fields(field(doc.contents, "jobs"))) {
 		const uses = field(job, "uses");
 		if (uses !== undefined) {
-			const target = stringValue(uses) ?? "(expected a string)";
-			if (FIRST_PARTY_REUSABLE.test(target)) {
-				const permissions = field(job, "permissions");
-				if (!isReadOnly(permissions ?? topPermissions) || !hasNoSecrets(field(job, "secrets"))) {
-					report(
-						uses,
-						`first-party reusable workflow "${target}" requires read-only permissions and no secrets (or pin to a 40-hex SHA)`,
-					);
-				}
-			} else {
-				checkCommit(uses, target);
-			}
+			checkJobUses(job, uses);
 		}
 
 		const steps = dereference(field(job, "steps"));

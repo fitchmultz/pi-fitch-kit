@@ -30,7 +30,6 @@ import {
 	type Extension,
 	GenerationTask,
 	hook,
-	type Message,
 	type PromptInput,
 	raiseAsAgents,
 	RequestSettled,
@@ -155,7 +154,7 @@ function answerNotices(session: SessionId) {
 					answers.set(request, await fetchAnswer(request, context));
 				}),
 			);
-			let hydrated: Message[] | undefined;
+			let hydrated: (typeof messages)[number][] | undefined;
 			for (const { index, message, request, content } of notices) {
 				const answer = answers.get(request);
 				if (answer !== undefined) {

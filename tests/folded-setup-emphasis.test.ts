@@ -92,11 +92,11 @@ await test("bundled emphasis styles assistant replies and adds TUI guidance", as
 			);
 		} else {
 			const portableBundled: Extension & {
-				markdownRenderDecorator?: (theme: Theme) => RenderDecorator;
+				markdownRenderDecorator?: (theme: Theme) => Partial<RenderDecorator>;
 			} = bundled;
 			assert.equal(typeof portableBundled.markdownRenderDecorator, "function");
 			const decorator = portableBundled.markdownRenderDecorator?.(runner.createContext().ui.theme);
-			assert.ok(decorator);
+			assert.ok(decorator?.text);
 			const decorated = decorator.text({
 				kind: "text",
 				text: "[[Done]]",

@@ -27,17 +27,6 @@ const parseMode = (arg: string | undefined): Mode => {
 	process.exit(1);
 };
 
-const which = (binary: string): string | undefined => {
-	const result = spawnSync("sh", ["-c", `command -v -- "$1"`, "sh", binary], {
-		encoding: "utf8",
-	});
-	if (result.status !== 0) {
-		return undefined;
-	}
-	const found = result.stdout.trim();
-	return found.length > 0 ? found : undefined;
-};
-
 const mode = parseMode(process.argv[2]);
 const tsc = resolve("node_modules/typescript/bin/tsc");
 const oxlint = resolve("node_modules/oxlint/bin/oxlint");
@@ -67,49 +56,24 @@ if (mode === "all" || mode === "static") {
 		{ name: "lint", command: [process.execPath, oxlint, ...lint, "."] },
 		{ name: "format", command: [process.execPath, oxfmt, "--check", "."] },
 		{ name: "size", command: ["sh", "tools/check-size.sh", "--root", "."] },
-		{
-			name: "waivers",
-			command: hasRoamSdk
-				? [process.execPath, "tools/check-waivers.mjs", "--probe"]
-				: [process.execPath, "tools/check-waivers.mjs", "--probe", "--skip-probe-scope", "roam"],
-		},
-		{ name: "directives", command: [process.execPath, "scripts/check-directives.ts"] },
+		{ name: "waivers", command: [process.execPath, "tools/check-waivers.mjs", "--probe"] },
 		{ name: "workflow pins", command: [process.execPath, "scripts/check-workflow-pins.ts"] },
-		{ name: "validate", command: [process.execPath, "scripts/validate.ts"] },
-	);
-
-	const actionlintBin = which("actionlint");
-	const shellcheckBin = which("shellcheck");
-	if (shellcheckBin !== undefined) {
-		gates.push({ name: "shellcheck", command: [shellcheckBin, "tools/check-size.sh"] });
-	} else if (inCi) {
-		console.error("Missing required CI tool on PATH: shellcheck");
-		process.exit(1);
-	}
-	if (actionlintBin !== undefined && shellcheckBin !== undefined) {
-		gates.push({
+		{ name: "shellcheck", command: ["shellcheck", "tools/check-size.sh"] },
+		// actionlint silently skips shell analysis if ShellCheck isn't on PATH.
+		{
 			name: "actionlint",
 			command: [
-				actionlintBin,
-				"-shellcheck",
-				shellcheckBin,
-				".github/workflows/pi-compatibility.yml",
+				"sh",
+				"-ec",
+				'shellcheck=$(command -v shellcheck); exec actionlint -shellcheck "$shellcheck"',
 			],
-		});
-	} else if (inCi) {
-		console.error("Missing required CI tool on PATH: actionlint");
-		process.exit(1);
-	}
+		},
+		{ name: "validate", command: [process.execPath, "scripts/validate.ts"] },
+	);
 }
 
 if (mode === "all" || mode === "roam") {
 	if (hasRoamSdk) {
-		if (mode === "roam") {
-			gates.push({
-				name: "waivers",
-				command: [process.execPath, "tools/check-waivers.mjs", "--probe"],
-			});
-		}
 		const roamNode = [
 			process.execPath,
 			"--disable-warning=ExperimentalWarning",

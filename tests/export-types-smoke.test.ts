@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+	copyFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -29,7 +30,6 @@ const consumer = mkdtempSync(join(tmpdir(), "pi-kit-exports-"));
 const packDir = join(consumer, "pack");
 const installed = join(consumer, "node_modules", manifest.name);
 const tsc = join(root, "node_modules/typescript/bin/tsc");
-const typeRoots = join(root, "node_modules/@types");
 const flags = [
 	"--strict",
 	"--exactOptionalPropertyTypes",
@@ -45,14 +45,17 @@ const flags = [
 ];
 const options = { cwd: consumer, stdio: "inherit" } as const;
 
-const packTarball = (sourceRoot: string, destination: string): string => {
-	const args = ["pack", "--ignore-scripts", "--pack-destination", destination];
+function runNpm(cwd: string, args: string[]): void {
 	const npm = process.env["npm_execpath"];
 	if (npm?.endsWith("npm-cli.js") === true) {
-		execFileSync(process.execPath, [npm, ...args], { cwd: sourceRoot, stdio: "pipe" });
+		execFileSync(process.execPath, [npm, ...args], { cwd, stdio: "pipe" });
 	} else {
-		execFileSync("npm", args, { cwd: sourceRoot, stdio: "pipe" });
+		execFileSync("npm", args, { cwd, stdio: "pipe" });
 	}
+}
+
+const packTarball = (sourceRoot: string, destination: string): string => {
+	runNpm(sourceRoot, ["pack", "--ignore-scripts", "--pack-destination", destination]);
 	const tarballs = readdirSync(destination).filter((entry) => entry.endsWith(".tgz"));
 	assert.equal(tarballs.length, 1, `expected one packed tarball, found ${tarballs.join(", ")}`);
 	const [tarball] = tarballs;
@@ -85,11 +88,25 @@ try {
 	// Pack the real package tarball and install it into an isolated consumer so
 	// package.json#files, exports, and declarations are verified from the shipped artifact.
 	mkdirSync(packDir, { recursive: true });
-	mkdirSync(installed, { recursive: true });
 	const tarball = packTarball(root, packDir);
-	execFileSync("tar", ["-xzf", tarball, "--strip-components=1", "-C", installed], {
-		stdio: "inherit",
-	});
+	// Seed npm with the locked resolutions from CI, not the checkout's installed modules.
+	copyFileSync(join(root, "package-lock.json"), join(consumer, "package-lock.json"));
+	writeFileSync(
+		join(consumer, "package.json"),
+		JSON.stringify({
+			private: true,
+			type: "module",
+			dependencies: { "@types/node": manifest.devDependencies["@types/node"] },
+		}),
+	);
+	runNpm(consumer, [
+		"install",
+		"--offline",
+		"--ignore-scripts",
+		"--no-audit",
+		"--no-fund",
+		tarball,
+	]);
 	assert.equal(
 		existsSync(join(installed, "package.json")),
 		true,
@@ -110,18 +127,6 @@ try {
 		false,
 		"packed tarball must not include roam/node_modules",
 	);
-	if (existsSync(join(root, "dist"))) {
-		assert.equal(
-			existsSync(join(installed, "dist/durable/index.js")),
-			true,
-			"packed tarball must include dist/durable/index.js",
-		);
-		assert.equal(
-			existsSync(join(installed, "dist/tts/index.js")),
-			true,
-			"packed tarball must include dist/tts/index.js",
-		);
-	}
 
 	writeFileSync(
 		join(consumer, "durable.mts"),
@@ -129,7 +134,10 @@ try {
 const extension: FitchKitDurableExtension = createFitchKitDurableExtension({
   calculator: true, fastMode: { anthropicFast: true },
 });
-await extension.tools?.[0]?.execute({ expression: "0.1 + 0.2" });`,
+const result = await extension.tools?.[0]?.execute({ expression: "0.1 + 0.2" });
+if (!result || !("structuredOutput" in result) || result.structuredOutput?.value !== "0.3") {
+  throw new Error("Packed calculator failed");
+}`,
 	);
 	execFileSync(process.execPath, [tsc, ...flags, "--types", "", "durable.mts"], options);
 
@@ -138,20 +146,24 @@ await extension.tools?.[0]?.execute({ expression: "0.1 + 0.2" });`,
 		`import { createWavHeader, prepareSpeechText, type AudioChunk } from "@fitchmultz/pi-fitch-kit/tts";
 const text: string = prepareSpeechText("**Hello**");
 const format = { sampleRate: 24000, channels: 1 };
-const audio: AudioChunk = { data: createWavHeader(format), format };`,
+const audio: AudioChunk = { data: createWavHeader(format), format };
+if (text !== "Hello" || audio.data.length !== 44) throw new Error("Packed speech helpers failed");`,
 	);
 	execFileSync(
 		process.execPath,
-		[tsc, ...flags, "--typeRoots", typeRoots, "--types", "node", "durable.mts", "tts.mts"],
+		[tsc, ...flags, "--types", "node", "durable.mts", "tts.mts"],
 		options,
 	);
 
-	// Typecheck the assertions above separately, with the implementation's project settings.
+	execFileSync(process.execPath, ["durable.mts"], options);
+	execFileSync(process.execPath, ["tts.mts"], options);
+
+	// Check the source-to-declaration agreement without the host project's library skip.
 	writeFileSync(
 		join(consumer, "agreement.json"),
 		JSON.stringify({
 			extends: join(root, "tsconfig.json"),
-			compilerOptions: { typeRoots: [typeRoots] },
+			compilerOptions: { skipLibCheck: false },
 			include: [import.meta.filename, join(root, "extensions/**/*.d.ts")],
 		}),
 	);
