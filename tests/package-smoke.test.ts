@@ -19,7 +19,6 @@ import { dirname, join, resolve } from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
 	DefaultResourceLoader,
 	type Extension,
@@ -28,6 +27,7 @@ import {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
+import { cacheReply } from "./support/clean-footer.test-support.ts";
 import {
 	commandFor,
 	discoveredPromptNames,
@@ -308,11 +308,8 @@ async function verifyCleanFooterSmoke(cleanFooter: Extension, home: string): Pro
 
 	const footerSession = SessionManager.inMemory(join(home, "Projects", "demo"));
 	footerSession.appendSessionInfo("footer-smoke");
-	const message = fauxAssistantMessage("footer smoke");
-	footerSession.appendMessage({
-		...message,
-		usage: { ...message.usage, input: 100, cacheRead: 0, totalTokens: 100 },
-	});
+	footerSession.appendMessage(cacheReply(20, 80));
+	footerSession.appendMessage(cacheReply(100, 0));
 	const footerContext = {
 		mode: "tui",
 		hasUI: true,

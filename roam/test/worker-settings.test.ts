@@ -45,18 +45,20 @@ import {
 await it("upgrades a persisted v1 settings document without resetting existing choices", async () => {
 	await using cleanup = new AsyncDisposableStack();
 	const kit = await stageKit(cleanup);
-	const legacy = {
-		calculator: false,
+	const defaults = {
+		calculator: true,
 		backtickGuard: true,
 		tmuxGuard: true,
 		openaiTier: "off",
 		xaiFast: false,
 		anthropicFast: false,
-		googleTier: "flex",
+		googleTier: "off",
 		anthropicImageGuard: false,
 		localDate: false,
 		geminiTelemetry: false,
 	} as const;
+	// Chord only persists a change from the document's initial value.
+	const legacy = { ...defaults, calculator: false, googleTier: "flex" } as const;
 	const stored = fitchKitPlugin.document("configuration", {
 		version: 1,
 		schema: obj({
@@ -75,7 +77,7 @@ await it("upgrades a persisted v1 settings document without resetting existing c
 		}),
 		keyed: true,
 		persist: true,
-		initial: () => ({ value: legacy }),
+		initial: () => ({ value: defaults }),
 		checkpointWhen: () => true,
 	});
 	// Write through Chord under the production owner and document name.
