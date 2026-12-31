@@ -146,6 +146,20 @@ const suite = [
 			],
 		);
 	}),
+	test("matches compiler directive boundaries at non-ASCII suffixes and line breaks", () => {
+		const target = "\nexport const value: string = 1;";
+		assertViolations(
+			{
+				"kelvin.ts": `// @TS-NOCHECKK${target}`,
+				"cr.ts": `/* text\r * @ts-ignore */${target}`,
+				"ls.ts": `/* text\u2028 * @ts-ignore */${target}`,
+				"ps.ts": `/* text\u2029 * @ts-ignore */${target}`,
+				"word.ts": `// @TS-NOCHECKED${target}`,
+			},
+			// Oxlint's Unix formatter counts CR, but prints LS and PS on the original line.
+			["kelvin.ts:1", "cr.ts:2", "ls.ts:1", "ps.ts:1"],
+		);
+	}),
 	test("catches real comments after division and in template and JSX expressions", () => {
 		const operands = [
 			"number",

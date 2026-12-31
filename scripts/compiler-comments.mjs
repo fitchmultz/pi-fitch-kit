@@ -9,7 +9,8 @@ const RULE_TOKEN = /^[@a-z0-9_/-]+$/iu;
 const REASON_TEXT = /[\p{L}\p{N}]/u;
 
 const LEGACY_COMPILER_DIRECTIVE = /^@ts-(?:ignore|nocheck|expect-error)(?!\w)/iu;
-const NO_CHECK = /^\/?\s*@ts-nocheck(?![a-z-])/iu;
+// TypeScript uses an ASCII suffix boundary. Unicode case folding treats K as K.
+const NO_CHECK = /^\/?\s*@ts-nocheck(?![a-z-])/i;
 const LINE_SUPPRESSION = /^(\/*\s*)(@ts-(?:ignore|expect-error))/u;
 const BLOCK_SUPPRESSION = /^(\s*[/*]*\s*)(@ts-(?:ignore|expect-error))/u;
 
