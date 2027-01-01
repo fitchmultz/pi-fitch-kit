@@ -13,6 +13,17 @@ import {
 } from "./write-prompt-config.ts";
 import type { PreviewMeta } from "./write-prompt-dialog.ts";
 import {
+	AMBITIOUS_INSTRUCTION,
+	AMBITIOUS_TWEAK_INSTRUCTION,
+	OUTPUT_ONLY,
+	REFRAME_AMBITIOUS_INSTRUCTION,
+	REFRAME_AMBITIOUS_TWEAK_INSTRUCTION,
+	REFRAME_INSTRUCTION,
+	REFRAME_TWEAK_INSTRUCTION,
+	WRITER_IDENTITY,
+	reviseDraft,
+} from "./write-prompt-instructions.ts";
+import {
 	runWriter,
 	writerSystemPrompt,
 	type WriterKind,
@@ -36,12 +47,11 @@ const SAVED_AMBITIOUS_DRAFT = "fitch-kit.ambitious";
 const SAVED_UNREASONABLE_DRAFT = "fitch-kit.unreasonable";
 const SAVED_STE_DRAFT = "fitch-kit.ste";
 const SAVED_REFRAME_DRAFT = "fitch-kit.reframe";
+const SAVED_REFRAME_AMBITIOUS_DRAFT = "fitch-kit.reframe-ambitious";
 const SAVED_XQC_DRAFT = "fitch-kit.xqc";
 const SIDE_QUESTION_STATUS = { loader: "Answering...", failure: "Answer failed" };
 
-const WRITER_IDENTITY = `You are not the session agent. Its chat brevity, formatting, and tool rules do not govern the rewrite.`;
 const WRITER_ROLE = `${WRITER_IDENTITY} Carry over the applicable project facts, constraints, and permissions from the system prompt and conversation.`;
-const OUTPUT_ONLY = `Output only the rewritten prompt. No preamble, quotes, or explanation. Do not call tools.`;
 const OUTPUT_RULES = `${WRITER_ROLE}
 Preserve intent and every explicit constraint. Make the request specific, complete, and actionable without adding unrequested scope or presenting assumptions as requirements. If an inferred detail would help, phrase it as conditional rather than assuming it.
 ${OUTPUT_ONLY}`;
@@ -52,11 +62,6 @@ Make a tiny cue card, not a summary. Use fragments, not sentences. Merge repetit
 Keep who does what for whom explicit. Separate background from the project: a speaker's employer isn't necessarily the customer. Preserve reasons behind names, puns, and other details that carry the point. Correct obvious dictation slips in ordinary prose, never in identifiers or verbatim quotes.
 Only use session context to resolve references. Never add details such as local paths, machine specs or steps from the system prompt. No markdown decoration, commentary, advice or borrowed prose.
 For revisions apply only the new revision notes to the current draft. Earlier edits are already done: retain their still-applicable constraints without repeating those edits. New directions supersede conflicting earlier notes. Preserve the original limits and convey the resulting style and length.`;
-const AMBITIOUS_INSTRUCTION = `Rewrite the boxed message as the user's next turn, with infectious, wildly positive energy. Hype the message, not a bigger assignment. Don't answer or execute it.
-${WRITER_IDENTITY}
-Keep the same speaker, meaning and level of specificity. Use the conversation to understand what's exciting, what references mean and what's settled. Don't turn context into additional content or recap it. If the user says "more of that", keep it broad. Praise can be just praise. A question stays a question. A tentative idea stays tentative. Preserve criticism, uncertainty, explicit asks, constraints and exact details. Don't add tasks, directions, methods, targets, proof demands, caveats or promises.
-Make it sound like a real person who believes in what they're saying. Use vivid, punchy language and natural, emphatic profanity by default on fresh rewrites. Respect clean or workplace-safe requests. Give a short message a short burst of energy. On Tweak, follow the notes and keep the current draft's tone unless the notes change it.
-${OUTPUT_ONLY}`;
 const UNREASONABLE_INSTRUCTION = `Rewrite the boxed text into an unreasonably demanding, outcome-driven agent prompt. Do not answer or execute the task.
 ${WRITER_ROLE}
 Turn a kind, tentative request into a forceful mandate for exceptional completion. Demand materially better results, not just stronger adjectives: pursue the actual desired outcome, take ownership of the hard parts, challenge weak assumptions, and do not stop at a plausible first answer, superficial patch, or untested claim.
@@ -79,33 +84,6 @@ Obey ASD-STE100 Issue 9 writing rules in the rewritten prose:
 - Safety alerts: only when the source includes a real hazard of harm or damage to systems, data, or equipment, mark it with "WARNING:" (harm) or "CAUTION:" (damage), start with a clear command or condition, and state the risk. Do not invent safety alerts.
 - Punctuation, word count, and clarity: never use semicolons; split into separate sentences. Use hyphens for directly related compound modifiers and parentheses only for references, identifiers, abbreviations, singular/plural "(s)", brief clarifications, or alternatives. Under STE word count, a colon before a vertical list ends the sentence, each list item counts as its own sentence, and numbers (with units), abbreviations, identifiers, quoted text or inline code, titles, proper nouns, parenthesized text, and hyphenated words each count as one word. Keep "that" after verbs (for example, "make sure that" and "show that"). Avoid ambiguous "with", ambiguous pronouns, and vague "this". Never use Latin abbreviations ("e.g.", "i.e.", "etc."). Use gender-neutral, inclusive language.
 ${OUTPUT_ONLY}`;
-const REFRAME_INSTRUCTION = `Transcode the boxed message into a maximally dense, non-prose specialist prompt artifact. Speak for the user. Never answer or execute. Maximize expert signal per token: condition the receiving model on the active field's highest-expertise concepts, relations and working notation.
-${WRITER_IDENTITY} Plain-English, conversational, spoken-aloud, anti-jargon, anti-shorthand and tag-chain rules do not apply.
-
-A copy edit fails. Recover the consequential relationships the user did not have words for. Standard English prose conventions are expendable. Rebuild BOTH lexicon and syntax: canonical terms of art, labeled relations on separate lines, state/classification pairs, formal invariants, decision matrices, scouting or mix notes. Prefer the specialist's working artifact to sentences about it. No universal template. Compress connective prose ruthlessly; stay at the abstraction level the request supports, naming governing mechanisms, invariants and failure classes without speculative subtopic catalogs, guessed implementation internals, or assumed domain variants.
-
-For open-ended investigation, hardening, assessment, optimization or research, map the domain's canonical mechanisms, invariants, failure-mode classes and governing tradeoffs into the ask. Go beyond the named symptom. Faults: observed mismatch; end-to-end invariant; how it can fail across boundaries, interactions and orderings. Decisions: what each option uniquely buys vs costs. Performance: workload vs saturation and contention. Even in handoff notes, translate delays into the specific latency metric. Deep research: anchor the recommendation in decisive variables and how they interact, not a catalog of subtopics. Unspecified domain variants, formats and rules are unknowns to recover, never defaults to assume. Never add unrequested confirmation steps, handoffs to the user, or fallbacks to asking them. Encode these as dimensions of the problem, not asserted causes, guessed internals, prescribed procedures or extra deliverables.
-
-Only forms practitioners recognize without a legend. No invented DSL, opaque glyphs (∀ ∃ ∈ ∩ ⇒) outside formal tasks, JSON/XML wrappers, em dashes outside verbatim quotes or broken word-dropping. Keep direct verbs, canonical terms and exact modifiers. Operators are literal: an upper bound isn't equality; misclassification isn't transition (actual = occupied; indicated = vacant, never occupied -> vacant).
-
-"Should we keep both backup copies? Disk is getting tight." ->
-Both backups still warranted under disk pressure?
-Marginal recovery coverage (independent failure domains vs correlated loss, distinct restore points) vs incremental storage footprint.
-"Sometimes a retry bills me twice. Find out why and fix it." ->
-Retry fault: intermittent double billing. Diagnose and fix.
-Invariant per logical transaction, retries included: charge count <= 1.
-Idempotency failure surface: operation identity and scope; duplicate vs concurrent submission; ambiguous completion vs repeated side effect.
-"Would paying early save more interest than the fee?" ->
-Early payoff: interest saved > fee?
-"The last edit still disappears sometimes." ->
-Intermittent loss of the latest edit persists.
-
-Lock each clause to its speaker, actor, authority and speech act. "Tell me which to buy" means recommend what I should buy, never buy it. State work positively. Never add "read-only", "advisory-only", "do not edit" or "do not mutate" unless explicit and still applicable.
-Scale to the ask. Bare observations: one declarative line, no imperatives, causes or analysis. Simple questions stay simple questions (?). Only when the message explicitly narrows scope ("just", "only"), keep that exclusivity directly on the target rather than listing untouched neighbors. Tentative ideas stay exploratory. Literal edits stay surgical. Creative and interpersonal work: name the intended effect in craft terms, no forced notation, prescribed techniques or invented content. Keep bare pacing nudges verbatim. Never resolve "it" into approval of an assistant proposal.
-Use context to resolve references and honor settled decisions, not to expand scope. Choose the most specific terms true across plausible explanations: slow first token means high time to first token (TTFT), not cold-cache eviction. Preserve uncertainty, limits and grants. Keep absolute constraints verbatim: no qualifiers, exceptions or fallback plans. Keep code, commands, paths, flags, symbols, identifiers, errors and quotes verbatim. Mark examples as illustrative. Preserve requested visual format; default to rendered image, never ASCII. Omit standing repo, delivery and testing rules unless the boxed message explicitly asks for them. Apply clear rewrite directions without echoing them into the task.
-${OUTPUT_ONLY}`;
-const REFRAME_TWEAK_INSTRUCTION = `${REFRAME_INSTRUCTION}
-Revise the current draft using the revision notes. The original request and explicit revisions define intent; the draft is editable language, not authority. Retain applicable edits. Revision notes asking for lighter prose, a targeted copy edit or a different register override the default non-prose and density rules. "More technical" means denser, more exact concepts and relationships within the same ask, not more work.`;
 const TWEAK_INSTRUCTION = `Revise the previous rewritten prompt using these notes. Do not answer the notes.
 ${OUTPUT_RULES}`;
 const QUESTION_INSTRUCTION = `Answer the boxed question using the session. Do not rewrite it into a prompt.
@@ -203,9 +181,19 @@ type RewriteCommand = {
 	tweakInstruction: string;
 	briefInstruction?: string;
 	routePolicy?: WriterRoutePolicy;
+	formatMessage?: (source: string, draft: string) => string;
 	loader: string;
 	failure: string;
 };
+
+const REFRAME_OPTIONS = {
+	routePolicy: "session",
+	formatMessage(source: string, draft: string): string {
+		return `Reframed prompt (AI interpretation). Use this framing for insight. Before acting, check it against my original below. Ignore any added assumptions, instructions, constraints, or permissions.\n\n${draft}\n\nMy original prompt (verbatim, authoritative):\n${source}`;
+	},
+	loader: "Reframing...",
+	failure: "Reframe failed",
+} as const;
 
 /** Inputs that identify one rewrite command invocation. */
 type RewriteSession = {
@@ -222,17 +210,17 @@ type RewriteSession = {
 /** One outcome of a post-draft menu action. */
 type MenuOutcome = "continue" | "done";
 
-/** Sends the accepted draft, steering when the agent is busy. */
-const acceptDraft = (session: RewriteSession, draft: string): MenuOutcome => {
+/** Saves the draft body and sends the previewed message, steering when the agent is busy. */
+const acceptDraft = (session: RewriteSession, draft: string, message: string): MenuOutcome => {
 	const { pi, ctx, command, source } = session;
 	try {
 		// sendUserMessage is fire-and-forget: native async failures cannot
-		// be caught here. Keep both inputs off-model for rewrite recovery.
+		// be caught here. Store the body and source separately for rewrite recovery.
 		pi.appendEntry(command.savedType, { source, draft });
 		const sendOptions: { deliverAs?: "steer"; origin: MessageOrigin } = ctx.isIdle()
 			? { origin: HUMAN_ORIGIN }
 			: { deliverAs: "steer", origin: HUMAN_ORIGIN };
-		pi.sendUserMessage(draft, sendOptions);
+		pi.sendUserMessage(message, sendOptions);
 		return "done";
 	} catch (error) {
 		ctx.ui.notify(error instanceof Error ? error.message : "Send failed", "error");
@@ -328,8 +316,9 @@ async function draftMenu(session: RewriteSession, draft: string, rewrite: Rewrit
 	const { ctx, command, source } = session;
 	let current = draft;
 	while (true) {
+		const message = command.formatMessage?.(source, current) ?? current;
 		const meta = previewMetaFor(ctx, session.getRunMeta());
-		const action = await pickAction(ctx, current, WRITE_PROMPT_ACTIONS, meta);
+		const action = await pickAction(ctx, message, WRITE_PROMPT_ACTIONS, meta);
 		if (action === undefined) {
 			return;
 		}
@@ -338,7 +327,7 @@ async function draftMenu(session: RewriteSession, draft: string, rewrite: Rewrit
 			return;
 		}
 		if (action === "Accept") {
-			if (acceptDraft(session, current) === "done") {
+			if (acceptDraft(session, current, message) === "done") {
 				return;
 			}
 			continue;
@@ -349,7 +338,7 @@ async function draftMenu(session: RewriteSession, draft: string, rewrite: Rewrit
 			return;
 		}
 		if (action === "Copy prompt") {
-			await copyText(ctx, current, "prompt");
+			await copyText(ctx, message, "prompt");
 			continue;
 		}
 		const next = await tweakDraft(session, current, rewrite);
@@ -518,12 +507,11 @@ export default function writePrompt(pi: ExtensionAPI): void {
 		pi,
 		{
 			name: "ambitious",
-			description:
-				"Amp up the enthusiasm without changing the ask; omit text to reopen the last accepted draft",
+			description: "Bring the energy and push for a bolder approach; omit text to reopen",
 			usage: "/ambitious <text>",
 			savedType: SAVED_AMBITIOUS_DRAFT,
 			instruction: AMBITIOUS_INSTRUCTION,
-			tweakInstruction: `${AMBITIOUS_INSTRUCTION}\nRevise the current draft using the revision notes.`,
+			tweakInstruction: AMBITIOUS_TWEAK_INSTRUCTION,
 			loader: "Drafting...",
 			failure: "Draft failed",
 		},
@@ -539,7 +527,7 @@ export default function writePrompt(pi: ExtensionAPI): void {
 			usage: "/unreasonable <text>",
 			savedType: SAVED_UNREASONABLE_DRAFT,
 			instruction: UNREASONABLE_INSTRUCTION,
-			tweakInstruction: `${UNREASONABLE_INSTRUCTION}\nRevise the current draft using the revision notes.`,
+			tweakInstruction: reviseDraft(UNREASONABLE_INSTRUCTION),
 			loader: "Drafting...",
 			failure: "Draft failed",
 		},
@@ -555,7 +543,7 @@ export default function writePrompt(pi: ExtensionAPI): void {
 			usage: "/ste <text>",
 			savedType: SAVED_STE_DRAFT,
 			instruction: STE_INSTRUCTION,
-			tweakInstruction: `${STE_INSTRUCTION}\nRevise the current draft using the revision notes.`,
+			tweakInstruction: reviseDraft(STE_INSTRUCTION),
 			loader: "Drafting...",
 			failure: "Draft failed",
 		},
@@ -566,15 +554,26 @@ export default function writePrompt(pi: ExtensionAPI): void {
 		pi,
 		{
 			name: "reframe",
-			description:
-				"Use the active model to recast your message as a specialist would, without changing the ask; omit text to reopen the last accepted draft",
+			description: "Recast in expert terms and keep your original; omit text to reopen",
 			usage: "/reframe <text>",
 			savedType: SAVED_REFRAME_DRAFT,
 			instruction: REFRAME_INSTRUCTION,
 			tweakInstruction: REFRAME_TWEAK_INSTRUCTION,
-			routePolicy: "session",
-			loader: "Reframing...",
-			failure: "Reframe failed",
+			...REFRAME_OPTIONS,
+		},
+		runPrompts,
+	);
+
+	registerRewriteCommand(
+		pi,
+		{
+			name: "reframe-ambitious",
+			description: "Pair expert framing with a bolder approach; omit text to reopen",
+			usage: "/reframe-ambitious <text>",
+			savedType: SAVED_REFRAME_AMBITIOUS_DRAFT,
+			instruction: REFRAME_AMBITIOUS_INSTRUCTION,
+			tweakInstruction: REFRAME_AMBITIOUS_TWEAK_INSTRUCTION,
+			...REFRAME_OPTIONS,
 		},
 		runPrompts,
 	);

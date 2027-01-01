@@ -25,6 +25,8 @@ Review the rewritten request before sending it. To ask about the current task wi
 
 ## Everyday shortcuts
 
+- Use `/draft` for a clearer request, `/ambitious` for more conviction and a bolder approach, or `/unreasonable` for more exacting execution and proof.
+- Use `/reframe` for a compact, specialist rewrite or `/reframe-ambitious` for both specialist precision and a bolder approach. Both show the rewrite and your original wording together before you send.
 - Press **F8** to answer a pending question, or use `/grill-me on` to have Pi ask one question at a time before starting.
 - Save an unfinished draft with **Ctrl+Shift+S** and restore it with **Ctrl+Shift+R**.
 - Use `/ctx` to see what’s filling the context window, `/copy-message` to find an earlier reply, and `/clean-footer` to switch footers.
@@ -58,7 +60,7 @@ The package supports six Pi hosts across three runtime surfaces (see the [compat
 
 Apple Silicon macOS, Linux, and Android/Termux are tested. Windows support is best-effort; please file an issue or PR for Windows bugs. Setup checks each package’s requirements, which can be higher than the kit’s. Extensions run with your operating-system permissions.
 
-[Writing commands](docs/reference.md#writer-provider-model-and-thinking) send your request and session context to the configured writer before review. It may use another provider; `/reframe` uses the active model. [Fast modes](docs/reference.md#fast-modes) depend on the provider, can cost more, and are off by default.
+[Writing commands](docs/reference.md#prompt-writing-commands) send your request and session context to a model before review. The [writer can use another provider](docs/reference.md#writer-provider-model-and-thinking); `/reframe` and `/reframe-ambitious` use the active session model and thinking level. [Fast modes](docs/reference.md#fast-modes) depend on the provider, can cost more, and are off by default.
 
 ## More docs
 

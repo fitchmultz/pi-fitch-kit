@@ -51,17 +51,16 @@ Keep generated artifact ownership synchronized across [`.ignore`](../.ignore) fo
 
 Put root suites in `tests/*.test.ts` and shared test-only modules in `tests/support/*.test-support.ts`. `scripts/run-gates.ts` discovers root suites automatically, except `package-smoke.test.ts` (which runs via `npm run smoke`), and runs them with `node --test` using Node's default per-file process isolation and parallel concurrency. Keep test-only lint overrides aligned with the layout. Await test registration directly or as a group, and always await nested subtests.
 
-## Live writer quality checks (opt-in)
+## Live writer draft checks (opt-in)
 
 ```bash
-npm run check:ambitious:live -- /absolute/path/to/pi-coding-agent provider/model 5
-npm run check:ambitious:live -- /absolute/path/to/pi-coding-agent provider/model 1 unreasonable
-npm run check:ambitious:live -- /absolute/path/to/pi-coding-agent provider/model 1 ste
-npm run check:ambitious:live -- /absolute/path/to/pi-coding-agent provider/model 1 reframe
+npm run check:ambitious:live -- /path/to/pi-coding-agent provider/model 1 reframe-ambitious
 ```
 
-This opt-in harness makes real authenticated provider calls outside `npm run check`. It loads the real `write-prompt` extension into an isolated session with synthetic context, invokes `/ambitious` (default), `/unreasonable`, `/ste`, or `/reframe` via `session.prompt()`, captures the generated rewrite in the dialog, and selects Deny so no main-agent tools or saved sessions run.
+Pass the host package directory containing `dist/index.js`, a configured `provider/model`, the number of repeats (1–5, default 1), and the command name without the slash: `ambitious` (default), `unreasonable`, `ste`, `reframe`, or `reframe-ambitious`. The harness makes real authenticated provider calls outside `npm run check`. It uses the real extension, the selected model at `high` thinking subject to Pi’s model limits, and isolated in-memory sessions with synthetic context. It captures each preview and selects Deny. No preview is sent to the main agent, no agent tools run, and no drafts are saved.
 
-Fixture regex checks catch dropped constraints, review-only requests turning into execution, and STE rule violations, but passing regexes alone do not prove rewrite quality: inspect the printed JSON lines and prompts directly when changing writer instructions.
+These are **draft checks only**. The harness checks both reframe previews for the exact disclosure and verbatim source. Each case logs the draft body, writer call count, and any errors as JSON. Inspect the drafts for fidelity and useful framing: passing the fixtures doesn’t establish that an agent gets a better result.
+
+To evaluate downstream outcomes, run the original request and the exact message each rewrite would send in separate fresh sessions. Hold the starting context, model, thinking level, tools, and permissions constant. Judge the resulting work against the same acceptance checks or blind review rubric, and repeat the comparison so you can report both typical results and failures. Check that the work stayed within the original scope and constraints.
 
 For the user setup workflow and design rationale, see [How I use Pi](pi-setup.md).

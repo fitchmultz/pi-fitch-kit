@@ -170,7 +170,15 @@ await test("cancelled work never reads a context retired by /reload or /new", as
 		let view: WidgetHandle | undefined;
 		const latestView = (): WidgetHandle | undefined => view;
 
-		for (const command of ["draft", "unreasonable", "ste", "reframe", "xqc", "side-question"]) {
+		for (const command of [
+			"draft",
+			"unreasonable",
+			"ste",
+			"reframe",
+			"reframe-ambitious",
+			"xqc",
+			"side-question",
+		]) {
 			for (const phase of ["image preparation", "provider rejection"]) {
 				let retired = false;
 				let staleReads = 0;

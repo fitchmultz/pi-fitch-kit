@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `/ambitious` adds positive conviction and, where there’s room for judgment, a concrete invitation to try a bolder approach. It keeps the ask and its limits intact, leaves methods open, and keeps questions as questions. Use `/unreasonable` to raise the standard of execution and proof.
+
+- `/reframe` recasts an ask in concise specialist terms without inventing facts. New `/reframe-ambitious` combines that precision with the full `/ambitious` treatment in one pass. Both use the active model and thinking level, bypass writer overrides, and preview, copy, and send the rewrite with a fixed disclosure and the verbatim original. Reopening an older `/reframe` draft applies the same format without a model call.
+
 - Pending voice, speed, and Fast mode commands stop when their session closes. Overlapping `/tts` commands keep the latest choice for each setting, including in PocketMux.
 
 - Pi sessions no longer overwrite each other's voice and speed changes or lose concurrent Fast and Ultrafast toggles.
@@ -14,8 +18,6 @@
 
 - `/copy-message` now shows, numbers, and copies only user and assistant messages by default. Use `--all`, press `Alt+A`, or click the picker title pill to include tools, summaries, and other messages.
 
-- `/reframe` now brings out the tradeoffs, constraints, and relationships a specialist would recognize while preserving who acts, what you asked for, and what’s still uncertain.
-
 - `/copy-message`, `/tts`, and writer commands skip assistant replies that contain only whitespace, invisible characters, or terminal formatting.
 
 - `/tts` and `Ctrl+Shift+A` read completed assistant replies aloud at 1.25x by default. Playback follows the active PocketMux client in tmux. Voice and speed pickers and optional auto-readout are available on the host and in PocketMux.
@@ -23,8 +25,6 @@
 - **Breaking:** The kit now loads prebuilt JavaScript. To keep extensions disabled after upgrading, change each kit exclusion from `-extensions/<name>.ts` to `-dist/extensions/<name>.js` in your settings. Keep `-extensions/setup-models.ts` unchanged.
 
 - Fixed first-use failures in `/copy-message`, `/copy-user`, the keyboard question form, and Claude image resizing when official Pi supplies the kit’s dependencies.
-
-- `/ambitious` turns up the enthusiasm without adding work.
 
 - Record local cache telemetry for `gemini-helium` just as for its `gemini-4-helium` alias.
 
@@ -35,8 +35,6 @@
 - Keep answers to questions asked through Codemode in the session journal, including replies sent later with `/answer`. (PIF-401)
 
 - Pi can dismiss a pending question when it finds the answer itself, so you don’t have to cancel it. (PFK-242)
-
-- Add `/reframe <text>` to rewrite a request with precise domain vocabulary using the active session model and thinking level directly (bypassing writer defaults and `write-prompt.json` overrides), keeping intent and verbatim code intact without injecting hindsight internals or unrequested constraints.
 
 - Keep working while a decision is pending. Press F8 or use `/answer` to reply, even after a restart. Manual steps still wait for you to confirm what happened. (PFK-239)
 

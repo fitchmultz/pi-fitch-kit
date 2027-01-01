@@ -9,6 +9,7 @@ import {
 	writerApis,
 	writerReply,
 } from "./support/write-prompt-boundary.test-support.ts";
+import { expectedReframeMessage } from "./support/write-prompt-harness.test-support.ts";
 
 const historicalTool = {
 	name: "historical_tool",
@@ -115,6 +116,7 @@ for (const api of writerApis) {
 			"unreasonable",
 			"ste",
 			"reframe",
+			"reframe-ambitious",
 			"xqc",
 			"side-question",
 		]) {
@@ -122,6 +124,7 @@ for (const api of writerApis) {
 			const entriesBefore = structuredClone(manager.getEntries());
 			const previewStart = f.previews.length;
 			const isQuestion = command === "side-question";
+			const isReframe = command === "reframe" || command === "reframe-ambitious";
 			const stages = command === "xqc" ? 2 : 1;
 			if (command === "xqc") {
 				f.replies.push("EXTRACTED_BRIEF", writerReply);
@@ -132,11 +135,11 @@ for (const api of writerApis) {
 			assert.equal(calls.length, stages, command);
 			assert.deepEqual(
 				f.previews.slice(previewStart),
-				[writerReply],
+				[isReframe ? expectedReframeMessage("SOURCE_SENTINEL", writerReply) : writerReply],
 				"only the complete draft reaches review",
 			);
 			for (const body of calls) {
-				const writer = command === "reframe" ? "writer" : "override";
+				const writer = isReframe ? "writer" : "override";
 				assert.equal(body["model"], writer);
 				assert.equal(f.effortOf(body), "high");
 				const prompt = f.wirePrompt(body);

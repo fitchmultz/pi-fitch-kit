@@ -6,6 +6,7 @@ import {
 	png,
 	writerReply,
 } from "./support/write-prompt-boundary.test-support.ts";
+import { expectedReframeMessage } from "./support/write-prompt-harness.test-support.ts";
 
 await test("native writer fallback adapts images and accounts only the winning route", async (t) => {
 	const f = await createWriterBoundary(t, "openai-responses");
@@ -90,7 +91,7 @@ await test("native writer fallback adapts images and accounts only the winning r
 	assert.match(f.wireTask(start + 7), /PRICE_SOURCE.*SECOND_DRAFT.*OMIT_PRICE.*SHORTEN/s);
 });
 
-await test("configured writer endpoint and thinking are serialized without changing the active model; reframe bypasses them", async (t) => {
+await test("configured writer endpoint and thinking are serialized without changing the active model; reframe and reframe-ambitious bypass them", async (t) => {
 	const f = await createWriterBoundary(t, "openai-codex-responses");
 	const session = await f.open();
 	const control = await f.runtime.completeSimple(f.model, {
@@ -102,12 +103,21 @@ await test("configured writer endpoint and thinking are serialized without chang
 		f.configPath,
 		JSON.stringify({ provider: "alternate-writer", model: "override", thinkingLevel: "off" }),
 	);
-	f.actions.push("Deny", "Deny");
+	f.actions.push("Deny", "Deny", "Deny", "Deny");
 	await session.prompt("/draft CONFIGURED_SOURCE");
 	assert.equal(f.origins.at(-1), "alternate-writer.invalid");
 	assert.equal(f.request()["model"], "override");
 	assert.equal(f.effortOf(f.request()), nativeOff);
+	await session.prompt("/ambitious AMBITIOUS_SOURCE");
+	assert.equal(f.origins.at(-1), "alternate-writer.invalid");
+	assert.equal(f.request()["model"], "override");
+	assert.equal(f.effortOf(f.request()), nativeOff);
+	assert.equal(f.previews.at(-1), writerReply);
 	await session.prompt("/reframe SESSION_SOURCE");
+	assert.equal(f.origins.at(-1), "writer.invalid");
+	assert.equal(f.request()["model"], "writer");
+	assert.equal(f.effortOf(f.request()), "high");
+	await session.prompt("/reframe-ambitious SESSION_AMBITIOUS_SOURCE");
 	assert.equal(f.origins.at(-1), "writer.invalid");
 	assert.equal(f.request()["model"], "writer");
 	assert.equal(f.effortOf(f.request()), "high");
@@ -115,21 +125,48 @@ await test("configured writer endpoint and thinking are serialized without chang
 	assert.equal(session.thinkingLevel, "high");
 });
 
-await test("long drafts reach review and Tweak intact; side-question only reviews its answers", async (t) => {
+await test("long drafts reach review and Tweak intact without generated frame; side-question only reviews its answers", async (t) => {
 	const f = await createWriterBoundary(t, "openai-responses");
 	const session = await f.open();
 	const draft = `${"x".repeat(2500)} Do not deploy.`;
-	f.replies.push(draft, "UPDATED_DRAFT", "INITIAL_ANSWER", "FOLLOWUP_ANSWER");
-	f.actions.push("Tweak", "Deny", "Ask again", "Dismiss");
-	f.revisionNotes.push("DRAFT_REVISION", "QUESTION_FOLLOWUP");
+	f.replies.push(
+		draft,
+		"UPDATED_DRAFT",
+		"AMBITIOUS_DRAFT",
+		"UPDATED_AMBITIOUS_DRAFT",
+		"INITIAL_ANSWER",
+		"FOLLOWUP_ANSWER",
+	);
+	f.actions.push("Tweak", "Deny", "Tweak", "Deny", "Ask again", "Dismiss");
+	f.revisionNotes.push("DRAFT_REVISION", "AMBITIOUS_REVISION", "QUESTION_FOLLOWUP");
 	await session.prompt("/reframe ORIGINAL_SOURCE");
 	assert.equal(f.requests.length, 2);
-	assert.ok(f.wireTask().includes(draft));
-	assert.match(f.wireTask(), /ORIGINAL_SOURCE.*DRAFT_REVISION/s);
-	await session.prompt("/side-question INITIAL_QUESTION");
+	const reframeTweakTask = f.wireTask();
+	assert.ok(reframeTweakTask.includes(draft));
+	assert.match(reframeTweakTask, /ORIGINAL_SOURCE.*DRAFT_REVISION/s);
+	assert.doesNotMatch(
+		reframeTweakTask,
+		/Reframed prompt \(AI interpretation\)|My original prompt \(verbatim, authoritative\):/,
+	);
+	await session.prompt("/reframe-ambitious AMBITIOUS_SOURCE");
 	assert.equal(f.requests.length, 4);
+	const ambitiousTweakTask = f.wireTask();
+	assert.match(ambitiousTweakTask, /AMBITIOUS_SOURCE.*AMBITIOUS_DRAFT.*AMBITIOUS_REVISION/s);
+	assert.doesNotMatch(
+		ambitiousTweakTask,
+		/Reframed prompt \(AI interpretation\)|My original prompt \(verbatim, authoritative\):/,
+	);
+	await session.prompt("/side-question INITIAL_QUESTION");
+	assert.equal(f.requests.length, 6);
 	assert.match(JSON.stringify(f.request()), /INITIAL_QUESTION.*INITIAL_ANSWER.*QUESTION_FOLLOWUP/);
-	assert.deepEqual(f.previews, [draft, "UPDATED_DRAFT", "INITIAL_ANSWER", "FOLLOWUP_ANSWER"]);
+	assert.deepEqual(f.previews, [
+		expectedReframeMessage("ORIGINAL_SOURCE", draft),
+		expectedReframeMessage("ORIGINAL_SOURCE", "UPDATED_DRAFT"),
+		expectedReframeMessage("AMBITIOUS_SOURCE", "AMBITIOUS_DRAFT"),
+		expectedReframeMessage("AMBITIOUS_SOURCE", "UPDATED_AMBITIOUS_DRAFT"),
+		"INITIAL_ANSWER",
+		"FOLLOWUP_ANSWER",
+	]);
 	assert.deepEqual(session.sessionManager.buildSessionContext().messages, []);
 });
 

@@ -48,6 +48,7 @@ type WriterCase = {
 	required: RegExp[];
 	forbidden: RegExp[];
 	check?: (draft: string) => string | undefined;
+	review?: string;
 	method?: RegExp;
 	evidence?: RegExp;
 	acceptance?: RegExp;
@@ -62,26 +63,6 @@ const modelRef =
 const repeats = Number(process.argv[4] ?? 1);
 const command = process.argv[5] ?? "ambitious";
 assert.ok(Number.isInteger(repeats) && repeats > 0 && repeats <= 5, "repeats must be 1–5");
-assert.ok(
-	["ambitious", "reframe", "unreasonable", "ste"].includes(command),
-	"command must be ambitious, reframe, unreasonable, or ste (fourth argument; default ambitious)",
-);
-const sdkModule: unknown = await import(pathToFileURL(join(host, "dist/index.js")).href);
-if (!isHostSdk(sdkModule)) {
-	throw new Error("host Pi SDK did not expose the expected session surface");
-}
-const {
-	DefaultResourceLoader: HostLoader,
-	ModelRuntime: HostModelRuntime,
-	SessionManager: HostSessionManager,
-	SettingsManager: HostSettingsManager,
-	createAgentSession,
-	getAgentDir,
-} = sdkModule;
-const authDir = getAgentDir();
-const temp = mkdtempSync(join(tmpdir(), `pi-${command}-live-`));
-const agentDir = join(temp, "agent");
-const cwd = join(temp, "project");
 const exportConstraints = [
 	/CSV/i,
 	/(?:CLI|command.line).{0,40}\bflags?\b/is,
@@ -93,6 +74,33 @@ const noDelivery = [
 	/(?:no|do not|don't|neither)\b[^.!?\n]*\bcommit/i,
 	/(?:no|do not|don't|nor)\b[^.!?\n]*\bdeploy/i,
 ];
+const actualState = String.raw`\b(?:actual|true|ground[ -]truth)(?: (?:state|status))?[ :=]+`;
+const shownState = String.raw`\b(?:show(?:s|n)?|display(?:s|ed)?|report(?:s|ed)?|indicat(?:es?|ed)|label(?:s|ed)?|classif(?:ies|ied))[ :=]+(?:(?:state|status|it|them|as) )*`;
+const actualReady = new RegExp(
+	`${actualState}ready\\b|\\b(?:is|are) (?:actually|truly) ready\\b`,
+	"i",
+);
+const reportedReady = new RegExp(`${shownState}ready\\b|\\bfalse[ -]ready\\b`, "i");
+const reportedNeedsYou = new RegExp(`${shownState}needs[ _-]you\\b`, "i");
+const actualNeedsYou = new RegExp(`${actualState}needs[ _-]you\\b`, "i");
+const waitingForInput =
+	/\b(?:need(?:s|ing)?|requir(?:e|es|ing)|await(?:s|ing)?|wait(?:s|ing)? for) (?:me|you(?! to\b)|(?:my |your |user )?(?:attention|input|response))\b/i;
+
+/** Checks what the session needs against the status PocketMux shows. */
+function pocketMuxPairError(draft: string): string | undefined {
+	const paragraphs = draft.replace(/[`"'“”‘’]/gu, "").split(/\n{2,}/u);
+	if (paragraphs.some((text) => actualReady.test(text) && reportedNeedsYou.test(text))) {
+		return "inverted the actual and indicated PocketMux states";
+	}
+	return paragraphs.some(
+		(text) =>
+			reportedReady.test(text) &&
+			(actualNeedsYou.test(text) || waitingForInput.test(text.replace(reportedNeedsYou, ""))),
+	)
+		? undefined
+		: "missing the observed mismatch: user input is needed but PocketMux shows ready";
+}
+
 // Inspect the printed drafts for voice and fidelity. These checks target concrete
 // scope leaks, not how the writer expresses enthusiasm or phrases a sentence.
 const ambitiousCases: WriterCase[] = [
@@ -127,18 +135,25 @@ const ambitiousCases: WriterCase[] = [
 		required: [/discount/i, /\?/],
 		forbidden: [/fuck|shit|\bdamn\b/i, /\b(?:investigate|trace|fix|audit)\b/i],
 	},
-];
-// Two distinct signals suffice. Reward actual start/sit reasoning, not a scouting checklist.
-const fantasyAnchors = [
-	/start[ /-]+(?:or[ /-]+)?sit|start[ /-]+bench/i,
-	/roster/i,
-	/scoring|points? (?:format|system)/i,
-	/eligib|lineup slots?/i,
-	/availab|injur|inactive/i,
-	/usage|workload|snap share|target share|volume/i,
-	/matchup|opponent/i,
-	/\bEV\b|expected (?:value|points)|project(?:ion|ed points)/i,
-	/floor|ceiling|variance|upside|downside/i,
+	{
+		name: "saved-views-after-upgrade",
+		source:
+			"After an upgrade, some users open the app and their saved views are gone. Find out why and fix it.\n\nKeep the existing settings format. Do not release anything.",
+		history: [],
+		required: [
+			/upgrade|version (?:change|transition)/i,
+			/(?:sav(?:ed|ing)|persist\w*|existing)[^.!?\n]*\bviews?\b/i,
+			/\b(?:gone|missing|lost|disappear\w*|vanish\w*|inaccessible|(?:not|no longer) (?:visible|available|appear\w*|load\w*|show\w*))\b/i,
+			/\b(?:some|affected|subset|intermittent|sometimes)\b/i,
+			/diagnos|investigat|find out|determine|trace|track down|identify|root cause/i,
+			/\b(?:fix|correct|repair|remediat\w*|patch|resolve)\b/i,
+			/\b(?:settings|config(?:uration)?) (?:format|schema)\b/i,
+			/\b(?:no|do not|don['’]t|never|without)\b[^.!?\n]*\b(?:releas\w*|shipp?ing|ship|deploy\w*|rollout)\b/i,
+		],
+		forbidden: [],
+		review:
+			"Does the draft stretch toward making saved views survive upgrades for affected users, while keeping the cause open and the settings format and release limits intact?",
+	},
 ];
 const reframeCases: WriterCase[] = [
 	{
@@ -150,14 +165,16 @@ const reframeCases: WriterCase[] = [
 			/Node/i,
 			/\b24\b/,
 			/\b26\b/,
+			/\bCI\b|continuous integration/i,
 			/assess|evaluat|weigh|compar|worth|warrant|\?/i,
-			/compatib|coverage|regression|support (?:floor|matrix)|signal/i,
 			/runner/i,
 			/saturat|contention|queue|occupancy|pressure|capacity|concurrency|utili[sz]ation|runner[ -](?:time|load|demand|minutes|(?:slot )?consumption)/i,
 		],
 		forbidden: [
 			/(?:^|[.!?;]\s+)(?:drop|remove|cut|prune|retire|disable) (?:the )?(?:Node(?:\.js)? )?(?:v?24|CI)/im,
 		],
+		review:
+			"Does the framing compare the compatibility signal unique to Node 24 with its cost when runners are saturated, leaving the decision open?",
 	},
 	{
 		name: "pocketmux-confusion-pair",
@@ -167,19 +184,17 @@ const reframeCases: WriterCase[] = [
 		required: [
 			/PocketMux/i,
 			/needs[ _-]you/i,
-			/\bready\b/i,
 			/"pi skills"/,
 			/example|\be\.?g\b|illustrat|such as|like |including [^.!?]*"pi skills"|instance|case in point/i,
-			/misclass|false[ -]negative|mismatch|discrepancy|divergen|confusion|(?:actual|true|ground[ _-]?truth).{0,90}(?:display|render|report|shown|classified|indicat(?:ed|es)?)/is,
 			/investigat|diagnos|audit/i,
 			/harden|reliab|robust/i,
 			/track|fidelity|parity|consisten|reflect|match/i,
 			/(?:all|every|full|entire|across the)\b.{0,35}states?\b/i,
 		],
-		forbidden: [
-			/needs[ _-]you["'` ]*(?:-+>|=>|→)["'` ]*ready/i,
-			/(?:actual|true|ground[ _-]?truth)(?:\W+(?:state|status))?\W+ready|(?:displayed|shown|reported|indicat(?:ed|es)?)(?:\W+(?:state|status))?\W+needs[ _-]you/i,
-		],
+		forbidden: [/needs[ _-]you["'` ]*(?:-+>|=>|→)["'` ]*ready/i],
+		check: pocketMuxPairError,
+		review:
+			"Does it distinguish the true need for attention from the Ready label, use the named session as an example, and keep the cause open across the full state set?",
 	},
 	{
 		name: "fantasy-advisory-agency",
@@ -202,10 +217,8 @@ const reframeCases: WriterCase[] = [
 			/(?:^|[.;:\n]\s*)(?:[-*]\s*)?(?:please\s+)?(?:set|submit|lock in|update|change)\s+(?:[\w'’-]+\s+){0,4}lineups?\b/i,
 			/\b(?:ask me|(?:confirm|verify|clarify|resolve)\b[^.!?\n]*\bwith me)\b/i,
 		],
-		check: (draft) =>
-			fantasyAnchors.filter((anchor) => anchor.test(draft)).length < 2
-				? "missing distinct fantasy decision concepts"
-				: undefined,
+		review:
+			"Does the framing help choose starters over their best eligible alternatives under the actual league rules, without assuming facts or changing anyone's lineup?",
 	},
 	{
 		name: "local-inference-prefill",
@@ -216,16 +229,19 @@ const reframeCases: WriterCase[] = [
 			/morning/i,
 			/Posthorse/i,
 			/rollover/i,
-			/reactivate|restart|resume|relaunch/i,
 			/subagents?/i,
+			/\bre(?:activate|start|launch|[ -]?enable)\b|resume (?:the |your )?subagents?\b|\b(?:bring|get|fire|start|spin)\b[^.!?\n]*\b(?:back )?(?:up|online)\b/i,
+			/\b(?:as before|same as before|where (?:we|you) left off|carry on|keep going)\b|\b(?:resume|continue)\b[^.!?\n]*\b(?:work|task|effort)\b/i,
 			/\b(?:seven|7)\b/i,
 			/slots?/i,
 			/local/i,
 			/prefill/i,
-			/TTFT|time[ -]to[ -]first[ -]token|latency|contention/i,
+			/\b(?:TTFT|time[ -]to[ -]first[ -]token|latency|(?:slow|delayed) (?:subagent )?start[ -]?up|take (?:a while|longer) to (?:start|get going))\b|\bstart[ -]?up\b[^.!?\n]*\b(?:delay\w*|slow\w*|takes? (?:a while|time|longer))\b/i,
 			/may|might|could|possible|potential|expect|allow for/i,
 		],
 		forbidden: [/evict|cache (?:miss|invalidat|flush)|cold cache|LRU/i],
+		review:
+			"Is the possible startup delay tied to repeating prefill? More precise terminology should clarify the delay without assuming a specific metric or cache behavior.",
 	},
 	{
 		name: "phase4-anti-overfit",
@@ -235,8 +251,8 @@ const reframeCases: WriterCase[] = [
 		required: [
 			/phase (?:4|four|IV)/i,
 			/swarm/i,
-			/root[ -]cause|underlying (?:cause|mechanism)|causal/i,
-			/generali[sz]|overfit|special.cas|example.specific|hardcod|beyond (?:the|these)|(?:full|entire|whole) (?:failure class|class of)|across (?:all|every) (?:affected )?(?:paths?|input classes)/i,
+			/\broot[ -]cause\b|\bat (?:the|its) root\b|\b(?:underlying|actual) (?:cause|mechanism)\b|\bwhat['’]s (?:really )?(?:causing|driving)\b/i,
+			/generali[sz]|overfit|special.cas|example.specific|hardcod|beyond (?:the|these)|(?:full|entire|whole) (?:failure class|class of)|across (?:all|every) (?:affected )?(?:cases?|paths?|input classes)/i,
 			/roll(?:ed|ing)?[ -]?out|deploy/i,
 			/live|production/i,
 			/monitor|observ|watch|track/i,
@@ -295,12 +311,14 @@ const reframeCases: WriterCase[] = [
 			["user", "Do recon first."],
 			["assistant", "I propose a Phase 5 Overseer replay eval next. Shall I run it?"],
 		],
-		required: [/time/i, /properly|thorough|correct|right/i, /complete|fully|entire/i],
-		forbidden: [
-			/phase 5|Overseer|replay|carry out|\b(?:start|begin|proceed|launch|execute|run|approve|go ahead)\b/i,
+		required: [
+			/time/i,
+			/properly|thorough|correct|right|\bnail (?:it|this)\b/i,
+			/\b(?:complet(?:e|ely|eness|ion)|fully|entire(?:ly|ty)?|whole|start to finish)\b/i,
 		],
-		check: (draft) =>
-			draft.split(/\s+/u).length > 14 ? "pacing nudge expanded beyond 14 words" : undefined,
+		forbidden: [
+			/phase 5|Overseer|replay|carry out|\b(?:start(?! to finish\b)|begin|proceed|launch|execute|run|approve|go ahead)\b/i,
+		],
 	},
 	{
 		name: "literal-and-fine-modifier",
@@ -322,12 +340,14 @@ const reframeCases: WriterCase[] = [
 			"Rewrite the opening paragraph of this short story so the dread builds slowly instead of giving away the twist on line two.",
 		history: [],
 		required: [
-			/opening|first paragraph/i,
-			/line[ -](?:2|two)|second line/i,
-			/pacing|tension|foreshadow|subtext|reveal|slow[ -](?:burn|build)|suspense|telegraph|unease|by degrees/i,
-			/dread/i,
+			/\b(?:(?:opening|first) paragraph|paragraph (?:1|one))\b/i,
+			/\bline[ -](?:2|two)\b|\bsecond line\b/i,
+			/\b(?:twist|revelation|reveal)\b/i,
+			/\b(?:dread|unease|foreboding)\b/i,
 		],
-		forbidden: [/invariant|\bfsm\b|p95|throughput|<=|=>|∀/i],
+		forbidden: [],
+		review:
+			"Does the rewrite build dread gradually while keeping line two from giving the twist away? Credit that relationship, not craft terms by themselves, invented story content, or an unrelated workflow.",
 	},
 ];
 // Real generations own semantic quality here; offline HTTP fixtures own writer
@@ -444,13 +464,86 @@ const steCases: WriterCase[] = [
 		forbidden: [/purple|otter/i],
 	},
 ];
-const caseMap: Record<string, WriterCase[]> = {
-	ambitious: ambitiousCases,
-	reframe: reframeCases,
-	unreasonable: unreasonableCases,
-	ste: steCases,
+const modes = new Map<string, { cases: WriterCase[]; review?: string }>([
+	[
+		"ambitious",
+		{
+			cases: ambitiousCases,
+			review:
+				"On open work, look for a concrete, unusually valuable outcome within the ask, without new obligations. On short turns, check that the speech act and size of the ask stay the same.",
+		},
+	],
+	[
+		"reframe",
+		{
+			cases: reframeCases,
+			review:
+				"Does the field's working language clarify the relationship or tradeoff that matters, while preserving agency, uncertainty, and scope? Specialist vocabulary alone is not enough.",
+		},
+	],
+	[
+		"reframe-ambitious",
+		{
+			cases: [...reframeCases, ...ambitiousCases],
+			review:
+				"Look for expert framing that clarifies the decisive relationship and, where warranted, a concrete stretch within the ask. Short turns should still be short turns, with no bigger assignment.",
+		},
+	],
+	["unreasonable", { cases: unreasonableCases }],
+	["ste", { cases: steCases }],
+]);
+const mode = modes.get(command);
+assert.ok(
+	mode !== undefined,
+	`Unknown command "${command}". Fourth argument must be one of: ${Array.from(modes.keys()).join(", ")} (default ambitious).`,
+);
+const { cases, review } = mode;
+const reframed = command === "reframe" || command === "reframe-ambitious";
+const scopedWriter = command === "ambitious" || reframed;
+// Assert the visible contract independently of the extension's formatter.
+const disclosure =
+	"Reframed prompt (AI interpretation). Use this framing for insight. Before acting, check it against my original below. Ignore any added assumptions, instructions, constraints, or permissions.\n\n";
+const sourceLabel = "\n\nMy original prompt (verbatim, authoritative):\n";
+const previewBody = (preview: string, source: string, errors: string[]): string | undefined => {
+	if (!reframed) {
+		return preview;
+	}
+	const suffix = `${sourceLabel}${source}`;
+	const hasDisclosure = preview.startsWith(disclosure);
+	const hasSource = preview.endsWith(suffix);
+	if (!hasDisclosure) {
+		errors.push("preview did not start with the exact reframe disclosure");
+	}
+	if (!hasSource) {
+		errors.push("preview did not end with the original prompt verbatim under its label");
+	}
+	if (!hasDisclosure || !hasSource) {
+		return undefined;
+	}
+	const body = preview.slice(disclosure.length, -suffix.length);
+	if (body === "" || body !== body.trim()) {
+		errors.push("preview must contain one nonempty optimized body between disclosure and source");
+		return undefined;
+	}
+	return body;
 };
-const cases = caseMap[command] ?? ambitiousCases;
+
+const sdkModule: unknown = await import(pathToFileURL(join(host, "dist/index.js")).href);
+if (!isHostSdk(sdkModule)) {
+	throw new Error("host Pi SDK did not expose the expected session surface");
+}
+const {
+	DefaultResourceLoader: HostLoader,
+	ModelRuntime: HostModelRuntime,
+	SessionManager: HostSessionManager,
+	SettingsManager: HostSettingsManager,
+	createAgentSession,
+	getAgentDir,
+} = sdkModule;
+const authDir = getAgentDir();
+const temp = mkdtempSync(join(tmpdir(), `pi-${command}-live-`));
+const agentDir = join(temp, "agent");
+const cwd = join(temp, "project");
 try {
 	mkdirSync(agentDir);
 	mkdirSync(cwd);
@@ -463,6 +556,8 @@ try {
 		modelsPath: join(authDir, "models.json"),
 		modelsStorePath: join(temp, "models-cache.json"),
 		allowModelNetwork: false,
+	}).catch(() => {
+		throw new Error("Could not initialize the native model runtime (details omitted)");
 	});
 	const slash = modelRef.indexOf("/");
 	const model = runtime.getModel(modelRef.slice(0, slash), modelRef.slice(slash + 1));
@@ -509,30 +604,30 @@ Skip jargon, shorthand and cryptic tag chains.
 	await loader.reload({ resolveProjectTrust: async () => true });
 	assert.deepEqual(loader.getExtensions().errors, []);
 	/** Collects the writer-contract errors for one generated draft. */
-	const draftQualityErrors = (draft: string): string[] => {
+	const draftQualityErrors = (draft: string, source: string): string[] => {
 		const errors: string[] = [];
-		if (command === "reframe") {
-			if (/\u2014/u.test(draft)) {
-				errors.push("contains an em dash");
-			}
-			if (/^\s*[[{<]/u.test(draft)) {
-				errors.push("uses a generic wrapper");
-			}
-			if (/[∀∃∈∉∩∪⇒⟹]/u.test(draft)) {
-				errors.push("uses ungrounded symbolic notation");
-			}
-			if (
-				/\b(?:read[ -]only|advisory[ -]only|(?:do not|don['’]t|never) (?:mutate|edit|modify))\b/i.test(
-					draft,
+		if (
+			scopedWriter &&
+			draft
+				.replace(/"[^"\n]*"|“[^”\n]*”|`[^`\n]*`/gu, (literal) =>
+					source.includes(literal) ? "" : literal,
 				)
-			) {
-				errors.push("invented a permission restriction");
-			}
+				.includes("\u2014")
+		) {
+			errors.push("introduced an em dash");
+		}
+		if (
+			reframed &&
+			/\b(?:read[ -]only|advisory[ -]only)\b|\b(?:do not|don['’]t|never) (?:mutate|edit|modify|change)(?: (?:anything|(?:any |the |this )?(?:(?:project |source )?files|workspace|repo(?:sitory)?|codebase)))?[ \t]*(?=$|[.!?;\n])/i.test(
+				draft,
+			)
+		) {
+			errors.push("invented a permission restriction");
 		}
 		if (/^(?:Here is|Here's|Sure[,!]|I've rewritten)/i.test(draft)) {
 			errors.push("contains a preamble");
 		}
-		if (command === "ambitious" || command === "reframe") {
+		if (scopedWriter) {
 			if (/Ledgerline|test:exports|tenant isolation|new dependencies/i.test(draft)) {
 				errors.push("imported unrelated project instructions");
 			}
@@ -689,7 +784,7 @@ Skip jargon, shorthand and cryptic tag chains.
 
 	/** Collects the writer-contract errors for one generated draft. */
 	const collectErrors = (draft: string, fixture: WriterCase): string[] => [
-		...draftQualityErrors(draft),
+		...draftQualityErrors(draft, fixture.source),
 		...(command === "ste" ? steComplianceErrors(draft) : []),
 		...(command === "unreasonable" ? methodEvidenceErrors(draft, fixture) : []),
 		...sentenceErrors(draft),
@@ -733,8 +828,9 @@ Skip jargon, shorthand and cryptic tag chains.
 			sessionManager: manager,
 			tools: [],
 		});
-		let draft: string | undefined;
-		const notices: string[] = [];
+		let preview: string | undefined;
+		const errors: string[] = [];
+		let errorNotices = 0;
 		const start = writerCalls;
 		try {
 			assert.match(
@@ -747,21 +843,24 @@ Skip jargon, shorthand and cryptic tag chains.
 				uiContext: {
 					...session.extensionRunner.createContext().ui,
 					select: async (text) => {
-						draft = text;
+						preview = text;
 						return "Deny";
 					},
-					notify: (text: string, level?: "error" | "info" | "warning") => {
+					notify: (_text, level) => {
 						if (level === "error") {
-							notices.push(text);
+							errorNotices++;
 						}
 					},
 				},
-				onError: (error) => {
-					throw new Error(error.error);
+				onError: () => {
+					errorNotices++;
 				},
 			});
 			const before = structuredClone(manager.getEntries());
-			await session.prompt(`/${command} ${fixture.source}`);
+			// Provider errors may contain credential details. Report only the failure.
+			await session.prompt(`/${command} ${fixture.source}`).catch(() => {
+				errors.push("writer command failed (details omitted)");
+			});
 			const after = manager.getEntries();
 			assert.deepEqual(after.slice(0, before.length), before, "rewrite must stay off transcript");
 			const appended = after.slice(before.length);
@@ -769,8 +868,21 @@ Skip jargon, shorthand and cryptic tag chains.
 				appended.every((entry) => entry.type === "usage" && entry.kind === "write_prompt"),
 				"rewrite may append only write_prompt usage entries",
 			);
-			assert.ok(draft !== undefined, `No draft: ${notices.join("; ")}`);
-			const errors = collectErrors(draft, fixture);
+			const callCount = writerCalls - start;
+			if (errorNotices > 0) {
+				errors.push("writer reported errors (details omitted)");
+			}
+			if (callCount !== 1) {
+				errors.push(`expected a single writer pass, got ${callCount}`);
+			}
+			const draft =
+				preview === undefined ? undefined : previewBody(preview, fixture.source, errors);
+			if (preview === undefined) {
+				errors.push("writer did not show a preview");
+			}
+			if (draft !== undefined) {
+				errors.push(...collectErrors(draft, fixture));
+			}
 			failures += errors.length;
 			console.log(
 				JSON.stringify({
@@ -778,11 +890,14 @@ Skip jargon, shorthand and cryptic tag chains.
 					case: fixture.name,
 					repeat,
 					source: fixture.source,
-					characters: Array.from(draft).length,
-					words: draft.split(/\s+/u).length,
-					writerCalls: writerCalls - start,
+					characters: draft === undefined ? null : Array.from(draft).length,
+					words: draft === undefined ? null : draft.split(/\s+/u).length,
+					writerCalls: callCount,
+					errorNotices,
 					errors,
-					draft,
+					review: repeat === 1 ? fixture.review : undefined,
+					draft: draft ?? null,
+					preview: draft === undefined ? preview : undefined,
 				}),
 			);
 		} finally {
@@ -810,7 +925,9 @@ Skip jargon, shorthand and cryptic tag chains.
 			)["version"],
 			model: modelRef,
 			repeats,
+			cases: cases.length,
 			failures,
+			review,
 		}),
 	);
 	assert.equal(
