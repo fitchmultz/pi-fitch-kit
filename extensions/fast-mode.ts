@@ -17,7 +17,7 @@ import {
 	enabled,
 	fastStream,
 	notify,
-	openAIMode,
+	openAIModeFromPath,
 	openAIStatus,
 	writeEnabled,
 	type OpenAIMode,
@@ -30,6 +30,7 @@ import {
 	ultrafastEligible,
 } from "./fast-mode-payload.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
+import { isAbortError } from "./errno.ts";
 import { onProviderStream } from "./hook-options.ts";
 import { FastModeSession, isCacheReplay } from "./fast-mode-session.ts";
 import { googleTierStatePath, registerGoogleTier } from "./google-tier.ts";
@@ -68,6 +69,7 @@ const startupFlagError = (
 const applyStartupFlags = async (
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
+	signal: AbortSignal,
 ): Promise<string | undefined> => {
 	const fast = pi.getFlag("fast") === true;
 	const ultrafast = pi.getFlag("ultrafast") === true;
@@ -83,11 +85,55 @@ const applyStartupFlags = async (
 	if (fast || ultrafast) {
 		const tier = ultrafast ? "ultrafast" : undefined;
 		const path = OPENAI_TOGGLE.statePath(ctx);
-		await withStateFileLock(path, () => {
-			writeEnabled(path, true, tier);
-		});
+		let lockedError: string | undefined;
+		await withStateFileLock(
+			path,
+			() => {
+				lockedError = startupFlagError(ctx, fast, ultrafast);
+				if (lockedError !== undefined) {
+					return;
+				}
+				writeEnabled(path, true, tier);
+			},
+			signal,
+		);
+		if (lockedError !== undefined) {
+			notify(ctx, lockedError, "error");
+			if (!ctx.hasUI) {
+				process.exitCode = 1;
+				ctx.shutdown();
+			}
+			return lockedError;
+		}
 	}
 	return undefined;
+};
+
+const resolveStartupError = async (
+	pi: ExtensionAPI,
+	event: SessionStartEvent & { restoredFromWorkingSession?: true },
+	ctx: ExtensionContext,
+	signal: AbortSignal,
+): Promise<{ aborted: true } | { aborted: false; error: string | undefined }> => {
+	// Fitch Pi restores the original flags on restart, even after a later /fast off.
+	if (event.restoredFromWorkingSession === true) {
+		return { aborted: false, error: undefined };
+	}
+	if (event.reason === "reload") {
+		const stored = reloadErrors.get(ctx.sessionManager);
+		return { aborted: false, error: typeof stored === "string" ? stored : undefined };
+	}
+	if (event.reason !== "startup") {
+		return { aborted: false, error: undefined };
+	}
+	try {
+		return { aborted: false, error: await applyStartupFlags(pi, ctx, signal) };
+	} catch (caught) {
+		if (signal.aborted && isAbortError(caught)) {
+			return { aborted: true };
+		}
+		throw caught;
+	}
 };
 
 /** Startup gate: resolve flags, surface validation, and notify ultrafast status. */
@@ -96,18 +142,14 @@ const handleSessionStart = async (
 	session: FastModeSession,
 	event: SessionStartEvent & { restoredFromWorkingSession?: true },
 	ctx: ExtensionContext,
+	signal: AbortSignal,
 ): Promise<void> => {
 	const coldStartup = event.reason === "startup" && event.restoredFromWorkingSession !== true;
-	let error: string | undefined;
-	// Fitch Pi restores the original flags on restart, even after a later /fast off.
-	if (event.restoredFromWorkingSession !== true) {
-		if (event.reason === "startup") {
-			error = await applyStartupFlags(pi, ctx);
-		} else if (event.reason === "reload") {
-			const stored = reloadErrors.get(ctx.sessionManager);
-			error = typeof stored === "string" ? stored : undefined;
-		}
+	const resolved = await resolveStartupError(pi, event, ctx, signal);
+	if (resolved.aborted || signal.aborted) {
+		return;
 	}
+	const { error } = resolved;
 	reloadErrors.delete(ctx.sessionManager);
 	session.adoptSession(ctx, error);
 	const policy = session.policy(ctx);
@@ -228,16 +270,17 @@ function applyOpenAICommand(
 	command: string,
 	session: FastModeSession,
 	ctx: ExtensionContext,
+	statePath: string,
 ): void {
 	if (command === "ultrafast" && !ultrafastEligible(ctx.model)) {
 		notify(ctx, ULTRAFAST_UNAVAILABLE, "warning");
 		return;
 	}
 	const changing = TOGGLE_VERBS.has(command);
-	const previous = openAIMode(ctx);
+	const previous = openAIModeFromPath(statePath);
 	const mode = changing ? nextOpenAIMode(command, previous) : previous;
 	if (changing) {
-		writeSharedMode(ctx, mode);
+		writeSharedMode(statePath, mode);
 		session.clearModeErrors(ctx);
 	}
 	const policy = session.policy(ctx, mode);
@@ -257,12 +300,13 @@ function applyToggleCommand(
 	session: FastModeSession,
 	toggle: Toggle,
 	command: string,
+	statePath: string,
 ): void {
 	if (toggle === OPENAI_TOGGLE) {
-		applyOpenAICommand(command, session, ctx);
+		applyOpenAICommand(command, session, ctx, statePath);
 		return;
 	}
-	const on = simpleToggle(command, toggle.statePath(ctx));
+	const on = simpleToggle(command, statePath);
 	session.updateFooter(ctx, undefined, { toggle, on });
 	const inactive = on && !toggle.eligible(ctx.model) ? " (inactive on this model)" : "";
 	notify(ctx, `${toggle.label} fast mode ${on ? "ON" : "OFF"}${inactive}`, "info");
@@ -273,6 +317,7 @@ const runToggleCommand = async (
 	ctx: ExtensionContext,
 	session: FastModeSession,
 	request: ToggleRequest,
+	signal: AbortSignal,
 ): Promise<void> => {
 	const parsed = parseToggleCommand(args, request);
 	if ("usage" in parsed) {
@@ -281,12 +326,28 @@ const runToggleCommand = async (
 	}
 	const { command } = parsed;
 	const { toggle } = request;
+	if (toggle === OPENAI_TOGGLE && command === "ultrafast" && !ultrafastEligible(ctx.model)) {
+		notify(ctx, ULTRAFAST_UNAVAILABLE, "warning");
+		return;
+	}
+	const statePath = toggle.statePath(ctx);
 	if (TOGGLE_VERBS.has(command)) {
-		await withStateFileLock(toggle.statePath(ctx), () => {
-			applyToggleCommand(ctx, session, toggle, command);
-		});
+		try {
+			await withStateFileLock(
+				statePath,
+				() => {
+					applyToggleCommand(ctx, session, toggle, command, statePath);
+				},
+				signal,
+			);
+		} catch (error) {
+			if (signal.aborted && isAbortError(error)) {
+				return;
+			}
+			throw error;
+		}
 	} else {
-		applyToggleCommand(ctx, session, toggle, command);
+		applyToggleCommand(ctx, session, toggle, command, statePath);
 	}
 };
 
@@ -406,20 +467,17 @@ const nextUltrafastTier = (command: string, current: OpenAIMode): "ultrafast" | 
 	return "ultrafast";
 };
 
-function writeSharedMode(ctx: ExtensionContext, mode: OpenAIMode): void {
-	writeEnabled(
-		OPENAI_TOGGLE.statePath(ctx),
-		mode !== "off",
-		mode === "ultrafast" ? mode : undefined,
-	);
+function writeSharedMode(statePath: string, mode: OpenAIMode): void {
+	writeEnabled(statePath, mode !== "off", mode === "ultrafast" ? mode : undefined);
 }
 function applyUltrafastCommand(
 	ctx: ExtensionContext,
 	session: FastModeSession,
 	pi: ExtensionAPI,
 	{ local, command }: { local: boolean; command: string },
+	statePath: string,
 ): void {
-	let policy = session.policy(ctx);
+	let policy = session.policy(ctx, local ? undefined : openAIModeFromPath(statePath));
 	if (command !== "status") {
 		const current = local ? policy.mode : policy.shared;
 		const next = nextUltrafastTier(command, current);
@@ -436,7 +494,7 @@ function applyUltrafastCommand(
 			session.setLocalMode(next ?? undefined);
 			shared = policy.shared;
 		} else {
-			writeSharedMode(ctx, next);
+			writeSharedMode(statePath, next);
 			shared = next;
 		}
 		session.clearModeErrors(ctx);
@@ -452,23 +510,49 @@ const runUltrafastCommand = async (
 	ctx: ExtensionContext,
 	session: FastModeSession,
 	pi: ExtensionAPI,
+	signal: AbortSignal,
 ): Promise<void> => {
 	const parsed = parseUltrafastArgs(args);
 	if ("usage" in parsed) {
 		notify(ctx, parsed.usage, "warning");
 		return;
 	}
+	const statePath = OPENAI_TOGGLE.statePath(ctx);
 	if (!parsed.local && parsed.command !== "status") {
-		await withStateFileLock(OPENAI_TOGGLE.statePath(ctx), () => {
-			applyUltrafastCommand(ctx, session, pi, parsed);
-		});
+		if (
+			!ultrafastEligible(ctx.model) &&
+			(parsed.command === "on" ||
+				(parsed.command === "toggle" && openAIModeFromPath(statePath) !== "ultrafast"))
+		) {
+			notify(ctx, ULTRAFAST_UNAVAILABLE, "warning");
+			return;
+		}
+		try {
+			await withStateFileLock(
+				statePath,
+				() => {
+					applyUltrafastCommand(ctx, session, pi, parsed, statePath);
+				},
+				signal,
+			);
+		} catch (error) {
+			if (signal.aborted && isAbortError(error)) {
+				return;
+			}
+			throw error;
+		}
 	} else {
-		applyUltrafastCommand(ctx, session, pi, parsed);
+		applyUltrafastCommand(ctx, session, pi, parsed, statePath);
 	}
 };
 
 function fastMode(pi: ExtensionAPI): void {
 	const session = new FastModeSession((type, data) => pi.appendEntry(type, data));
+	let sessionController = new AbortController();
+	const resetSession = (): void => {
+		sessionController.abort();
+		sessionController = new AbortController();
+	};
 
 	pi.registerFlag("fast", {
 		description: "Start with shared OpenAI priority/fast mode enabled (persists across sessions)",
@@ -532,10 +616,12 @@ function fastMode(pi: ExtensionAPI): void {
 	// The state files are shared by every session, so watch them rather than
 	// only redrawing after local toggles.
 	pi.on("session_start", (event, ctx) => {
+		resetSession();
 		stateWatcher.start(ctx.hasUI, ctx);
-		return handleSessionStart(pi, session, event, ctx);
+		return handleSessionStart(pi, session, event, ctx, sessionController.signal);
 	});
 	pi.on("session_shutdown", (event, ctx) => {
+		resetSession();
 		if (event.reason === "reload" && session.startupError !== undefined) {
 			reloadErrors.set(ctx.sessionManager, session.startupError);
 		}
@@ -561,7 +647,13 @@ function fastMode(pi: ExtensionAPI): void {
 			getArgumentCompletions: (prefix) => completeCommandOptions(options, prefix),
 			handler: (args, ctx) => {
 				stateWatcher.sync(ctx);
-				return runToggleCommand(args, ctx, session, { name, toggle, emptyMeansToggle });
+				return runToggleCommand(
+					args,
+					ctx,
+					session,
+					{ name, toggle, emptyMeansToggle },
+					sessionController.signal,
+				);
 			},
 		});
 	};
@@ -575,7 +667,7 @@ function fastMode(pi: ExtensionAPI): void {
 		getArgumentCompletions: completeUltrafastArgs,
 		handler: (args, ctx) => {
 			stateWatcher.sync(ctx);
-			return runUltrafastCommand(args, ctx, session, pi);
+			return runUltrafastCommand(args, ctx, session, pi, sessionController.signal);
 		},
 	});
 	refreshListeners.push(registerGoogleTier(pi, stateWatcher.sync));

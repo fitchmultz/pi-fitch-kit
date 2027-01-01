@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
 	AnthropicOptions,
@@ -25,7 +24,6 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { fitClaudeRequest, sharedImageCache } from "./anthropic-image-guard.ts";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { getDeferredBranch, getDeferredEntries } from "./session-entries.ts";
-import { errnoCode } from "./errno.ts";
 import {
 	invalidateStateFileCache,
 	readStateFileCached,
@@ -357,15 +355,9 @@ const stateJsonCache: StateFileCache<unknown> = new Map();
 /** Parsed JSON from a shared toggle file, reused until its stat stamp changes. */
 export function readToggleState(statePath: string): unknown {
 	try {
-		return readStateFileCached(stateJsonCache, statePath, () => {
-			let text: string;
-			try {
-				text = readFileSync(statePath, "utf8");
-			} catch (error) {
-				if (errnoCode(error) === "ENOENT") {
-					return null;
-				}
-				throw error;
+		return readStateFileCached(stateJsonCache, statePath, (text) => {
+			if (text === undefined) {
+				return null;
 			}
 			try {
 				const parsed: unknown = JSON.parse(text);
@@ -392,8 +384,8 @@ export function createStateWatcher(
 	return createFileStateWatcher(getStatePaths, onChange, invalidateToggleState, resolveAgentDir);
 }
 
-export function openAIMode(ctx?: ExtensionContext): OpenAIMode {
-	const parsed = readToggleState(OPENAI_TOGGLE.statePath(ctx));
+export function openAIModeFromPath(statePath: string): OpenAIMode {
+	const parsed = readToggleState(statePath);
 	if (typeof parsed !== "object" || parsed === null) {
 		return "off";
 	}
@@ -407,6 +399,10 @@ export function openAIMode(ctx?: ExtensionContext): OpenAIMode {
 		return "ultrafast";
 	}
 	return parsed.tier === undefined || parsed.tier === "priority" ? "priority" : "off";
+}
+
+export function openAIMode(ctx?: ExtensionContext): OpenAIMode {
+	return openAIModeFromPath(OPENAI_TOGGLE.statePath(ctx));
 }
 
 /** The session-mode override recorded in one entry, when it is this session's. */

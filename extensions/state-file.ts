@@ -5,12 +5,13 @@ import {
 	fsyncSync,
 	mkdirSync,
 	openSync,
+	readFileSync,
 	renameSync,
 	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { errnoCode } from "./errno.ts";
 import { isRecord } from "./record.ts";
@@ -38,18 +39,35 @@ export function stateFileStamp(path: string): string | null {
 
 /**
  * Cache derived file state by path and stat stamp, reloading after external edits or replacement.
- * Loaders must return explicit defaults for stable states such as ENOENT and throw read
- * failures (EMFILE, EACCES, ...) so transient errors are never cached.
+ * Parsers receive `undefined` when the path is missing (`ENOENT`) and throw transient read
+ * failures (`EMFILE`, `EACCES`, ...) so errors are never cached.
  */
-export function readStateFileCached<T>(cache: StateFileCache<T>, path: string, load: () => T): T {
-	const signature = stateFileStamp(path);
+export function readStateFileCached<T>(
+	cache: StateFileCache<T>,
+	path: string,
+	parse: (raw: string | undefined) => T,
+): T {
+	const before = stateFileStamp(path);
 	const cached = cache.get(path);
-	if (cached !== undefined && cached.signature === signature) {
+	if (cached !== undefined && cached.signature === before) {
 		return cached.value;
 	}
 	try {
-		const value = load();
-		cache.set(path, { signature, value });
+		let raw: string | undefined;
+		try {
+			raw = readFileSync(path, "utf8");
+		} catch (error) {
+			if (errnoCode(error) !== "ENOENT") {
+				throw error;
+			}
+		}
+		const value = parse(raw);
+		const presenceMatches = (raw === undefined) === (before === null);
+		if (presenceMatches && stateFileStamp(path) === before) {
+			cache.set(path, { signature: before, value });
+		} else {
+			cache.delete(path);
+		}
 		return value;
 	} catch (error) {
 		cache.delete(path);
@@ -65,9 +83,41 @@ export function invalidateStateFileCache<T>(cache: StateFileCache<T>, path?: str
 	}
 }
 
-/** Serialize a synchronous state update across processes without locking readers. */
-export async function withStateFileLock(statePath: string, update: () => undefined): Promise<void> {
+const stateFileQueues = new Map<string, Promise<undefined>>();
+
+async function awaitTurn(previous: Promise<undefined>, signal?: AbortSignal): Promise<void> {
+	if (signal === undefined) {
+		await previous;
+		return;
+	}
+	signal.throwIfAborted();
+	let onAbort: (() => void) | undefined;
+	try {
+		await Promise.race([
+			previous,
+			new Promise<undefined>((resolveTurn) => {
+				onAbort = (): void => {
+					resolveTurn(undefined);
+				};
+				signal.addEventListener("abort", onAbort, { once: true });
+			}),
+		]);
+	} finally {
+		if (onAbort !== undefined) {
+			signal.removeEventListener("abort", onAbort);
+		}
+	}
+	signal.throwIfAborted();
+}
+
+async function acquireStateFileLock(
+	statePath: string,
+	update: () => undefined,
+	signal?: AbortSignal,
+): Promise<void> {
+	signal?.throwIfAborted();
 	const { DatabaseSync } = await import("node:sqlite");
+	signal?.throwIfAborted();
 	mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 });
 	// Never reopen this inode outside SQLite: closing another descriptor can drop its POSIX locks.
 	const lockPath = `${statePath}.lock`;
@@ -81,6 +131,7 @@ export async function withStateFileLock(statePath: string, update: () => undefin
 	using lock = new DatabaseSync(lockPath);
 	lock.exec("PRAGMA journal_mode = MEMORY");
 	for (;;) {
+		signal?.throwIfAborted();
 		try {
 			lock.exec("BEGIN IMMEDIATE");
 			break;
@@ -89,12 +140,46 @@ export async function withStateFileLock(statePath: string, update: () => undefin
 				throw error;
 			}
 			// SQLITE_BUSY: wait without blocking this Pi process or expiring the live owner.
-			await delay(20);
+			if (signal === undefined) {
+				await delay(20);
+			} else {
+				await delay(20, undefined, { signal });
+			}
 		}
 	}
+	signal?.throwIfAborted();
 	// BEGIN can succeed on a read-only connection. Require a real write, then roll it back on close.
 	lock.exec("PRAGMA user_version = 0");
 	update();
+}
+
+/** Serialize a synchronous state update across processes and in-process callers without locking readers. */
+export async function withStateFileLock(
+	statePath: string,
+	update: () => undefined,
+	signal?: AbortSignal,
+): Promise<void> {
+	signal?.throwIfAborted();
+	const key = resolve(statePath);
+	const previous = stateFileQueues.get(key);
+	const finished = Promise.withResolvers<undefined>();
+	const clear = (): undefined => {
+		if (stateFileQueues.get(key) === tail) {
+			stateFileQueues.delete(key);
+		}
+	};
+	const tail = (
+		previous === undefined ? finished.promise : previous.then(() => finished.promise)
+	).then(clear, clear);
+	stateFileQueues.set(key, tail);
+	try {
+		if (previous !== undefined) {
+			await awaitTurn(previous, signal);
+		}
+		await acquireStateFileLock(statePath, update, signal);
+	} finally {
+		finished.resolve(undefined);
+	}
 }
 
 const DIR_FSYNC_IGNORED = new Set(["EINVAL", "EPERM", "EBADF", "EISDIR"]);

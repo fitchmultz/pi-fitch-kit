@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pending voice, speed, and Fast mode commands stop when their session closes. Overlapping `/tts` commands keep the latest choice for each setting, including in PocketMux.
+
 - Pi sessions no longer overwrite each other's voice and speed changes or lose concurrent Fast and Ultrafast toggles.
 
 - Cancelling `/tts` stops it from trying more speech routes. `/copy-message` now recovers when a clipboard reader ignores its timeout.

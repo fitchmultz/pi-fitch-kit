@@ -7,6 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { isDelegatedSubagent } from "./delegated-subagent.ts";
+import { isAbortError } from "./errno.ts";
 import { resolveAgentDir } from "./host.ts";
 import { getDeferredBranch } from "./session-entries.ts";
 import { isRecord } from "./record.ts";
@@ -27,6 +28,7 @@ import type { Phase, Readout } from "./tts-speech.ts";
 import { hasVisibleText } from "./visible-text.ts";
 import {
 	normalizeVoiceName,
+	readSavedTtsConfig,
 	readTtsConfig,
 	saveTtsConfig,
 	SPEED_PRESETS,
@@ -384,18 +386,94 @@ function changeSetting(
 	return undefined;
 }
 
+function isAborted(signal?: AbortSignal): boolean {
+	return signal?.aborted === true;
+}
+
+type ConfigAction = Extract<PocketMuxAction, { action: "config" }>;
+
+function sameConfigAction(left: ConfigAction, right: ConfigAction): boolean {
+	return "voice" in left && "voice" in right
+		? left.voice === right.voice
+		: "rate" in left && "rate" in right && left.rate === right.rate;
+}
+
+async function deliverConfig(
+	ctx: ExtensionContext,
+	send: (action: PocketMuxAction) => Promise<void>,
+	action: ConfigAction,
+	agentDir: string,
+	signal: AbortSignal,
+): Promise<void> {
+	// Re-read saved state before dispatch so a superseded write is never sent to PocketMux.
+	const saved = readSavedTtsConfig(agentDir);
+	if (isAborted(signal)) {
+		return;
+	}
+	if (!saved.ok) {
+		notify(
+			ctx,
+			`TTS: setting saved locally, but could not verify saved config for PocketMux: ${saved.error}`,
+			"warning",
+		);
+		return;
+	}
+	const current: ConfigAction =
+		"voice" in action
+			? { action: "config", voice: saved.config.voice }
+			: { action: "config", rate: saved.config.speed };
+	if (!sameConfigAction(current, action)) {
+		return;
+	}
+	const validationError = pocketMuxActionError(action);
+	if (validationError !== undefined) {
+		notify(ctx, validationError, "warning");
+		return;
+	}
+	try {
+		await send(action);
+		if (!isAborted(signal)) {
+			notify(ctx, sentMessage(action));
+		}
+	} catch (error) {
+		if (!isAborted(signal)) {
+			reportPocketMuxSendError(ctx, action, error);
+		}
+	}
+}
+
 export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 	const { shortcut } = readTtsConfig().config;
 	let lastWarning: string | undefined;
 	const session = new ReadoutSession();
 	const spoken = new Set<string>();
+	let lifecycle = new AbortController();
 	let picker: AbortController | undefined;
+	const pendingSettings = new Map<"voice" | "speed", AbortController>();
 	let playback = 0;
 
-	const pocketMuxManaged = async (ctx: ExtensionContext): Promise<boolean | undefined> => {
+	const abortPendingSettings = (): void => {
+		for (const controller of pendingSettings.values()) {
+			controller.abort();
+		}
+		pendingSettings.clear();
+	};
+
+	const resetLifecycle = (): void => {
+		lifecycle.abort();
+		lifecycle = new AbortController();
+	};
+
+	const pocketMuxManaged = async (
+		ctx: ExtensionContext,
+		signal?: AbortSignal,
+	): Promise<boolean | undefined> => {
 		try {
 			return (await pocketMuxTarget(io)) !== undefined;
 		} catch (error) {
+			if (isAborted(signal)) {
+				return undefined;
+			}
 			if (!isLookupFailure(error)) {
 				return false;
 			}
@@ -404,21 +482,55 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		}
 	};
 
-	const forward = async (ctx: ExtensionContext, action: PocketMuxAction): Promise<boolean> => {
+	const forwardConfig = async (
+		ctx: ExtensionContext,
+		action: ConfigAction,
+		agentDir: string,
+		signal: AbortSignal,
+	): Promise<boolean> => {
+		if (isAborted(signal)) {
+			return true;
+		}
+		let send: Awaited<ReturnType<typeof pocketMuxTarget>>;
+		try {
+			send = await pocketMuxTarget(io);
+		} catch (error) {
+			if (!isAborted(signal)) {
+				const detail = isLookupFailure(error) ? error.message : POCKETMUX_LOOKUP_FAILED;
+				notify(ctx, `TTS: setting saved locally, but ${detail}`, "error");
+			}
+			return true;
+		}
+		if (isAborted(signal)) {
+			return true;
+		}
+		if (send === undefined) {
+			return false;
+		}
+		await deliverConfig(ctx, send, action, agentDir, signal);
+		return true;
+	};
+
+	const forward = async (
+		ctx: ExtensionContext,
+		action: Exclude<PocketMuxAction, ConfigAction>,
+		signal: AbortSignal,
+	): Promise<boolean> => {
+		if (isAborted(signal)) {
+			return true;
+		}
 		const controlsPlayback = action.action === "play" || action.action === "stop";
 		const request = controlsPlayback ? ++playback : playback;
 		let send: Awaited<ReturnType<typeof pocketMuxTarget>>;
 		try {
 			send = await pocketMuxTarget(io);
 		} catch (error) {
-			if (action.action === "config") {
-				const detail = isLookupFailure(error) ? error.message : POCKETMUX_LOOKUP_FAILED;
-				notify(ctx, `TTS: setting saved locally, but ${detail}`, "error");
+			if (isAborted(signal)) {
 				return true;
 			}
 			throw error;
 		}
-		if (controlsPlayback && request !== playback) {
+		if (isAborted(signal) || (controlsPlayback && request !== playback)) {
 			return true;
 		}
 		if (send === undefined) {
@@ -435,9 +547,13 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		}
 		try {
 			await send(action);
-			notify(ctx, sentMessage(action));
+			if (!isAborted(signal)) {
+				notify(ctx, sentMessage(action));
+			}
 		} catch (error) {
-			reportPocketMuxSendError(ctx, action, error);
+			if (!isAborted(signal)) {
+				reportPocketMuxSendError(ctx, action, error);
+			}
 		}
 		return true;
 	};
@@ -455,11 +571,14 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 	const restore = (ctx: ExtensionContext): void => {
 		playback++;
 		picker?.abort();
+		picker = undefined;
 		session.reset();
 		session.setAuto(ctx, restoreAuto(ctx));
 	};
 	pi.on("session_start", (_event, ctx) => {
 		spoken.clear();
+		abortPendingSettings();
+		resetLifecycle();
 		restore(ctx);
 		configFor(ctx);
 	});
@@ -467,6 +586,9 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 	pi.on("session_shutdown", async (_event, ctx) => {
 		playback++;
 		picker?.abort();
+		picker = undefined;
+		abortPendingSettings();
+		resetLifecycle();
 		session.reset();
 		session.auto = false;
 		session.safeRefresh(ctx);
@@ -490,18 +612,24 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 				spoken.add(reply.signature);
 			}
 		} catch (error) {
-			report(ctx, error);
+			if (request === playback) {
+				report(ctx, error);
+			}
 		}
 	});
 
-	const changeAuto = async (ctx: ExtensionContext, arg: string): Promise<void> => {
+	const changeAuto = async (
+		ctx: ExtensionContext,
+		arg: string,
+		sessionSignal: AbortSignal,
+	): Promise<void> => {
 		if (!["", "on", "off", "status"].includes(arg)) {
 			notify(ctx, USAGE, "warning");
 			return;
 		}
 		if (arg === "status") {
-			const managed = await pocketMuxManaged(ctx);
-			if (managed === undefined) {
+			const managed = await pocketMuxManaged(ctx, sessionSignal);
+			if (sessionSignal.aborted || managed === undefined) {
 				return;
 			}
 			if (managed) {
@@ -515,7 +643,10 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 			return;
 		}
 		const value = arg === "" ? "toggle" : arg === "on";
-		if (await forward(ctx, { action: "auto", enabled: value })) {
+		if (
+			(await forward(ctx, { action: "auto", enabled: value }, sessionSignal)) ||
+			sessionSignal.aborted
+		) {
 			return;
 		}
 		const enabled = value === "toggle" ? !session.auto : value;
@@ -524,37 +655,87 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		session.setAuto(ctx, enabled);
 		notify(ctx, `TTS auto-readout: ${session.auto ? "on" : "off"}`);
 	};
+	const resolveSettingInput = async (
+		ctx: ExtensionContext,
+		config: TtsConfig,
+		key: "voice" | "speed",
+		arg: string,
+		sessionSignal: AbortSignal,
+	): Promise<string | undefined> => {
+		picker?.abort();
+		picker = undefined;
+		if (arg !== "") {
+			return arg;
+		}
+		const currentPicker = new AbortController();
+		picker = currentPicker;
+		const pickerSignal = AbortSignal.any([sessionSignal, currentPicker.signal]);
+		const current = key === "voice" ? config.voice : formatTtsRate(config.speed);
+		let value: string | undefined;
+		try {
+			value = await settingValue(ctx, key, current, pickerSignal);
+		} finally {
+			if (picker === currentPicker) {
+				picker = undefined;
+			}
+		}
+		return isAborted(pickerSignal) ? undefined : value;
+	};
 	const setting = async (
 		ctx: ExtensionContext,
 		config: TtsConfig,
 		key: "voice" | "speed",
 		arg: string,
+		sessionSignal: AbortSignal,
 	): Promise<void> => {
-		picker?.abort();
-		picker = new AbortController();
-		const { signal } = picker;
-		const current = key === "voice" ? config.voice : formatTtsRate(config.speed);
-		const value = arg === "" ? await settingValue(ctx, key, current, signal) : arg;
-		if (signal.aborted || value === undefined) {
+		const value = await resolveSettingInput(ctx, config, key, arg, sessionSignal);
+		if (value === undefined || isAborted(sessionSignal)) {
 			return;
 		}
 		const patch = changeSetting(ctx, key, value);
 		if (patch === undefined) {
 			return;
 		}
-		await saveTtsConfig(patch, resolveAgentDir(ctx));
-		const update = "voice" in patch ? patch : { rate: patch.speed };
-		if (!(await forward(ctx, { action: "config", ...update }))) {
-			notify(ctx, `TTS ${key}: ${"voice" in patch ? patch.voice : formatTtsRate(patch.speed)}`);
+		// Supersede only in-flight updates for the same setting key so voice and speed coexist.
+		pendingSettings.get(key)?.abort();
+		const controller = new AbortController();
+		pendingSettings.set(key, controller);
+		const signal = AbortSignal.any([sessionSignal, controller.signal]);
+		const agentDir = resolveAgentDir(ctx);
+		try {
+			await saveTtsConfig(patch, agentDir, signal);
+			if (isAborted(signal)) {
+				return;
+			}
+			const update = "voice" in patch ? patch : { rate: patch.speed };
+			if (
+				!(await forwardConfig(ctx, { action: "config", ...update }, agentDir, signal)) &&
+				!isAborted(signal)
+			) {
+				notify(ctx, `TTS ${key}: ${"voice" in patch ? patch.voice : formatTtsRate(patch.speed)}`);
+			}
+		} catch (error) {
+			if (isAborted(signal) && isAbortError(error)) {
+				return;
+			}
+			throw error;
+		} finally {
+			if (pendingSettings.get(key) === controller) {
+				pendingSettings.delete(key);
+			}
 		}
 	};
 
 	const play = async (
 		ctx: ExtensionContext,
 		settings: TtsSettings,
+		sessionSignal: AbortSignal,
 		index?: number,
 	): Promise<void> => {
-		if (await forward(ctx, { action: "play", index: index ?? 1 })) {
+		if (
+			(await forward(ctx, { action: "play", index: index ?? 1 }, sessionSignal)) ||
+			sessionSignal.aborted
+		) {
 			return;
 		}
 		if (index === undefined) {
@@ -564,50 +745,59 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		}
 	};
 
-	const run = async (args: string, ctx: ExtensionContext): Promise<void> => {
+	const run = async (
+		args: string,
+		ctx: ExtensionContext,
+		sessionSignal: AbortSignal,
+	): Promise<void> => {
 		const settings = configFor(ctx);
 		const input = args.trim();
 		switch (input) {
 			case "":
-				return play(ctx, settings);
+				return play(ctx, settings, sessionSignal);
 			case "stop": {
 				const status = session.stop(ctx);
-				if (!(await forward(ctx, { action: "stop" }))) {
+				if (!(await forward(ctx, { action: "stop" }, sessionSignal)) && !sessionSignal.aborted) {
 					notify(ctx, status);
 				}
 				return;
 			}
 			case "status": {
-				const managed = await pocketMuxManaged(ctx);
-				session.status(ctx, settings, managed === true);
+				const managed = await pocketMuxManaged(ctx, sessionSignal);
+				if (!sessionSignal.aborted) {
+					session.status(ctx, settings, managed === true);
+				}
 				return;
 			}
 			case "on":
 			case "off":
-				return changeAuto(ctx, input);
+				return changeAuto(ctx, input, sessionSignal);
 			default:
 				break;
 		}
 		const [name = "", ...words] = input.split(/\s+/);
 		const arg = words.join(" ");
 		if (name === "auto") {
-			return changeAuto(ctx, arg);
+			return changeAuto(ctx, arg, sessionSignal);
 		}
 		if (name === "voice" || name === "speed") {
-			return setting(ctx, settings.config, name, arg);
+			return setting(ctx, settings.config, name, arg, sessionSignal);
 		}
 		const index = name === "play" ? playIndex(arg) : undefined;
 		if (index !== undefined) {
-			await play(ctx, settings, index);
+			await play(ctx, settings, sessionSignal, index);
 		} else {
 			notify(ctx, USAGE, "warning");
 		}
 	};
 	const handler = async (args: string, ctx: ExtensionContext): Promise<void> => {
+		const { signal } = lifecycle;
 		try {
-			await run(args, ctx);
+			await run(args, ctx, signal);
 		} catch (error) {
-			report(ctx, error);
+			if (!signal.aborted) {
+				report(ctx, error);
+			}
 		}
 	};
 	if (shortcut !== false) {
