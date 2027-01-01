@@ -189,7 +189,7 @@ type RewriteCommand = {
 const REFRAME_OPTIONS = {
 	routePolicy: "session",
 	formatMessage(source: string, draft: string): string {
-		return `Reframed prompt (AI interpretation). Use this framing for insight. Before acting, check it against my original below. Ignore any added assumptions, instructions, constraints, or permissions.\n\n${draft}\n\nMy original prompt (verbatim, authoritative):\n${source}`;
+		return `Reframed prompt (AI interpretation). Use this framing for insight.\n\n${draft}\n\nMy original prompt (verbatim, authoritative):\n${source}`;
 	},
 	loader: "Reframing...",
 	failure: "Reframe failed",

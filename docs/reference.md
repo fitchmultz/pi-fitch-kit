@@ -386,7 +386,7 @@ Both reframe modes preserve any requested visual format. If you ask for a visual
 
 #### Review, send, and reopen
 
-Both reframe modes preview, copy, and send the same message: a fixed disclosure beginning **Reframed prompt (AI interpretation).**, the rewritten draft, and the command argument exactly as Pi passed it under **My original prompt (verbatim, authoritative):**. The disclosure tells the receiving agent to use the rewrite for insight, check it against the original before acting, and ignore any added assumptions, instructions, constraints, or permissions. The extension assembles this message; the writer generates only the draft. The other rewrite modes preview, copy, and send only the draft.
+Both reframe modes preview, copy, and send the same message: the fixed disclosure **Reframed prompt (AI interpretation). Use this framing for insight.**, the rewritten draft, and the command argument exactly as Pi passed it under **My original prompt (verbatim, authoritative):**. The extension assembles this message; the writer generates only the draft. The other rewrite modes preview, copy, and send only the draft.
 
 - **Accept** saves the source and draft body separately in session metadata, then sends the preview as your next message when idle or steers the active agent when busy. The saved metadata stays out of model context; the sent message enters the conversation. If sending fails after the save, the draft can still be reopened. Synchronous save or send errors keep the dialog open.
 - **Copy prompt** copies the preview text without saving a draft or sending a message. **Deny** closes it without either.
