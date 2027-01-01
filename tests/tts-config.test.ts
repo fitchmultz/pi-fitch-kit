@@ -3,6 +3,8 @@ import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:f
 import { join } from "node:path";
 import { test } from "node:test";
 import { type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
+import { readToggleState } from "../extensions/fast-mode-policy.ts";
+import { writeStateFileAtomic } from "../extensions/state-file.ts";
 import tts from "../extensions/tts.ts";
 import {
 	DEFAULT_PI_TTS_CONFIG,
@@ -274,6 +276,74 @@ await test("TTS config cache handles transient fs errors, stat failures and exte
 			await command.handler("status", ctx);
 			assert.equal(configReads(), afterSave + 1, "saved tts.json reloads once");
 			assert.match(notices.at(-1) ?? "", /1\.75x/);
+		},
+	);
+
+	await t.test(
+		"observes missing to present to missing across realistic atomic swaps and TOCTOU races",
+		(st) => {
+			const dir = temp(st);
+			const ttsFile = ttsConfigFile(dir);
+			const toggleFile = join(dir, "anthropic-fast.json");
+
+			// Realistic atomic swap lifecycle: missing -> present -> replaced -> missing.
+			assert.equal(readTtsConfig(dir).config.voice, DEFAULT_PI_TTS_CONFIG.voice);
+			assert.equal(readToggleState(toggleFile), null);
+			writeStateFileAtomic(ttsFile, JSON.stringify({ voice: "Puck", speed: 2 }));
+			writeStateFileAtomic(toggleFile, JSON.stringify({ enabled: true }));
+			assert.equal(readTtsConfig(dir).config.voice, "Puck");
+			assert.equal(readTtsConfig(dir).config.speed, 2);
+			assert.deepEqual(readToggleState(toggleFile), { enabled: true });
+			writeStateFileAtomic(ttsFile, JSON.stringify({ voice: "Aoede", speed: 1.5 }));
+			assert.equal(readTtsConfig(dir).config.voice, "Aoede");
+			rmSync(ttsFile);
+			rmSync(toggleFile);
+			assert.equal(readTtsConfig(dir).config.voice, DEFAULT_PI_TTS_CONFIG.voice);
+			assert.equal(readTtsConfig(dir).blockedReason, undefined);
+			assert.equal(readToggleState(toggleFile), null);
+
+			// TOCTOU: file appears immediately after an ENOENT stat must never poison the null cache.
+			const toctouDir = temp(st);
+			const toctouTts = ttsConfigFile(toctouDir);
+			const toctouToggle = join(toctouDir, "anthropic-fast.json");
+			let injectTtsOnce = true;
+			let injectToggleOnce = true;
+			interceptFsSync(st, "statSync", (path) => {
+				if (injectTtsOnce && path === toctouTts) {
+					injectTtsOnce = false;
+					writeFileSync(toctouTts, JSON.stringify({ voice: "Puck", baseUrl: "not-a-url" }));
+					throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+				}
+				if (injectToggleOnce && path === toctouToggle) {
+					injectToggleOnce = false;
+					writeFileSync(toctouToggle, JSON.stringify({ enabled: true }));
+					throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+				}
+			});
+			// First read observes the newly created file, but must not cache it under the null stamp.
+			assert.ok(readTtsConfig(toctouDir).blockedReason !== undefined);
+			assert.deepEqual(readToggleState(toctouToggle), { enabled: true });
+			// Deleting returns to missing defaults without serving deleted state.
+			rmSync(toctouTts);
+			rmSync(toctouToggle);
+			assert.equal(readTtsConfig(toctouDir).blockedReason, undefined);
+			assert.equal(readTtsConfig(toctouDir).config.voice, DEFAULT_PI_TTS_CONFIG.voice);
+			assert.equal(readToggleState(toctouToggle), null);
+
+			// TOCTOU: file replaced between initial stat and read must not cache the new value under the old stamp.
+			const swapDir = temp(st);
+			const swapFile = join(swapDir, "xai-fast.json");
+			writeStateFileAtomic(swapFile, JSON.stringify({ enabled: false }));
+			let swapOnce = true;
+			interceptFsSync(st, "readFileSync", (path) => {
+				if (swapOnce && path === swapFile) {
+					swapOnce = false;
+					writeStateFileAtomic(swapFile, JSON.stringify({ enabled: true }));
+				}
+			});
+			assert.deepEqual(readToggleState(swapFile), { enabled: true });
+			rmSync(swapFile);
+			assert.equal(readToggleState(swapFile), null);
 		},
 	);
 });

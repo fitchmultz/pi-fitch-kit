@@ -60,22 +60,32 @@ export function ttsConfigFile(agentDir = getAgentDir()): string {
 	return join(agentDir, "tts.json");
 }
 
-function readFields(agentDir: string): Record<string, unknown> {
+function parseTtsJson(raw: string | undefined, path: string): Record<string, unknown> {
+	if (raw === undefined) {
+		return {};
+	}
 	try {
-		const data: unknown = JSON.parse(readFileSync(ttsConfigFile(agentDir), "utf8"));
+		const data: unknown = JSON.parse(raw);
 		if (isRecord(data)) {
 			return data;
 		}
 		throw new SyntaxError("Expected an object");
 	} catch (error) {
+		if (error instanceof SyntaxError) {
+			throw new Error(`Invalid ${path}. Expected a JSON object. Fix the file and retry.`, {
+				cause: error,
+			});
+		}
+		throw error;
+	}
+}
+
+function readFieldsFromPath(path: string): Record<string, unknown> {
+	try {
+		return parseTtsJson(readFileSync(path, "utf8"), path);
+	} catch (error) {
 		if (errnoCode(error) === "ENOENT") {
 			return {};
-		}
-		if (error instanceof SyntaxError) {
-			throw new Error(
-				`Invalid ${ttsConfigFile(agentDir)}. Expected a JSON object. Fix the file and retry.`,
-				{ cause: error },
-			);
 		}
 		throw error;
 	}
@@ -135,24 +145,36 @@ function blocked(config: TtsConfig, reason: string): TtsSettings {
 
 const ttsConfigCache: StateFileCache<TtsSettings> = new Map();
 
+function readCachedTtsSettings(path: string): TtsSettings {
+	return readStateFileCached(ttsConfigCache, path, (raw) => {
+		const { config, invalid } = parseFields(parseTtsJson(raw, path));
+		if (invalid.includes("baseUrl")) {
+			return blocked(
+				config,
+				`Invalid baseUrl in ${path}. Set an HTTP or HTTPS URL or remove the field.`,
+			);
+		}
+		return invalid.length === 0
+			? { config }
+			: {
+					config,
+					warning: `Invalid tts.json settings: ${invalid.join(", ")}. Using defaults for these settings.`,
+				};
+	});
+}
+
+export function readSavedTtsConfig(agentDir = getAgentDir()): TtsConfig | undefined {
+	try {
+		return readCachedTtsSettings(ttsConfigFile(agentDir)).config;
+	} catch {
+		return undefined;
+	}
+}
+
 export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
 	const path = ttsConfigFile(agentDir);
 	try {
-		return readStateFileCached(ttsConfigCache, path, () => {
-			const { config, invalid } = parseFields(readFields(agentDir));
-			if (invalid.includes("baseUrl")) {
-				return blocked(
-					config,
-					`Invalid baseUrl in ${path}. Set an HTTP or HTTPS URL or remove the field.`,
-				);
-			}
-			return invalid.length === 0
-				? { config }
-				: {
-						config,
-						warning: `Invalid tts.json settings: ${invalid.join(", ")}. Using defaults for these settings.`,
-					};
-		});
+		return readCachedTtsSettings(path);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		const code = errnoCode(error);
@@ -167,11 +189,16 @@ export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
 export async function saveTtsConfig(
 	patch: Partial<TtsConfig>,
 	agentDir = getAgentDir(),
+	signal?: AbortSignal,
 ): Promise<void> {
 	const path = ttsConfigFile(agentDir);
-	await withStateFileLock(path, () => {
-		const raw = readFields(agentDir);
-		writeStateFileAtomic(path, `${JSON.stringify({ ...raw, ...patch }, null, 2)}\n`);
-		invalidateStateFileCache(ttsConfigCache, path);
-	});
+	await withStateFileLock(
+		path,
+		() => {
+			const raw = readFieldsFromPath(path);
+			writeStateFileAtomic(path, `${JSON.stringify({ ...raw, ...patch }, null, 2)}\n`);
+			invalidateStateFileCache(ttsConfigCache, path);
+		},
+		signal,
+	);
 }
