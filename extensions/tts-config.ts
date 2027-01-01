@@ -163,11 +163,23 @@ function readCachedTtsSettings(path: string): TtsSettings {
 	});
 }
 
-export function readSavedTtsConfig(agentDir = getAgentDir()): TtsConfig | undefined {
+function formatReadError(path: string, error: unknown): string {
+	const message = error instanceof Error ? error.message : String(error);
+	const code = errnoCode(error);
+	const suffix = code !== undefined && !message.includes(code) ? ` (${code})` : "";
+	return message.includes(path)
+		? `${message}${suffix}`
+		: `Cannot read ${path}: ${message}${suffix}`;
+}
+
+export type SavedTtsConfigResult = { ok: true; config: TtsConfig } | { ok: false; error: string };
+
+export function readSavedTtsConfig(agentDir = getAgentDir()): SavedTtsConfigResult {
+	const path = ttsConfigFile(agentDir);
 	try {
-		return readCachedTtsSettings(ttsConfigFile(agentDir)).config;
-	} catch {
-		return undefined;
+		return { ok: true, config: readCachedTtsSettings(path).config };
+	} catch (error) {
+		return { ok: false, error: formatReadError(path, error) };
 	}
 }
 
@@ -176,13 +188,7 @@ export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
 	try {
 		return readCachedTtsSettings(path);
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		const code = errnoCode(error);
-		const suffix = code !== undefined && !message.includes(code) ? ` (${code})` : "";
-		return blocked(
-			{ ...DEFAULT_PI_TTS_CONFIG },
-			message.includes(path) ? `${message}${suffix}` : `Cannot read ${path}: ${message}${suffix}`,
-		);
+		return blocked({ ...DEFAULT_PI_TTS_CONFIG }, formatReadError(path, error));
 	}
 }
 

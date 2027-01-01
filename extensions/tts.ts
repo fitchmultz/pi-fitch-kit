@@ -392,16 +392,6 @@ function isAborted(signal?: AbortSignal): boolean {
 
 type ConfigAction = Extract<PocketMuxAction, { action: "config" }>;
 
-function savedConfigAction(agentDir: string, action: ConfigAction): ConfigAction | undefined {
-	const config = readSavedTtsConfig(agentDir);
-	if (config === undefined) {
-		return undefined;
-	}
-	return "voice" in action
-		? { action: "config", voice: config.voice }
-		: { action: "config", rate: config.speed };
-}
-
 function sameConfigAction(left: ConfigAction, right: ConfigAction): boolean {
 	return "voice" in left && "voice" in right
 		? left.voice === right.voice
@@ -413,12 +403,26 @@ async function deliverConfig(
 	send: (action: PocketMuxAction) => Promise<void>,
 	action: ConfigAction,
 	agentDir: string,
-	sessionSignal: AbortSignal,
 	signal: AbortSignal,
 ): Promise<void> {
-	// Re-read saved state before dispatch so another session's newer write is never overwritten.
-	const before = savedConfigAction(agentDir, action);
-	if (isAborted(signal) || before === undefined || !sameConfigAction(before, action)) {
+	// Re-read saved state before dispatch so a superseded write is never sent to PocketMux.
+	const saved = readSavedTtsConfig(agentDir);
+	if (isAborted(signal)) {
+		return;
+	}
+	if (!saved.ok) {
+		notify(
+			ctx,
+			`TTS: setting saved locally, but could not verify saved config for PocketMux: ${saved.error}`,
+			"warning",
+		);
+		return;
+	}
+	const current: ConfigAction =
+		"voice" in action
+			? { action: "config", voice: saved.config.voice }
+			: { action: "config", rate: saved.config.speed };
+	if (!sameConfigAction(current, action)) {
 		return;
 	}
 	const validationError = pocketMuxActionError(action);
@@ -426,30 +430,14 @@ async function deliverConfig(
 		notify(ctx, validationError, "warning");
 		return;
 	}
-	let current = action;
 	try {
-		for (;;) {
-			await send(current);
-			if (isAborted(sessionSignal)) {
-				return;
-			}
-			// Reconcile if another writer changed this setting while send() was in flight.
-			const after = savedConfigAction(agentDir, current);
-			if (
-				after === undefined ||
-				sameConfigAction(after, current) ||
-				pocketMuxActionError(after) !== undefined
-			) {
-				break;
-			}
-			current = after;
-		}
-		if (!isAborted(signal) && sameConfigAction(current, action)) {
+		await send(action);
+		if (!isAborted(signal)) {
 			notify(ctx, sentMessage(action));
 		}
 	} catch (error) {
 		if (!isAborted(signal)) {
-			reportPocketMuxSendError(ctx, current, error);
+			reportPocketMuxSendError(ctx, action, error);
 		}
 	}
 }
@@ -498,7 +486,6 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		ctx: ExtensionContext,
 		action: ConfigAction,
 		agentDir: string,
-		sessionSignal: AbortSignal,
 		signal: AbortSignal,
 	): Promise<boolean> => {
 		if (isAborted(signal)) {
@@ -520,7 +507,7 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		if (send === undefined) {
 			return false;
 		}
-		await deliverConfig(ctx, send, action, agentDir, sessionSignal, signal);
+		await deliverConfig(ctx, send, action, agentDir, signal);
 		return true;
 	};
 
@@ -722,13 +709,7 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 			}
 			const update = "voice" in patch ? patch : { rate: patch.speed };
 			if (
-				!(await forwardConfig(
-					ctx,
-					{ action: "config", ...update },
-					agentDir,
-					sessionSignal,
-					signal,
-				)) &&
+				!(await forwardConfig(ctx, { action: "config", ...update }, agentDir, signal)) &&
 				!isAborted(signal)
 			) {
 				notify(ctx, `TTS ${key}: ${"voice" in patch ? patch.voice : formatTtsRate(patch.speed)}`);

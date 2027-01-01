@@ -287,13 +287,14 @@ await test("TTS supersedes same-key updates without PocketMux divergence while p
 			},
 			write: async (frame) => {
 				const idx = ++writeCalls;
+				// Like process.stdout.write, bytes enqueue synchronously on invocation; only drain completion is async.
+				const match = /\x1b\]7780;([^\x07]+)\x07/.exec(frame);
+				assert.ok(match?.[1] !== undefined);
+				sentActions.push(requireRecord(JSON.parse(match[1]), "pocketmux frame"));
 				if (slowFirstWrite && idx === 1) {
 					firstWriteStarted.resolve(undefined);
 					await releaseFirstWrite.promise;
 				}
-				const match = /\x1b\]7780;([^\x07]+)\x07/.exec(frame);
-				assert.ok(match?.[1] !== undefined);
-				sentActions.push(requireRecord(JSON.parse(match[1]), "pocketmux frame"));
 			},
 		}),
 	);
@@ -360,8 +361,9 @@ await test("TTS supersedes same-key updates without PocketMux divergence while p
 		["Fenrir"],
 	);
 
-	// Same-key and distinct-key updates must not freeze on a slow/hung PocketMux write, and overlapping sends reconcile to the saved voice.
+	// Same-key and distinct-key updates must not freeze on a slow/hung PocketMux write drain callback.
 	sentActions.length = 0;
+	notices.length = 0;
 	slowFirstQuery = false;
 	writeCalls = 0;
 	slowFirstWrite = true;
@@ -374,11 +376,15 @@ await test("TTS supersedes same-key updates without PocketMux divergence while p
 	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { voice: "Charon", speed: 2 });
 	assert.deepEqual(
 		sentActions.map((entry) => entry["voice"] ?? entry["rate"]),
-		[2, "Charon", "Leda", "Charon"],
+		["Leda", 2, "Charon"],
+	);
+	assert.equal(
+		notices.some((message) => message.includes("Leda")),
+		false,
 	);
 });
 
-await test("Two sessions sharing agentDir and PocketMux skip stale lookup sends, reconcile overlapping writes, and preserve distinct keys", async (t) => {
+await test("Two sessions sharing agentDir and PocketMux skip stale lookup sends, isolate viewers, preserve distinct keys, and surface read failures", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "kit-tts-cross-session-"));
 	t.after(() => rmSync(dir, { force: true, recursive: true }));
 	t.mock.property(process, "env", {
@@ -410,28 +416,28 @@ await test("Two sessions sharing agentDir and PocketMux skip stale lookup sends,
 					return "/dev/ttys001\t/dev/ttys001\n/dev/ttys001\t\txterm.js\t100\n";
 				},
 				write: async (frame) => {
+					const match = /\x1b\]7780;([^\x07]+)\x07/.exec(frame);
+					assert.ok(match?.[1] !== undefined);
+					frames.push(requireRecord(JSON.parse(match[1]), "pocketmux frame"));
 					writeHit.get(tag)?.resolve(undefined);
 					const gate = holdWrite.get(tag);
 					if (gate !== undefined) {
 						holdWrite.delete(tag);
 						await gate.promise;
 					}
-					const match = /\x1b\]7780;([^\x07]+)\x07/.exec(frame);
-					assert.ok(match?.[1] !== undefined);
-					frames.push(requireRecord(JSON.parse(match[1]), "pocketmux frame"));
 				},
 			}),
 		);
 		const ext = soleExtension(loaded);
 		const manager = SessionManager.inMemory(dir);
 		const base = await offlineToolContext(dir, `tts-${tag}`, manager);
-		const notices: string[] = [];
+		const notices: Array<{ message: string; level: string | undefined }> = [];
 		const ctx: ExtensionContext & { agentDir: string } = {
 			...base,
 			agentDir: dir,
 			mode: "tui",
 			hasUI: true,
-			ui: { ...base.ui, notify: (message) => notices.push(message) },
+			ui: { ...base.ui, notify: (message, level) => notices.push({ message, level }) },
 		};
 		return { cmd: commandFor(ext.commands, "tts"), ctx, notices };
 	};
@@ -453,26 +459,9 @@ await test("Two sessions sharing agentDir and PocketMux skip stale lookup sends,
 		frames.map((entry) => entry["voice"]),
 		["Aoede"],
 	);
-	assert.deepEqual(sessionA.notices, []);
+	assert.equal(sessionA.notices.length, 0);
 
-	// 2. Overlapping async writes: A starts write(Kore), B writes Fenrir first, A finishes and reconciles to Fenrir.
-	frames.length = 0;
-	const wA = Promise.withResolvers<undefined>();
-	const wHitA = Promise.withResolvers<undefined>();
-	holdWrite.set("a", wA);
-	writeHit.set("a", wHitA);
-	const aKore = sessionA.cmd.handler("voice Kore", sessionA.ctx);
-	await wHitA.promise;
-	await sessionB.cmd.handler("voice Fenrir", sessionB.ctx);
-	wA.resolve(undefined);
-	await aKore;
-	assert.equal(requireRecord(JSON.parse(readFileSync(file, "utf8")), "tts")["voice"], "Fenrir");
-	assert.deepEqual(
-		frames.map((entry) => entry["voice"]),
-		["Fenrir", "Kore", "Fenrir"],
-	);
-
-	// 3. Distinct keys across sessions: A waits on voice lookup while B saves speed; both reach PocketMux.
+	// 2. Distinct keys across sessions: A waits on voice lookup while B saves speed; both reach PocketMux.
 	frames.length = 0;
 	const qA2 = Promise.withResolvers<undefined>();
 	const qHitA2 = Promise.withResolvers<undefined>();
@@ -489,29 +478,65 @@ await test("Two sessions sharing agentDir and PocketMux skip stale lookup sends,
 		[1.75, "Zephyr"],
 	);
 
-	// 4. Viewer-scoped isolation: a non-PocketMux session updating tts.json suppresses A's stale send without broadcasting B's value.
-	frames.length = 0;
+	// 3. Viewer-scoped isolation during lookup and during in-flight write: non-PocketMux updates never replay into A's PocketMux client.
 	const ghosttyLoaded = await loadFactory(dir, (pi) =>
 		ttsExtension(pi, { isTTY: false, query: async () => "", write: async () => {} }),
 	);
 	const ghosttyBase = await offlineToolContext(dir, "tts-ghostty", SessionManager.inMemory(dir));
 	const ghosttyCmd = commandFor(soleExtension(ghosttyLoaded).commands, "tts");
+	const ghosttyCtx: ExtensionContext & { agentDir: string } = {
+		...ghosttyBase,
+		agentDir: dir,
+		hasUI: false,
+	};
+
+	frames.length = 0;
 	const qA3 = Promise.withResolvers<undefined>();
 	const qHitA3 = Promise.withResolvers<undefined>();
 	holdQuery.set("a", qA3);
 	queryHit.set("a", qHitA3);
 	const aCallirrhoe = sessionA.cmd.handler("voice Callirrhoe", sessionA.ctx);
 	await qHitA3.promise;
-	const ghosttyCtx: ExtensionContext & { agentDir: string } = {
-		...ghosttyBase,
-		agentDir: dir,
-		hasUI: false,
-	};
 	await ghosttyCmd.handler("voice Umbriel", ghosttyCtx);
 	qA3.resolve(undefined);
 	await aCallirrhoe;
 	assert.equal(requireRecord(JSON.parse(readFileSync(file, "utf8")), "tts")["voice"], "Umbriel");
 	assert.deepEqual(frames, []);
+
+	frames.length = 0;
+	const wA = Promise.withResolvers<undefined>();
+	const wHitA = Promise.withResolvers<undefined>();
+	holdWrite.set("a", wA);
+	writeHit.set("a", wHitA);
+	const aKore = sessionA.cmd.handler("voice Kore", sessionA.ctx);
+	await wHitA.promise;
+	await ghosttyCmd.handler("voice Umbriel", ghosttyCtx);
+	wA.resolve(undefined);
+	await aKore;
+	assert.equal(requireRecord(JSON.parse(readFileSync(file, "utf8")), "tts")["voice"], "Umbriel");
+	assert.deepEqual(
+		frames.map((entry) => entry["voice"]),
+		["Kore"],
+	);
+
+	// 4. Post-save verification read failure surfaces a warning instead of silently dropping PocketMux delivery.
+	frames.length = 0;
+	sessionA.notices.splice(0);
+	const qA4 = Promise.withResolvers<undefined>();
+	const qHitA4 = Promise.withResolvers<undefined>();
+	holdQuery.set("a", qA4);
+	queryHit.set("a", qHitA4);
+	const aFenrir = sessionA.cmd.handler("voice Fenrir", sessionA.ctx);
+	await qHitA4.promise;
+	writeFileSync(file, "{broken");
+	qA4.resolve(undefined);
+	await aFenrir;
+	assert.deepEqual(frames, []);
+	assert.equal(sessionA.notices.length, 1);
+	const [notice] = sessionA.notices;
+	assert.ok(notice !== undefined);
+	assert.equal(notice.level, "warning");
+	assert.match(notice.message, /saved locally, but could not verify saved config for PocketMux/i);
 });
 
 await test("Fast-mode startup and commands cancel on shutdown, keep FIFO order, and skip locks when ineligible", async (t) => {
