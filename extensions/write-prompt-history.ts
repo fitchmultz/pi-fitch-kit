@@ -50,11 +50,11 @@ function providerSummaryStandIn(messages: readonly piAi.Message[]): piAi.UserMes
 	return isUserMessage(standIn) ? standIn : undefined;
 }
 
-function userMessage(message: piAi.UserMessage): piAi.UserMessage {
+function userMessage(message: piAi.UserMessage, fallbackOrigin?: MessageOrigin): piAi.UserMessage {
 	const { content, timestamp } = message;
 	return withOrigin<piAi.UserMessage>(
 		{ role: "user", content, timestamp },
-		readMessageOrigin(message),
+		readMessageOrigin(message) ?? fallbackOrigin,
 	);
 }
 
@@ -182,18 +182,19 @@ function flattenMessages(
 	let summaryIndex = -1;
 	const standIn = providerSummaryStandIn(messages);
 	if (standIn !== undefined) {
-		out.push(withOrigin(userMessage(standIn), readMessageOrigin(standIn) ?? COMPACTION_ORIGIN));
+		out.push(userMessage(standIn, COMPACTION_ORIGIN));
 	}
 	for (const [sourceIndex, message] of messages.entries()) {
 		// Current instructions come from getSystemPrompt(), once. Transcript hosts
 		// also retain historical system messages with tool declarations; those are
 		// not conversation and must not enable tools in this off-transcript writer.
 		if (message.role === "user") {
-			if (sourceIndex === compactionIndex) {
+			const isCompactionSummary = sourceIndex === compactionIndex;
+			if (isCompactionSummary) {
 				summaryIndex = out.length;
 			}
 			// Image preparation replaces only message.content; a shallow copy keeps history intact.
-			out.push(userMessage(message));
+			out.push(userMessage(message, isCompactionSummary ? COMPACTION_ORIGIN : undefined));
 			continue;
 		}
 		if (message.role === "assistant") {
@@ -207,8 +208,11 @@ function flattenMessages(
 	return { messages: out, summaryIndex, standIn };
 }
 
-export function flattenToolHistory(messages: readonly piAi.Message[]): piAi.Message[] {
-	return flattenMessages(messages).messages;
+export function flattenToolHistory(
+	messages: readonly piAi.Message[],
+	compactionIndex?: number,
+): piAi.Message[] {
+	return flattenMessages(messages, undefined, compactionIndex).messages;
 }
 
 function messageText(message: piAi.Message): string {

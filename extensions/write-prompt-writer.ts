@@ -464,7 +464,7 @@ async function completeCandidate(
 				route.prefixCompactionIndex,
 				route.omittedMedia,
 			)
-		: flattenToolHistory(route.prefix);
+		: flattenToolHistory(route.prefix, route.prefixCompactionIndex);
 	const hydratedPrefix =
 		route.hydratePrefix?.(prefixMessages, route.omittedMedia) ?? prefixMessages;
 	const outgoing = [...hydratedPrefix, ...flattenToolHistory([...request.history, pending])];
