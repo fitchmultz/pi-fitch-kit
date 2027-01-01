@@ -66,7 +66,7 @@ export function invalidateStateFileCache<T>(cache: StateFileCache<T>, path?: str
 }
 
 /** Serialize a synchronous state update across processes without locking readers. */
-export async function withStateFileLock(statePath: string, update: () => void): Promise<void> {
+export async function withStateFileLock(statePath: string, update: () => undefined): Promise<void> {
 	const { DatabaseSync } = await import("node:sqlite");
 	mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 });
 	// Never reopen this inode outside SQLite: closing another descriptor can drop its POSIX locks.

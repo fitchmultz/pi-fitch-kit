@@ -83,7 +83,9 @@ const applyStartupFlags = async (
 	if (fast || ultrafast) {
 		const tier = ultrafast ? "ultrafast" : undefined;
 		const path = OPENAI_TOGGLE.statePath(ctx);
-		await withStateFileLock(path, () => writeEnabled(path, true, tier));
+		await withStateFileLock(path, () => {
+			writeEnabled(path, true, tier);
+		});
 	}
 	return undefined;
 };
@@ -280,9 +282,9 @@ const runToggleCommand = async (
 	const { command } = parsed;
 	const { toggle } = request;
 	if (TOGGLE_VERBS.has(command)) {
-		await withStateFileLock(toggle.statePath(ctx), () =>
-			applyToggleCommand(ctx, session, toggle, command),
-		);
+		await withStateFileLock(toggle.statePath(ctx), () => {
+			applyToggleCommand(ctx, session, toggle, command);
+		});
 	} else {
 		applyToggleCommand(ctx, session, toggle, command);
 	}
@@ -457,9 +459,9 @@ const runUltrafastCommand = async (
 		return;
 	}
 	if (!parsed.local && parsed.command !== "status") {
-		await withStateFileLock(OPENAI_TOGGLE.statePath(ctx), () =>
-			applyUltrafastCommand(ctx, session, pi, parsed),
-		);
+		await withStateFileLock(OPENAI_TOGGLE.statePath(ctx), () => {
+			applyUltrafastCommand(ctx, session, pi, parsed);
+		});
 	} else {
 		applyUltrafastCommand(ctx, session, pi, parsed);
 	}
