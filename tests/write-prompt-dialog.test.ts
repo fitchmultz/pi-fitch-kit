@@ -505,7 +505,10 @@ await test("strips VT/OSC sequences and supports remapped keybindings and menu w
 			);
 			if (action === "Accept") {
 				assert.equal(harness.getSent(), "better prompt");
-				assert.deepEqual(harness.getSendOptions(), { deliverAs: "steer" });
+				assert.deepEqual(harness.getSendOptions(), {
+					deliverAs: "steer",
+					origin: { kind: "human" },
+				});
 			} else {
 				assert.equal(harness.getSent(), undefined);
 				assert.equal(editorText, action === "Restore original" ? "/draft original TUI input" : "");

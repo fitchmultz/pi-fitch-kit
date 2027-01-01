@@ -2,6 +2,7 @@ import type * as piAi from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import { ai } from "./host-ai.ts";
 import { isRecord } from "./record.ts";
+import { type MessageOrigin, readMessageOrigin, withOrigin } from "./message-origin.ts";
 import {
 	blockMediaModality,
 	type MediaModality,
@@ -19,6 +20,9 @@ const MIN_CLIPPED_BOUNDARY_TOKENS = 256;
 const MAX_NOTE_POINTERS = 8;
 const MAX_NOTE_MARKER_CHARS = 600;
 const NOTE_PATH_PATTERN = /(?:^|[\s("'`])((?:[^\s"'`()]*\/)?\.pi\/notes\/[^\s)"'`,;:\]]+\.md)/g;
+const COMPACTION_ORIGIN: MessageOrigin = { kind: "pi", name: "compaction" };
+const TOOL_RESULT_ORIGIN: MessageOrigin = { kind: "pi", name: "tool-result" };
+export const WRITE_PROMPT_ORIGIN: MessageOrigin = { kind: "extension", name: "write-prompt" };
 
 const isUserMessage = (value: unknown): value is piAi.UserMessage =>
 	isRecord(value) &&
@@ -46,8 +50,12 @@ function providerSummaryStandIn(messages: readonly piAi.Message[]): piAi.UserMes
 	return isUserMessage(standIn) ? standIn : undefined;
 }
 
-function userMessage({ content, timestamp }: piAi.UserMessage): piAi.UserMessage {
-	return { role: "user", content, timestamp };
+function userMessage(message: piAi.UserMessage, fallbackOrigin?: MessageOrigin): piAi.UserMessage {
+	const { content, timestamp } = message;
+	return withOrigin<piAi.UserMessage>(
+		{ role: "user", content, timestamp },
+		readMessageOrigin(message) ?? fallbackOrigin,
+	);
 }
 
 function truncateMiddle(text: string, maxChars: number, label: string): string {
@@ -116,11 +124,14 @@ function toolResultMessage(
 ): piAi.UserMessage {
 	const label = message.isError ? `${message.toolName} error` : `${message.toolName} result`;
 	if (maxResultChars === undefined) {
-		return {
-			role: "user",
-			content: [{ type: "text", text: `[${label}]` }, ...message.content],
-			timestamp: message.timestamp,
-		};
+		return withOrigin<piAi.UserMessage>(
+			{
+				role: "user",
+				content: [{ type: "text", text: `[${label}]` }, ...message.content],
+				timestamp: message.timestamp,
+			},
+			TOOL_RESULT_ORIGIN,
+		);
 	}
 	const texts: string[] = [];
 	let totalChars = 0;
@@ -131,23 +142,29 @@ function toolResultMessage(
 		}
 	}
 	if (totalChars <= maxResultChars) {
-		return {
-			role: "user",
-			content: [{ type: "text", text: `[${label}]` }, ...message.content],
-			timestamp: message.timestamp,
-		};
+		return withOrigin<piAi.UserMessage>(
+			{
+				role: "user",
+				content: [{ type: "text", text: `[${label}]` }, ...message.content],
+				timestamp: message.timestamp,
+			},
+			TOOL_RESULT_ORIGIN,
+		);
 	}
 	const truncated = truncateMiddle(texts.join("\n"), maxResultChars, `${message.toolName} output`);
 	const attachments = message.content.filter((part) => part.type !== "text");
-	return {
-		role: "user",
-		content: [
-			{ type: "text", text: `[${label}]` },
-			{ type: "text", text: truncated },
-			...attachments,
-		],
-		timestamp: message.timestamp,
-	};
+	return withOrigin<piAi.UserMessage>(
+		{
+			role: "user",
+			content: [
+				{ type: "text", text: `[${label}]` },
+				{ type: "text", text: truncated },
+				...attachments,
+			],
+			timestamp: message.timestamp,
+		},
+		TOOL_RESULT_ORIGIN,
+	);
 }
 
 type FlattenedHistory = {
@@ -165,18 +182,19 @@ function flattenMessages(
 	let summaryIndex = -1;
 	const standIn = providerSummaryStandIn(messages);
 	if (standIn !== undefined) {
-		out.push(userMessage(standIn));
+		out.push(userMessage(standIn, COMPACTION_ORIGIN));
 	}
 	for (const [sourceIndex, message] of messages.entries()) {
 		// Current instructions come from getSystemPrompt(), once. Transcript hosts
 		// also retain historical system messages with tool declarations; those are
 		// not conversation and must not enable tools in this off-transcript writer.
 		if (message.role === "user") {
-			if (sourceIndex === compactionIndex) {
+			const isCompactionSummary = sourceIndex === compactionIndex;
+			if (isCompactionSummary) {
 				summaryIndex = out.length;
 			}
 			// Image preparation replaces only message.content; a shallow copy keeps history intact.
-			out.push(userMessage(message));
+			out.push(userMessage(message, isCompactionSummary ? COMPACTION_ORIGIN : undefined));
 			continue;
 		}
 		if (message.role === "assistant") {
@@ -190,8 +208,11 @@ function flattenMessages(
 	return { messages: out, summaryIndex, standIn };
 }
 
-export function flattenToolHistory(messages: readonly piAi.Message[]): piAi.Message[] {
-	return flattenMessages(messages).messages;
+export function flattenToolHistory(
+	messages: readonly piAi.Message[],
+	compactionIndex?: number,
+): piAi.Message[] {
+	return flattenMessages(messages, undefined, compactionIndex).messages;
 }
 
 function messageText(message: piAi.Message): string {
@@ -293,7 +314,10 @@ function truncateMessageToTokens(
 		if (content.length === 0) {
 			content.push({ type: "text", text: "[empty]" });
 		}
-		return { role: "user", content, timestamp: message.timestamp };
+		return withOrigin<piAi.UserMessage>(
+			{ role: "user", content, timestamp: message.timestamp },
+			readMessageOrigin(message),
+		);
 	}
 	if (message.role === "assistant") {
 		return { ...message, content: [{ type: "text", text }] };
@@ -423,11 +447,14 @@ function buildOmissionMarker(
 		skippedCount > 0
 			? `Earlier conversation omitted for prompt rewriting: ${skippedCount} earlier message${plural} skipped.`
 			: "Earlier conversation truncated for prompt rewriting.";
-	return {
-		role: "user",
-		content: [{ type: "text", text: `[${lead}${noteSuffix}]` }],
-		timestamp,
-	};
+	return withOrigin<piAi.UserMessage>(
+		{
+			role: "user",
+			content: [{ type: "text", text: `[${lead}${noteSuffix}]` }],
+			timestamp,
+		},
+		WRITE_PROMPT_ORIGIN,
+	);
 }
 
 function selectCompactionAnchor(

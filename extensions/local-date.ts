@@ -3,18 +3,27 @@ import { formatLocalDate, formatLocalDateMetadata } from "./local-date-metadata.
 import { onReadOnlyContext, type ReadonlyContext } from "./hook-options.ts";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./record.ts";
+import type { MessageOrigin } from "./message-origin.ts";
 import { getDeferredBranch, type DeferredImageOptions } from "./session-entries.ts";
 
 const TYPE = "fitch-kit-local-date";
+const MARKER_ORIGIN: MessageOrigin = { kind: "extension", name: "local-date" };
 type Manager = ExtensionContext["sessionManager"] & {
 	getEntry: (id: string, options?: DeferredImageOptions) => SessionEntry | undefined;
 };
 type Messages = ReadonlyContext["messages"];
+type DateMarker = {
+	customType: typeof TYPE;
+	content: string;
+	display: false;
+	origin: MessageOrigin;
+};
 
-const marker = (date: string) => ({
+const marker = (date: string): DateMarker => ({
 	customType: TYPE,
 	content: formatLocalDateMetadata(date),
 	display: false,
+	origin: MARKER_ORIGIN,
 });
 
 const isMarker = (
@@ -143,7 +152,10 @@ class Dates {
 				latest = formatLocalDateMetadata(date);
 				result ??= messages.slice();
 				const added = result.length - messages.length;
-				result.splice(index + 1 + added, 0, { role: "custom", ...marker(date), timestamp });
+				const injected: Extract<Messages[number], { role: "custom" }> & {
+					origin: MessageOrigin;
+				} = { role: "custom", ...marker(date), timestamp };
+				result.splice(index + 1 + added, 0, injected);
 			}
 		}
 		return { latest, messages: result };

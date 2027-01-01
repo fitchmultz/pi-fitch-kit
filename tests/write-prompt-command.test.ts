@@ -117,6 +117,7 @@ await test("preserves dialog on synchronous send failure and restores saved orig
 await test("accepting a draft after Tweak sends the revised draft", async (t) => {
 	const harness = await createWritePromptHarness(t);
 	const seen: number[] = [];
+	const seenUserOrigins: unknown[][] = [];
 	let step = 0;
 	await harness.writerCommand("draft").handler(
 		"first draft",
@@ -128,6 +129,17 @@ await test("accepting a draft after Tweak sends the revised draft", async (t) =>
 				hasConfiguredAuth: () => true,
 				complete: async (_model: unknown, context: { messages: unknown[] }) => {
 					seen.push(context.messages.length);
+					seenUserOrigins.push(
+						context.messages
+							.filter(
+								(message): message is { role: string; origin?: unknown } =>
+									typeof message === "object" &&
+									message !== null &&
+									"role" in message &&
+									message.role === "user",
+							)
+							.map((message) => message.origin),
+					);
 					return {
 						role: "assistant",
 						content: [{ type: "text", text: `v${seen.length}` }],
@@ -151,7 +163,15 @@ await test("accepting a draft after Tweak sends the revised draft", async (t) =>
 		}),
 	);
 	assert.deepEqual(seen, [1, 3]);
+	assert.deepEqual(seenUserOrigins, [
+		[{ kind: "extension", name: "write-prompt" }],
+		[
+			{ kind: "extension", name: "write-prompt" },
+			{ kind: "extension", name: "write-prompt" },
+		],
+	]);
 	assert.equal(harness.getSent(), "v2");
+	assert.deepEqual(harness.getSendOptions(), { origin: { kind: "human" } });
 });
 
 await test("a failed /unreasonable Tweak keeps the original draft in review without sending it", async (t) => {

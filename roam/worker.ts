@@ -51,6 +51,7 @@ import {
 } from "../durable/index.ts";
 import { normalize } from "../extensions/ask-question/normalize.ts";
 import { formatLocalDate } from "../extensions/local-date-metadata.ts";
+import { readMessageOrigin } from "../extensions/message-origin.ts";
 import { NamingQueue } from "../extensions/session-name-policy.ts";
 import {
 	type AskQuestionAnswer,
@@ -101,6 +102,14 @@ function resolvedRequest(content: string): RequestId | undefined {
 	return isResolved(data) ? data.request : undefined;
 }
 
+function isAllowedNoticeOrigin(message: object): boolean {
+	if (!("origin" in message) || message.origin === undefined) {
+		return true;
+	}
+	const origin = readMessageOrigin(message);
+	return origin !== undefined && origin.kind === "pi" && origin.name === "things";
+}
+
 /** Roam steers with a status-only message. Restore the answer in the model's
  * copy on each preparation, including after a restart, without editing history. */
 function answerNotices(session: SessionId) {
@@ -135,7 +144,11 @@ function answerNotices(session: SessionId) {
 			// Keep this turn's answers even if filling the cache evicts some of them.
 			const answers = new Map<RequestId, AskQuestionAnswer | undefined>();
 			for (const [index, message] of messages.entries()) {
-				if (message.role !== "user" || typeof message.content !== "string") {
+				if (
+					message.role !== "user" ||
+					typeof message.content !== "string" ||
+					!isAllowedNoticeOrigin(message)
+				) {
 					continue;
 				}
 				const request = resolvedRequest(message.content);

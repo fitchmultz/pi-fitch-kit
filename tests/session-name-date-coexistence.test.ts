@@ -12,6 +12,7 @@ import {
 	namingHarness,
 	type Request,
 	requestNames,
+	unwrapOrigin,
 } from "./support/session-name-harness.test-support.ts";
 
 const datePattern = /Local date: (\d{4}-\d\d-\d\d)/;
@@ -100,7 +101,12 @@ await test("a delegated tool loop dates the first new-day request without redati
 	assertPrefix(after, steady);
 	assert.deepEqual(dates(steady), dates(after));
 	const expanded = lastRequest(await f.prompt(child, "Expand another extension's context overlay"));
-	assert.equal(inputText(expanded.input).filter((text) => text === "FIXTURE_NOTE").length, 3);
+	assert.equal(
+		inputText(expanded.input)
+			.map(unwrapOrigin)
+			.filter((text) => text === "FIXTURE_NOTE").length,
+		3,
+	);
 	await child.reload();
 	const reloaded = lastRequest(await f.prompt(child, "Continue after reloading extensions"));
 	assertPrefix(expanded, reloaded);

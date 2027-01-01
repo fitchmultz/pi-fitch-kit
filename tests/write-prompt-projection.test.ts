@@ -318,3 +318,51 @@ await test("images.blockImages skips hydration and dedupes consecutive disabled-
 		harness.setSettings({});
 	}
 });
+
+await test("tags ordinary compactionSummary as pi:compaction across /draft and /side-question", async (t) => {
+	const harness = await createWritePromptHarness(t);
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({ role: "user", content: "earlier turn", timestamp: 1 });
+	const kept = manager.appendMessage({ role: "user", content: "kept human turn", timestamp: 2 });
+	manager.appendCompaction("ORDINARY_COMPACTION_SUMMARY", kept, 100);
+	manager.appendMessage({ role: "user", content: "after compaction turn", timestamp: 3 });
+
+	const sessionManager = {
+		getBranch: () => manager.getBranch(),
+		getLeafId: () => manager.getLeafId(),
+		getEntry: (id: string) => manager.getEntry(id),
+		buildSessionProjection: () => manager.buildSessionProjection(),
+	};
+
+	for (const command of ["draft", "side-question"] as const) {
+		harness.resetState();
+		let sentMessages: piAi.Message[] | undefined;
+		await harness.writerCommand(command).handler(
+			"follow up",
+			harness.ctx({
+				sessionManager,
+				modelRegistry: xaiRegistry((_model, context) => {
+					sentMessages = context.messages;
+					return { text: "ok" };
+				}),
+				ui: {
+					...harness.baseUi,
+					select: async () => (command === "draft" ? "Deny" : "Dismiss"),
+				},
+			}),
+		);
+		assert.ok(sentMessages !== undefined, `${command} must reach the provider`);
+		const summaryMessage = sentMessages.find((message) =>
+			JSON.stringify(message).includes("ORDINARY_COMPACTION_SUMMARY"),
+		);
+		assert.ok(
+			summaryMessage !== undefined && "origin" in summaryMessage,
+			`${command} must tag ordinary compactionSummary with origin`,
+		);
+		assert.deepEqual(summaryMessage.origin, { kind: "pi", name: "compaction" });
+		const legacyKept = sentMessages.find((message) =>
+			JSON.stringify(message).includes("kept human turn"),
+		);
+		assert.ok(legacyKept !== undefined && !("origin" in legacyKept));
+	}
+});

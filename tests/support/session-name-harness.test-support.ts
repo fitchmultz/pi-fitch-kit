@@ -48,8 +48,12 @@ export const inputText = (input: readonly unknown[]): string[] =>
 			: [];
 	});
 
+export const unwrapOrigin = (text: string): string =>
+	/^\[([a-z]+)(?::[^\]]+)?\] ([\s\S]*) \[\/\1\]$/.exec(text)?.[2] ?? text;
+
 export const requestNames = (request: Request): Array<string | null> =>
 	inputText(request.input)
+		.map(unwrapOrigin)
 		.filter((text) => text.startsWith(namePrefix))
 		.map((text) => {
 			const value = requireRecord(JSON.parse(text.slice(namePrefix.length)), "name metadata")[

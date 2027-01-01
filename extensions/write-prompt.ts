@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { isAbortError } from "./errno.ts";
 import { codingAgent } from "./host.ts";
+import { HUMAN_ORIGIN, type MessageOrigin } from "./message-origin.ts";
 import {
 	deferredSessionPrefixSnapshot,
 	omittedMediaModalities,
@@ -228,11 +229,10 @@ const acceptDraft = (session: RewriteSession, draft: string): MenuOutcome => {
 		// sendUserMessage is fire-and-forget: native async failures cannot
 		// be caught here. Keep both inputs off-model for rewrite recovery.
 		pi.appendEntry(command.savedType, { source, draft });
-		if (ctx.isIdle()) {
-			pi.sendUserMessage(draft);
-		} else {
-			pi.sendUserMessage(draft, { deliverAs: "steer" });
-		}
+		const sendOptions: { deliverAs?: "steer"; origin: MessageOrigin } = ctx.isIdle()
+			? { origin: HUMAN_ORIGIN }
+			: { deliverAs: "steer", origin: HUMAN_ORIGIN };
+		pi.sendUserMessage(draft, sendOptions);
 		return "done";
 	} catch (error) {
 		ctx.ui.notify(error instanceof Error ? error.message : "Send failed", "error");

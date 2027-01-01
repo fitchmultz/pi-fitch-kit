@@ -13,6 +13,7 @@ import {
 	namingHarness,
 	projectedNames,
 	requestNames,
+	unwrapOrigin,
 } from "./support/session-name-harness.test-support.ts";
 
 await test("enabling naming and changing the name preserve the submitted prefix", async (t) => {
@@ -182,7 +183,7 @@ await test("a continuation sees the current name and keeps another extension's b
 			const continued = requests[1];
 			assert.ok(continued);
 			assert.equal(requestNames(continued).at(-1), "boundary-name");
-			const text = inputText(continued.input);
+			const text = inputText(continued.input).map(unwrapOrigin);
 			assert.ok(text.includes("BOUNDARY_SURVIVOR"));
 			assert.equal(text.filter((item) => item.includes("Local date:")).length, 1);
 			assert.ok(!text.includes("EDIT_TARGET"));

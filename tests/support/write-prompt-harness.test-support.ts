@@ -120,7 +120,7 @@ export type WritePromptHarness = {
 	savedDrafts: SavedDraft[];
 	usageRecords: UsageRecord[];
 	getSent: () => string | undefined;
-	getSendOptions: () => { deliverAs?: string } | undefined;
+	getSendOptions: () => { deliverAs?: string; origin?: unknown } | undefined;
 	setSendFailure: (error: Error | undefined) => void;
 	setUsageFailure: (error: Error | undefined) => void;
 	setSettings: (settings: Record<string, unknown>) => void;
@@ -330,7 +330,7 @@ export async function createWritePromptHarness(t: TestContext): Promise<WritePro
 	loaded.runtime.getSettings = () => currentSettings;
 
 	let sent: string | undefined;
-	let sendOptions: { deliverAs?: string } | undefined;
+	let sendOptions: { deliverAs?: string; origin?: unknown } | undefined;
 	let sendFailure: Error | undefined;
 	const savedDrafts: SavedDraft[] = [];
 	const usageRecords: UsageRecord[] = [];
