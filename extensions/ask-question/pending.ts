@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { tui } from "../host.ts";
+import { HUMAN_ORIGIN, type MessageOrigin } from "../message-origin.ts";
 import { isRecord } from "../record.ts";
 import { getDeferredBranch, getDeferredEntry } from "../session-entries.ts";
 import { deferredBranchForEvent } from "./branch-cache.ts";
@@ -277,21 +278,27 @@ export function registerPendingQuestions(
 			}
 			sending = request.id;
 			try {
-				pi.sendMessage<AskQuestionDetails & { id: string; pending?: false }>(
-					{
-						customType: REPLY,
-						content: responseText(request, result),
-						display: true,
-						details: {
-							id: request.id,
-							questions,
-							answers: result.answers,
-							cancelled: result.cancelled,
-							timedOut: false,
-						},
+				const origin: MessageOrigin =
+					!result.cancelled && result.answers.length > 0
+						? HUMAN_ORIGIN
+						: { kind: "extension", name: "ask-question" };
+				const reply = {
+					customType: REPLY,
+					content: responseText(request, result),
+					display: true,
+					origin,
+					details: {
+						id: request.id,
+						questions,
+						answers: result.answers,
+						cancelled: result.cancelled,
+						timedOut: false,
 					},
-					{ deliverAs: "steer", triggerTurn: true },
-				);
+				};
+				pi.sendMessage<AskQuestionDetails & { id: string; pending?: false }>(reply, {
+					deliverAs: "steer",
+					triggerTurn: true,
+				});
 			} catch (error) {
 				sending = undefined;
 				throw error;

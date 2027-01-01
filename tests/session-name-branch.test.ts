@@ -95,8 +95,34 @@ await test("the same content from another extension cannot stand in for a saved 
 	const content = nameContent("actual-name");
 	manager.appendCustomMessageEntry("another-extension", content, false);
 	assert.deepEqual(await before({}, { sessionManager: manager }), {
-		message: { customType: metadataType, content, display: false },
+		message: {
+			customType: metadataType,
+			content,
+			display: false,
+			origin: { kind: "extension", name: "session-name" },
+		},
 	});
+	const turnEnd = handlerFor(drivenHandlers(soleExtension(loaded)), "turn_end");
+	assert.deepEqual(
+		await turnEnd(
+			{
+				entries: [],
+				context: { contextMessages: [], pendingMessages: [] },
+			},
+			{ sessionManager: manager },
+		),
+		{
+			entries: [
+				{
+					type: "custom_message",
+					customType: metadataType,
+					content,
+					display: false,
+					origin: { kind: "extension", name: "session-name" },
+				},
+			],
+		},
+	);
 });
 
 await test("delegation hides naming only while an unnamed child has no inherited declaration", async (t) => {
@@ -154,7 +180,12 @@ await test("delegation hides naming only while an unnamed child has no inherited
 				);
 			} else {
 				assert.deepEqual(result, {
-					message: { customType: metadataType, content: nameContent(name), display: false },
+					message: {
+						customType: metadataType,
+						content: nameContent(name),
+						display: false,
+						origin: { kind: "extension", name: "session-name" },
+					},
 				});
 			}
 		});

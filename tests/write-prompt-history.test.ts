@@ -113,6 +113,7 @@ await test("preserves browser/MCP toolResult text and image order without mutati
 					...resultContent,
 				],
 				timestamp: 7,
+				origin: { kind: "pi", name: "tool-result" },
 			},
 		]);
 		assert.deepEqual(imageResult, before, "flattening must not mutate source history");
@@ -163,6 +164,7 @@ await test("prepends host providerSummary stand-in for Anthropic and OpenAI with
 				role: "user",
 				content: "Summary of the earlier conversation:\n\nPrior architecture decisions.",
 				timestamp: 42,
+				origin: { kind: "pi", name: "compaction" },
 			},
 			flattenedPlainAssistant,
 		]);
@@ -200,6 +202,7 @@ await test("prepends host providerSummary stand-in for Anthropic and OpenAI with
 				content:
 					"The earlier conversation was summarized. Its summary is not available to this model.",
 				timestamp: 12,
+				origin: { kind: "pi", name: "compaction" },
 			},
 			flattenedPlainAssistant,
 		]);
@@ -272,4 +275,41 @@ await test("bounds ordinary and Fitch providerSummary compaction layouts within 
 			assert.equal(writerText(compacted.at(-1)), "after compaction");
 		}
 	}
+});
+
+await test("preserves non-human origins across flattening and truncation without promotion", () => {
+	const agentOrigin = { kind: "agent" as const, name: "reviewer" };
+	const humanOrigin = { kind: "human" as const };
+	const agentMessage: piAi.UserMessage & { origin: typeof agentOrigin } = {
+		role: "user",
+		content: `REVIEW_REPORT ${"r".repeat(20_000)}`,
+		timestamp: 10,
+		origin: agentOrigin,
+	};
+	const humanMessage: piAi.UserMessage & { origin: typeof humanOrigin } = {
+		role: "user",
+		content: "fix the bug",
+		timestamp: 11,
+		origin: humanOrigin,
+	};
+	const flattened = flattenToolHistory([agentMessage, humanMessage]);
+	assert.deepEqual(flattened, [agentMessage, humanMessage]);
+
+	const compacted = compactRewriterPrefix(
+		[
+			{ role: "user", content: `EARLY_DROPPED ${"e".repeat(20_000)}`, timestamp: 1 },
+			agentMessage,
+			humanMessage,
+		],
+		2_000,
+	);
+	const marker = compacted[0];
+	assert.ok(marker !== undefined && "origin" in marker);
+	assert.deepEqual(marker.origin, { kind: "extension", name: "write-prompt" });
+	const truncatedAgent = compacted.find((message) => writerText(message).includes("REVIEW_REPORT"));
+	assert.ok(truncatedAgent !== undefined && "origin" in truncatedAgent);
+	assert.deepEqual(truncatedAgent.origin, agentOrigin);
+	const keptHuman = compacted.find((message) => writerText(message) === "fix the bug");
+	assert.ok(keptHuman !== undefined && "origin" in keptHuman);
+	assert.deepEqual(keptHuman.origin, humanOrigin);
 });

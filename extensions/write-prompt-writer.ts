@@ -11,6 +11,7 @@ import {
 	sharedImageCache,
 } from "./anthropic-image-guard.ts";
 import { isRecord } from "./record.ts";
+import { withOrigin } from "./message-origin.ts";
 import { getDeferredSystemMessages } from "./session-entries.ts";
 import { hasVisibleText } from "./visible-text.ts";
 import type { MediaModality, WriterCandidate } from "./write-prompt-config.ts";
@@ -607,11 +608,14 @@ async function completeWriter(
 	userText: string,
 	signal?: AbortSignal,
 ): Promise<CompletedWriter | undefined> {
-	const pending: piAi.UserMessage = {
-		role: "user",
-		content: [{ type: "text", text: userText }],
-		timestamp: Date.now(),
-	};
+	const pending: piAi.UserMessage = withOrigin<piAi.UserMessage>(
+		{
+			role: "user",
+			content: [{ type: "text", text: userText }],
+			timestamp: Date.now(),
+		},
+		{ kind: "extension", name: "write-prompt" },
+	);
 	let provisional: { route: WriterRoute; result: CandidateOutcome } | undefined;
 	for (const [index, route] of request.routes.entries()) {
 		if (isAborted(signal)) {

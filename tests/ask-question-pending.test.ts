@@ -112,6 +112,7 @@ await test("pending questions survive reload, follow the active branch, and clos
 		const [reply, options] = first.arguments;
 		assert.ok(reply !== undefined);
 		assert.deepEqual(options, { deliverAs: "steer", triggerTurn: true });
+		assert.deepEqual(requireRecord(reply, "reply")["origin"], { kind: "human" });
 		assert.match(jsonString(reply.content, "answer"), /Format\?\nJSON/);
 		assert.deepEqual(reply.details, {
 			id,
@@ -133,6 +134,10 @@ await test("pending questions survive reload, follow the active branch, and clos
 		await answer();
 		const cancel = send.mock.calls[1]?.arguments[0];
 		assert.ok(cancel !== undefined);
+		assert.deepEqual(requireRecord(cancel, "cancel")["origin"], {
+			kind: "extension",
+			name: "ask-question",
+		});
 		assert.match(jsonString(cancel.content, "cancellation"), /cancelled.*No answer or approval/);
 		assert.deepEqual(cancel.details, {
 			id,
