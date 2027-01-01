@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createWriterBoundary, writerReply } from "./support/write-prompt-boundary.test-support.ts";
+import { expectedReframeMessage } from "./support/write-prompt-harness.test-support.ts";
 
 await test("writer provider identity survives resume, cwd override and compaction but is isolated from main and forked sessions", async (t) => {
 	const f = await createWriterBoundary(t, "openai-responses", [
@@ -90,14 +91,14 @@ await test("Accept delivers once when idle and queues steering during a live tur
 	]);
 	const manager = f.sdk.SessionManager.inMemory(f.cwd);
 	const active = await f.open(manager);
-	const delivered = () =>
+	const delivered = (expected: string = writerReply) =>
 		manager
 			.getBranch()
 			.filter(
 				(entry) =>
 					entry.type === "message" &&
 					entry.message.role === "user" &&
-					f.ai.contentText(entry.message.content) === writerReply,
+					f.ai.contentText(entry.message.content) === expected,
 			).length;
 	const until = async (predicate: () => boolean): Promise<void> => {
 		const deadline = Date.now() + 5000;
@@ -113,6 +114,15 @@ await test("Accept delivers once when idle and queues steering during a live tur
 	assert.partialDeepStrictEqual(inputs.at(-1), { source: "extension", text: writerReply });
 	assert.equal(f.uiState.editorText, "");
 
+	const idleReframe = expectedReframeMessage("IDLE_REFRAME", writerReply);
+	f.actions.push("Accept");
+	await active.prompt("/reframe IDLE_REFRAME");
+	await until(() => delivered(idleReframe) === 1);
+	await active.waitForIdle();
+	assert.partialDeepStrictEqual(inputs.at(-1), { source: "extension", text: idleReframe });
+	assert.equal(f.uiState.editorText, "");
+
+	const busyReframeAmbitious = expectedReframeMessage("BUSY_REFRAME_AMBITIOUS", writerReply);
 	const held = f.holdRequest();
 	const run = active.prompt("BUSY_SENTINEL");
 	try {
@@ -134,13 +144,23 @@ await test("Accept delivers once when idle and queues steering during a live tur
 			source: "extension",
 			streamingBehavior: "steer",
 		});
+		f.actions.push("Accept");
+		await active.prompt("/reframe-ambitious BUSY_REFRAME_AMBITIOUS");
+		await until(() => active.getSteeringMessages().includes(busyReframeAmbitious));
+		assert.partialDeepStrictEqual(inputs.at(-1), {
+			source: "extension",
+			text: busyReframeAmbitious,
+			streamingBehavior: "steer",
+		});
 		assert.equal(delivered(), 1, "busy acceptance does not start a concurrent turn");
+		assert.equal(delivered(busyReframeAmbitious), 0);
 	} finally {
 		held.release.open();
 		await run;
 	}
 	await active.waitForIdle();
 	assert.equal(delivered(), 2);
+	assert.equal(delivered(busyReframeAmbitious), 1);
 });
 
 await test("accepted drafts survive an asynchronous send failure and reopen by command after journal resume", async (t) => {
@@ -154,6 +174,7 @@ await test("accepted drafts survive an asynchronous send failure and reopen by c
 		["ambitious", "AMBITIOUS_ORIGINAL"],
 		["ste", "STE_ORIGINAL"],
 		["reframe", "REFRAME_ORIGINAL"],
+		["reframe-ambitious", "REFRAME_AMBITIOUS_ORIGINAL"],
 		["xqc", "XQC_ORIGINAL"],
 	] as const;
 	for (const [command, source] of recovery) {
@@ -171,6 +192,19 @@ await test("accepted drafts survive an asynchronous send failure and reopen by c
 	}
 	assert.equal(f.uiState.editorText, "unrelated editor input");
 	assert.deepEqual(manager.buildSessionContext().messages, []);
+	const savedByType = new Map(
+		manager
+			.getBranch()
+			.filter((entry) => entry.type === "custom")
+			.map((entry) => [entry.customType, entry.data]),
+	);
+	for (const [command, source] of [
+		["ambitious", "AMBITIOUS_ORIGINAL"],
+		["reframe", "REFRAME_ORIGINAL"],
+		["reframe-ambitious", "REFRAME_AMBITIOUS_ORIGINAL"],
+	] as const) {
+		assert.deepEqual(savedByType.get(`fitch-kit.${command}`), { source, draft: writerReply });
+	}
 	const file = f.persist(manager, "recovery.jsonl");
 	await f.close(session);
 
@@ -179,8 +213,14 @@ await test("accepted drafts survive an asynchronous send failure and reopen by c
 	const before = f.requests.length;
 	writeFileSync(f.configPath, "invalid json");
 	for (const [command, source] of recovery) {
+		const isReframe = command === "reframe" || command === "reframe-ambitious";
 		f.actions.push("Restore original");
 		await reopening.prompt(`/${command}`);
+		assert.equal(
+			f.previews.at(-1),
+			isReframe ? expectedReframeMessage(source, writerReply) : writerReply,
+			command,
+		);
 		assert.equal(f.uiState.editorText, `/${command} ${source}`);
 	}
 	assert.equal(
@@ -188,22 +228,40 @@ await test("accepted drafts survive an asynchronous send failure and reopen by c
 		before,
 		"reopening never calls a writer, even with broken config",
 	);
-	const delivery = f.holdRequest();
-	f.actions.push("Accept");
-	try {
-		await reopening.prompt("/unreasonable");
-		await delivery.started.promise;
-		assert.equal(f.requests.length, before + 1, "retry starts the main turn without a new rewrite");
-		assert.equal(f.wireTask(), writerReply);
-	} finally {
-		delivery.release.open();
-		await reopening.waitForIdle();
+	const reopenDeliveries = [
+		["unreasonable", writerReply],
+		["reframe", expectedReframeMessage("REFRAME_ORIGINAL", writerReply)],
+		["reframe-ambitious", expectedReframeMessage("REFRAME_AMBITIOUS_ORIGINAL", writerReply)],
+	] as const;
+	for (const [index, [command, expectedMessage]] of reopenDeliveries.entries()) {
+		const delivery = f.holdRequest();
+		f.actions.push("Accept");
+		try {
+			await reopening.prompt(`/${command}`);
+			await delivery.started.promise;
+			assert.equal(
+				f.requests.length,
+				before + index + 1,
+				"retry starts the main turn without a new rewrite",
+			);
+			assert.equal(f.wireTask(), expectedMessage, command);
+		} finally {
+			delivery.release.open();
+			await reopening.waitForIdle();
+		}
 	}
+	// Reopening after an accepted recovery must still wrap once, not twice.
+	f.actions.push("Deny");
+	await reopening.prompt("/reframe-ambitious");
+	assert.equal(
+		f.previews.at(-1),
+		expectedReframeMessage("REFRAME_AMBITIOUS_ORIGINAL", writerReply),
+	);
 	const submitted = resumed
 		.buildSessionContext()
 		.messages.filter((message) => message.role === "user");
 	assert.deepEqual(
 		submitted.map((message) => f.ai.contentText(message.content)),
-		[writerReply],
+		reopenDeliveries.map(([, expectedMessage]) => expectedMessage),
 	);
 });

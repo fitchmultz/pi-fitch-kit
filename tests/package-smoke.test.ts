@@ -70,6 +70,7 @@ const EXPECTED_COMMANDS = [
 	"google-tier",
 	"grill-me",
 	"reframe",
+	"reframe-ambitious",
 	"side-question",
 	"stash",
 	"stash-list",

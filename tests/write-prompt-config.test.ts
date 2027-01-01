@@ -6,7 +6,9 @@ import * as piAi from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { parseModelRef, WRITE_PROMPT_FILE } from "../extensions/write-prompt-config.ts";
 import {
+	claudeWriter,
 	createWritePromptHarness,
+	googleWriter,
 	withWritePromptConfig,
 	writerUsage,
 	xaiRegistry,
@@ -128,7 +130,7 @@ await test("inherits unset write-prompt.json fields from session and preserves l
 	}
 });
 
-await test("reads session-scoped agentDir settings while /reframe ignores write-prompt.json", async (t) => {
+await test("reads session-scoped agentDir settings for /draft and /ambitious while /reframe and /reframe-ambitious ignore write-prompt.json", async (t) => {
 	const harness = await createWritePromptHarness(t);
 	const sessionDir = mkdtempSync(join(harness.agentDir, "session-"));
 	try {
@@ -144,9 +146,13 @@ await test("reads session-scoped agentDir settings while /reframe ignores write-
 			},
 		});
 		await harness.writerCommand("draft").handler("session settings", sessionCtx);
+		await harness.writerCommand("ambitious").handler("ambitious settings", sessionCtx);
 		writeFileSync(join(sessionDir, WRITE_PROMPT_FILE), "invalid json");
 		await harness.writerCommand("reframe").handler("ignore session settings", sessionCtx);
-		assert.deepEqual(levels, ["low", "high"]);
+		await harness
+			.writerCommand("reframe-ambitious")
+			.handler("ignore session settings ambitious", sessionCtx);
+		assert.deepEqual(levels, ["low", "low", "high", "high"]);
 	} finally {
 		rmSync(sessionDir, { recursive: true, force: true });
 	}
@@ -191,12 +197,13 @@ await test("reports clear diagnostics for invalid write-prompt.json without call
 	}
 });
 
-await test("no session model is reported without falling back from reframe", async (t) => {
+await test("no session model is reported without falling back from reframe or reframe-ambitious", async (t) => {
 	const harness = await createWritePromptHarness(t);
-	for (const command of ["draft", "reframe"]) {
+	for (const command of ["draft", "reframe", "reframe-ambitious"]) {
+		const isReframe = command === "reframe" || command === "reframe-ambitious";
 		const modelRegistry = {
 			getAvailable: () =>
-				command === "reframe" ? [{ provider: "google", id: "gemini-4-neon", reasoning: true }] : [],
+				isReframe ? [{ provider: "google", id: "gemini-4-neon", reasoning: true }] : [],
 			complete: async () => assert.fail("no writer call without a selected model"),
 		};
 		await harness
@@ -204,6 +211,37 @@ await test("no session model is reported without falling back from reframe", asy
 			.handler("no session model", harness.ctx({ model: undefined, modelRegistry }));
 		assert.equal(harness.notices.at(-1), "No model selected");
 	}
+});
+
+await test("routes /ambitious through default writers while /reframe and /reframe-ambitious keep session model and thinking", async (t) => {
+	const harness = await createWritePromptHarness(t);
+	const calls: Array<[string, string, string | undefined]> = [];
+	const context = harness.ctx({
+		thinkingLevel: "low",
+		modelRegistry: {
+			find: (provider: string, id: string) =>
+				[googleWriter, claudeWriter].find((m) => m.provider === provider && m.id === id),
+			hasConfiguredAuth: () => true,
+			getAvailable: () => [googleWriter, claudeWriter],
+			complete: async (
+				model: { provider: string; id: string },
+				_request: unknown,
+				options: { reasoning?: string },
+			) => {
+				calls.push([model.provider, model.id, options.reasoning]);
+				return piAi.fauxAssistantMessage("route draft");
+			},
+		},
+		ui: { ...harness.baseUi, select: async () => "Deny" },
+	});
+	for (const command of ["ambitious", "reframe", "reframe-ambitious"]) {
+		await harness.writerCommand(command).handler("route check", context);
+	}
+	assert.deepEqual(calls, [
+		["google", "gemini-4-neon", "high"],
+		["xai", "grok-4.6", "low"],
+		["xai", "grok-4.6", "low"],
+	]);
 });
 
 await test("emits route announcements and thinking-clamp warnings at most once across Tweak passes", async (t) => {

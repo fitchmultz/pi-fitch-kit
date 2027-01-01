@@ -3,11 +3,15 @@ import { test } from "node:test";
 import * as piAi from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { boxedTask } from "../extensions/write-prompt.ts";
+import { clipboardFixture } from "./support/copy-message-harness.test-support.ts";
 import {
 	checkHeadless,
 	createWritePromptHarness,
+	expectedReframeMessage,
 	journalFixture,
+	type SavedDraft,
 	withWritePromptConfig,
+	writerText,
 } from "./support/write-prompt-harness.test-support.ts";
 
 await test("boxes the entire request with a delimiter that cannot collide with its contents", () => {
@@ -29,6 +33,7 @@ await test("empty writer input does not call a provider; headless commands expla
 		"unreasonable",
 		"ste",
 		"reframe",
+		"reframe-ambitious",
 		"xqc",
 		"side-question",
 	]) {
@@ -322,5 +327,99 @@ await test("cancelling review silently dismisses a draft or answer", async (t) =
 		await harness.writerCommand(command).handler("test request", harness.ctx());
 		assert.deepEqual(harness.notices, []);
 		assert.equal(harness.getSent(), undefined);
+	}
+});
+
+await test("Tweak and clipboard preserve delimiter-like content in recovered reframe drafts", async (t) => {
+	const clipboard = clipboardFixture(t);
+	const harness = await createWritePromptHarness(t);
+	const source =
+		"  keep leading spaces\n\nMy original prompt (verbatim, authoritative):\nReframed prompt (AI interpretation).\n<<<literal>>>  \n";
+	const draft =
+		"Reframed prompt (AI interpretation).\n  indented body\n\nMy original prompt (verbatim, authoritative):\nembedded delimiter";
+
+	for (const command of ["reframe", "reframe-ambitious"]) {
+		const savedType = `fitch-kit.${command}`;
+		const branch: SavedDraft[] = [
+			{ type: "custom", customType: savedType, data: { source, draft } },
+		];
+		const sessionManager = { getBranch: () => branch, getLeafId: () => null };
+		const tightened = `${draft}\n${command} tightened body`;
+		const expected = expectedReframeMessage(source, tightened);
+		const previews: string[] = [];
+		const tweakTasks: string[] = [];
+		const actions = ["Tweak", "Tweak", "Copy prompt", "Accept"];
+		harness.resetState();
+		const handler = harness.writerCommand(command).handler;
+		await handler(
+			"",
+			harness.ctx({
+				sessionManager,
+				modelRegistry: {
+					complete: async (_model, context) => {
+						tweakTasks.push(writerText(context.messages.at(-1)));
+						return tweakTasks.length === 1
+							? piAi.fauxAssistantMessage(tightened)
+							: {
+									...piAi.fauxAssistantMessage("", { stopReason: "error" }),
+									errorMessage: "tweak outage",
+								};
+					},
+				},
+				ui: {
+					...harness.baseUi,
+					editor: async () => "tighten",
+					select: async (title: string) => {
+						previews.push(title);
+						return actions.shift();
+					},
+				},
+			}),
+		);
+		assert.equal(tweakTasks.length, 2);
+		for (const [index, body] of [draft, tightened].entries()) {
+			assert.equal(
+				tweakTasks[index]?.endsWith(
+					`\n\n<<<1\nOriginal request:\n${source}\n\nCurrent draft:\n${body}\n\nRevision notes:\ntighten\n>>>1`,
+				),
+				true,
+				`${command}: Tweak receives only exact source, body and revision notes`,
+			);
+		}
+		assert.deepEqual(previews, [
+			expectedReframeMessage(source, draft),
+			expected,
+			expected,
+			expected,
+		]);
+		assert.equal(clipboard.text(), expected);
+		assert.equal(harness.getSent(), expected);
+		const saved = harness.savedDrafts.at(-1);
+		assert.ok(saved !== undefined);
+		assert.deepEqual(saved, {
+			type: "custom",
+			customType: savedType,
+			data: { source, draft: tightened },
+		});
+
+		branch.push(saved);
+		let restored: string | undefined;
+		await handler(
+			"",
+			harness.ctx({
+				sessionManager,
+				ui: {
+					...harness.baseUi,
+					select: async (title: string) => {
+						assert.equal(title, expected, `${command}: second reopen must not double-wrap`);
+						return "Restore original";
+					},
+					setEditorText: (text: string) => {
+						restored = text;
+					},
+				},
+			}),
+		);
+		assert.equal(restored, `/${command} ${source}`, `${command}: exact restore`);
 	}
 });
