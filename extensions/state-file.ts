@@ -11,7 +11,9 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { errnoCode } from "./errno.ts";
+import { isRecord } from "./record.ts";
 
 type CacheEntry<T> = { signature: string | null; value: T };
 
@@ -61,6 +63,38 @@ export function invalidateStateFileCache<T>(cache: StateFileCache<T>, path?: str
 	} else {
 		cache.delete(path);
 	}
+}
+
+/** Serialize a synchronous state update across processes without locking readers. */
+export async function withStateFileLock(statePath: string, update: () => undefined): Promise<void> {
+	const { DatabaseSync } = await import("node:sqlite");
+	mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 });
+	// Never reopen this inode outside SQLite: closing another descriptor can drop its POSIX locks.
+	const lockPath = `${statePath}.lock`;
+	try {
+		closeSync(openSync(lockPath, "wx", 0o600));
+	} catch (error) {
+		if (errnoCode(error) !== "EEXIST") {
+			throw error;
+		}
+	}
+	using lock = new DatabaseSync(lockPath);
+	lock.exec("PRAGMA journal_mode = MEMORY");
+	for (;;) {
+		try {
+			lock.exec("BEGIN IMMEDIATE");
+			break;
+		} catch (error) {
+			if (!isRecord(error) || error["errcode"] !== 5) {
+				throw error;
+			}
+			// SQLITE_BUSY: wait without blocking this Pi process or expiring the live owner.
+			await delay(20);
+		}
+	}
+	// BEGIN can succeed on a read-only connection. Require a real write, then roll it back on close.
+	lock.exec("PRAGMA user_version = 0");
+	update();
 }
 
 const DIR_FSYNC_IGNORED = new Set(["EINVAL", "EPERM", "EBADF", "EISDIR"]);

@@ -240,7 +240,7 @@ await test(
 		const f = await fixture(t);
 		const { marker, stopped } = installLongRunningPlayer(t, f.dir);
 		const { baseUrl, requests, disconnected } = await silentAfterFirstChunk(t);
-		saveTtsConfig({ baseUrl }, f.dir);
+		await saveTtsConfig({ baseUrl }, f.dir);
 		await f.run("on");
 		await f.emit("agent_end", {
 			messages: [fauxAssistantMessage("First. ".repeat(300) + "\n\nSecond paragraph.")],

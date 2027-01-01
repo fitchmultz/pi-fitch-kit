@@ -42,7 +42,7 @@ await test("Malformed or non-object tts.json survives voice and speed saves unch
 	const file = ttsConfigFile(f.dir);
 	for (const raw of ['{"style":', "[]", "null", '"keep this"']) {
 		writeFileSync(file, raw);
-		assert.throws(() => saveTtsConfig({ speed: 2 }, f.dir), /tts\.json/);
+		await assert.rejects(saveTtsConfig({ speed: 2 }, f.dir), /tts\.json/);
 		for (const input of ["voice Puck", "speed 2"]) {
 			await f.run(input);
 			assert.equal(f.notices.at(-1)?.level, "error");
@@ -108,7 +108,7 @@ await test("Real factory: config warning once, shortcut, help, settings, RPC sel
 	}
 	assert.deepEqual(log.slice(0, 2), ["TTS voice: Sulafat", "TTS speed: 2.5x"]);
 	assert.match(log[2] ?? "", /idle.*2\.5x/);
-	saveTtsConfig({ shortcut: false }, f.dir);
+	await saveTtsConfig({ shortcut: false }, f.dir);
 	assert.equal(soleExtension(await loadFactory(f.dir, tts)).shortcuts.size, 0);
 });
 

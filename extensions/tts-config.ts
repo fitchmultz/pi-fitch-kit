@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { errnoCode } from "./errno.ts";
@@ -8,6 +8,7 @@ import {
 	invalidateStateFileCache,
 	readStateFileCached,
 	type StateFileCache,
+	withStateFileLock,
 	writeStateFileAtomic,
 } from "./state-file.ts";
 import { DEFAULT_TTS_CONFIG, normalizeTtsRate, resolvePrebuiltTtsVoice } from "./tts-core.ts";
@@ -163,10 +164,14 @@ export function readTtsConfig(agentDir = getAgentDir()): TtsSettings {
 	}
 }
 
-export function saveTtsConfig(patch: Partial<TtsConfig>, agentDir = getAgentDir()): void {
-	const raw = readFields(agentDir);
-	mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+export async function saveTtsConfig(
+	patch: Partial<TtsConfig>,
+	agentDir = getAgentDir(),
+): Promise<void> {
 	const path = ttsConfigFile(agentDir);
-	writeStateFileAtomic(path, `${JSON.stringify({ ...raw, ...patch }, null, 2)}\n`);
-	invalidateStateFileCache(ttsConfigCache, path);
+	await withStateFileLock(path, () => {
+		const raw = readFields(agentDir);
+		writeStateFileAtomic(path, `${JSON.stringify({ ...raw, ...patch }, null, 2)}\n`);
+		invalidateStateFileCache(ttsConfigCache, path);
+	});
 }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pi sessions no longer overwrite each other's voice and speed changes or lose concurrent Fast and Ultrafast toggles.
+
 - Cancelling `/tts` stops it from trying more speech routes. `/copy-message` now recovers when a clipboard reader ignores its timeout.
 
 - Roam now applies service tiers and records Gemini cache usage by native provider name. New settings enable Claude image resizing, the local date in prompts, and Gemini cache telemetry by default. Existing settings are unchanged. Configure the automatically created **Fitch Kit settings** in `pi.json`. The calculator runs through code mode, and only the main conversation can ask questions or rename the session.

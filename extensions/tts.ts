@@ -542,7 +542,7 @@ export default function tts(pi: ExtensionAPI, io?: PocketMuxIO): void {
 		if (patch === undefined) {
 			return;
 		}
-		saveTtsConfig(patch, resolveAgentDir(ctx));
+		await saveTtsConfig(patch, resolveAgentDir(ctx));
 		const update = "voice" in patch ? patch : { rate: patch.speed };
 		if (!(await forward(ctx, { action: "config", ...update }))) {
 			notify(ctx, `TTS ${key}: ${"voice" in patch ? patch.voice : formatTtsRate(patch.speed)}`);
