@@ -29,7 +29,7 @@ import {
 } from "./support/test-harness.test-support.ts";
 import { interceptFsSync, replaceEnv, temp } from "./support/tts-harness.test-support.ts";
 
-await test("TTS config defaults, voices, invalid fallback and private atomic patching", (t) => {
+await test("TTS config defaults, voices, invalid fallback and private atomic patching", async (t) => {
 	const dir = temp(t);
 	assert.deepEqual(readTtsConfig(dir), { config: DEFAULT_PI_TTS_CONFIG });
 	assert.equal(readTtsConfig(dir).config.speed, 1.25);
@@ -71,13 +71,13 @@ await test("TTS config defaults, voices, invalid fallback and private atomic pat
 		extra: { nested: 17 },
 	};
 	writeFileSync(file, JSON.stringify({ ...original, speed: -1 }));
-	saveTtsConfig({ voice: "puck" }, dir);
+	await saveTtsConfig({ voice: "puck" }, dir);
 	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
 		...original,
 		voice: "puck",
 		speed: -1,
 	});
-	saveTtsConfig({ speed: 1.25 }, dir);
+	await saveTtsConfig({ speed: 1.25 }, dir);
 	assert.deepEqual(readTtsConfig(dir), {
 		config: {
 			voice: "Puck",
@@ -91,7 +91,7 @@ await test("TTS config defaults, voices, invalid fallback and private atomic pat
 
 	const nestedDir = join(dir, "agent");
 	const nestedFile = ttsConfigFile(nestedDir);
-	saveTtsConfig({ speed: 1.5 }, nestedDir);
+	await saveTtsConfig({ speed: 1.5 }, nestedDir);
 	assert.equal(readTtsConfig(nestedDir).config.speed, 1.5);
 	if (process.platform !== "win32") {
 		assert.equal(statSync(file).mode & 0o777, 0o600);
@@ -126,6 +126,22 @@ await test("Only unreadable configuration or an invalid explicit destination blo
 	const directoryReason = readTtsConfig(dir).blockedReason ?? "";
 	assert.match(directoryReason, /tts\.json/);
 	assert.ok(directoryReason.includes(file));
+});
+
+await test("Concurrent saves in one process preserve independent fields", async (t) => {
+	const dir = temp(t);
+	const patches = [
+		{ voice: "Puck" },
+		{ speed: 1.75 },
+		{ shortcut: false as const },
+		{ style: "custom" },
+		{ model: "custom-model" },
+	];
+	await Promise.all(patches.map((patch) => saveTtsConfig(patch, dir)));
+	assert.deepEqual(
+		JSON.parse(readFileSync(ttsConfigFile(dir), "utf8")),
+		Object.assign({}, ...patches),
+	);
 });
 
 await test("Pi shortcut grammar includes punctuation, aliases and distinct modifiers in any order", () => {

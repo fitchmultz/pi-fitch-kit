@@ -114,7 +114,7 @@ Press `Ctrl+Shift+A` or run `/tts` to speak the latest completed assistant reply
 
 `/tts voice` and `/tts speed` open pickers, or print the current value without a UI. Set a value directly with `/tts voice Sulafat` or `/tts speed 1.25x`. The 30 studio voices match without regard to case. Extended Voice Library names and custom `voice_…` and `voicekey_…` IDs also work. Speed ranges from 0.5x to 3x and is applied locally.
 
-Voice and speed changes are saved in `tts.json` in Pi's agent directory. The defaults are `Sulafat`, `1.25x` and `gemini-3.8-flash-tts`, with a warm conversational American English delivery. You can also set `model`, `style` (the delivery instructions), `baseUrl` (the Google-compatible API base, without the model path), and `shortcut` (a Pi key ID or `false` to disable). Only `shortcut` changes require restarting Pi. Other edits take effect on the next command or readout, including in other running Pi sessions. For example:
+Voice and speed changes are saved in `tts.json` in Pi's agent directory. If one Pi session sets the voice while another sets the speed, both changes are kept. The defaults are `Sulafat`, `1.25x` and `gemini-3.8-flash-tts`, with a warm conversational American English delivery. You can also set `model`, `style` (the delivery instructions), `baseUrl` (the Google-compatible API base, without the model path), and `shortcut` (a Pi key ID or `false` to disable). Only `shortcut` changes require restarting Pi. Other edits take effect on the next command or readout, including in other running Pi sessions. For example:
 
 ```json
 {

@@ -393,9 +393,12 @@ await test("SDK agentDir scopes commands, requests, and watches away from the pr
 	await h.cmd("anthropic-fast", "on", scoped(nativeOpus));
 	assert.deepEqual(readdirSync(first).sort(), [
 		"anthropic-fast.json",
+		"anthropic-fast.json.lock",
 		"google-tier.json",
 		"openai-codex-fast.json",
+		"openai-codex-fast.json.lock",
 		"xai-fast.json",
+		"xai-fast.json.lock",
 	]);
 	assert.equal(
 		(await h.fastRequest(nativeOpus.provider, nativeOpus.id)).payload?.["speed"],

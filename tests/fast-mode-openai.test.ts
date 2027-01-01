@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fauxAssistantMessage, type Api, type Model } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
@@ -11,6 +13,23 @@ import {
 	useFastModeHarness,
 } from "./support/fast-mode-harness.test-support.ts";
 import { handlerFor, requireRecord } from "./support/test-harness.test-support.ts";
+
+await test("Codex Ultrafast checks the current model after waiting to write shared settings", async (t) => {
+	const h = await useFastModeHarness(t);
+	const { astra } = await loadNativeModels();
+	const ctx = h.uiCtx(astra);
+	let pending: Promise<void>;
+	{
+		using lock = new DatabaseSync(`${h.statePath}.lock`);
+		lock.exec("BEGIN IMMEDIATE");
+		pending = h.cmd("codex-fast", "ultrafast", ctx);
+		await delay(50);
+		ctx.model = MODELS.anthropicOpus;
+	}
+	await pending;
+	assert.equal(existsSync(h.statePath), false);
+	assert.match(h.notices.at(-1) ?? "", /Ultrafast requires.*No mode was changed/);
+});
 
 await test("OpenAI priority gates providers, gateway o-series models, and non-object payloads", async (t) => {
 	const h = await useFastModeHarness(t);

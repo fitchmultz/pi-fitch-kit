@@ -33,6 +33,7 @@ import { isDelegatedSubagent } from "./delegated-subagent.ts";
 import { onProviderStream } from "./hook-options.ts";
 import { FastModeSession, isCacheReplay } from "./fast-mode-session.ts";
 import { googleTierStatePath, registerGoogleTier } from "./google-tier.ts";
+import { withStateFileLock } from "./state-file.ts";
 
 // /reload replaces the extension module but keeps the same session manager.
 // Hand off only that manager's unresolved launch error to its next factory.
@@ -64,7 +65,10 @@ const startupFlagError = (
 };
 
 /** Applies --fast/--ultrafast startup flags once, on the cold startup event. */
-const applyStartupFlags = (pi: ExtensionAPI, ctx: ExtensionContext): string | undefined => {
+const applyStartupFlags = async (
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+): Promise<string | undefined> => {
 	const fast = pi.getFlag("fast") === true;
 	const ultrafast = pi.getFlag("ultrafast") === true;
 	const error = startupFlagError(ctx, fast, ultrafast);
@@ -78,24 +82,25 @@ const applyStartupFlags = (pi: ExtensionAPI, ctx: ExtensionContext): string | un
 	}
 	if (fast || ultrafast) {
 		const tier = ultrafast ? "ultrafast" : undefined;
-		writeEnabled(OPENAI_TOGGLE.statePath(ctx), true, tier);
+		const path = OPENAI_TOGGLE.statePath(ctx);
+		await withStateFileLock(path, () => writeEnabled(path, true, tier));
 	}
 	return undefined;
 };
 
 /** Startup gate: resolve flags, surface validation, and notify ultrafast status. */
-const handleSessionStart = (
+const handleSessionStart = async (
 	pi: ExtensionAPI,
 	session: FastModeSession,
 	event: SessionStartEvent & { restoredFromWorkingSession?: true },
 	ctx: ExtensionContext,
-): void => {
+): Promise<void> => {
 	const coldStartup = event.reason === "startup" && event.restoredFromWorkingSession !== true;
 	let error: string | undefined;
 	// Fitch Pi restores the original flags on restart, even after a later /fast off.
 	if (event.restoredFromWorkingSession !== true) {
 		if (event.reason === "startup") {
-			error = applyStartupFlags(pi, ctx);
+			error = await applyStartupFlags(pi, ctx);
 		} else if (event.reason === "reload") {
 			const stored = reloadErrors.get(ctx.sessionManager);
 			error = typeof stored === "string" ? stored : undefined;
@@ -222,6 +227,10 @@ function applyOpenAICommand(
 	session: FastModeSession,
 	ctx: ExtensionContext,
 ): void {
+	if (command === "ultrafast" && !ultrafastEligible(ctx.model)) {
+		notify(ctx, ULTRAFAST_UNAVAILABLE, "warning");
+		return;
+	}
 	const changing = TOGGLE_VERBS.has(command);
 	const previous = openAIMode(ctx);
 	const mode = changing ? nextOpenAIMode(command, previous) : previous;
@@ -240,6 +249,23 @@ function applyOpenAICommand(
 		mode !== "off" && !OPENAI_TOGGLE.eligible(ctx.model) ? " (inactive on this model)" : "";
 	notify(ctx, `OpenAI ${label} requests ${mode !== "off" ? "ON" : "OFF"}${inactive}`);
 }
+
+function applyToggleCommand(
+	ctx: ExtensionContext,
+	session: FastModeSession,
+	toggle: Toggle,
+	command: string,
+): void {
+	if (toggle === OPENAI_TOGGLE) {
+		applyOpenAICommand(command, session, ctx);
+		return;
+	}
+	const on = simpleToggle(command, toggle.statePath(ctx));
+	session.updateFooter(ctx, undefined, { toggle, on });
+	const inactive = on && !toggle.eligible(ctx.model) ? " (inactive on this model)" : "";
+	notify(ctx, `${toggle.label} fast mode ${on ? "ON" : "OFF"}${inactive}`, "info");
+}
+
 const runToggleCommand = async (
 	args: string,
 	ctx: ExtensionContext,
@@ -253,18 +279,13 @@ const runToggleCommand = async (
 	}
 	const { command } = parsed;
 	const { toggle } = request;
-	if (command === "ultrafast" && !ultrafastEligible(ctx.model)) {
-		notify(ctx, ULTRAFAST_UNAVAILABLE, "warning");
-		return;
+	if (TOGGLE_VERBS.has(command)) {
+		await withStateFileLock(toggle.statePath(ctx), () =>
+			applyToggleCommand(ctx, session, toggle, command),
+		);
+	} else {
+		applyToggleCommand(ctx, session, toggle, command);
 	}
-	if (toggle === OPENAI_TOGGLE) {
-		applyOpenAICommand(command, session, ctx);
-		return;
-	}
-	const on = simpleToggle(command, toggle.statePath(ctx));
-	session.updateFooter(ctx, undefined, { toggle, on });
-	const inactive = on && !toggle.eligible(ctx.model) ? " (inactive on this model)" : "";
-	notify(ctx, `${toggle.label} fast mode ${on ? "ON" : "OFF"}${inactive}`, "info");
 };
 
 const ULTRAFAST_VERBS = new Set(["on", "off", "toggle", "status", "reset"]);
@@ -390,18 +411,12 @@ function writeSharedMode(ctx: ExtensionContext, mode: OpenAIMode): void {
 		mode === "ultrafast" ? mode : undefined,
 	);
 }
-const runUltrafastCommand = async (
-	args: string,
+function applyUltrafastCommand(
 	ctx: ExtensionContext,
 	session: FastModeSession,
 	pi: ExtensionAPI,
-): Promise<void> => {
-	const parsed = parseUltrafastArgs(args);
-	if ("usage" in parsed) {
-		notify(ctx, parsed.usage, "warning");
-		return;
-	}
-	const { local, command } = parsed;
+	{ local, command }: { local: boolean; command: string },
+): void {
 	let policy = session.policy(ctx);
 	if (command !== "status") {
 		const current = local ? policy.mode : policy.shared;
@@ -428,6 +443,26 @@ const runUltrafastCommand = async (
 	session.updateFooter(ctx, policy);
 	const reply = command === "status" ? session.replyStatus(ctx, policy) : "";
 	notify(ctx, openAIStatus(ctx, policy, reply));
+}
+
+const runUltrafastCommand = async (
+	args: string,
+	ctx: ExtensionContext,
+	session: FastModeSession,
+	pi: ExtensionAPI,
+): Promise<void> => {
+	const parsed = parseUltrafastArgs(args);
+	if ("usage" in parsed) {
+		notify(ctx, parsed.usage, "warning");
+		return;
+	}
+	if (!parsed.local && parsed.command !== "status") {
+		await withStateFileLock(OPENAI_TOGGLE.statePath(ctx), () =>
+			applyUltrafastCommand(ctx, session, pi, parsed),
+		);
+	} else {
+		applyUltrafastCommand(ctx, session, pi, parsed);
+	}
 };
 
 function fastMode(pi: ExtensionAPI): void {
@@ -496,7 +531,7 @@ function fastMode(pi: ExtensionAPI): void {
 	// only redrawing after local toggles.
 	pi.on("session_start", (event, ctx) => {
 		stateWatcher.start(ctx.hasUI, ctx);
-		handleSessionStart(pi, session, event, ctx);
+		return handleSessionStart(pi, session, event, ctx);
 	});
 	pi.on("session_shutdown", (event, ctx) => {
 		if (event.reason === "reload" && session.startupError !== undefined) {
