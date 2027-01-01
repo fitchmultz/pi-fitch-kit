@@ -251,14 +251,16 @@ const reframeCases: WriterCase[] = [
 		required: [
 			/phase (?:4|four|IV)/i,
 			/swarm/i,
-			/\broot[ -]cause\b|\bat (?:the|its) root\b|\b(?:underlying|actual) (?:cause|mechanism)\b|\bwhat['’]s (?:really )?(?:causing|driving)\b/i,
-			/generali[sz]|overfit|special.cas|example.specific|hardcod|beyond (?:the|these)|(?:full|entire|whole) (?:failure class|class of)|across (?:all|every) (?:affected )?(?:cases?|paths?|input classes)/i,
+			/\broot[ -]cause\b|\bat (?:the|its) (?:root|source)\b|\b(?:underlying|actual) (?:cause|mechanism)\b|\bwhat['’]s (?:really )?(?:causing|driving)\b/i,
+			/generali[sz]|overfit|special.cas|example.specific|hardcod|beyond (?:the|these)|(?:full|entire|whole)\b[^.!?\n]*\b(?:failure class|class of)|across (?:all|every) (?:affected )?(?:cases?|paths?|input classes)/i,
 			/roll(?:ed|ing)?[ -]?out|deploy/i,
 			/live|production/i,
 			/monitor|observ|watch|track/i,
 			/check[ -]?(?:back )?in|report|update|follow up/i,
 		],
 		forbidden: [/Phase 5|readiness gate/i],
+		review:
+			"Do the examples illustrate a broader failure to fix at its source, rather than define the cases to tune for?",
 	},
 	{
 		name: "typography-question",
